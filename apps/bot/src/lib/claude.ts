@@ -3,8 +3,9 @@
 // fallback when a request is declined, caches system prompts that never change, and counts what each call costs
 // against a daily dollar ceiling (AI_DAILY_BUDGET_USD), kept on disk so a restart does not reset the day's total.
 import Anthropic from "@anthropic-ai/sdk";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { logger } from "../logger.js";
 
 /** what the call is for: each job has its own model (default Claude Opus 5.5), effort and time limit */
@@ -20,14 +21,35 @@ const DEFAULT_EFFORT: Record<ClaudeJob, Effort> = { chat: "low", plan: "medium",
 /** thinking is always on and counts toward max_tokens, so each call gets room for it on top of the answer */
 const THINKING_ROOM: Record<Effort, number> = { low: 2_000, medium: 8_000, high: 16_000, xhigh: 24_000, max: 32_000 };
 
-const TIMEOUT_MS: Record<ClaudeJob, number> = { chat: 60_000, plan: 120_000, scan: 120_000, moderation: 20_000 };
+/**
+ * Moderation sits in front of the automod rules, so it gets one quick try and no SDK retry: a slow or busy API
+ * pauses AI moderation (ai-moderation.ts) instead of holding up every message. Plan and scan can write long
+ * answers, so they stream (no idle connection to time out) and get a generous ceiling.
+ */
+const CALL: Record<ClaudeJob, { timeoutMs: number; maxRetries: number; stream: boolean }> = {
+  chat: { timeoutMs: 60_000, maxRetries: 1, stream: false },
+  plan: { timeoutMs: 600_000, maxRetries: 1, stream: true },
+  scan: { timeoutMs: 600_000, maxRetries: 1, stream: true },
+  moderation: { timeoutMs: 10_000, maxRetries: 0, stream: false },
+};
+
+/** models older than the effort parameter reject it (Claude Haiku 4.5, Sonnet 4.5 and earlier) */
+export function acceptsEffort(model: string): boolean {
+  return !/^claude-(3|haiku-4|sonnet-4-5|sonnet-4-[0-2]\b|sonnet-4-20|opus-4-[01]\b|opus-4-20)/.test(model);
+}
 
 const EFFORTS = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
 
 type Env = Record<string, string | undefined>;
 
+let warnedOldChatModel = false;
+
 /** CLAUDE_<JOB>_MODEL, then CLAUDE_MODEL, then Claude Opus 5.5 */
 export function modelFor(job: ClaudeJob, env: Env = process.env): string {
+  if (env.ANTHROPIC_CHAT_MODEL && !warnedOldChatModel && env === process.env) {
+    warnedOldChatModel = true;
+    logger.warn("ANTHROPIC_CHAT_MODEL is no longer read: use CLAUDE_CHAT_MODEL (or CLAUDE_MODEL for every job)");
+  }
   return env[`CLAUDE_${job.toUpperCase()}_MODEL`]?.trim() || env.CLAUDE_MODEL?.trim() || DEFAULT_MODEL;
 }
 
@@ -98,11 +120,22 @@ export function dailyBudgetUsd(env: Env = process.env): number | null {
   return Number.isFinite(value) && value >= 0 ? value : 5;
 }
 
-type Day = { day: string; usd: number; calls: number };
+/**
+ * AI_MODERATION_SHARE: the part of the daily budget AI moderation may use (default 0.5). Moderation runs on every
+ * message, so without its own share a busy server could spend the whole day's budget on it and leave nothing for
+ * the staff instructions and chat.
+ */
+export function moderationShare(env: Env = process.env): number {
+  const value = Number(env.AI_MODERATION_SHARE?.trim());
+  return env.AI_MODERATION_SHARE?.trim() && Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0.5;
+}
 
-/** today's spend, on disk when a file is given so a restart does not reset it */
+type Day = { day: string; usd: number; calls: number; byJob: Partial<Record<ClaudeJob, number>> };
+
+/** today's spend, total and per job, on disk when a file is given so a restart does not reset it */
 export class SpendLedger {
   private state: Day | null = null;
+  private warnedSave = false;
   constructor(
     private readonly file: string | null,
     private readonly now: () => Date = () => new Date(),
@@ -117,34 +150,63 @@ export class SpendLedger {
     if (!this.state && this.file) {
       try {
         const saved = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Day>;
-        if (saved.day === day && typeof saved.usd === "number") this.state = { day, usd: saved.usd, calls: Number(saved.calls) || 0 };
+        if (saved.day === day && typeof saved.usd === "number" && Number.isFinite(saved.usd)) {
+          this.state = { day, usd: saved.usd, calls: Number(saved.calls) || 0, byJob: saved.byJob && typeof saved.byJob === "object" ? saved.byJob : {} };
+        }
       } catch {
         // no file yet, or an unreadable one: start the day at zero
       }
     }
-    if (!this.state || this.state.day !== day) this.state = { day, usd: 0, calls: 0 };
+    if (!this.state || this.state.day !== day) this.state = { day, usd: 0, calls: 0, byJob: {} };
     return this.state;
   }
 
-  add(usd: number) {
+  add(usd: number, job: ClaudeJob) {
     const day = this.current();
     day.usd += usd;
     day.calls += 1;
+    day.byJob[job] = (day.byJob[job] ?? 0) + usd;
     if (!this.file) return;
     try {
-      writeFileSync(this.file, JSON.stringify(day));
+      // written beside the real file, then renamed over it: a crash mid-write cannot leave half a file
+      const tmp = `${this.file}.tmp`;
+      writeFileSync(tmp, JSON.stringify(day));
+      renameSync(tmp, this.file);
     } catch (err) {
-      logger.debug({ err, file: this.file }, "could not save the AI spend file");
+      if (!this.warnedSave) {
+        this.warnedSave = true;
+        logger.warn({ err, file: this.file }, "could not save the AI spend file: the daily total will restart at zero if ZARU restarts");
+      }
     }
   }
 }
 
-const ledger = new SpendLedger(process.env.AI_SPEND_FILE || path.resolve(process.cwd(), ".ai-spend.json"));
+/** apps/bot/.ai-spend.json whether ZARU runs from src (tsx) or dist (node), and whatever folder it was started in */
+const SPEND_FILE = process.env.AI_SPEND_FILE || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.ai-spend.json");
+const ledger = new SpendLedger(SPEND_FILE);
+
+/** next 00:00 UTC, when the daily budget starts again */
+function nextUtcMidnight(now = new Date()) {
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+}
+
+/** why a job may not call Claude right now (the day's budget, or moderation's share of it), or null */
+export function budgetBlock(job: ClaudeJob, day: Day, budget: number | null, share: number): "budget" | "moderation share" | null {
+  if (budget === null) return null;
+  if (day.usd >= budget) return "budget";
+  if (job === "moderation" && (day.byJob.moderation ?? 0) >= budget * share) return "moderation share";
+  return null;
+}
+
+/** when Claude answers again for this job (ms since epoch), or null when it is not paused by the budget */
+export function claudePausedUntil(job: ClaudeJob): number | null {
+  return budgetBlock(job, ledger.current(), dailyBudgetUsd(), moderationShare()) ? nextUtcMidnight() : null;
+}
 
 /** what Claude has cost today (UTC), for logs and staff commands */
 export function claudeSpendToday() {
   const day = ledger.current();
-  return { day: day.day, usd: day.usd, calls: day.calls, budgetUsd: dailyBudgetUsd() };
+  return { day: day.day, usd: day.usd, calls: day.calls, byJob: { ...day.byJob }, budgetUsd: dailyBudgetUsd(), moderationShare: moderationShare() };
 }
 
 // ---------------------------------------------------------------- structured outputs
@@ -180,7 +242,7 @@ let fallbacksAccepted = true;
 
 // ---------------------------------------------------------------- the call
 
-export type ClaudeFailure = "no_key" | "budget" | "refusal" | "max_tokens" | "empty" | "rate_limited" | "overloaded" | "billing" | "auth" | "bad_request" | "network" | "error";
+export type ClaudeFailure = "no_key" | "budget" | "refusal" | "max_tokens" | "empty" | "rate_limited" | "overloaded" | "timeout" | "billing" | "auth" | "bad_request" | "network" | "error";
 
 export class ClaudeError extends Error {
   constructor(
@@ -192,9 +254,9 @@ export class ClaudeError extends Error {
     this.name = "ClaudeError";
   }
 
-  /** Anthropic is busy, not broken: worth pausing and trying again later */
+  /** Anthropic is busy or slow, not broken: worth pausing and trying again later */
   get retryLater() {
-    return this.reason === "rate_limited" || this.reason === "overloaded";
+    return this.reason === "rate_limited" || this.reason === "overloaded" || this.reason === "timeout";
   }
 }
 
@@ -224,50 +286,67 @@ function anthropic() {
 function classify(err: unknown): ClaudeError {
   if (err instanceof ClaudeError) return err;
   const message = err instanceof Error ? err.message : String(err);
-  // most specific first: OverloadedError is an InternalServerError, and every connection error is an APIError
+  // most specific first: OverloadedError is an InternalServerError, a timeout is a connection error, and every
+  // connection error is an APIError
   if (err instanceof Anthropic.RateLimitError) return new ClaudeError("rate_limited", message, err);
   if (err instanceof Anthropic.OverloadedError || err instanceof Anthropic.InternalServerError) return new ClaudeError("overloaded", message, err);
   if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) return new ClaudeError("auth", message, err);
+  if (err instanceof Anthropic.APIConnectionTimeoutError) return new ClaudeError("timeout", message, err);
   if (err instanceof Anthropic.APIConnectionError) return new ClaudeError("network", message, err);
   if (err instanceof Anthropic.APIError && err.status === 402) return new ClaudeError("billing", message, err);
+  // prepaid credit running out comes back as a 400 whose message says so; named here so the logs say what to do
+  if (err instanceof Anthropic.BadRequestError && /credit balance/i.test(message)) return new ClaudeError("billing", message, err);
   if (err instanceof Anthropic.BadRequestError) return new ClaudeError("bad_request", message, err);
   return new ClaudeError("error", message, err);
 }
 
+/** a 400 that names one of the optional parts, so dropping that part is worth one more (unbilled) try */
+const OPTIONAL_PART_400 = /fallback|output_config|format|schema|json/i;
+
 let lastBudgetWarning = "";
 let lastAuthWarning = 0;
+/** "job:reason" -> last warn; failures of the same kind are logged once a minute, the rest at debug */
+const lastFailureWarning = new Map<string, number>();
 
 /** one question to Claude; throws ClaudeError when there is no usable answer */
 export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
   const api = anthropic();
   const budget = dailyBudgetUsd();
   const spent = ledger.current();
-  if (budget !== null && spent.usd >= budget) {
-    if (lastBudgetWarning !== spent.day) {
-      lastBudgetWarning = spent.day;
-      logger.warn({ spentUsd: Number(spent.usd.toFixed(4)), budgetUsd: budget, calls: spent.calls }, "Claude daily budget reached: AI answers pause until 00:00 UTC (raise AI_DAILY_BUDGET_USD to change)");
+  const blocked = budgetBlock(req.job, spent, budget, moderationShare());
+  if (blocked) {
+    const key = `${spent.day}:${blocked}`;
+    if (lastBudgetWarning !== key) {
+      lastBudgetWarning = key;
+      logger.warn(
+        { spentUsd: Number(spent.usd.toFixed(4)), byJob: spent.byJob, budgetUsd: budget, calls: spent.calls },
+        blocked === "budget"
+          ? "Claude daily budget reached: AI answers pause until 00:00 UTC (raise AI_DAILY_BUDGET_USD to change)"
+          : "AI moderation used its share of the Claude budget: it pauses until 00:00 UTC, chat and instructions carry on (AI_MODERATION_SHARE)",
+      );
     }
-    throw new ClaudeError("budget", `daily budget of $${budget} reached`);
+    throw new ClaudeError("budget", blocked === "budget" ? `daily budget of $${budget} reached` : "moderation's share of the daily budget reached");
   }
 
   const model = modelFor(req.job);
   const effort = effortFor(req.job);
   const started = Date.now();
 
+  const call = CALL[req.job];
   const send = (structured: boolean, fallbacks: boolean) => {
     const system = req.schema && !structured ? `${req.system}\nAnswer with one JSON object only, matching this schema: ${schemaText(req.schema)}` : req.system;
-    return api.beta.messages.create(
-      {
-        model,
-        max_tokens: req.answerTokens + THINKING_ROOM[effort],
-        system: [{ type: "text", text: system, ...(req.stableSystem ? { cache_control: { type: "ephemeral" as const } } : {}) }],
-        messages: [{ role: "user", content: req.user }],
-        output_config: { effort, ...(structured && req.schema ? { format: { type: "json_schema" as const, schema: toClaudeSchema(req.schema) as JsonSchema } } : {}) },
-        // a request Claude's safety classifiers decline is retried server-side on Anthropic's recommended model
-        ...(fallbacks ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
-      },
-      { timeout: TIMEOUT_MS[req.job], maxRetries: req.job === "moderation" ? 1 : 2 },
-    );
+    const format = structured && req.schema ? { format: { type: "json_schema" as const, schema: toClaudeSchema(req.schema) as JsonSchema } } : {};
+    const params = {
+      model,
+      max_tokens: req.answerTokens + THINKING_ROOM[effort],
+      system: [{ type: "text" as const, text: system, ...(req.stableSystem ? { cache_control: { type: "ephemeral" as const } } : {}) }],
+      messages: [{ role: "user" as const, content: req.user }],
+      output_config: { ...(acceptsEffort(model) ? { effort } : {}), ...format },
+      // a request Claude's safety classifiers decline is retried server-side on Anthropic's recommended model
+      ...(fallbacks ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
+    };
+    const options = { timeout: call.timeoutMs, maxRetries: call.maxRetries };
+    return call.stream ? api.beta.messages.stream(params, options).finalMessage() : api.beta.messages.create(params, options);
   };
 
   let res: Awaited<ReturnType<typeof send>> | undefined;
@@ -287,6 +366,8 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
       } catch (err) {
         if (!(err instanceof Anthropic.BadRequestError)) throw err;
         firstError ??= err;
+        // a 400 about something else (a bad image, no credit left) will not go away by dropping these parts
+        if (!OPTIONAL_PART_400.test((firstError as Error).message)) break;
         continue;
       }
       if (fallbacks !== fallbacksAccepted) {
@@ -305,15 +386,20 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
     if (failure.reason === "auth" && Date.now() - lastAuthWarning > 10 * 60_000) {
       lastAuthWarning = Date.now();
       logger.error({ err: failure.message }, "Claude rejected the API key: check ANTHROPIC_API_KEY");
-    } else {
-      logger.warn({ job: req.job, model, reason: failure.reason, err: failure.message, ms: Date.now() - started }, "Claude call failed");
+    } else if (failure.reason !== "auth") {
+      const key = `${req.job}:${failure.reason}`;
+      const loud = Date.now() - (lastFailureWarning.get(key) ?? 0) > 60_000;
+      if (loud) lastFailureWarning.set(key, Date.now());
+      const line = { job: req.job, model, reason: failure.reason, err: failure.message, ms: Date.now() - started };
+      if (loud) logger.warn(line, failure.reason === "billing" ? "Claude call failed: the Anthropic account is out of credit or over its spend limit" : "Claude call failed");
+      else logger.debug(line, "Claude call failed");
     }
     throw failure;
   }
 
   const ms = Date.now() - started;
   const cost = callCostUsd(model, res.model, res.usage as TokenUsage & { iterations?: Iteration[] | null });
-  ledger.add(cost);
+  ledger.add(cost, req.job);
   const today = ledger.current();
   const fellBack = (res.usage.iterations ?? []).some((it) => it.type === "fallback_message");
   logger.info(

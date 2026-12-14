@@ -13,7 +13,7 @@ const envSchema = z.object({
   /** optional: a free Kick developer app lets /feed add kick announce live streams */
   KICK_CLIENT_ID: z.string().optional(),
   KICK_CLIENT_SECRET: z.string().optional(),
-  /** optional: AI moderation. OpenAI's moderation endpoint is free to call; Claude is the alternative */
+  /** optional AI keys: Claude is used first whenever its key is set (lib/claude.ts); OpenAI's moderation endpoint is free to call */
   OPENAI_API_KEY: z.string().optional(),
   GEMINI_API_KEY: z.string().optional(),
   ANTHROPIC_API_KEY: z.string().optional(),

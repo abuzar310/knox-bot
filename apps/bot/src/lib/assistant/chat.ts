@@ -7,7 +7,9 @@
 import type { Guild, GuildTextBasedChannel, Message } from "discord.js";
 import type { KnoxClient } from "../../client.js";
 import { askText } from "../ai-json.js";
+import { aiProvider } from "../ai-moderation.js";
 import { budgetNotice, makeAiBudget, postable } from "../ai-reply-guard.js";
+import { claudePausedUntil } from "../claude.js";
 import { logger } from "../../logger.js";
 import { findPhishingHost } from "../safety/phish-list.js";
 import { commandList } from "../command-list.js";
@@ -20,6 +22,23 @@ export const CHAT_LOOKBACK = 10;
 
 /** how many questions the model answers: per member per hour, per server per day (ai-reply-guard.ts) */
 const aiBudget = makeAiBudget();
+
+/** servers already told that Claude's daily budget is spent, and until when ZARU stays quiet about it */
+const pauseTold = new Map<string, number>();
+
+/**
+ * the line a server gets when the host's daily Claude budget (AI_DAILY_BUDGET_USD) is spent: once an hour, or every
+ * time for a slash command; null otherwise, so the notice is not spam either
+ */
+export function claudePauseNotice(guildId: string, always = false, now = Date.now()): string | null {
+  if (aiProvider() !== "anthropic") return null;
+  const until = claudePausedUntil("chat");
+  if (!until) return null;
+  const first = (pauseTold.get(guildId) ?? 0) <= now;
+  if (first) pauseTold.set(guildId, now + 3_600_000);
+  if (!first && !always) return null;
+  return `My AI brain is resting until <t:${Math.ceil(until / 1000)}:t>: today's AI budget is used up.`;
+}
 /** what goes out when the model's answer may not be posted */
 export const HELD_BACK = "I can't post that one. Ask me another way.";
 
@@ -310,6 +329,8 @@ export async function conversationalReply(input: {
     .filter((line) => line !== null)
     .join("\n\n");
   // only now is the model asked: one member, or one server, cannot spend the whole allowance
+  // the host's Claude budget for the day is spent: say so once, and do not count a question nobody will answer
+  if (claudePausedUntil("chat") && aiProvider() === "anthropic") return claudePauseNotice(guild.id, input.alwaysAnswer);
   const allowed = aiBudget.take(guild.id, input.speakerId ?? `name:${speaker}`);
   if (!allowed.ok) {
     if (allowed.firstRefusal) logger.info({ guildId: guild.id, why: allowed.why, usedToday: aiBudget.usedToday(guild.id) }, "chat AI ceiling reached");

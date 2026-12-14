@@ -234,21 +234,6 @@ async function inspect(message: Message, edited: boolean): Promise<void> {
     }
   }
 
-  if (mod.aiModeration && message.content.trim().length >= 6) {
-    const verdict = await classifyMessage(message.guild.id, message.content);
-    if (verdict?.action === "remove") {
-      await punish(client, message, `Automod: AI flagged ${verdict.category} (${Math.round(verdict.score * 100)}%)`);
-      return;
-    }
-    if (verdict?.action === "flag") {
-      const key = `${message.guild.id}:${message.author.id}`;
-      if (Date.now() - (aiFlagNoted.get(key) ?? 0) > 10 * 60_000) {
-        aiFlagNoted.set(key, Date.now());
-        await logLine(message.guild, settings, "AI flagged, left in place", `${message.author.tag} in <#${message.channelId}> · ${verdict.category} · [jump](${message.url})\n> ${message.content.slice(0, 200)}`, 0xffb347);
-      }
-    }
-  }
-
   if (mod.antiInvite && INVITE_RE.test(message.content)) {
     await punish(client, message, "Automod: invite link");
     return;
@@ -265,6 +250,24 @@ async function inspect(message: Message, edited: boolean): Promise<void> {
       `Automod: too many mentions (>${mod.maxMentions})`,
     );
     return;
+  }
+
+  // The AI verdict waits on a model, so it comes after the instant invite and mention checks (a raid's invites and
+  // mass pings are not held up by it), and before the new-account link rule, which must stay after every rule that
+  // times out.
+  if (mod.aiModeration && message.content.trim().length >= 6) {
+    const verdict = await classifyMessage(message.guild.id, message.content);
+    if (verdict?.action === "remove") {
+      await punish(client, message, `Automod: AI flagged ${verdict.category} (${Math.round(verdict.score * 100)}%)`);
+      return;
+    }
+    if (verdict?.action === "flag") {
+      const key = `${message.guild.id}:${message.author.id}`;
+      if (Date.now() - (aiFlagNoted.get(key) ?? 0) > 10 * 60_000) {
+        aiFlagNoted.set(key, Date.now());
+        await logLine(message.guild, settings, "AI flagged, left in place", `${message.author.tag} in <#${message.channelId}> · ${verdict.category} · [jump](${message.url})\n> ${message.content.slice(0, 200)}`, 0xffb347);
+      }
+    }
   }
 
   // a link from an account too young to post one: deleted with a word to the member, no timeout.

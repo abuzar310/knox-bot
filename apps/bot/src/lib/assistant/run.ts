@@ -8,6 +8,7 @@ import { knoxEmbed } from "../../interactions/embed.js";
 import { describeAsker, resolveKnoxRank } from "../../permissions/resolve.js";
 import { askJson, type AskOptions } from "../ai-json.js";
 import { aiProvider } from "../ai-moderation.js";
+import { claudePausedUntil } from "../claude.js";
 import { PLAN_SCHEMA, RANK_FOR, actionAllowedForRank, describeAction, needsConfirmation, sanitizePlan, type Action } from "./actions.js";
 import { deniedByRank } from "./discord-perm.js";
 import { serverContext } from "./context.js";
@@ -302,6 +303,12 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
   if (ownerMod.reply) {
     remember(client, guild.id, channel.id, member.displayName, instruction, ownerMod.reply, []);
     return { content: ownerMod.reply };
+  }
+  // the host's Claude budget for the day is spent: "try again in a minute" would not be true until midnight UTC
+  const pausedUntil = !ownerMod.plan && aiProvider() === "anthropic" ? claudePausedUntil("plan") : null;
+  if (pausedUntil) {
+    const at = Math.ceil(pausedUntil / 1000);
+    return { content: `I can't plan that right now: today's AI budget (AI_DAILY_BUDGET_USD) is used up, so instructions pause until <t:${at}:t> (<t:${at}:R>). Slash commands still work.` };
   }
   const raw = ownerMod.plan ?? await askJson<unknown>(
     SYSTEM,

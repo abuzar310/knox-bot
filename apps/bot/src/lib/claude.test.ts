@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_MODEL, SpendLedger, callCostUsd, costUsd, dailyBudgetUsd, effortFor, modelFor, toClaudeSchema } from "./claude.js";
+import { DEFAULT_MODEL, SpendLedger, acceptsEffort, budgetBlock, callCostUsd, costUsd, dailyBudgetUsd, effortFor, moderationShare, modelFor, toClaudeSchema } from "./claude.js";
 import { aiProvider } from "./ai-moderation.js";
 import { PLAN_SCHEMA } from "./assistant/actions.js";
 
@@ -64,16 +64,41 @@ describe("daily budget", () => {
     const file = path.join(mkdtempSync(path.join(tmpdir(), "zaru-spend-")), "spend.json");
     let now = new Date("2026-12-14T10:00:00Z");
     const ledger = new SpendLedger(file, () => now);
-    ledger.add(0.25);
-    ledger.add(0.5);
-    expect(ledger.current()).toMatchObject({ day: "2026-12-14", usd: 0.75, calls: 2 });
-    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ usd: 0.75 });
+    ledger.add(0.25, "moderation");
+    ledger.add(0.5, "plan");
+    expect(ledger.current()).toMatchObject({ day: "2026-12-14", usd: 0.75, calls: 2, byJob: { moderation: 0.25, plan: 0.5 } });
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ usd: 0.75, byJob: { moderation: 0.25 } });
 
     const restarted = new SpendLedger(file, () => now);
     expect(restarted.current().usd).toBeCloseTo(0.75);
+    expect(restarted.current().byJob.moderation).toBeCloseTo(0.25);
 
     now = new Date("2026-12-15T00:00:01Z");
-    expect(restarted.current()).toMatchObject({ day: "2026-12-15", usd: 0, calls: 0 });
+    expect(restarted.current()).toMatchObject({ day: "2026-12-15", usd: 0, calls: 0, byJob: {} });
+  });
+
+  it("starts at zero rather than trusting a broken file", () => {
+    const file = path.join(mkdtempSync(path.join(tmpdir(), "zaru-spend-")), "spend.json");
+    writeFileSync(file, '{"day":"2026-12-14","usd":"lots"');
+    expect(new SpendLedger(file, () => new Date("2026-12-14T10:00:00Z")).current().usd).toBe(0);
+  });
+
+  it("stops moderation at its share so instructions and chat keep the rest", () => {
+    const day = (usd: number, moderation: number) => ({ day: "2026-12-14", usd, calls: 1, byJob: { moderation } });
+    expect(moderationShare({})).toBe(0.5);
+    expect(moderationShare({ AI_MODERATION_SHARE: "0.2" })).toBe(0.2);
+    expect(moderationShare({ AI_MODERATION_SHARE: "7" })).toBe(0.5);
+    expect(budgetBlock("moderation", day(2.5, 2.5), 5, 0.5)).toBe("moderation share");
+    expect(budgetBlock("plan", day(2.5, 2.5), 5, 0.5)).toBeNull();
+    expect(budgetBlock("chat", day(5, 2.5), 5, 0.5)).toBe("budget");
+    expect(budgetBlock("moderation", day(100, 100), null, 0.5)).toBeNull();
+  });
+});
+
+describe("effort", () => {
+  it("is sent only to models that accept it", () => {
+    for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-sonnet-4-6", "claude-opus-4-5"]) expect(acceptsEffort(model)).toBe(true);
+    for (const model of ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-3-7-sonnet-latest"]) expect(acceptsEffort(model)).toBe(false);
   });
 });
 
