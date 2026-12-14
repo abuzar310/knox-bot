@@ -16,6 +16,7 @@ import {
   Role,
   ThreadAutoArchiveDuration,
   type Guild,
+  type GuildBasedChannel,
   type GuildMember,
   type GuildTextBasedChannel,
   type Message,
@@ -41,19 +42,21 @@ import { panelComponents } from "../../modules/community/lib/ticket-open.js";
 import { createCase, deactivateActiveBans, deactivateActiveMutes } from "../../modules/moderation/lib/cases.js";
 import { applyWarnEscalation } from "../../modules/moderation/lib/escalation.js";
 import { lockdownGuild } from "../../modules/moderation/lib/lockdown.js";
-import { deleteMessages, pickKeepIds } from "../../modules/moderation/lib/purge-messages.js";
+import { deleteMessages, isScamImagePing, pickKeepIds } from "../../modules/moderation/lib/purge-messages.js";
 import { logLine, notifyTarget, protectedBlock, sendModLog } from "../../modules/moderation/lib/modlog.js";
 import { syncBlockedWordsRule } from "../../modules/moderation/lib/native-automod.js";
 import { disableRaidMode, enableRaidMode } from "../../modules/moderation/lib/raid.js";
 import { aiProvider } from "../ai-moderation.js";
+import { isSafePublicUrl } from "../safe-url.js";
 import { HINGLISH_ABUSE, normalizeWords } from "../safety/blocked-words.js";
 import { REPEATS, describeRule, nextRun, type Repeat } from "../schedule.js";
 import { plainName } from "../server-brain.js";
 import { logMoney } from "../money-log.js";
 import { addWallet, addXp, takeWallet } from "../xp.js";
 import { overrideDecision, resolveKnoxRank } from "../../permissions/resolve.js";
-import { PERMISSION_FOR, RANK_FOR, describeAction, isHere, type Action } from "./actions.js";
+import { AGENT_PREFIX, PERMISSION_FOR, RANK_FOR, SCAM_EVERYWHERE, channelPermissions, describeAction, isHere, needsExactTarget, pingsBeyond, postMentions, type Action, type ActionType } from "./actions.js";
 import { NO_BOT_PERMISSION, botPermissionLine, deniedByRank } from "./discord-perm.js";
+import { MAX_EMOJI_BYTES, safeImage } from "./image.js";
 import { isOwnerMod, isOwnerRole, ownerRolePeerBan } from "./owner-mod.js";
 import { resolveCategory, resolveChannel, resolveMember, resolveRole, type Created } from "./resolve.js";
 import { SETTINGS, TOGGLES, applySetting, applyText, applyToggle, normalize, settingLabel } from "./settings-map.js";
@@ -93,13 +96,36 @@ function roleWithinReach(invoker: GuildMember, role: Role) {
   return invoker.id === invoker.guild.ownerId || invoker.roles.highest.position > role.position;
 }
 
-export async function executePlan(client: KnoxClient, guild: Guild, invoker: GuildMember, origin: GuildTextBasedChannel, actions: Action[], attachments: string[] = []): Promise<Outcome[]> {
+/** the asker must see the channel and hold what the action needs in it: a server-wide role is not enough when the channel shuts them out */
+function within<T extends GuildBasedChannel>(invoker: GuildMember, type: ActionType, ch: T): T {
+  // the owner and Administrator get every permission here, so they always pass
+  const perms = invoker.permissionsIn(ch);
+  if (!perms.has(P.ViewChannel)) fail(`you can't see <#${ch.id}> yourself`);
+  if (!channelPermissions(type).every((p) => perms.has(p))) fail(`you don't have the permission for that in <#${ch.id}> yourself`);
+  return ch;
+}
+
+/** a plan's Yes / No card (this one or someone else's): a purge must not delete it from under the button */
+function isAgentCard(message: Message): boolean {
+  return message.components.some((row) => "components" in row && row.components.some((c) => "customId" in c && typeof c.customId === "string" && c.customId.startsWith(AGENT_PREFIX)));
+}
+
+/** the first message id of the millisecond after `ms`: fetching before it returns what was posted up to `ms` */
+export function snowflakeAfter(ms: number): string {
+  return String(BigInt(Math.max(0, Math.floor(ms) + 1 - 1420070400000)) << 22n);
+}
+
+/**
+ * `askedAt` is when the instruction was given (Discord's time when known): a purge confirmed later only removes
+ * what was there then, not the Yes / No card or what people wrote while it waited.
+ */
+export async function executePlan(client: KnoxClient, guild: Guild, invoker: GuildMember, origin: GuildTextBasedChannel, actions: Action[], attachments: string[] = [], options: { askedAt?: number } = {}): Promise<Outcome[]> {
   const created: Created = new Map();
   const outcomes: Outcome[] = [];
   const me = guild.members.me ?? (await guild.members.fetchMe());
   const cached = await client.guildConfig.get(guild.id);
   const rank = resolveKnoxRank(invoker, cached.permissionRows);
-  const ctx: Ctx = { client, guild, invoker, origin, me, created, why: `ZARU assistant, asked by ${invoker.user.tag}`, settings: cached.settings, attachments };
+  const ctx: Ctx = { client, guild, invoker, origin, me, created, why: `ZARU assistant, asked by ${invoker.user.tag}`, settings: cached.settings, attachments, askedAt: options.askedAt ?? Date.now() };
   for (const action of actions) {
     const what = describeAction(action);
     const needed = RANK_FOR[action.type];
@@ -132,7 +158,7 @@ export async function executePlan(client: KnoxClient, guild: Guild, invoker: Gui
   return outcomes;
 }
 
-type Ctx = { client: KnoxClient; guild: Guild; invoker: GuildMember; origin: GuildTextBasedChannel; me: GuildMember; created: Created; why: string; settings: GuildSettings; attachments: string[] };
+type Ctx = { client: KnoxClient; guild: Guild; invoker: GuildMember; origin: GuildTextBasedChannel; me: GuildMember; created: Created; why: string; settings: GuildSettings; attachments: string[]; askedAt: number };
 
 const TEXTISH = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const VOICEISH = [ChannelType.GuildVoice, ChannelType.GuildStageVoice];
@@ -148,15 +174,15 @@ function target(ref: string | undefined, origin: GuildTextBasedChannel) {
 }
 
 /** any real channel or category (not a thread) */
-function guildChannel(guild: Guild, ref: string | undefined, created: Created): NonThreadGuildBasedChannel {
-  const ch = resolveChannel(guild, ref, created) ?? fail(`I can't find a channel called ${ref ?? "?"}`);
+function guildChannel(guild: Guild, ref: string | undefined, created: Created, exact = false): NonThreadGuildBasedChannel {
+  const ch = resolveChannel(guild, ref, created, undefined, exact) ?? fail(`I can't find a channel called ${ref ?? "?"}`);
   if (ch.isThread()) fail("that's a thread, not a channel");
   return ch;
 }
 
 /** a text or announcement channel */
-function textChannel(guild: Guild, ref: string | undefined, created: Created): TextChannel | NewsChannel {
-  const ch = resolveChannel(guild, ref, created, TEXTISH) ?? fail(`I can't find a text channel called ${ref ?? "?"}`);
+function textChannel(guild: Guild, ref: string | undefined, created: Created, exact = false): TextChannel | NewsChannel {
+  const ch = resolveChannel(guild, ref, created, TEXTISH, exact) ?? fail(`I can't find a text channel called ${ref ?? "?"}`);
   if (ch.type !== ChannelType.GuildText && ch.type !== ChannelType.GuildAnnouncement) fail("that isn't a text channel");
   return ch;
 }
@@ -345,10 +371,14 @@ async function caseNote(
 async function run(action: Action, ctx: Ctx): Promise<string> {
   const { client, guild, invoker, created, why, me, origin } = ctx;
   const g = action.args;
+  /** punishments, deletes and role grants only take an id, a mention or the exact name */
+  const exact = needsExactTarget(action);
+  /** the channel this action touches, if the asker may do it there */
+  const reach = <T extends GuildBasedChannel>(ch: T): T => within(invoker, action.type, ch);
 
   /** a member the asker may act on; voice moves and nickname changes may target the asker too */
   const subject = async (allowSelf = false, ownerRoleBan = false) => {
-    const member = (await resolveMember(guild, g.member)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
+    const member = (await resolveMember(guild, g.member, exact)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
     const peer = ownerRoleBan && ownerRolePeerBan(invoker.id, member, guild.ownerId);
     if (!(allowSelf && member.id === invoker.id) && !outranks(invoker, member) && !peer) fail("they outrank you (or it's you, or the owner)");
     return member;
@@ -357,8 +387,11 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     const line = protectedBlock(member, ctx.settings.features.protectedRoleIds);
     if (line) fail(line);
   };
-  /** an image: the url argument, a link in text, or the attachment on the instruction */
-  const image = () => (isHttp(g.url) ? g.url : isHttp(g.text) ? g.text : ctx.attachments[0]) ?? fail("attach an image or give me a link to one");
+  /** an image: the url argument, a link in text, or the attachment on the instruction; a link from elsewhere is fetched safely */
+  const image = async (maxBytes?: number) => {
+    const ref = (isHttp(g.url) ? g.url : isHttp(g.text) ? g.text : ctx.attachments[0]) ?? fail("attach an image or give me a link to one");
+    return (await safeImage(ref, ctx.attachments, maxBytes)).attachment;
+  };
   const save = async (next: GuildSettings) => {
     await persistGuildSettings(client, guild.id, next);
     ctx.settings = next;
@@ -376,7 +409,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const name = g.name ?? fail("no name given");
       const category = g.category ? resolveCategory(guild, g.category, created) : null;
       if (g.category && !category) fail(`I can't find a category called ${g.category}`);
-      const role = g.role ? resolveRole(guild, g.role, created) : null;
+      const role = g.role ? resolveRole(guild, g.role, created, exact) : null;
       if (g.role && !role) fail(`I can't find a role called ${g.role}`);
       const community = guild.features.includes("COMMUNITY");
       const type =
@@ -387,13 +420,13 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `created <#${ch.id}>${role && role.id !== guild.id ? `, only <@&${role.id}> can see and ${voice ? "join" : "chat in"} it` : ""}`;
     }
     case "rename_channel": {
-      const ch = resolveChannel(guild, target(g.channel, origin), created) ?? fail(`I can't find a channel called ${g.channel ?? "?"}`);
+      const ch = reach(resolveChannel(guild, target(g.channel, origin), created) ?? fail(`I can't find a channel called ${g.channel ?? "?"}`));
       const name = g.name ?? fail("no new name given");
       await ch.setName(name, why);
       return `renamed to <#${ch.id}>`;
     }
     case "move_channel": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (ch.type === ChannelType.GuildCategory) fail("a category can't go inside another category");
       const category = resolveCategory(guild, g.category, created) ?? fail(`I can't find a category called ${g.category ?? "?"}`);
       await ch.setParent(category, { lockPermissions: false, reason: why });
@@ -401,30 +434,30 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "delete_channel": {
       if (!g.channel || isHere(g.channel)) fail("tell me which channel; I won't delete the one we're talking in");
-      const ch = resolveChannel(guild, g.channel, created) ?? fail(`I can't find a channel called ${g.channel}`);
+      const ch = reach(resolveChannel(guild, g.channel, created, undefined, exact) ?? fail(`I can't find a channel called ${g.channel}`));
       if (ch.id === origin.id) fail("not the channel we're talking in");
       const name = ch.name;
       await ch.delete(why);
       return `deleted #${name}`;
     }
     case "clone_channel": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       const copy = await ch.clone({ name: g.name ?? undefined, reason: why });
       if (g.name) created.set(plainName(g.name), copy.id);
       return `created <#${copy.id}> as a copy of <#${ch.id}>`;
     }
     case "set_topic": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       await ch.setTopic(g.topic ?? "", why);
       return `topic set on <#${ch.id}>`;
     }
     case "set_slowmode": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       await ch.setRateLimitPerUser(g.seconds ?? 0, why);
       return `slowmode is ${g.seconds ?? 0}s in <#${ch.id}>`;
     }
     case "set_nsfw": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (!("setNSFW" in ch)) fail("that channel can't be age-restricted");
       await ch.setNSFW(g.enabled ?? true, why);
       return `<#${ch.id}> is ${(g.enabled ?? true) ? "now age-restricted" : "no longer age-restricted"}`;
@@ -432,7 +465,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     case "set_user_limit":
     case "set_bitrate":
     case "set_voice_region": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (ch.type !== ChannelType.GuildVoice && ch.type !== ChannelType.GuildStageVoice) fail("that isn't a voice channel");
       if (action.type === "set_user_limit") {
         const limit = Math.min(99, g.amount ?? 0);
@@ -450,32 +483,32 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `<#${ch.id}> voice region is ${region ?? "automatic"}`;
     }
     case "set_channel_position": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       const siblings = ch.parent ? ch.parent.children.cache.size : guild.channels.cache.filter((c) => !c.isThread() && c.parentId === null && c.type !== ChannelType.GuildCategory).size;
       const position = g.name?.toLowerCase() === "bottom" ? Math.max(0, siblings - 1) : g.amount !== undefined ? g.amount : 0;
       await ch.setPosition(position, { reason: why });
       return `<#${ch.id}> is now at the ${position === 0 ? "top" : `position ${position}`}`;
     }
     case "sync_permissions": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (!ch.parent) fail("it isn't inside a category");
       await ch.lockPermissions();
       return `<#${ch.id}> now follows **${ch.parent.name}**`;
     }
     case "lock_channel":
     case "unlock_channel": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       await ch.permissionOverwrites.edit(guild.roles.everyone, { SendMessages: action.type === "lock_channel" ? false : null }, { reason: why });
       return action.type === "lock_channel" ? `<#${ch.id}> is locked` : `<#${ch.id}> is open again`;
     }
     case "restrict_channel":
     case "open_channel": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (action.type === "open_channel") {
         await ch.permissionOverwrites.edit(guild.roles.everyone, { ViewChannel: null }, { reason: why });
         return `<#${ch.id}> is visible to everyone again`;
       }
-      const role = resolveRole(guild, g.role, created) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
+      const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
       if (role.id === guild.id) fail("pick a role other than @everyone");
       const voice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
       await ch.permissionOverwrites.edit(guild.roles.everyone, { ViewChannel: false }, { reason: why });
@@ -488,9 +521,9 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `only <@&${role.id}> can see and ${voice ? "join" : "chat in"} the ${kind} <#${ch.id}> now${others.length ? `; ${others.join(", ")} keep their own access` : ""}`;
     }
     case "set_permission": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       const key = permissionKey(g.permission ?? "") ?? fail(`I don't know a permission called ${g.permission ?? "?"}`);
-      const who = g.role ? (resolveRole(guild, g.role, created) ?? fail(`I can't find a role called ${g.role}`)) : g.member ? ((await resolveMember(guild, g.member)) ?? fail(`I can't find a member called ${g.member}`)) : fail("for which role or member?");
+      const who = g.role ? (resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role}`)) : g.member ? ((await resolveMember(guild, g.member, exact)) ?? fail(`I can't find a member called ${g.member}`)) : fail("for which role or member?");
       if (invoker.id !== guild.ownerId && !invoker.permissionsIn(ch).has(P.Administrator) && !invoker.permissionsIn(ch).has(P[key])) fail(`you don't have ${key} there yourself`);
       if (who instanceof Role && who.id !== guild.id && !roleWithinReach(invoker, who)) fail("that role is above you or me");
       const options = { [key]: g.enabled ?? null } as PermissionOverwriteOptions;
@@ -499,7 +532,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `${key} is ${g.enabled === undefined ? "back to default" : g.enabled ? "allowed" : "denied"} for ${label} in <#${ch.id}>`;
     }
     case "gate_server": {
-      const role = resolveRole(guild, g.role, created) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
+      const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
       if (role.id === guild.id) fail("pick a role other than @everyone");
       const tops = [...guild.channels.cache.values()].filter((c) => !c.isThread() && (c.type === ChannelType.GuildCategory || c.parentId === null)).slice(0, 100);
       let done = 0;
@@ -517,7 +550,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `hidden from @everyone and opened to <@&${role.id}> on ${plural(done, "category/channel")}${failed.length ? ` (couldn't touch ${failed.slice(0, 5).join(", ")})` : ""}${unsynced ? `; ${plural(unsynced, "channel")} inside categories keep their own permissions` : ""}`;
     }
     case "create_thread": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       if (ch.type !== ChannelType.GuildText) fail("threads like this only work in text channels");
       const name = (g.name ?? (g.text ?? "").slice(0, 60)).trim();
       if (!name) fail("what should the thread be called?");
@@ -534,21 +567,21 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `created <@&${role.id}>`;
     }
     case "edit_role": {
-      const role = resolveRole(guild, g.role, created) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
+      const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
       if (!roleWithinReach(invoker, role)) fail("that role is above you or me, or belongs to an integration");
       await role.edit({ name: g.name, color: parseColor(g.color), hoist: g.hoist, mentionable: g.mentionable, reason: why });
       if (g.name) created.set(`role:${plainName(g.name)}`, role.id);
       return `<@&${role.id}> updated`;
     }
     case "delete_role": {
-      const role = resolveRole(guild, g.role, created) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
+      const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
       if (!roleWithinReach(invoker, role)) fail("that role is above you or me, or belongs to an integration");
       const name = role.name;
       await role.delete(why);
       return `deleted role ${name}`;
     }
     case "move_role": {
-      const role = resolveRole(guild, g.role, created) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
+      const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
       const other = resolveRole(guild, g.other, created) ?? fail(`I can't find a role called ${g.other ?? "?"}`);
       if (role.id === other.id) fail("that's the same role twice");
       if (!roleWithinReach(invoker, role)) fail("that role is above you or me, or belongs to an integration");
@@ -562,8 +595,8 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "give_role":
     case "remove_role": {
-      const member = (await resolveMember(guild, g.member)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
-      const role = resolveRole(guild, g.role, created) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
+      const member = (await resolveMember(guild, g.member, exact)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
+      const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
       const strippingOwner = action.type === "remove_role" && isOwnerMod(invoker.id) && isOwnerRole(role) && member.roles.cache.has(role.id);
       if (strippingOwner && member.id === guild.ownerId && invoker.id !== guild.ownerId) fail("I can't take roles off the server owner");
       if (strippingOwner && (role.managed || !role.editable)) fail("that Owner role is above me, so I can't take it off");
@@ -577,7 +610,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "give_role_all":
     case "remove_role_all": {
-      const role = resolveRole(guild, g.role, created) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
+      const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
       if (!roleWithinReach(invoker, role)) fail("that role is above you or me, or belongs to an integration");
       const give = action.type === "give_role_all";
       const all = await guild.members.fetch();
@@ -661,7 +694,9 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const bans = await guild.bans.fetch();
       const want = plainName(ref.replace(/^@/, ""));
       const id = idFrom(ref);
-      const hit = bans.find((b) => b.user.id === id || plainName(b.user.username) === want || plainName(b.user.tag) === want || plainName(b.user.globalName ?? "") === want);
+      // an emoji-only name reads as "", like every user without a global name: it must not unban whoever is first
+      const named = (n: string | null) => want !== "" && plainName(n ?? "") === want;
+      const hit = bans.find((b) => b.user.id === id || named(b.user.username) || named(b.user.tag) || named(b.user.globalName));
       if (!hit) fail(`nobody on the ban list matches ${ref}`);
       await guild.bans.remove(hit.user, `${g.reason ?? "unbanned"} (${why})`);
       await deactivateActiveBans(client.db, guild.id, hit.user.id).catch(() => undefined);
@@ -697,13 +732,13 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         await member.voice.disconnect(why);
         return `<@${member.id}> was disconnected from voice`;
       }
-      const vc = resolveChannel(guild, g.channel, created, VOICEISH) ?? fail(`I can't find a voice channel called ${g.channel ?? "?"}`);
+      const vc = reach(resolveChannel(guild, g.channel, created, VOICEISH) ?? fail(`I can't find a voice channel called ${g.channel ?? "?"}`));
       if (!vc.isVoiceBased()) fail("that isn't a voice channel");
       await member.voice.setChannel(vc, why);
       return `moved <@${member.id}> to <#${vc.id}>`;
     }
     case "dm_member": {
-      const member = (await resolveMember(guild, g.member)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
+      const member = (await resolveMember(guild, g.member, exact)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
       const text = g.text ?? fail("what should I tell them?");
       if (member.user.bot) fail("that's a bot");
       const sent = await member
@@ -715,7 +750,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     case "give_coins":
     case "take_coins":
     case "give_xp": {
-      const member = (await resolveMember(guild, g.member)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
+      const member = (await resolveMember(guild, g.member, exact)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
       const amount = g.amount || fail("how many?");
       if (action.type === "give_coins") {
         const wallet = await addWallet(client.db, guild.id, member.id, amount);
@@ -734,14 +769,46 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
 
     // ─── messages ─────────────────────────────────────────────────────────────
     case "purge": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
       const amount = Math.min(100, g.amount || 100);
       const keep = Math.min(20, g.keep ?? 0);
-      const fetched = await ch.messages.fetch({ limit: amount });
-      let list = [...fetched.values()];
-      if (g.member) {
-        const member = (await resolveMember(guild, g.member)) ?? fail(`I can't find a member called ${g.member}`);
-        list = list.filter((m) => m.author.id === member.id);
+      // "remove the scam posts": only @everyone image piles, here or in every channel
+      const scam = g.kind === "scam";
+      const author = g.member ? ((await resolveMember(guild, g.member, exact)) ?? fail(`I can't find a member called ${g.member}`)) : null;
+      /** what was there when the instruction was given, never a Yes / No card (deleting it broke the result) */
+      const doomed = async (ch: GuildTextBasedChannel) => {
+        const fetched = await ch.messages.fetch({ limit: amount, before: snowflakeAfter(ctx.askedAt) });
+        let list = [...fetched.values()].filter((m) => !isAgentCard(m));
+        if (author) list = list.filter((m) => m.author.id === author.id);
+        if (scam) list = list.filter((m) => isScamImagePing({ content: m.content, pinned: m.pinned, mentionEveryone: m.mentions.everyone, attachments: m.attachments.size }));
+        return list;
+      };
+      if (scam && g.channel === SCAM_EVERYWHERE) {
+        await guild.channels.fetch().catch(() => undefined);
+        const channels: GuildTextBasedChannel[] = [];
+        for (const c of guild.channels.cache.values()) if (c.isTextBased() && !c.isThread()) channels.push(c);
+        // only channels the asker could clear by hand; the rest are counted, not touched
+        const allowed = channels.filter((c) => channelPermissions(action.type).every((p) => invoker.permissionsIn(c).has(p)));
+        let removed = 0;
+        const names: string[] = [];
+        for (const c of allowed) {
+          const hits = await doomed(c).catch(() => []);
+          if (!hits.length) continue;
+          const n = await deleteMessages(c, hits).catch(() => 0);
+          removed += n;
+          if (n) names.push(`<#${c.id}>`);
+        }
+        const skipped = channels.length - allowed.length;
+        const note = skipped ? ` (left ${plural(skipped, "channel")} you can't clear yourself)` : "";
+        return removed
+          ? `deleted ${plural(removed, "scam post")} in ${names.slice(0, 15).join(", ")}${note}`
+          : `no scam image pings in the last ${amount} messages of ${plural(allowed.length, "channel")}${note}`;
+      }
+      // "here" is wherever the order was given, a thread or a voice channel's chat too, like the old scam sweep
+      const ch = !g.channel || isHere(g.channel) ? reach(origin) : reach(textChannel(guild, g.channel, created, exact));
+      const list = await doomed(ch);
+      if (scam) {
+        const n = list.length ? await deleteMessages(ch, list) : 0;
+        return n ? `deleted ${plural(n, "scam post")} in <#${ch.id}>` : `no scam image pings in the last ${amount} messages of <#${ch.id}>`;
       }
       const keepIds = pickKeepIds(list, keep, ctx.invoker.id, me.id);
       const toDelete = list.filter((m) => !keepIds.has(m.id));
@@ -750,7 +817,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `deleted ${plural(n, "message")} in <#${ch.id}>${kept}`;
     }
     case "pin_last": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const recent = await ch.messages.fetch({ limit: 20 });
       const picks = [...recent.values()]
         .filter((m) => !m.pinned && m.author.id !== me.id && !(m.author.id === invoker.id && /^(\?|zaru\b|<@!?\d{17,20}>)/i.test(m.content)))
@@ -760,7 +827,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `pinned ${plural(picks.length, "message")} in <#${ch.id}>`;
     }
     case "edit_last": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const text = g.text ?? fail("what should it say now?");
       const recent = await ch.messages.fetch({ limit: 50 });
       const mine = [...recent.values()].find((m) => m.author.id === me.id && m.interaction === null && !m.reference) ?? fail("I have no recent message there");
@@ -770,7 +837,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `edited ${mine.url}`;
     }
     case "react_last": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const message = (await lastHumanMessage(ch, me, invoker)) ?? fail("there's no message to react to");
       const wanted = (g.text ?? "👍").trim();
       const custom = guild.emojis.cache.find((e) => e.name !== null && (plainName(e.name) === plainName(wanted.replace(/:/g, "")) || `<${e.animated ? "a" : ""}:${e.name}:${e.id}>` === wanted));
@@ -778,15 +845,16 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `reacted ${custom ? `:${custom.name}:` : wanted} to ${message.url}`;
     }
     case "send_message": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const text = g.text ?? (ctx.attachments.length ? "" : fail("nothing to say"));
-      const everyone = invoker.permissions.has(P.MentionEveryone);
-      const files: string[] = g.url && isHttp(g.url) ? [g.url] : ctx.attachments.slice(0, 5);
-      await ch.send({ content: text || undefined, files, allowedMentions: { parse: everyone ? ["users", "roles", "everyone"] : ["users", "roles"] } });
+      // @everyone and any role only for someone who could ping them by hand in that channel
+      const pingAll = invoker.permissionsIn(ch).has(P.MentionEveryone);
+      const files = g.url && isHttp(g.url) ? [await safeImage(g.url, ctx.attachments)] : ctx.attachments.slice(0, 5);
+      await ch.send({ content: text || undefined, files, allowedMentions: postMentions(text, pingAll, (id) => guild.roles.cache.get(id)?.mentionable === true) });
       return `posted in <#${ch.id}>`;
     }
     case "send_embed": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       if (!g.name && !g.text) fail("nothing to post");
       const embed = knoxEmbed(ctx.settings.embedColor);
       if (g.name) embed.setTitle(g.name.slice(0, 256));
@@ -797,7 +865,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `posted in <#${ch.id}>`;
     }
     case "send_poll": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const question = (g.name ?? g.topic ?? fail("what's the question?")).slice(0, 300);
       const options = (g.text ?? "")
         .split(/\s*(?:\||\n|;)\s*|\s*,\s*/)
@@ -810,7 +878,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `poll is up in <#${ch.id}> (${answers.length} options, ${hours} h)`;
     }
     case "create_invite": {
-      const ch = guildChannel(guild, target(g.channel, origin), created);
+      const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (!("createInvite" in ch)) fail("pick a channel, not a category");
       const maxAge = Math.min(7 * 86_400, (g.minutes ?? 1440) * 60);
       const invite = await ch.createInvite({ maxAge, maxUses: g.amount ?? 0, unique: true, reason: why });
@@ -822,7 +890,8 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       if (!start || Number.isNaN(start.getTime())) fail("tell me when, with a date and time");
       if (start.getTime() < Date.now() + 60_000) fail("that time is already past");
       const end = new Date(start.getTime() + (g.minutes || 120) * 60_000);
-      const vc = g.channel && !isHere(g.channel) ? resolveChannel(guild, g.channel, created, VOICEISH) : null;
+      const found = g.channel && !isHere(g.channel) ? resolveChannel(guild, g.channel, created, VOICEISH) : null;
+      const vc = found ? reach(found) : null;
       const event =
         vc && vc.isVoiceBased()
           ? await guild.scheduledEvents.create({
@@ -848,8 +917,10 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `**${event.name}** is on the calendar for ${stamp(start)} ${event.url}`;
     }
     case "schedule_message": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const content = g.text ?? fail("what should it post?");
+      // the post goes out later with every ping allowed, so it may only ping what the asker could ping by hand
+      if (pingsBeyond(content, invoker.permissionsIn(ch).has(P.MentionEveryone), (id) => guild.roles.cache.get(id)?.mentionable === true)) fail("you can't ping that there yourself");
       const repeat: Repeat = (REPEATS as readonly string[]).includes(g.kind ?? "") ? (g.kind as Repeat) : "daily";
       const at = g.when ? new Date(g.when) : null;
       if ((repeat === "daily" || repeat === "weekly") && (!at || Number.isNaN(at.getTime()))) fail("tell me the time of day (and the weekday for weekly)");
@@ -867,7 +938,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `I'll remind you ${stamp(fireAt, "R")}`;
     }
     case "start_giveaway": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const prize = g.text ?? g.name ?? fail("what's the prize?");
       const minutes = g.minutes || 60;
       const winnerCount = Math.min(20, Math.max(1, g.amount || 1));
@@ -880,7 +951,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `giveaway for **${prize}** is live in <#${ch.id}>, ends ${stamp(endsAt, "R")}`;
     }
     case "set_sticky": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const content = g.text ?? fail("what should the sticky note say?");
       const previous = client.stickies.get(ch.id);
       await client.db
@@ -891,7 +962,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `sticky note set in <#${ch.id}>`;
     }
     case "remove_sticky": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const entry = client.stickies.get(ch.id) ?? fail(`<#${ch.id}> has no sticky note`);
       const timer = client.stickyTimers.get(ch.id);
       if (timer) clearTimeout(timer);
@@ -902,7 +973,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `sticky note removed from <#${ch.id}>`;
     }
     case "ticket_panel": {
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const topics = ctx.settings.features.ticketTopics;
       if (!topics.length) fail("no ticket topics yet: /ticket topics add, or /setup auto installs the defaults");
       await ch.send({
@@ -950,8 +1021,8 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const kinds = Object.keys(KIND_LABEL) as FeedKind[];
       const kind = kinds.find((k) => k === (g.kind ?? "").toLowerCase()) ?? fail(`feed kinds are ${kinds.join(", ")}`);
       const input = g.text ?? g.url ?? fail("which channel, account or feed URL?");
-      const ch = textChannel(guild, target(g.channel, origin), created);
-      const role = g.role ? resolveRole(guild, g.role, created) : null;
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
+      const role = g.role ? resolveRole(guild, g.role, created, exact) : null;
       const [existing] = await client.db.select({ n: count() }).from(feedSubscriptions).where(eq(feedSubscriptions.guildId, guild.id));
       if ((existing?.n ?? 0) >= MAX_FEEDS) fail(`this server already follows ${MAX_FEEDS} feeds; remove one first`);
       const resolved = await resolveSource(kind, input);
@@ -965,6 +1036,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "remove_feed": {
       const want = plainName(g.text ?? g.url ?? g.name ?? fail("which feed?"));
+      if (!want) fail("which feed?");
       const rows = await client.db.select().from(feedSubscriptions).where(eq(feedSubscriptions.guildId, guild.id));
       const hits = rows.filter((r) => plainName(r.label) === want || r.source.toLowerCase() === want || plainName(r.label).includes(want));
       if (!hits.length) fail("no feed matches that");
@@ -981,18 +1053,18 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `the server is now called **${name}**`;
     }
     case "set_server_icon": {
-      await guild.setIcon(image(), why);
+      await guild.setIcon(await image(), why);
       return "server icon changed";
     }
     case "set_server_channel": {
       const which = normalize(g.name ?? "");
       if (which === "afk") {
-        const ch = guildChannel(guild, g.channel, created);
+        const ch = reach(guildChannel(guild, g.channel, created));
         if (ch.type !== ChannelType.GuildVoice) fail("the AFK channel must be a voice channel");
         await guild.setAFKChannel(ch, why);
         return `AFK channel is <#${ch.id}>`;
       }
-      const ch = textChannel(guild, target(g.channel, origin), created);
+      const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       if (which === "system" || which === "system_messages") await guild.setSystemChannel(ch.id, why);
       else if (which === "rules") await guild.setRulesChannel(ch.id, why);
       else if (which === "updates" || which === "public_updates" || which === "moderator_updates") await guild.setPublicUpdatesChannel(ch.id, why);
@@ -1027,7 +1099,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     case "create_emoji": {
       const name = (g.name ?? "").replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32).padEnd(2, "_");
       if (!g.name) fail("what should the emoji be called?");
-      const emoji = await guild.emojis.create({ attachment: image(), name, reason: why });
+      const emoji = await guild.emojis.create({ attachment: await image(MAX_EMOJI_BYTES), name, reason: why });
       return `added ${emoji.toString()} (:${emoji.name}:)`;
     }
     case "delete_emoji": {
@@ -1074,7 +1146,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       else if (def.kind === "role") value = (resolveRole(guild, g.role ?? g.other, created) ?? fail(`I can't find a role called ${g.role ?? "?"}`)).id;
       else if (def.kind === "category") value = (resolveCategory(guild, g.category ?? g.channel, created) ?? fail(`I can't find a category called ${g.category ?? g.channel ?? "?"}`)).id;
       else {
-        const ch = guildChannel(guild, target(g.channel ?? g.category, origin), created);
+        const ch = reach(guildChannel(guild, target(g.channel ?? g.category, origin), created));
         if (def.kind === "text" && !TEXTISH.includes(ch.type)) fail("that needs a text channel");
         if (def.kind === "voice" && !VOICEISH.includes(ch.type)) fail("that needs a voice channel");
         if (ch.type === ChannelType.GuildCategory) fail("that needs a channel, not a category");
@@ -1096,6 +1168,9 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const next = applyText(ctx.settings, name, g.text ?? g.topic ?? null);
       if (next === null) fail(`I don't know a text called ${name}; I know welcome_message, goodbye_message, welcome_dm and embed_color`);
       if (typeof next === "string") fail(next);
+      // ZARU downloads the welcome card background on every join, from this PC: only a public web address
+      const background = next.community.welcomeBackgroundUrl;
+      if (normalize(name) === "welcome_background" && background && (!/^https:\/\//i.test(background) || !(await isSafePublicUrl(background)))) fail("the background must be a public https:// image link");
       await save(next);
       return `${settingLabel(name)} updated`;
     }

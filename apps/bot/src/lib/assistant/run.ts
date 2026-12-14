@@ -1,7 +1,7 @@
 // "ZARU, do this": the instruction, the server as the model sees it, a plan, a permission-checked run, a report.
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits, type Guild, type GuildMember, type GuildTextBasedChannel } from "discord.js";
 import { randomUUID } from "node:crypto";
-import { hasMinRank } from "@knox/shared";
+import { hasMinRank, type KnoxRank } from "@knox/shared";
 import type { KnoxClient } from "../../client.js";
 import { persistGuildSettings } from "../../config/save-settings.js";
 import { knoxEmbed } from "../../interactions/embed.js";
@@ -9,27 +9,29 @@ import { describeAsker, resolveKnoxRank } from "../../permissions/resolve.js";
 import { askJson, type AskOptions } from "../ai-json.js";
 import { aiProvider } from "../ai-moderation.js";
 import { claudePausedUntil } from "../claude.js";
-import { PLAN_SCHEMA, RANK_FOR, actionAllowedForRank, describeAction, needsConfirmation, sanitizePlan, type Action } from "./actions.js";
+import { AGENT_PREFIX, PLAN_SCHEMA, RANK_FOR, SCAM_EVERYWHERE, actionAllowedForRank, describeAction, needsConfirmation, postedTexts, sanitizePlan, type Action, type Plan } from "./actions.js";
 import { deniedByRank } from "./discord-perm.js";
 import { serverContext } from "./context.js";
 import { GROUNDED } from "./ground.js";
-import { visibilityBrief } from "./visibility.js";
-import { checkedAnswer, duplicateReply, greetingReply, loadRecentChat, makerReply, ownershipRefusal, recentSetupReply } from "./chat.js";
+import { replyLanguage, visibilityBrief } from "./visibility.js";
+import { checkedAnswer, duplicateReply, greetingReply, heldReason, loadRecentChat, makerReply, ownershipRefusal, recentSetupReply } from "./chat.js";
 import { addLesson, lessonAck, lessonFrom, lessonStandsAlone, lessonsBrief } from "./lessons.js";
-import { findOwnerRoleId, isOwnerMod, ownerModAskWho, ownerModCantBanOwner, ownerModCantBanSelf, ownerModMissing, ownerModNoOwnerRole, ownerModNoRole, ownerModReply, ownerModServerOwner, parseOwnerModOrder, personFromChat, wearsOwnerRole } from "./owner-mod.js";
-import { resolveMember } from "./resolve.js";
-import { deleteMessages, isScamImagePing, isScamSweepAsk, scamSweepIsWholeServer } from "../../modules/moderation/lib/purge-messages.js";
+import { findOwnerRoleId, isHomeGuild, isOwnerMod, ownerModAskWho, ownerModCantBanOwner, ownerModCantBanSelf, ownerModMissing, ownerModNoOwnerRole, ownerModNoRole, ownerModReply, ownerModServerOwner, parseOwnerModOrder, personFromChat, wearsOwnerRole } from "./owner-mod.js";
+import { pinTargets, resolveMember } from "./resolve.js";
+import { isScamSweepAsk, scamSweepIsWholeServer } from "../../modules/moderation/lib/purge-messages.js";
 import { commandList } from "../command-list.js";
+import { snowflakeTime } from "../prefix.js";
 import { executePlan, type Outcome } from "./execute.js";
 import { SETTINGS, TEXT_SETTINGS, TOGGLES } from "./settings-map.js";
 
-export const AGENT_PREFIX = "knox:agent:";
+export { AGENT_PREFIX };
 const PENDING_TTL_MS = 5 * 60_000;
 const COOLDOWN_MS = 3_000;
 const HISTORY_TTL_MS = 15 * 60_000;
 const HISTORY_SIZE = 4;
 
-export type PendingPlan = { guildId: string; userId: string; channelId: string; instruction: string; actions: Action[]; expires: number; attachments: string[] };
+/** `askedAt`: when the instruction was given, so a purge confirmed minutes later only removes what was there then */
+export type PendingPlan = { guildId: string; userId: string; channelId: string; instruction: string; actions: Action[]; expires: number; attachments: string[]; askedAt?: number };
 /** one earlier instruction in this channel and what came of it, so "rename it" can refer back */
 export type Exchange = { at: number; who: string; instruction: string; reply: string; lines: string[] };
 
@@ -198,10 +200,97 @@ async function ownerModPlan(guild: Guild, member: GuildMember, instruction: stri
   };
 }
 
+/**
+ * "remove the scam posts (across the server)": the @everyone image-scam sweep, which needs no AI. Only an order about
+ * posts counts: "delete the #spam channel" names a channel, and goes to the planner like any other order.
+ */
+export function isScamSweepOrder(text: string): boolean {
+  if (!isScamSweepAsk(text)) return false;
+  const rest = text.replace(/\b(this|is|every|all|sare|saare)\s+channels?\b/gi, " ");
+  if (/<#\d+>|(?:^|\s)#[\p{L}\p{N}_-]+|\b(channel|category|role|emoji|tags?|feeds?|words?)\b/iu.test(rest)) return false;
+  // "rahul's spam" or "spam from <@id>" is one member's messages: the planner makes that a purge with `member`
+  if (namesMember(text)) return false;
+  return /\bscam\b/i.test(text) || /\b(posts?|messages?|msgs?|images?|pics?|photos?|pictures?|pings?)\b/i.test(text);
+}
+
+/** "from"/"by" followed by a place or everyone, not a person: from here, this channel, every channel, the server */
+const FROM_PLACE = /^(?:here|everywhere|everyone|everybody|this|these|every|all|sare|saare|(?:(?:the|my|our)\s+)?(?:whole\s+|entire\s+)?(?:server|channels?))\b/i;
+/** "it's spam", "today's spam": an 's that isn't a member's name */
+const NOT_OWNER = /^(?:it|that|this|what|there|here|let|today|yesterday|tonight|everyone|everybody|server|channel)$/i;
+
+/** a member mention, "rahul's spam" or "spam from/by rahul" */
+function namesMember(text: string): boolean {
+  if (/<@!?\d{17,20}>/.test(text)) return true;
+  if ([...text.matchAll(/([\p{L}\p{N}_.]+)['’]s\s+(?:spam|scam)\b/giu)].some((m) => !NOT_OWNER.test(m[1]!))) return true;
+  // the lookahead reads what follows each "from"/"by" without using it up, so a later one is checked too
+  return [...text.matchAll(/\b(?:from|by)\s+(?=(\S[\s\S]*))/gi)].some((m) => !FROM_PLACE.test(m[1]!));
+}
+
+/** what goes back when a text in a plan has a scam link or a blocked word */
+export const HELD_PLAN = "I won't do that: a text in it has a scam link or a word this server blocks.";
+
+/** who asked for a plan, where, and when */
+type Asked = {
+  client: KnoxClient;
+  member: GuildMember;
+  channel: GuildTextBasedChannel;
+  instruction: string;
+  attachments: string[];
+  rank: KnoxRank;
+  color: string;
+  askedAt: number;
+  blockedWords: readonly string[];
+};
+
+/** a plan from the model or a ready-made one: checked, then confirmed with Yes / No, or carried out */
+async function finishPlan(asked: Asked, plan: Plan) {
+  const { client, member, channel, instruction, rank } = asked;
+  const guild = member.guild;
+  const answer = (reply: string) => {
+    remember(client, guild.id, channel.id, member.displayName, instruction, reply, []);
+    return { content: reply.slice(0, 1900) };
+  };
+  // a plan's posts, DMs and welcome texts are a model's words too: the same scam-link and blocked-word check as a chat answer
+  if (plan.actions.some((a) => postedTexts(a).some((text) => heldReason(text, asked.blockedWords)))) return answer(HELD_PLAN);
+  const overRank = plan.actions.filter((a) => !actionAllowedForRank(a.type, rank));
+  if (overRank.length) {
+    // the rest on its own could land wrong (a post meant for a channel that was never made), so nothing runs
+    const needed = RANK_FOR[overRank[0]!.type];
+    const lines = [`${deniedByRank(rank, needed)} Nothing was done. This part needs a higher rank:`, ...overRank.map((a) => `• ${describeAction(a)}`)];
+    return answer(checkedAnswer(guild.id, lines.join("\n"), asked.blockedWords));
+  }
+  if (!plan.actions.length) return answer(plan.reply || "Nothing to do.");
+
+  if (needsConfirmation(plan.actions)) {
+    // the card names the real targets with their ids, and Yes runs on exactly those
+    const pinned = await pinTargets(guild, plan.actions);
+    const id = randomUUID().slice(0, 8);
+    client.assistantPending.set(id, { guildId: guild.id, userId: member.id, channelId: channel.id, instruction, actions: pinned.actions, expires: Date.now() + PENDING_TTL_MS, attachments: asked.attachments, askedAt: asked.askedAt });
+    return {
+      embeds: [
+        resultEmbed(asked.color, "Should I do it?", `${plan.reply}\n\n**This cannot be undone.** Yes or no?`, pinned.lines.map((line) => `• ${line}`)).setFooter({
+          text: "Only the person who asked can answer · expires in 5 minutes",
+        }),
+      ],
+      components: [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder().setCustomId(`${AGENT_PREFIX}ok:${id}`).setLabel("Yes").setStyle(ButtonStyle.Danger),
+          new ButtonBuilder().setCustomId(`${AGENT_PREFIX}no:${id}`).setLabel("No").setStyle(ButtonStyle.Secondary),
+        ),
+      ],
+    };
+  }
+  const outcomes = await executePlan(client, guild, member, channel, plan.actions, asked.attachments, { askedAt: asked.askedAt });
+  remember(client, guild.id, channel.id, member.displayName, instruction, plan.reply, outcomes);
+  return { embeds: [resultEmbed(asked.color, "ZARU", plan.reply, outcomes.map((o) => `${o.ok ? "✅" : "❌"} ${o.line}`))] };
+}
+
 /** returns what to send back (the caller decides whether it is a reply or an edit) */
 export async function handleInstruction(client: KnoxClient, member: GuildMember, channel: GuildTextBasedChannel, instruction: string, attachments: string[] = [], excludeMessageId?: string) {
   const guild = member.guild;
   const cached = await client.guildConfig.get(guild.id);
+  // the Admin module switch turns the assistant off on every path ("zaru, …", "?zaru …", @ZARU, /zaru, catch-up)
+  if (!cached.settings.moduleFlags.admin) return { content: "The ZARU assistant is off in this server (the Admin module is turned off)." };
   const color = cached.settings.embedColor;
   const key = `${guild.id}:${member.id}`;
   if (Date.now() - (client.assistantCooldown.get(key) ?? 0) < COOLDOWN_MS) {
@@ -219,7 +308,7 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
     remember(client, guild.id, channel.id, member.displayName, instruction, maker, []);
     return { content: maker };
   }
-  const recent = recentSetupReply(instruction);
+  const recent = recentSetupReply(instruction, isHomeGuild(guild));
   if (recent) {
     remember(client, guild.id, channel.id, member.displayName, instruction, recent, []);
     return { content: recent };
@@ -230,45 +319,35 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
     return { content: ownership };
   }
 
-  if (isScamSweepAsk(instruction)) {
+  const rank = resolveKnoxRank(member, cached.permissionRows);
+  const asked: Asked = {
+    client,
+    member,
+    channel,
+    instruction,
+    attachments,
+    rank,
+    color,
+    // Discord's own time for the message (or the slash command's interaction id) when there is one, so the PC's
+    // clock can't shift a purge's cut-off
+    askedAt: excludeMessageId && /^\d{17,20}$/.test(excludeMessageId) ? snowflakeTime(excludeMessageId) : Date.now(),
+    blockedWords: cached.settings.moderation.blockedWords,
+  };
+
+  if (isScamSweepOrder(instruction)) {
+    // no AI needed, but it is a purge like any other: rank, /safety, the asker's channel permissions, Yes / No, the log
     const whole = scamSweepIsWholeServer(instruction);
-    if (whole) await guild.channels.fetch().catch(() => undefined);
-    const channels = whole
-      ? [...guild.channels.cache.values()].filter((ch) => ch.isTextBased() && !ch.isDMBased() && !ch.isThread())
-      : [channel];
-    let removed = 0;
-    const names: string[] = [];
-    for (const ch of channels) {
-      if (!ch.isTextBased() || ch.isDMBased()) continue;
-      const fetched = await ch.messages.fetch({ limit: 100 }).catch(() => null);
-      if (!fetched) continue;
-      const hits = [...fetched.values()].filter((message) =>
-        isScamImagePing({
-          content: message.content,
-          pinned: message.pinned,
-          mentionEveryone: message.mentions.everyone,
-          attachments: message.attachments.size,
-        }),
-      );
-      if (!hits.length) continue;
-      const n = await deleteMessages(ch, hits);
-      removed += n;
-      if (n) names.push(`#${ch.name}`);
-    }
-    const reply = removed
-      ? `Deleted ${removed} scam post${removed === 1 ? "" : "s"}${names.length ? ` in ${names.join(", ")}` : ""}.`
-      : whole
-        ? `Checked ${channels.length} channels. No scam image pings in the last 100 messages of each.`
-        : "No scam image pings in the last 100 messages of this channel.";
-    remember(client, guild.id, channel.id, member.displayName, instruction, reply, []);
-    return { content: reply };
+    const english = replyLanguage(instruction) === "en";
+    const reply = whole
+      ? english ? "Clearing the scam image pings from every channel." : "Saare channels se scam image pings hata raha hoon."
+      : english ? "Clearing the scam image pings here." : "Yahan se scam image pings hata raha hoon.";
+    return finishPlan(asked, { reply, actions: [{ type: "purge", args: { kind: "scam", channel: whole ? SCAM_EVERYWHERE : "here", amount: 100 } }] });
   }
 
   if (!aiProvider()) {
     return { content: "I can't understand instructions without an AI key on my host (GEMINI_API_KEY, OPENAI_API_KEY or ANTHROPIC_API_KEY)." };
   }
 
-  const rank = resolveKnoxRank(member, cached.permissionRows);
   const asker = describeAsker(member, rank);
   const context = await serverContext(client, guild, cached.settings);
   const history = historyOf(client, guild.id, channel.id);
@@ -321,43 +400,7 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
   const plan = sanitizePlan(raw);
   // the planner's words are a model's too, and they are posted in the channel: the same check as a chat answer
   if (plan.reply) plan.reply = checkedAnswer(guild.id, plan.reply, cached.settings.moderation.blockedWords);
-  const overRank = plan.actions.filter((a) => !actionAllowedForRank(a.type, rank));
-  if (overRank.length) {
-    plan.actions = plan.actions.filter((a) => actionAllowedForRank(a.type, rank));
-    if (!plan.actions.length) {
-      const needed = RANK_FOR[overRank[0]!.type];
-      const reply = deniedByRank(rank, needed);
-      remember(client, guild.id, channel.id, member.displayName, instruction, reply, []);
-      return { content: reply };
-    }
-  }
-  if (!plan.actions.length) {
-    const reply = plan.reply || "Nothing to do.";
-    remember(client, guild.id, channel.id, member.displayName, instruction, reply, []);
-    return { content: reply.slice(0, 1900) };
-  }
-
-  if (needsConfirmation(plan.actions)) {
-    const id = randomUUID().slice(0, 8);
-    client.assistantPending.set(id, { guildId: guild.id, userId: member.id, channelId: channel.id, instruction, actions: plan.actions, expires: Date.now() + PENDING_TTL_MS, attachments });
-    const lines = plan.actions.map((a) => `• ${describeAction(a)}`);
-    return {
-      embeds: [
-        resultEmbed(color, "Should I do it?", `${plan.reply}\n\n**This cannot be undone.** Yes or no?`, lines).setFooter({
-          text: "Only the person who asked can answer · expires in 5 minutes",
-        }),
-      ],
-      components: [
-        new ActionRowBuilder<ButtonBuilder>().addComponents(
-          new ButtonBuilder().setCustomId(`${AGENT_PREFIX}ok:${id}`).setLabel("Yes").setStyle(ButtonStyle.Danger),
-          new ButtonBuilder().setCustomId(`${AGENT_PREFIX}no:${id}`).setLabel("No").setStyle(ButtonStyle.Secondary),
-        ),
-      ],
-    };
-  }
-  const outcomes = await executePlan(client, guild, member, channel, plan.actions, attachments);
-  remember(client, guild.id, channel.id, member.displayName, instruction, plan.reply, outcomes);
-  return { embeds: [resultEmbed(color, "ZARU", plan.reply, outcomes.map((o) => `${o.ok ? "✅" : "❌"} ${o.line}`))] };
+  return finishPlan(asked, plan);
 }
 
 /** the Confirm / Cancel buttons under a pending plan */
@@ -367,7 +410,7 @@ export async function runPending(client: KnoxClient, id: string, member: GuildMe
   if (pending.userId !== member.id) return { error: "Only the person who asked can confirm this." };
   client.assistantPending.delete(id);
   const cached = await client.guildConfig.get(member.guild.id);
-  const outcomes = await executePlan(client, member.guild, member, channel, pending.actions, pending.attachments);
+  const outcomes = await executePlan(client, member.guild, member, channel, pending.actions, pending.attachments, { askedAt: pending.askedAt });
   remember(client, member.guild.id, channel.id, member.displayName, pending.instruction, "confirmed", outcomes);
   return { embeds: [resultEmbed(cached.settings.embedColor, "ZARU", `Done with "${pending.instruction.slice(0, 120)}":`, outcomes.map((o) => `${o.ok ? "✅" : "❌"} ${o.line}`))] };
 }

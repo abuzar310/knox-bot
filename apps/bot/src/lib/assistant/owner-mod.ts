@@ -8,6 +8,11 @@ export const OWNER_MOD_USER_IDS = new Set(["959328052519772200", "80026579104353
 /** ₪》│Owner. A role whose whole name is "owner" counts too, if this id is ever recreated. */
 export const OWNER_ROLE_ID = "1069316960392847491";
 
+/** LUCIFER HOMETOWN, ZARU's home server: the only one that has this exact role (role ids are unique across Discord) */
+export function isHomeGuild(guild: { roles: { cache: { has(id: string): boolean } } }): boolean {
+  return guild.roles.cache.has(OWNER_ROLE_ID);
+}
+
 const PRONOUN = /\b(usko|unko|use|usey|uska|unka|isko|him|her|them)\b/i;
 
 const FILLER = new Set([

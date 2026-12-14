@@ -8,14 +8,15 @@ import type { Guild, GuildTextBasedChannel, Message } from "discord.js";
 import type { KnoxClient } from "../../client.js";
 import { askText } from "../ai-json.js";
 import { aiProvider } from "../ai-moderation.js";
-import { budgetNotice, makeAiBudget, postable } from "../ai-reply-guard.js";
+import { budgetNotice, checkReply, makeAiBudget, postable } from "../ai-reply-guard.js";
 import { claudePausedUntil } from "../claude.js";
 import { logger } from "../../logger.js";
 import { findPhishingHost } from "../safety/phish-list.js";
 import { commandList } from "../command-list.js";
 import { GROUNDED, looksFactual } from "./ground.js";
 import { lessonsBrief } from "./lessons.js";
-import { replyLanguage, visibilityBrief } from "./visibility.js";
+import { isHomeGuild } from "./owner-mod.js";
+import { asksAboutVisibility, replyLanguage, visibilityBrief } from "./visibility.js";
 
 /** how many earlier messages ZARU reads before answering. Embeds and buttons count; empty messages do not. */
 export const CHAT_LOOKBACK = 10;
@@ -99,11 +100,15 @@ export function ownershipRefusal(text: string): string {
     : "Main ownership transfer nahi kar sakta. Woh sirf owner Discord settings se karta hai, aur main unse yeh nahi maangunga.";
 }
 
-/** "?zaru what we recently added into you" — the setup ZARU already posted, not a how-to */
-export function recentSetupReply(text: string): string {
+/**
+ * "?zaru what we recently added into you" — the setup ZARU already posted, not a how-to. It describes the home
+ * server only (`home`), and needs "what's new": "what new members joined" is a different question.
+ */
+export function recentSetupReply(text: string, home = true): string {
+  if (!home) return "";
   const t = text.trim();
   if (/\b(delete|remove|purge|hide|create|ban|kick|lock)\b/i.test(t)) return "";
-  if (!/\b(recently added(?:\s+into you|\s+to you)?|added into you|added to you|what(?:'s| is)? new)\b/i.test(t)) return "";
+  if (!/\b(recently added(?:\s+into you|\s+to you)?|added into you|added to you)\b|\bwhat(?:['’]?s| is) new\b(?!\s+(?:members?|people|users?|joiners?|roles?|channels?))/i.test(t)) return "";
   return replyLanguage(t) === "en" ? RECENT_SETUP_EN : RECENT_SETUP_HINGLISH;
 }
 
@@ -257,6 +262,12 @@ export function checkedAnswer(guildId: string, answer: string, blockedWords: rea
   return made.text;
 }
 
+/** why a model's text may not be posted (a scam link or one of the server's blocked words), or null when it may */
+export function heldReason(text: string, blockedWords: readonly string[]): string | null {
+  const checked = checkReply(text, { hasScamLink: (said) => findPhishingHost(said) !== null, blockedWords });
+  return checked.ok || checked.reason === "empty" ? null : checked.reason;
+}
+
 /** a plain-text, in-character reply to a message that addresses ZARU; null if there is no AI key or the model is silent */
 export async function conversationalReply(input: {
   client: KnoxClient;
@@ -284,7 +295,7 @@ export async function conversationalReply(input: {
   if (hello) return hello;
   const maker = makerReply(text);
   if (maker) return maker;
-  const recent = recentSetupReply(text);
+  const recent = recentSetupReply(text, isHomeGuild(guild));
   if (recent) return recent;
   const ownership = ownershipRefusal(text);
   if (ownership) return ownership;
@@ -292,7 +303,9 @@ export async function conversationalReply(input: {
   const conversation = chat.text || input.conversation || "";
   const duplicate = duplicateReply(chat.window, text);
   if (duplicate) return duplicate.slice(0, 1900);
-  const brief = await visibilityBrief(guild, text, conversation).catch(() => ({ facts: "", spoken: "" }));
+  // the reply is public and the asker may be a member: it only names channels the asker can open themselves
+  const viewer = input.speakerId && asksAboutVisibility(text) ? (guild.members.cache.get(input.speakerId) ?? (await guild.members.fetch(input.speakerId).catch(() => null))) : null;
+  const brief = viewer ? await visibilityBrief(guild, text, conversation, viewer).catch(() => ({ facts: "", spoken: "" })) : { facts: "", spoken: "" };
   if (brief.spoken) return brief.spoken.slice(0, 1900);
   const learnedSettings = await client.guildConfig.get(guild.id).catch(() => null);
   const learned = learnedSettings ? lessonsBrief(learnedSettings.settings.features.staffLessons ?? []) : "";

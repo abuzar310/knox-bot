@@ -9,7 +9,7 @@ import { NO_MOD_POWER, isModerationAsk } from "../../../lib/assistant/discord-pe
 import { describeAsker, resolveKnoxRank } from "../../../permissions/resolve.js";
 import { aliasRewrite } from "../../../lib/command-aliases.js";
 import { parseMusicAsk } from "../../../lib/music-words.js";
-import { tokenize, zaruInvocation } from "../../../lib/prefix.js";
+import { DEFAULT_PREFIX, matchPrefix, tokenize, zaruInvocation } from "../../../lib/prefix.js";
 
 export function extractInstruction(content: string, botId: string | undefined): string | null {
   const trimmed = content.trim();
@@ -17,6 +17,15 @@ export function extractInstruction(content: string, botId: string | undefined): 
   if (mention && mention.test(trimmed)) return trimmed.replace(mention, "").trim() || null;
   const word = trimmed.match(/^zaru[,:!]?\s+(.+)$/is);
   return word ? (word[1] ?? "").trim() || null : null;
+}
+
+/**
+ * "@ZARU …" and anything that starts with the server's prefix belong to the prefix router (lib/prefix-message.ts),
+ * which runs the command or hands the sentence to the same assistant. Answering here too ran every order twice:
+ * two warns, a command plus a plan, "One thing at a time".
+ */
+export function prefixRouterOwns(content: string, prefix: string, botId: string | undefined): boolean {
+  return matchPrefix(content, prefix, botId ? [botId] : []) !== null;
 }
 
 /** Discord shows "typing" for about 10 s; the model can take longer, so keep it alive until the answer is posted */
@@ -42,6 +51,10 @@ export const assistantEvent: KnoxBoundEvent = {
     if (!instruction || instruction.length < 3) return;
     const channel = message.channel;
     if (!channel.isTextBased() || channel.isDMBased()) return;
+    const cached = await client.guildConfig.get(message.guild.id);
+    // the Admin module switch turns the whole assistant off, not only slash /zaru
+    if (!cached.settings.moduleFlags.admin) return;
+    if (prefixRouterOwns(message.content, cached.settings.features.commandPrefix || DEFAULT_PREFIX, client.user?.id)) return;
     const staff = await mayCommand(client, message.member);
     if (!staff && isModerationAsk(instruction)) {
       await message.reply({ content: NO_MOD_POWER, allowedMentions: { repliedUser: false } });
@@ -56,7 +69,6 @@ export const assistantEvent: KnoxBoundEvent = {
         await message.reply({ ...result, allowedMentions: { parse: [], repliedUser: false } });
       } else {
         // any member can talk to ZARU and it just chats back; only staff can make it change the server
-        const cached = await client.guildConfig.get(message.guild.id);
         const asker = describeAsker(message.member, resolveKnoxRank(message.member, cached.permissionRows));
         const reply = await conversationalReply({
           client,

@@ -1,7 +1,13 @@
 // The vocabulary the assistant can plan with: every action a staff member might ask for in plain words, the
 // Discord permission the asker must hold for it, which ones need a confirm press, and how a plan is checked.
-import { PermissionFlagsBits } from "discord.js";
+import { PermissionFlagsBits, type MessageMentionOptions } from "discord.js";
 import { hasMinRank, type KnoxRank } from "@knox/shared";
+
+/** custom id prefix of the Yes / No buttons under a plan that needs a second look */
+export const AGENT_PREFIX = "knox:agent:";
+
+/** purge `channel` for the scam sweep across every text channel (with kind "scam") */
+export const SCAM_EVERYWHERE = "everywhere";
 
 export const ACTION_TYPES = [
   // channels
@@ -336,6 +342,86 @@ export function needsConfirmation(actions: Action[]) {
   });
 }
 
+/**
+ * a warn can escalate to a kick or ban, and a role hands out power: a near-miss name must not pick someone else.
+ * A private channel opened to a role is the same: "Mods" must not become "Mods Team".
+ */
+const EXACT: ReadonlySet<ActionType> = new Set<ActionType>(["warn", "give_role", "remove_role", "restrict_channel", "set_permission", "create_channel"]);
+
+/** only an id, a mention or the exact name finds the target ("mod-team" must not become the Mod role) */
+export function needsExactTarget(a: Action): boolean {
+  return needsConfirmation([a]) || EXACT.has(a.type);
+}
+
+/** actions that put words in a channel: the asker must be able to post there themselves */
+const POSTS: ReadonlySet<ActionType> = new Set<ActionType>([
+  "send_message",
+  "send_embed",
+  "send_poll",
+  "edit_last",
+  "create_thread",
+  "schedule_message",
+  "start_giveaway",
+  "set_sticky",
+  "ticket_panel",
+  "add_feed",
+]);
+
+/**
+ * What the asker must hold IN the channel an action touches, not only server-wide: a mod with Manage Messages
+ * everywhere still may not clear a staff room they can't open, or rewrite the #rules post they can't write in.
+ */
+export function channelPermissions(type: ActionType): bigint[] {
+  const needs = [P.ViewChannel, PERMISSION_FOR[type]];
+  if (POSTS.has(type)) needs.push(P.SendMessages);
+  return [...new Set(needs)];
+}
+
+/** the words each action posts where members read them (not triggers, word lists or names it only looks up) */
+const POSTED: Partial<Record<ActionType, (keyof ActionArgs)[]>> = {
+  send_message: ["text"],
+  send_embed: ["name", "text"],
+  send_poll: ["name", "topic", "text"],
+  dm_member: ["text"],
+  edit_last: ["text"],
+  create_thread: ["name", "text"],
+  schedule_message: ["text"],
+  set_sticky: ["text"],
+  start_giveaway: ["name", "text"],
+  create_tag: ["text"],
+  add_auto_response: ["topic", "other"],
+  set_text: ["text", "topic"],
+  set_topic: ["topic"],
+  create_channel: ["topic"],
+  create_event: ["name", "text", "topic"],
+  remind: ["text"],
+};
+
+/** a model wrote these and ZARU will post them, so they get the same scam-link and blocked-word check as a chat answer */
+export function postedTexts(a: Action): string[] {
+  return (POSTED[a.type] ?? []).map((key) => a.args[key]).filter((v): v is string => typeof v === "string" && v.trim() !== "");
+}
+
+/**
+ * Who a post may ping. With Mention Everyone the asker could ping anyone anyway; without it, people and the roles
+ * Discord lets anyone ping (mentionable ones), as if they had typed the message themselves.
+ */
+export function postMentions(text: string, pingAll: boolean, mentionable: (roleId: string) => boolean): MessageMentionOptions {
+  if (pingAll) return { parse: ["users", "roles", "everyone"] };
+  const roles = [...new Set([...text.matchAll(/<@&(\d{17,20})>/g)].map((m) => m[1]!))].filter(mentionable);
+  return { parse: ["users"], roles };
+}
+
+/**
+ * true when a text would ping more than the asker could by hand: @everyone, @here or a role Discord doesn't let
+ * anyone ping. For posts sent later with every ping allowed (scheduled posts), where postMentions can't be applied.
+ */
+export function pingsBeyond(text: string, pingAll: boolean, mentionable: (roleId: string) => boolean): boolean {
+  if (pingAll) return false;
+  if (/@(everyone|here)\b/.test(text)) return true;
+  return [...text.matchAll(/<@&(\d{17,20})>/g)].some((m) => !mentionable(m[1]!));
+}
+
 export const PLAN_SCHEMA = {
   type: "object",
   properties: {
@@ -530,6 +616,7 @@ export function describeAction(a: Action): string {
     case "give_xp":
       return `give ${g.amount ?? 0} XP to ${g.member ?? "?"}`;
     case "purge":
+      if (g.kind === "scam") return `delete @everyone image-scam posts ${g.channel === SCAM_EVERYWHERE ? "in every channel" : `in ${where}`} (last ${g.amount ?? 100} messages${g.channel === SCAM_EVERYWHERE ? " of each" : ""})`;
       return `delete messages in ${where}${g.keep ? ` but keep the newest ${g.keep}` : ""}${g.member ? ` from ${g.member}` : ""} (scan ${g.amount ?? 100})`;
     case "pin_last":
       return `pin the last ${g.amount && g.amount > 1 ? `${g.amount} messages` : "message"} in ${where}`;
