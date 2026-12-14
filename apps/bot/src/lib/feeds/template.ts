@@ -20,11 +20,18 @@ export const DEFAULT_TEMPLATES: Record<FeedKind, string> = {
 
 export const PLACEHOLDERS = "{role} {author} {title} {url} {game} {viewers} {server}";
 
-/** fills a feed's message (or the kind's default) and keeps it inside Discord's content limit */
-export function renderAlert(template: string | null | undefined, kind: FeedKind, vars: AlertVars): string {
-  const source = template?.trim() || DEFAULT_TEMPLATES[kind];
+function fill(source: string, vars: AlertVars): string {
   return source
     .replace(/\{(role|author|title|url|game|viewers|server)\}/g, (_match, key: keyof AlertVars) => vars[key] ?? "")
     .replace(/^\s+/, "")
     .slice(0, 1900);
+}
+
+/** fills a feed's message (or the kind's default) and keeps it inside Discord's content limit */
+export function renderAlert(template: string | null | undefined, kind: FeedKind, vars: AlertVars): string {
+  const custom = template?.trim();
+  const text = fill(custom || DEFAULT_TEMPLATES[kind], vars);
+  // a custom message can come out empty (just "{role}" on a feed without a ping), and Discord refuses an empty
+  // message, so every alert would fail; the kind's default is used instead
+  return custom && !text.trim() ? fill(DEFAULT_TEMPLATES[kind], vars) : text;
 }

@@ -166,6 +166,21 @@ function postingProblem(perms: Awaited<ReturnType<typeof botPermissionsIn>>, cha
   return null;
 }
 
+/**
+ * a ping of @everyone or of a role that isn't mentionable only rings because ZARU may mention everything, so whoever
+ * sets it up must be allowed that in the channel too; otherwise any admin-rank member could borrow ZARU's
+ * permission to ping the whole server. Null when the ping is fine, else the reason.
+ */
+async function pingProblem(interaction: ChatInputCommandInteraction, guild: Guild, channelId: string, roleId: string | null): Promise<string | null> {
+  if (!roleId) return null;
+  if (roleId !== guild.id && guild.roles.cache.get(roleId)?.mentionable) return null;
+  const member = await guild.members.fetch(interaction.user.id).catch(() => null);
+  const channel = guild.channels.cache.get(channelId) ?? (await guild.channels.fetch(channelId).catch(() => null));
+  if (member && channel?.permissionsFor(member)?.has(PermissionFlagsBits.MentionEveryone)) return null;
+  const what = roleId === guild.id ? "@everyone" : `<@&${roleId}>, which isn't mentionable,`;
+  return `To have alerts ping ${what} you need "Mention @everyone, @here and all roles" in <#${channelId}> yourself.`;
+}
+
 function roleMention(guild: Guild, roleId: string | null) {
   if (!roleId) return "";
   return roleId === guild.id ? "@everyone" : `<@&${roleId}>`;
@@ -260,7 +275,7 @@ async function addFeed(interaction: ChatInputCommandInteraction, guild: Guild, c
   const template = interaction.options.getString("message")?.trim() || null;
 
   const perms = await botPermissionsIn(guild, channel.id);
-  const problem = postingProblem(perms, channel.id);
+  const problem = postingProblem(perms, channel.id) ?? (await pingProblem(interaction, guild, channel.id, role?.id ?? null));
   if (problem || !perms) {
     await interaction.editReply(problem ?? `I can't see <#${channel.id}>.`);
     return;
@@ -411,6 +426,14 @@ async function editFeed(interaction: ChatInputCommandInteraction, guild: Guild, 
   }
   if (channel) {
     const problem = postingProblem(await botPermissionsIn(guild, channel.id), channel.id);
+    if (problem) {
+      await interaction.reply({ content: problem, ephemeral: true });
+      return;
+    }
+  }
+  if (!clear && (role || channel)) {
+    // a new ping role, or the current one moving to another channel
+    const problem = await pingProblem(interaction, guild, channel?.id ?? sub.channelId, role?.id ?? sub.pingRoleId);
     if (problem) {
       await interaction.reply({ content: problem, ephemeral: true });
       return;

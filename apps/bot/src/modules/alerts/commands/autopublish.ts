@@ -30,10 +30,17 @@ export async function runAutoPublish(interaction: ChatInputCommandInteraction, c
   if (!guild) return;
   const cached = await ctx.client.guildConfig.get(guild.id);
   const features = cached.settings.features;
-  const current = features.autoPublishChannelIds;
+  // a deleted channel can't be picked in the channel option, so it could never be removed and kept its slot; ids
+  // of channels that no longer exist are dropped here (the channel cache holds every channel of the server)
+  const current = features.autoPublishChannelIds.filter((id) => guild.channels.cache.has(id));
+  const pruned = current.length !== features.autoPublishChannelIds.length;
   const sub = interaction.options.getSubcommand();
 
   if (sub === "list") {
+    // best effort: the list is still right if the cleanup can't be saved now
+    if (pruned) {
+      await persistGuildSettings(ctx.client, guild.id, { ...cached.settings, features: { ...features, autoPublishChannelIds: current } }).catch(() => undefined);
+    }
     await interaction.reply({
       content: current.length ? `Auto-published: ${current.map((id) => `<#${id}>`).join(", ")}` : "No channel is auto-published yet. Try /feed autopublish add.",
       ephemeral: true,
