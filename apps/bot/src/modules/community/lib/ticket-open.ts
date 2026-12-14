@@ -11,6 +11,7 @@ import {
   TextInputBuilder,
   TextInputStyle,
   type ButtonInteraction,
+  type GuildTextBasedChannel,
   type ModalSubmitInteraction,
   type StringSelectMenuInteraction,
 } from "discord.js";
@@ -19,6 +20,7 @@ import { tickets } from "@knox/db";
 import type { FeatureConfig } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
+import { logger } from "../../../logger.js";
 
 export const TICKET_OPEN_ID = "knox:ticket:open";
 export const TICKET_CLOSE_ID = "knox:ticket:close";
@@ -148,46 +150,62 @@ export async function createTicketFromModal(interaction: ModalSubmitInteraction,
 
   // the opener, the bot, and the server's mod/admin rank roles can see the ticket
   const staffRoleIds = [...new Set(cached.permissionRows.filter((r) => r.rank === "admin" || r.rank === "mod").map((r) => r.roleId))].filter((id) => guild.roles.cache.has(id));
-  const channel = await guild.channels.create({
-    name: `${topic ? slug(topic.name) : "ticket"}-${interaction.user.username}`.slice(0, 90),
-    type: ChannelType.GuildText,
-    parent: categoryId,
-    topic: `Ticket · ${interaction.user.tag} (${interaction.user.id})${topic ? ` · ${topic.name}` : ""}`.slice(0, 1024),
-    permissionOverwrites: [
-      { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-      {
-        id: interaction.user.id,
-        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles],
-      },
-      {
-        id: client.user!.id,
-        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory],
-      },
-      ...staffRoleIds.map((roleId) => ({
-        id: roleId,
-        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles],
-      })),
-    ],
-  });
-  const [row] = await client.db
-    .insert(tickets)
-    .values({ guildId: guild.id, channelId: channel.id, openerId: interaction.user.id, topic: topic?.name ?? null, reason: reason || null })
-    .returning();
+  // a failure here (no Manage Channels, a deleted or full category, the database) must still answer the member,
+  // or they are left looking at "thinking…"
+  let channel: GuildTextBasedChannel | null = null;
+  let row: typeof tickets.$inferSelect | undefined;
+  try {
+    channel = await guild.channels.create({
+      name: `${topic ? slug(topic.name) : "ticket"}-${interaction.user.username}`.slice(0, 90),
+      type: ChannelType.GuildText,
+      parent: categoryId,
+      topic: `Ticket · ${interaction.user.tag} (${interaction.user.id})${topic ? ` · ${topic.name}` : ""}`.slice(0, 1024),
+      permissionOverwrites: [
+        { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
+        {
+          id: interaction.user.id,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles],
+        },
+        {
+          id: client.user!.id,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory],
+        },
+        ...staffRoleIds.map((roleId) => ({
+          id: roleId,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles],
+        })),
+      ],
+    });
+    [row] = await client.db
+      .insert(tickets)
+      .values({ guildId: guild.id, channelId: channel.id, openerId: interaction.user.id, topic: topic?.name ?? null, reason: reason || null })
+      .returning();
+  } catch (err) {
+    logger.warn({ err, guildId: guild.id }, "ticket could not be created");
+    // a channel without its ticket row would be a ticket nobody can close
+    await channel?.delete("Ticket could not be saved").catch(() => undefined);
+    await interaction
+      .editReply("I couldn't create your ticket. Staff may need to check my **Manage Channels** permission and the ticket category (it may be full or gone). Please try again later.")
+      .catch(() => undefined);
+    return;
+  }
   const embed = knoxEmbed(cached.settings.embedColor)
     .setTitle(`${topic?.emoji ? `${topic.emoji} ` : ""}${topic?.name ?? "Ticket"} #${row?.id ?? ""}`.trim())
     .setDescription(reason || "*(no details given)*")
     .setFooter({ text: `Opened by ${interaction.user.tag}` })
     .setTimestamp();
-  await channel.send({
-    content: `${interaction.user} opened a ticket.${staffRoleIds.length ? ` ${staffRoleIds.map((id) => `<@&${id}>`).join(" ")}` : ""}`,
-    embeds: [embed],
-    components: [
-      new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder().setCustomId(TICKET_CLAIM_ID).setLabel("Claim").setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId(TICKET_CLOSE_ID).setLabel("Close").setStyle(ButtonStyle.Danger),
-      ),
-    ],
-    allowedMentions: { users: [interaction.user.id], roles: staffRoleIds },
-  });
+  await channel
+    .send({
+      content: `${interaction.user} opened a ticket.${staffRoleIds.length ? ` ${staffRoleIds.map((id) => `<@&${id}>`).join(" ")}` : ""}`,
+      embeds: [embed],
+      components: [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder().setCustomId(TICKET_CLAIM_ID).setLabel("Claim").setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder().setCustomId(TICKET_CLOSE_ID).setLabel("Close").setStyle(ButtonStyle.Danger),
+        ),
+      ],
+      allowedMentions: { users: [interaction.user.id], roles: staffRoleIds },
+    })
+    .catch((err) => logger.warn({ err, guildId: guild.id }, "ticket's first message could not be posted"));
   await interaction.editReply(`Ticket created: ${channel}`);
 }

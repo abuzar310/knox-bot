@@ -83,13 +83,16 @@ export async function findForm(client: KnoxClient, guildId: string, name: string
   return form ?? null;
 }
 
+/** an application still without its review post after this long never got one, so staff can't decide it */
+const NO_REVIEW_POST_MS = 10 * 60_000;
+
 async function pendingFor(client: KnoxClient, formId: number, userId: string) {
-  const [row] = await client.db
-    .select({ id: applications.id })
+  const rows = await client.db
+    .select({ id: applications.id, reviewMessageId: applications.reviewMessageId, createdAt: applications.createdAt })
     .from(applications)
-    .where(and(eq(applications.formId, formId), eq(applications.userId, userId), eq(applications.status, "pending")))
-    .limit(1);
-  return row ?? null;
+    .where(and(eq(applications.formId, formId), eq(applications.userId, userId), eq(applications.status, "pending")));
+  // one whose review post failed (left behind before such applications were rolled back) doesn't lock them out
+  return rows.find((row) => row.reviewMessageId || Date.now() - row.createdAt.getTime() < NO_REVIEW_POST_MS) ?? null;
 }
 
 /** shows the form's modal, unless the form is closed or the person already has an answer waiting */
@@ -151,12 +154,22 @@ export async function submitApplication(interaction: ModalSubmitInteraction, cli
   if (!app) return;
   const cached = await client.guildConfig.get(guild.id);
   const channel = await guild.channels.fetch(form.reviewChannelId).catch(() => null);
-  if (channel && channel.isTextBased() && !channel.isDMBased()) {
-    const sent = await channel
-      .send({ embeds: [reviewEmbed(form, app, interaction.user, cached.settings.embedColor)], components: [reviewButtons(app.id)] })
-      .catch(() => null);
-    if (sent) await client.db.update(applications).set({ reviewMessageId: sent.id }).where(eq(applications.id, app.id));
+  const sent =
+    channel && channel.isTextBased() && !channel.isDMBased()
+      ? await channel
+          .send({ embeds: [reviewEmbed(form, app, interaction.user, cached.settings.embedColor)], components: [reviewButtons(app.id)] })
+          .catch(() => null)
+      : null;
+  if (!sent) {
+    // with no review post staff can't decide it, and a pending application would lock them out of applying again
+    await client.db.delete(applications).where(eq(applications.id, app.id));
+    await interaction.reply({
+      content: `Your **${form.name}** application couldn't reach the staff (the review channel is gone or I can't post there), so it wasn't saved. Please let the staff know.`,
+      ephemeral: true,
+    });
+    return;
   }
+  await client.db.update(applications).set({ reviewMessageId: sent.id }).where(eq(applications.id, app.id));
   await interaction.reply({ content: `Your **${form.name}** application is in. Staff will get back to you by DM.`, ephemeral: true });
 }
 
@@ -198,16 +211,25 @@ export async function decideApplication(
 
   const notes: string[] = [];
   const user = await client.users.fetch(app.userId).catch(() => null);
+  // the DM only mentions the role when it was really given
+  let roleGiven = false;
   if (accepted && form.roleId) {
     const member = await guild.members.fetch(app.userId).catch(() => null);
     const role = guild.roles.cache.get(form.roleId);
     if (!member) notes.push("They are no longer in the server, so no role was given.");
     else if (!canGrantRole(role)) notes.push("The form's role can't be given out (missing, above ZARU, or has moderator powers).");
-    else await member.roles.add(role, `Application #${app.id} accepted by ${interaction.user.tag}`).then(() => notes.push(`Gave <@&${role.id}>.`), () => notes.push("Couldn't add the role (permissions)."));
+    else
+      await member.roles.add(role, `Application #${app.id} accepted by ${interaction.user.tag}`).then(
+        () => {
+          roleGiven = true;
+          notes.push(`Gave <@&${role.id}>.`);
+        },
+        () => notes.push("Couldn't add the role (permissions)."),
+      );
   }
   if (user) {
     const dm = accepted
-      ? `Your **${form.name}** application in **${guild.name}** was accepted. Welcome aboard!${form.roleId ? ` You now have <@&${form.roleId}>.` : ""}`
+      ? `Your **${form.name}** application in **${guild.name}** was accepted. Welcome aboard!${roleGiven && form.roleId ? ` You now have <@&${form.roleId}>.` : ""}`
       : `Your **${form.name}** application in **${guild.name}** was not accepted this time.${reason ? `\nReason: ${reason.slice(0, 500)}` : ""}`;
     await user.send({ content: dm, allowedMentions: { parse: [] } }).then(() => undefined, () => notes.push("Their DMs are closed, so they weren't told."));
   }

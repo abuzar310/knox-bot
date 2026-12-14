@@ -7,7 +7,7 @@ import type { KnoxCommand } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { persistGuildSettings } from "../../../config/save-settings.js";
-import { buildTranscript, buildTranscriptHtml, closeTicket, reopenTicket } from "../lib/ticket-close.js";
+import { buildTranscript, buildTranscriptHtml, closeTicket, renameChannel, reopenTicket } from "../lib/ticket-close.js";
 import { panelComponents } from "../lib/ticket-open.js";
 
 export { TICKET_CLAIM_ID, TICKET_CLOSE_ID, TICKET_OPEN_ID, TICKET_REOPEN_ID } from "../lib/ticket-open.js";
@@ -154,14 +154,7 @@ export const ticketCommand: KnoxCommand = {
       return;
     }
 
-    const row = await ticketHere(client, guild, interaction.channelId);
-    if (!row) {
-      await interaction.reply({ content: "This isn't an open ticket.", ephemeral: true });
-      return;
-    }
-    const channel = interaction.channel;
-    if (!channel || !channel.isTextBased() || channel.isDMBased() || channel.isThread()) return;
-
+    // a closed ticket is what reopen is for, so it comes before the open-ticket check below
     if (sub === "reopen") {
       const closed = await ticketHere(client, guild, interaction.channelId, false);
       if (!closed || closed.open) {
@@ -171,6 +164,15 @@ export const ticketCommand: KnoxCommand = {
       await reopenTicket(client, interaction, closed);
       return;
     }
+
+    const row = await ticketHere(client, guild, interaction.channelId);
+    if (!row) {
+      await interaction.reply({ content: "This isn't an open ticket.", ephemeral: true });
+      return;
+    }
+    const channel = interaction.channel;
+    if (!channel || !channel.isTextBased() || channel.isDMBased() || channel.isThread()) return;
+
     if (sub === "close") {
       await closeTicket(client, interaction, row, interaction.options.getString("reason") ?? "");
       return;
@@ -196,8 +198,17 @@ export const ticketCommand: KnoxCommand = {
         await interaction.reply({ content: "Use letters, numbers and dashes.", ephemeral: true });
         return;
       }
-      await channel.setName(name, `Renamed by ${interaction.user.tag}`);
-      await interaction.reply({ content: `Renamed to **${name}**.`, ephemeral: true });
+      // Discord allows two renames in ten minutes; a third waits, and the answer shouldn't
+      const renamed = await renameChannel(channel, name, `Renamed by ${interaction.user.tag}`);
+      await interaction.reply({
+        content:
+          renamed === "done"
+            ? `Renamed to **${name}**.`
+            : renamed === "waiting"
+              ? `Asked Discord to rename it to **${name}**. Channels can be renamed twice in ten minutes, so it may take a while.`
+              : "I couldn't rename this channel (check my Manage Channels permission).",
+        ephemeral: true,
+      });
       return;
     }
     // transcript

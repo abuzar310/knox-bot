@@ -8,12 +8,12 @@ import {
   type Message,
   type User,
 } from "discord.js";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { modmailBlocks, modmailThreads } from "@knox/db";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { logger } from "../../../logger.js";
-import { mailAfter, mailName, makeRenamer, staleLine, staleMail, type MailStatus } from "./modmail-kit.js";
+import { mailAfter, mailName, makeKeyedQueue, makeRenamer, staleLine, staleMailByGuild, threadLost, type MailStatus } from "./modmail-kit.js";
 
 export const MODMAIL_PICK_ID = "knox:mm:pick";
 /** a staff message starting with this stays in the thread */
@@ -41,21 +41,25 @@ async function setMailStatus(client: KnoxClient, row: ModmailRow, next: MailStat
   if (thread) renames(client).want(thread.id, mailName(thread.name, next));
 }
 
-/** the servers that could receive this person's DM: modmail on, community module on, they are a member, not blocked */
+/** whether this server takes this person's DMs: modmail on, community module on, they are a member, not blocked */
+export async function modmailAccepts(client: KnoxClient, guild: Guild, user: User): Promise<boolean> {
+  const cached = await client.guildConfig.get(guild.id);
+  if (!cached.settings.moduleFlags.community || !cached.settings.features.modmailChannelId) return false;
+  const member = guild.members.cache.get(user.id) ?? (await guild.members.fetch(user.id).catch(() => null));
+  if (!member) return false;
+  const [blocked] = await client.db
+    .select({ userId: modmailBlocks.userId })
+    .from(modmailBlocks)
+    .where(and(eq(modmailBlocks.guildId, guild.id), eq(modmailBlocks.userId, user.id)))
+    .limit(1);
+  return !blocked;
+}
+
+/** the servers that could receive this person's DM */
 export async function modmailGuildsFor(client: KnoxClient, user: User): Promise<Guild[]> {
   const out: Guild[] = [];
   for (const guild of client.guilds.cache.values()) {
-    const cached = await client.guildConfig.get(guild.id);
-    if (!cached.settings.moduleFlags.community || !cached.settings.features.modmailChannelId) continue;
-    const member = guild.members.cache.get(user.id) ?? (await guild.members.fetch(user.id).catch(() => null));
-    if (!member) continue;
-    const [blocked] = await client.db
-      .select({ userId: modmailBlocks.userId })
-      .from(modmailBlocks)
-      .where(and(eq(modmailBlocks.guildId, guild.id), eq(modmailBlocks.userId, user.id)))
-      .limit(1);
-    if (blocked) continue;
-    out.push(guild);
+    if (await modmailAccepts(client, guild, user)) out.push(guild);
   }
   return out;
 }
@@ -71,8 +75,52 @@ function attachmentLines(message: Message) {
   return [...message.attachments.values()].map((a) => `[${a.name}](${a.url})`);
 }
 
-/** starts a thread in the modmail channel with the member's details, and remembers it */
-export async function openModmail(client: KnoxClient, guild: Guild, user: User, openedBy: string): Promise<{ row: ModmailRow; thread: AnyThreadChannel } | null> {
+/** one opening at a time per member and server */
+const opening = makeKeyedQueue();
+
+/**
+ * Starts a thread in the modmail channel with the member's details, and remembers it. When a conversation with
+ * them is already open in this server, that one is returned (reused: true): two quick DMs, or a staff /modmail open
+ * at the same moment, used to start two threads.
+ */
+export async function openModmail(
+  client: KnoxClient,
+  guild: Guild,
+  user: User,
+  openedBy: string,
+): Promise<{ row: ModmailRow; thread: AnyThreadChannel; reused?: boolean } | null> {
+  return opening.run(`${guild.id}:${user.id}`, async () => {
+    let row = openThreadFor(client, guild.id, user.id);
+    if (!row) {
+      // the map is filled once at start, so ask the database too
+      const [stored] = await client.db
+        .select()
+        .from(modmailThreads)
+        .where(and(eq(modmailThreads.guildId, guild.id), eq(modmailThreads.userId, user.id), eq(modmailThreads.open, true)))
+        .orderBy(desc(modmailThreads.id))
+        .limit(1);
+      if (stored) {
+        row = { id: stored.id, guildId: stored.guildId, userId: stored.userId, status: stored.status === "waiting" ? "waiting" : "open" };
+        client.modmailThreads.set(stored.threadId, row);
+      }
+    }
+    if (row) {
+      let found: AnyThreadChannel | "gone";
+      try {
+        found = await findThread(client, row);
+      } catch (err) {
+        // it may still be there: better no thread now than a second one
+        logger.warn({ err, guildId: guild.id }, "modmail thread could not be checked");
+        return null;
+      }
+      if (found !== "gone") return { row, thread: found, reused: true };
+      await closeRow(client, row);
+    }
+    return startModmail(client, guild, user, openedBy);
+  });
+}
+
+async function startModmail(client: KnoxClient, guild: Guild, user: User, openedBy: string): Promise<{ row: ModmailRow; thread: AnyThreadChannel } | null> {
   const cached = await client.guildConfig.get(guild.id);
   const features = cached.settings.features;
   if (!features.modmailChannelId) return null;
@@ -96,7 +144,19 @@ export async function openModmail(client: KnoxClient, guild: Guild, user: User, 
       { name: "Roles", value: member ? String(Math.max(0, member.roles.cache.size - 1)) : "—", inline: true },
     );
   const ping = features.modmailPingRoleId ? `<@&${features.modmailPingRoleId}>` : "";
-  await thread.send({ content: ping || undefined, embeds: [embed], allowedMentions: features.modmailPingRoleId ? { roles: [features.modmailPingRoleId] } : { parse: [] } }).catch(() => undefined);
+  const failed = await thread
+    .send({ content: ping || undefined, embeds: [embed], allowedMentions: features.modmailPingRoleId ? { roles: [features.modmailPingRoleId] } : { parse: [] } })
+    .then(
+      () => null,
+      (err: unknown) => err,
+    );
+  if (failed && threadLost(failed)) {
+    // ZARU may start threads there but not write in them: nothing could reach the staff, and each DM would leave
+    // another empty thread, so the member is told it couldn't be opened instead
+    logger.warn({ err: failed, guildId: guild.id }, "modmail thread can't be written in");
+    await thread.delete().catch(() => undefined);
+    return null;
+  }
   const [inserted] = await client.db.insert(modmailThreads).values({ guildId: guild.id, userId: user.id, threadId: thread.id }).returning({ id: modmailThreads.id });
   if (!inserted) return null;
   const row: ModmailRow = { id: inserted.id, guildId: guild.id, userId: user.id, status: "open" };
@@ -104,19 +164,37 @@ export async function openModmail(client: KnoxClient, guild: Guild, user: User, 
   return { row, thread };
 }
 
-async function threadOf(client: KnoxClient, row: ModmailRow): Promise<AnyThreadChannel | null> {
+/**
+ * The conversation's thread, or "gone" when ZARU can't reach it any more (deleted, ZARU left the server or lost
+ * access to the channel). Any other failure, such as Discord being slow or down, is thrown: the conversation is not
+ * over because of it.
+ */
+async function findThread(client: KnoxClient, row: ModmailRow): Promise<AnyThreadChannel | "gone"> {
   const guild = client.guilds.cache.get(row.guildId);
-  if (!guild) return null;
+  if (!guild) return "gone";
   const threadId = [...client.modmailThreads.entries()].find(([, r]) => r.id === row.id)?.[0];
-  if (!threadId) return null;
-  const channel = await guild.channels.fetch(threadId).catch(() => null);
-  return channel?.isThread() ? channel : null;
+  if (!threadId) return "gone";
+  try {
+    const channel = await guild.channels.fetch(threadId);
+    return channel?.isThread() ? channel : "gone";
+  } catch (err) {
+    if (threadLost(err)) return "gone";
+    throw err;
+  }
 }
 
-/** a member's DM → the staff thread */
+async function threadOf(client: KnoxClient, row: ModmailRow): Promise<AnyThreadChannel | null> {
+  const found = await findThread(client, row).catch(() => "gone" as const);
+  return found === "gone" ? null : found;
+}
+
+/**
+ * a member's DM → the staff thread. False when the thread is gone or ZARU lost access to it, which closes the
+ * conversation; any other failure throws, and the conversation stays open so the member can send again.
+ */
 export async function relayToStaff(client: KnoxClient, row: ModmailRow, message: Message) {
-  const thread = await threadOf(client, row);
-  if (!thread) {
+  const thread = await findThread(client, row);
+  if (thread === "gone") {
     await closeRow(client, row);
     return false;
   }
@@ -129,7 +207,15 @@ export async function relayToStaff(client: KnoxClient, row: ModmailRow, message:
     .setTimestamp(message.createdAt);
   const files = attachmentLines(message);
   if (files.length) embed.addFields({ name: "Attachments", value: files.join("\n").slice(0, 1024) });
-  await thread.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  try {
+    await thread.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  } catch (err) {
+    // permissions changed so ZARU can't write there: "send it again" would never work, so the conversation ends
+    // and the DM is routed afresh (another server, or a clear "couldn't open a thread there")
+    if (!threadLost(err)) throw err;
+    await closeRow(client, row);
+    return false;
+  }
   await message.react("📨").catch(() => undefined);
   await setMailStatus(client, row, mailAfter(row.status ?? "open", "member"), thread).catch(() => undefined);
   return true;
@@ -183,11 +269,13 @@ export async function closeModmail(client: KnoxClient, row: ModmailRow, closedBy
 
 /** when several servers could take the DM, the member picks one */
 export function guildPicker(guilds: Guild[]) {
+  // Discord rejects a menu with the same value twice
+  const unique = [...new Map(guilds.map((g) => [g.id, g])).values()];
   return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
     new StringSelectMenuBuilder()
       .setCustomId(MODMAIL_PICK_ID)
       .setPlaceholder("Which server is this for?")
-      .addOptions(guilds.slice(0, 25).map((g) => ({ label: g.name.slice(0, 100), value: g.id }))),
+      .addOptions(unique.slice(0, 25).map((g) => ({ label: g.name.slice(0, 100), value: g.id }))),
   );
 }
 
@@ -219,25 +307,28 @@ export async function runModmailReminders(client: KnoxClient) {
     .select()
     .from(modmailThreads)
     .where(and(eq(modmailThreads.open, true), eq(modmailThreads.status, "open")));
-  const stale = staleMail(waiting, Date.now());
-  for (const guildId of new Set(stale.map((row) => row.guildId))) {
+  // each server is listed and sent on its own, so one that can't be reminded never holds up the others
+  for (const [guildId, rows] of staleMailByGuild(waiting, Date.now())) {
     const guild = client.guilds.cache.get(guildId);
     if (!guild) continue;
-    const cached = await client.guildConfig.get(guildId);
-    const channelId = cached.degraded ? null : cached.settings.features.modmailChannelId;
-    if (!channelId || !cached.settings.moduleFlags.community) continue;
-    const channel = await guild.channels.fetch(channelId).catch(() => null);
-    if (!channel || !channel.isTextBased() || channel.isDMBased()) continue;
-    const rows = stale.filter((row) => row.guildId === guildId);
-    const sent = await channel.send({ content: staleLine(rows), allowedMentions: { parse: [] } }).then(
-      () => true,
-      () => false,
-    );
-    if (sent) {
-      await client.db
-        .update(modmailThreads)
-        .set({ remindedAt: new Date() })
-        .where(inArray(modmailThreads.id, rows.map((row) => row.id)));
+    try {
+      const cached = await client.guildConfig.get(guildId);
+      const channelId = cached.degraded ? null : cached.settings.features.modmailChannelId;
+      if (!channelId || !cached.settings.moduleFlags.community) continue;
+      const channel = await guild.channels.fetch(channelId).catch(() => null);
+      if (!channel || !channel.isTextBased() || channel.isDMBased()) continue;
+      const sent = await channel.send({ content: staleLine(rows), allowedMentions: { parse: [] } }).then(
+        () => true,
+        () => false,
+      );
+      if (sent) {
+        await client.db
+          .update(modmailThreads)
+          .set({ remindedAt: new Date() })
+          .where(inArray(modmailThreads.id, rows.map((row) => row.id)));
+      }
+    } catch (err) {
+      logger.warn({ err, guildId }, "mod-mail reminder for a server failed");
     }
   }
 }
