@@ -4,10 +4,11 @@ import { feedSubscriptions } from "@knox/db";
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds, getGuildSettings } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
 import { DASHBOARD_FEED_KINDS } from "@/lib/feed-source";
-import { addFeedAction, removeFeedAction, saveAutoPublishAction, setFeedPausedAction } from "../actions";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
 
 const KIND_LABEL: Record<(typeof DASHBOARD_FEED_KINDS)[number], string> = {
   youtube: "YouTube",
@@ -21,7 +22,7 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -55,23 +56,23 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
                 {feed.paused ? " · paused" : ""}
                 {feed.failures ? ` · ${feed.failures} fails` : ""}
               </span>
-              <form action={setFeedPausedAction} style={{ display: "inline", marginLeft: "0.5rem" }}>
+              <ActionForm action="setFeedPausedAction" style={{ display: "inline", marginLeft: "0.5rem" }}>
                 <input type="hidden" name="guildId" value={guildId} />
                 <input type="hidden" name="id" value={feed.id} />
                 <input type="hidden" name="paused" value={feed.paused ? "0" : "1"} />
                 <button type="submit">{feed.paused ? "Resume" : "Pause"}</button>
-              </form>
-              <form action={removeFeedAction} style={{ display: "inline", marginLeft: "0.35rem" }}>
+              </ActionForm>
+              <ActionForm action="removeFeedAction" style={{ display: "inline", marginLeft: "0.35rem" }}>
                 <input type="hidden" name="guildId" value={guildId} />
                 <input type="hidden" name="id" value={feed.id} />
                 <button type="submit">Remove</button>
-              </form>
+              </ActionForm>
             </li>
           ))}
         </ul>
       )}
 
-      <form action={addFeedAction} className="panel grid">
+      <ActionForm action="addFeedAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Kind
@@ -100,9 +101,9 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
           <input type="text" name="template" placeholder="{role} {author} {title} {url}" />
         </label>
         <button type="submit">Add feed</button>
-      </form>
+      </ActionForm>
 
-      <form action={saveAutoPublishAction} className="panel grid">
+      <ActionForm action="saveAutoPublishAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Auto-publish announcement channel ids
@@ -114,7 +115,7 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
           />
         </label>
         <button type="submit">Save auto-publish</button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

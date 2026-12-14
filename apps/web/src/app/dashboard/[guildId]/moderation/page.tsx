@@ -6,11 +6,11 @@ import { DashboardNav } from "@/components/dashboard-nav";
 import {
   canManageGuild,
   ensureGuildRow,
-  fetchUserGuilds,
   getGuildSettings,
 } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { saveModerationAction } from "../actions";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
 
 export default async function ModerationSettingsPage({
   params,
@@ -21,7 +21,7 @@ export default async function ModerationSettingsPage({
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
 
-  const userGuilds = await fetchUserGuilds(session.accessToken);
+  const userGuilds = await getUserGuilds(session.accessToken);
   const guild = userGuilds.find((g) => g.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
 
@@ -45,7 +45,7 @@ export default async function ModerationSettingsPage({
         Automod + case system. Set a log channel on Overview so actions are posted.
       </p>
 
-      <form action={saveModerationAction} className="panel grid">
+      <ActionForm action="saveModerationAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <input type="hidden" name="guildName" value={guild.name} />
 
@@ -138,7 +138,7 @@ export default async function ModerationSettingsPage({
         <button className="btn" type="submit">
           Save automod
         </button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

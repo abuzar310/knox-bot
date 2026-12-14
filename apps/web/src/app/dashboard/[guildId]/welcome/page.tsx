@@ -2,15 +2,16 @@ import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds, getGuildSettings } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { saveWelcomeAction } from "../actions";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
 
 export default async function WelcomePage({ params }: { params: Promise<{ guildId: string }> }) {
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -24,7 +25,7 @@ export default async function WelcomePage({ params }: { params: Promise<{ guildI
       </p>
       <h1>Welcome</h1>
       <p className="muted">The picture card can sit on top of an image you host. Use a direct https link to a png or jpg.</p>
-      <form action={saveWelcomeAction} className="panel grid">
+      <ActionForm action="saveWelcomeAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label className="toggle">
           <span><strong>Welcome messages</strong></span>
@@ -62,7 +63,7 @@ export default async function WelcomePage({ params }: { params: Promise<{ guildI
           <input type="text" name="welcomeBackgroundUrl" defaultValue={community.welcomeBackgroundUrl ?? ""} placeholder="https://…" />
         </label>
         <button type="submit">Save welcome</button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

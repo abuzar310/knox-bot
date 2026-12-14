@@ -2,9 +2,10 @@ import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds, getGuildSettings } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { removeAutomodRuleAction, saveAutomodRuleAction } from "../actions";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
 
 const KINDS = ["spam", "invites", "links", "caps", "emoji", "mentions", "words", "duplicates", "attachments"] as const;
 const ACTIONS = ["delete", "warn", "timeout", "kick", "ban"] as const;
@@ -13,7 +14,7 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -30,7 +31,7 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
       <ul>
         {rules.map((rule) => (
           <li key={rule.id}>
-            <form action={removeAutomodRuleAction}>
+            <ActionForm action="removeAutomodRuleAction">
               <input type="hidden" name="guildId" value={guildId} />
               <input type="hidden" name="id" value={rule.id} />
               <span>
@@ -38,11 +39,11 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
                 {rule.kind === "words" && rule.words.length ? ` (${rule.words.join(", ")})` : ` at ${rule.threshold}`}
               </span>
               <button type="submit">Remove</button>
-            </form>
+            </ActionForm>
           </li>
         ))}
       </ul>
-      <form action={saveAutomodRuleAction} className="panel grid">
+      <ActionForm action="saveAutomodRuleAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Detector
@@ -73,7 +74,7 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
           <input type="text" name="ignoredChannelIds" defaultValue="" />
         </label>
         <button type="submit">Add rule</button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

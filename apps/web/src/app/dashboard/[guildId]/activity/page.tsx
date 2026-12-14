@@ -4,14 +4,15 @@ import { channelDailyMessages, guildDailyStats, memberDailyMessages } from "@kno
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
 
 export default async function ActivityPage({ params }: { params: Promise<{ guildId: string }> }) {
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });

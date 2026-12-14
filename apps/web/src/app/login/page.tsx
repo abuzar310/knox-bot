@@ -18,7 +18,12 @@ export default async function LoginPage({
       <p className="muted">
         Use Discord to manage servers where you have Manage Server.
       </p>
-      {error ? (
+      {error === "expired" ? (
+        <p style={{ color: "#ff6b6b", marginTop: "1rem" }}>
+          Your Discord login ran out (they last about a week) or was revoked. Tap Continue with Discord to sign in
+          again.
+        </p>
+      ) : error ? (
         <p style={{ color: "#ff6b6b", marginTop: "1rem" }}>
           Discord sign-in did not finish. Tap Continue with Discord to try again.
         </p>

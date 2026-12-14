@@ -2,15 +2,16 @@ import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds, getGuildSettings } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { saveMusicAction } from "../actions";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
 
 export default async function MusicPage({ params }: { params: Promise<{ guildId: string }> }) {
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -26,7 +27,7 @@ export default async function MusicPage({ params }: { params: Promise<{ guildId:
       <p className="muted">
         <code>?musicroom</code> makes a Music voice channel in the voice category and keeps ZARU there. People type in the music chat and the panel appears in that channel. <code>?play song name</code> also works. A DJ rank on the Permissions page keeps skip votes for everyone else.
       </p>
-      <form action={saveMusicAction} className="panel grid">
+      <ActionForm action="saveMusicAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Request channel id
@@ -45,7 +46,7 @@ export default async function MusicPage({ params }: { params: Promise<{ guildId:
           <input type="text" name="musicLeaveSeconds" defaultValue={String(features.musicLeaveSeconds)} />
         </label>
         <button type="submit">Save music</button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

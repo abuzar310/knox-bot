@@ -6,11 +6,11 @@ import { DashboardNav } from "@/components/dashboard-nav";
 import {
   canManageGuild,
   ensureGuildRow,
-  fetchUserGuilds,
   getGuildSettings,
 } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { saveTicketsAction } from "../actions";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
 
 export default async function TicketSettingsPage({
   params,
@@ -21,7 +21,7 @@ export default async function TicketSettingsPage({
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
 
-  const userGuilds = await fetchUserGuilds(session.accessToken);
+  const userGuilds = await getUserGuilds(session.accessToken);
   const guild = userGuilds.find((g) => g.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
 
@@ -42,7 +42,7 @@ export default async function TicketSettingsPage({
         a category.
       </p>
 
-      <form action={saveTicketsAction} className="panel grid">
+      <ActionForm action="saveTicketsAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <input type="hidden" name="guildName" value={guild.name} />
 
@@ -75,7 +75,7 @@ export default async function TicketSettingsPage({
         <button type="submit" className="btn">
           Save ticket settings
         </button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

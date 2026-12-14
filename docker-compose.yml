@@ -1,12 +1,19 @@
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: knox
-      POSTGRES_PASSWORD: knox
+      # set POSTGRES_PASSWORD in .env (letters and digits, it goes into the URLs below), and write the same password
+      # into .env's own DATABASE_URL (postgresql://knox:<password>@localhost:5432/knox), which the bot, dashboard and
+      # `pnpm db:migrate` use when run outside Docker. Spell it out there: .env values aren't expanded, so
+      # ${POSTGRES_PASSWORD} in that line stays literal text. Postgres only reads the password when the volume is
+      # first created; an existing database keeps the password it was made with.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-knox}
       POSTGRES_DB: knox
+    # this machine only: on 0.0.0.0 anyone on the network (or the internet, through a forwarded port) could log in
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - knox_pg:/var/lib/postgresql/data
     healthcheck:
@@ -21,7 +28,7 @@ services:
       dockerfile: Dockerfile.bot
     command: ["pnpm", "--filter", "@knox/db", "migrate"]
     environment:
-      DATABASE_URL: postgresql://knox:knox@postgres:5432/knox
+      DATABASE_URL: postgresql://knox:${POSTGRES_PASSWORD:-knox}@postgres:5432/knox
     depends_on:
       postgres:
         condition: service_healthy
@@ -30,10 +37,12 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.bot
+    # the bot exits on purpose (non-zero) when Discord stays unreachable or it crashes, expecting to be started again
+    restart: unless-stopped
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql://knox:knox@postgres:5432/knox
+      DATABASE_URL: postgresql://knox:${POSTGRES_PASSWORD:-knox}@postgres:5432/knox
       BOT_HEALTH_PORT: 3080
     ports:
       - "3080:3080"
@@ -50,10 +59,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.web
+    restart: unless-stopped
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql://knox:knox@postgres:5432/knox
+      DATABASE_URL: postgresql://knox:${POSTGRES_PASSWORD:-knox}@postgres:5432/knox
       NEXTAUTH_URL: ${NEXTAUTH_URL:-http://localhost:3000}
     ports:
       - "3000:3000"

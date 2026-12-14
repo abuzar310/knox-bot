@@ -166,6 +166,17 @@ select {
   border-bottom: 1px solid var(--knox-border);
 }
 
+/* what a save said: shown under the form that sent it */
+.form-error {
+  margin: 0.5rem 0 0;
+  color: var(--knox-danger);
+}
+
+.form-saved {
+  margin: 0.5rem 0 0;
+  color: var(--knox-muted);
+}
+
 .nav {
   display: flex;
   flex-wrap: wrap;

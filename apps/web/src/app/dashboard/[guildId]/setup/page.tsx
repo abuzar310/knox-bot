@@ -2,15 +2,16 @@ import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds, getGuildSettings } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { addDelayRoleAction, addPurgeAction, removeDelayRoleAction, removePurgeAction, saveSelfRoleDraftAction, saveSetupAction } from "../actions";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
 
 export default async function SetupPage({ params }: { params: Promise<{ guildId: string }> }) {
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -25,7 +26,7 @@ export default async function SetupPage({ params }: { params: Promise<{ guildId:
       <h1>Setup</h1>
       <p className="muted">Voice chats, free-game posts, roles that arrive after a wait, and channels that clear themselves.</p>
 
-      <form action={saveSetupAction} className="panel grid">
+      <ActionForm action="saveSetupAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label className="toggle">
           <span>
@@ -39,22 +40,22 @@ export default async function SetupPage({ params }: { params: Promise<{ guildId:
           <input type="text" name="freeGamesChannelId" defaultValue={features.freeGamesChannelId ?? ""} placeholder="Empty turns it off" />
         </label>
         <button type="submit">Save</button>
-      </form>
+      </ActionForm>
 
       <h2>Delayed roles</h2>
       <ul>
         {features.delayedRoles.map((row) => (
           <li key={row.roleId}>
-            <form action={removeDelayRoleAction}>
+            <ActionForm action="removeDelayRoleAction">
               <input type="hidden" name="guildId" value={guildId} />
               <input type="hidden" name="roleId" value={row.roleId} />
               <span>Role {row.roleId} after {row.delayMinutes} min</span>
               <button type="submit">Remove</button>
-            </form>
+            </ActionForm>
           </li>
         ))}
       </ul>
-      <form action={addDelayRoleAction} className="panel grid">
+      <ActionForm action="addDelayRoleAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Role id
@@ -65,22 +66,22 @@ export default async function SetupPage({ params }: { params: Promise<{ guildId:
           <input type="text" name="minutes" defaultValue="10" />
         </label>
         <button type="submit">Add delayed role</button>
-      </form>
+      </ActionForm>
 
       <h2>Scheduled purge</h2>
       <ul>
         {features.scheduledPurges.map((row) => (
           <li key={row.channelId}>
-            <form action={removePurgeAction}>
+            <ActionForm action="removePurgeAction">
               <input type="hidden" name="guildId" value={guildId} />
               <input type="hidden" name="channelId" value={row.channelId} />
               <span>Channel {row.channelId} every {row.everyHours} h</span>
               <button type="submit">Remove</button>
-            </form>
+            </ActionForm>
           </li>
         ))}
       </ul>
-      <form action={addPurgeAction} className="panel grid">
+      <ActionForm action="addPurgeAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Channel id
@@ -91,11 +92,11 @@ export default async function SetupPage({ params }: { params: Promise<{ guildId:
           <input type="text" name="hours" defaultValue="24" />
         </label>
         <button type="submit">Add purge</button>
-      </form>
+      </ActionForm>
 
       <h2>Post a self-role message</h2>
       <p className="muted">ZARU posts this in the channel within a minute. One pair per line: emoji, then the role id.</p>
-      <form action={saveSelfRoleDraftAction} className="panel grid">
+      <ActionForm action="saveSelfRoleDraftAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Channel id
@@ -125,7 +126,7 @@ export default async function SetupPage({ params }: { params: Promise<{ guildId:
           <textarea name="pairs" rows={5} placeholder={"🎮 123456789012345678"} />
         </label>
         <button type="submit">Queue the message</button>
-      </form>
+      </ActionForm>
       {features.selfRoleDraft ? <p className="muted">A message is waiting to be posted in {features.selfRoleDraft.channelId}.</p> : null}
 
       <h2>Emoji self-roles</h2>

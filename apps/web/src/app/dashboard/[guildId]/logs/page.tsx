@@ -2,15 +2,16 @@ import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds, getGuildSettings } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { saveLogChannelsAction } from "../actions";
+import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
 
 export default async function LogsPage({ params }: { params: Promise<{ guildId: string }> }) {
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -30,7 +31,7 @@ export default async function LogsPage({ params }: { params: Promise<{ guildId: 
       </p>
       <h1>Logs</h1>
       <p className="muted">Each kind can have its own channel. An empty box uses the log channel from Overview.</p>
-      <form action={saveLogChannelsAction} className="panel grid">
+      <ActionForm action="saveLogChannelsAction" className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label className="toggle">
           <span><strong>Messages</strong><span className="muted"> — edits and deletes</span></span>
@@ -54,7 +55,7 @@ export default async function LogsPage({ params }: { params: Promise<{ guildId: 
         </label>
         {field("logVoiceChannelId", "Voice log channel id", features.logVoiceChannelId)}
         <button type="submit">Save logs</button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

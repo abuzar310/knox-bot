@@ -18,12 +18,17 @@ Multi-server Discord master bot + dashboard. Phase 1 is the foundation: slash co
 cp .env.example .env
 ```
 
-2. Install and start Postgres:
+2. Install, build the shared packages, and start Postgres:
 
 ```bash
 pnpm install
+pnpm --filter @knox/shared build && pnpm --filter @knox/config build && pnpm --filter @knox/db build
 docker compose up -d postgres
 ```
+
+The bot and dashboard load `@knox/shared`, `@knox/config` and `@knox/db` from their built `dist` folders, so run the build line again after pulling changes to `packages/`.
+
+If you set `POSTGRES_PASSWORD` in `.env` (see `docker-compose.yml`), put the same password in `.env`'s `DATABASE_URL` too, written out (`postgresql://knox:<password>@localhost:5432/knox`): `.env` values aren't expanded, and Postgres only takes the password when its volume is first created.
 
 3. Generate/apply migrations:
 
