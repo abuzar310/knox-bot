@@ -308,7 +308,7 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
     plannerInput({ memberName: member.displayName, memberId: member.id, channelName: channel.name, channelId: channel.id, instruction, context, history, attachments, prefix: cached.settings.features.commandPrefix || "?", commands: commandList(client), conversation, rank: asker.rank, roles: asker.roles, powers: asker.powers, facts: brief.facts, lessons: lessonsBrief(lessons) }),
     PLAN_SCHEMA,
     2000,
-    PLANNER_ASK,
+    { ...PLANNER_ASK, guildId: guild.id },
   );
   if (!raw) return { content: "I couldn't think that through right now (the AI didn't answer). Try again in a minute." };
   const plan = sanitizePlan(raw);

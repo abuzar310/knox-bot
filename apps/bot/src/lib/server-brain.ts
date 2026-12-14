@@ -165,7 +165,7 @@ export async function analyzeServer(snapshot: ServerSnapshot): Promise<Analysis>
     bots: snapshot.bots,
     automodRules: snapshot.automodRules,
   };
-  const answer = await askJson<AiAnswer>(SYSTEM, JSON.stringify(compact), SCHEMA, 3000);
+  const answer = await askJson<AiAnswer>(SYSTEM, JSON.stringify(compact), SCHEMA, 3000, { job: "scan" });
   if (!answer) return completeAnalysis(snapshot, { ...heuristicAnalysis(snapshot), summary: "" });
   const ids = new Set(snapshot.channels.map((c) => c.id));
   const roleIds = new Set(snapshot.roles.map((r) => r.id));

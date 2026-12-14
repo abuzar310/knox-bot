@@ -1,8 +1,9 @@
-// AI moderation: each message is scored by OpenAI's moderation endpoint (free to call, needs OPENAI_API_KEY) or,
-// when only ANTHROPIC_API_KEY is set, by a small Claude model asked for a one-line verdict. Only clear cases are
-// acted on; everything else is left to the human mods. Calls are rate-limited and repeated text is cached.
+// AI moderation: each message is scored by Claude (when ANTHROPIC_API_KEY is set) asked for a one-line verdict,
+// by OpenAI's moderation endpoint (free to call, needs OPENAI_API_KEY) or by Gemini. Only clear cases are acted on;
+// everything else is left to the human mods. Calls are rate-limited and repeated text is cached.
 import { createHash } from "node:crypto";
 import { HttpError, fetchJson } from "./feeds/http.js";
+import { ClaudeError, askClaude } from "./claude.js";
 import { logger } from "../logger.js";
 
 export type AiVerdict = { action: "remove" | "flag" | "allow"; category: string; score: number };
@@ -18,15 +19,16 @@ let lastPauseWarning = 0;
 
 export type AiProvider = "openai" | "gemini" | "anthropic" | null;
 
-export function aiProvider(): AiProvider {
-  // AI_PROVIDER forces one (e.g. set it to "anthropic" after adding an Anthropic key to run ZARU on Claude)
-  const forced = process.env.AI_PROVIDER?.toLowerCase();
-  if (forced === "openai" && process.env.OPENAI_API_KEY) return "openai";
-  if (forced === "gemini" && process.env.GEMINI_API_KEY) return "gemini";
-  if (forced === "anthropic" && process.env.ANTHROPIC_API_KEY) return "anthropic";
-  if (process.env.OPENAI_API_KEY) return "openai";
-  if (process.env.GEMINI_API_KEY) return "gemini";
-  if (process.env.ANTHROPIC_API_KEY) return "anthropic";
+export function aiProvider(env: Record<string, string | undefined> = process.env): AiProvider {
+  // AI_PROVIDER forces one; otherwise Claude comes first whenever its key is set, so adding ANTHROPIC_API_KEY is all
+  // it takes to run ZARU on Claude
+  const forced = env.AI_PROVIDER?.toLowerCase();
+  if (forced === "openai" && env.OPENAI_API_KEY) return "openai";
+  if (forced === "gemini" && env.GEMINI_API_KEY) return "gemini";
+  if ((forced === "anthropic" || forced === "claude") && env.ANTHROPIC_API_KEY) return "anthropic";
+  if (env.ANTHROPIC_API_KEY) return "anthropic";
+  if (env.OPENAI_API_KEY) return "openai";
+  if (env.GEMINI_API_KEY) return "gemini";
   return null;
 }
 
@@ -140,19 +142,25 @@ async function askOpenAi(text: string): Promise<AiVerdict> {
   return decideFromScores(result.categories ?? {}, result.category_scores ?? {});
 }
 
-async function askAnthropic(text: string): Promise<AiVerdict> {
-  const res = await fetchJson<{ content?: Array<{ type: string; text?: string }> }>("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY ?? "", "anthropic-version": "2023-06-01" },
-    body: JSON.stringify({
-      model: "claude-haiku-5-5",
-      max_tokens: 60,
-      system: VERDICT_PROMPT,
-      messages: [{ role: "user", content: text.slice(0, 2000) }],
-    }),
-    timeoutMs: 8_000,
-  });
-  return parseVerdict(res.content?.find((c) => c.type === "text")?.text ?? "");
+const VERDICT_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["remove", "flag", "allow"] },
+    category: { type: "string" },
+    score: { type: "number" },
+  },
+  required: ["action", "category", "score"],
+};
+
+async function askAnthropic(guildId: string, text: string): Promise<AiVerdict> {
+  try {
+    const answer = await askClaude({ job: "moderation", system: VERDICT_PROMPT, user: text.slice(0, 2000), answerTokens: 200, schema: VERDICT_SCHEMA, guildId });
+    return parseVerdict(answer.text);
+  } catch (err) {
+    // when Claude's safety classifiers will not even read the text, that is itself worth a human look
+    if (err instanceof ClaudeError && err.reason === "refusal") return { action: "flag", category: "declined by claude", score: 0.5 };
+    throw err;
+  }
 }
 
 /** null when no provider is configured, the text is too short, or the server is over its minute's allowance */
@@ -166,16 +174,18 @@ export async function classifyMessage(guildId: string, text: string): Promise<Ai
   if (Date.now() < pausedUntil) return null;
   if (!underRateLimit(guildId)) return null;
   try {
-    const verdict = provider === "openai" ? await askOpenAi(trimmed) : provider === "gemini" ? await askGemini(trimmed) : await askAnthropic(trimmed);
+    const verdict = provider === "openai" ? await askOpenAi(trimmed) : provider === "gemini" ? await askGemini(trimmed) : await askAnthropic(guildId, trimmed);
     cache.set(key, { verdict, at: Date.now() });
     if (cache.size > 5000) for (const [k, v] of cache) if (Date.now() - v.at > CACHE_TTL_MS) cache.delete(k);
     return verdict;
   } catch (err) {
-    if (err instanceof HttpError && (err.status === 429 || err.status === 503)) {
+    // the day's Claude budget is spent: the plain filters carry on alone (claude.ts warned once)
+    if (err instanceof ClaudeError && (err.reason === "budget" || err.reason === "no_key")) return null;
+    if ((err instanceof HttpError && (err.status === 429 || err.status === 503)) || (err instanceof ClaudeError && err.retryLater)) {
       pausedUntil = Date.now() + BACKOFF_MS;
       if (Date.now() - lastPauseWarning > 10 * 60_000) {
         lastPauseWarning = Date.now();
-        logger.warn({ provider, status: err.status }, "ai moderation rate-limited by the provider; messages pass to the plain filters for 30 s at a time");
+        logger.warn({ provider, status: err instanceof HttpError ? err.status : (err as ClaudeError).reason }, "ai moderation rate-limited by the provider; messages pass to the plain filters for 30 s at a time");
       }
       return null;
     }

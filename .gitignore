@@ -13,6 +13,7 @@ coverage
 apps/bot/bin/
 audio_cache/
 apps/bot/.commands-hash
+.ai-spend.json
 
 # TypeScript incremental build info
 *.tsbuildinfo

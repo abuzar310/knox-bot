@@ -369,6 +369,7 @@ export const PLAN_SCHEMA = {
               enabled: { type: "boolean" },
               hoist: { type: "boolean" },
               mentionable: { type: "boolean" },
+              keep: { type: "integer" },
             },
           },
         },

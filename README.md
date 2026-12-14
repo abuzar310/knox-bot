@@ -127,6 +127,21 @@ ZARU, how many channels have no category?
 
 ZARU turns the sentence into concrete steps (channels: create, rename, move, clone, delete, topic, slowmode, age-restriction, user limit, position, sync, lock/unlock, private-for-a-role, any single permission for a role or member, threads; roles: create, edit, delete, reorder, give/remove to one member or to everyone; members: nickname, warn, kick, ban, unban, timeout, voice mute/deafen/disconnect/move, DM; messages: purge (optionally one member's), pin, post text or an embed, native polls, invites, scheduled events; server: name, icon, AFK/system/rules channels, notification and media-filter levels, verification level, emoji, lockdown, raid mode, prune; and ZARU's own things: settings such as "send welcome messages in #hello" or "anyone who joins gets Member", switches such as "turn off music", welcome texts, blocked words, scheduled posts, reminders, giveaways, sticky notes, the ticket panel, tags, auto-replies, feeds, coins and XP), remembers the last few exchanges in the channel so "rename it" works, uses an image attached to the message for emoji, icons and posts, checks that **you** hold the Discord permission for each step and outrank the target, does them, and reports each result; everything is written to the log channel. Bans, deletions and big purges show a Confirm button first. "This channel", "here" or "yahan" mean the channel you are typing in, and a channel made private for a role lets that role see and chat (or join, for voice). Needs an AI key on the host (Gemini, OpenAI or Claude). Only one ZARU can be logged in per database: a second copy started with the same token waits (and logs who holds the lock) instead of answering everything twice.
 
+## Claude setup
+
+ZARU runs on Claude whenever `ANTHROPIC_API_KEY` is in the env file (it comes before an OpenAI or Gemini key; `AI_PROVIDER` can force another). Every AI job uses **Claude Opus 5.5** through the official SDK:
+
+| Job | What it does | Effort |
+| --- | --- | --- |
+| `chat` | answers members who talk to ZARU | low |
+| `plan` | turns "ZARU, …" instructions into actions | medium |
+| `scan` | reads a whole server on join and on `/setup scan` | medium |
+| `moderation` | AI moderation verdict on a message | low |
+
+`CLAUDE_MODEL` changes the model for every job, `CLAUDE_<JOB>_MODEL` for one job, and `CLAUDE_<JOB>_EFFORT` how hard it thinks. Plans, scans and verdicts come back as JSON with structured outputs, the fixed planner and scanner prompts are cached (cache reads cost 5% of normal input), and a request Claude's safety classifiers decline is retried server-side on Anthropic's recommended model.
+
+Every call is logged as `claude call` with its tokens and cost, and counted against `AI_DAILY_BUDGET_USD` (default $5 per UTC day, kept in `.ai-spend.json` so a restart does not reset it). When the day's budget is spent, AI answers pause until midnight UTC and the plain filters carry on. Set a monthly spend limit in the Anthropic Console as well.
+
 ## One-command setup
 
 When ZARU joins a server (and once for servers it was already in) it reads the whole server first: every channel's purpose, categories, visibility and last activity, the roles and their powers, other bots and Discord's AutoMod rules, using Gemini (or OpenAI/Claude) when a key exists and plain rules otherwise. It posts **what it understands**, what it would fix, and two buttons: **Set up everything** and **Tidy up channels** (creates missing rules/announcements/support channels and puts stray channels under categories; it never deletes or renames). `/setup scan` repeats the read any time; `/setup auto` runs the setup (needs Manage Server).
