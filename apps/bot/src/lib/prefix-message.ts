@@ -263,13 +263,6 @@ export async function handlePrefixMessage(message: Message, client: KnoxClient, 
     const numericFirst = /^\d+$/.test(argTokens[0] ?? "");
     const naturalPurge =
       command.data.name === "purge" && parsed.missing === "amount" && !numericFirst && tail.length > 2;
-    // "?ban gasolina" is a sentence, not a user mention, so staff say it to ZARU instead of seeing usage
-    const naturalBan = command.data.name === "ban" && parsed.missing === "user" && tail.length > 0;
-    if ((naturalPurge || naturalBan) && message.member && (await mayCommand(client, message.member))) {
-      await handlePrefixZaruChat(message, client, matched.rest);
-      return;
-    }
-    // show the usage for the exact subcommand they used and point at the missing argument
     type Opt = { name: string; type: number; required?: boolean; options?: Opt[]; choices?: { name: string; value: string | number }[] };
     let opts = (json.options as Opt[] | undefined) ?? [];
     const path = [json.name];
@@ -283,6 +276,15 @@ export async function handlePrefixMessage(message: Message, client: KnoxClient, 
     }
     const leafOpts = opts.filter((o) => o.type !== 1 && o.type !== 2); // not SUB/GROUP
     const missingOpt = leafOpts.find((o) => o.name === parsed.missing);
+    // "?warn rahul spamming" or "@ZARU kick the guy who spammed" is a sentence, not a user mention: staff say it to
+    // ZARU, which can find the member by name, instead of seeing a usage line
+    const naturalTarget = missingOpt?.type === USER_OPTION && tail.length > 0;
+    const mentionLed = !!client.user && new RegExp(`^<@!?${client.user.id}>`).test(message.content.trimStart());
+    if ((naturalPurge || naturalTarget || (mentionLed && tail.length > 0)) && message.member && (await mayCommand(client, message.member))) {
+      await handlePrefixZaruChat(message, client, matched.rest);
+      return;
+    }
+    // show the usage for the exact subcommand they used and point at the missing argument
     if (leafOpts.length) {
       const args = leafOpts.map((o) => (o.required ? `<${o.name}>` : `[${o.name}]`)).join(" ");
       // a fixed-choice option says what it accepts, since a word outside the list also lands here
@@ -327,6 +329,9 @@ export async function handlePrefixMessage(message: Message, client: KnoxClient, 
  * true when the prefix router answers this message: the server's prefix, the ever-present "?", "@ZARU …", a bare
  * "zaru" or "zaru play …". Other chat handlers (the AI chat channel) stay out of it, or it is answered twice.
  */
+/** Discord's option type for a user */
+const USER_OPTION = 6;
+
 export function prefixRouterTakes(content: string, prefix: string, client: KnoxClient): boolean {
   const botId = client.user?.id;
   return Boolean(matchPrefix(content, prefix || DEFAULT_PREFIX, botId ? [botId] : []) ?? zaruCommandCall(content, client));

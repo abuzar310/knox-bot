@@ -1,5 +1,6 @@
 import type { ModalSubmitInteraction } from "discord.js";
 import type { KnoxClient } from "../client.js";
+import { moduleOffMessage } from "../permissions/resolve.js";
 import { APP_PREFIX, handleApplyModal } from "../modules/community/lib/applications.js";
 import { createTicketFromModal, parseTicketModalId } from "../modules/community/lib/ticket-open.js";
 import { VC_PREFIX, handleVoiceModal } from "../lib/temp-voice.js";
@@ -18,9 +19,9 @@ export async function handleKnoxModal(interaction: ModalSubmitInteraction, clien
   }
   if (interaction.customId.startsWith(APP_PREFIX)) {
     if (interaction.guildId) {
-      const flags = (await client.guildConfig.get(interaction.guildId)).settings.moduleFlags;
-      if (!flags.community) {
-        await interaction.reply({ content: "The community module is off in this server.", ephemeral: true });
+      const gateSettings = (await client.guildConfig.get(interaction.guildId)).settings;
+      if (!gateSettings.moduleFlags.community) {
+        await interaction.reply({ content: moduleOffMessage(gateSettings, "community"), ephemeral: true });
         return;
       }
     }
@@ -30,9 +31,9 @@ export async function handleKnoxModal(interaction: ModalSubmitInteraction, clien
   const topicIndex = parseTicketModalId(interaction.customId);
   if (topicIndex !== null) {
     if (interaction.guildId) {
-      const flags = (await client.guildConfig.get(interaction.guildId)).settings.moduleFlags;
-      if (!flags.community) {
-        await interaction.reply({ content: "The community module is off in this server.", ephemeral: true });
+      const gateSettings = (await client.guildConfig.get(interaction.guildId)).settings;
+      if (!gateSettings.moduleFlags.community) {
+        await interaction.reply({ content: moduleOffMessage(gateSettings, "community"), ephemeral: true });
         return;
       }
     }

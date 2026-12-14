@@ -46,21 +46,27 @@ async function tick(client: KnoxClient) {
   // first and on its own: a job that throws further down must never keep someone quarantined past their time
   await runQuarantineExpiry(client).catch((err) => logger.warn({ err }, "quarantine expiry failed"));
   await runModmailReminders(client).catch((err) => logger.warn({ err }, "mod-mail reminder failed"));
-  try {
+  // every job runs on its own: one that throws (a slow database, one server's bad data) is logged and the rest
+  // still run, so a broken giveaway can never hold back tempban lifts, reminders or voice XP
+  await step("sweeps", async () => {
     // the message filter's in-memory counters only matter for a few minutes: drop the old ones (anti-nuke's are
     // swept with the client's other maps, see sweepStaleMaps in client.ts)
     sweepAutomodState();
     // a failing unban is tried again every ten minutes; an entry left that long is for a case closed some other way
     for (const [id, at] of unbanFailedAt) if (Date.now() - at > 3 * UNBAN_RETRY_MS) unbanFailedAt.delete(id);
+  });
 
+  await step("giveaways", async () => {
     const dueGiveaways = await client.db
       .select()
       .from(giveaways)
       .where(and(lt(giveaways.endsAt, new Date()), eq(giveaways.ended, false)));
     for (const row of dueGiveaways) {
-      await finishGiveaway(client, row.id);
+      await finishGiveaway(client, row.id).catch((err) => logger.warn({ err, giveawayId: row.id }, "giveaway finish failed"));
     }
+  });
 
+  await step("reminders", async () => {
     const dueReminders = await client.db
       .select()
       .from(reminders)
@@ -77,16 +83,18 @@ async function tick(client: KnoxClient) {
           .catch(() => undefined);
       }
     }
+  });
 
-    await runBumpReminders(client);
-    await runScheduledPosts(client);
-    await runTempRoles(client);
-    await runLotteryDraws(client);
-    await runDelayedRoles(client);
-    await postSelfRoleDrafts(client);
-    await runScheduledPurges(client);
-    void runFreeGames(client);
+  await step("bump reminders", () => runBumpReminders(client));
+  await step("scheduled posts", () => runScheduledPosts(client));
+  await step("temp roles", () => runTempRoles(client));
+  await step("lottery draws", () => runLotteryDraws(client));
+  await step("delayed roles", () => runDelayedRoles(client));
+  await step("self-role drafts", () => postSelfRoleDrafts(client));
+  await step("scheduled purges", () => runScheduledPurges(client));
+  void runFreeGames(client).catch((err) => logger.warn({ err }, "free games job failed"));
 
+  await step("tempbans", async () => {
     // temporary bans whose time is up: lift them and close the case
     const expiredBans = await client.db
       .select()
@@ -127,9 +135,11 @@ async function tick(client: KnoxClient) {
       await client.db.update(modCases).set({ active: false }).where(eq(modCases.id, ban.id));
       await logLine(guild, cached.settings, "Temporary ban ended", `<@${ban.targetId}> · case #${ban.caseNumber}${result === "lifted" ? "" : " (was already unbanned)"}`);
     }
+  });
 
-    const now = new Date();
-    if (now.getUTCHours() === 8) {
+  const now = new Date();
+  if (now.getUTCHours() === 8) {
+    await step("birthdays", async () => {
       const year = now.getUTCFullYear();
       const month = now.getUTCMonth() + 1;
       const day = now.getUTCDate();
@@ -138,7 +148,7 @@ async function tick(client: KnoxClient) {
       const people = await client.db
         .select()
         .from(memberProfiles)
-        .where(and(eq(memberProfiles.birthdayMonth, month), eq(memberProfiles.birthdayDay, day), notYet));
+        .where(and(eq(memberProfiles.birthdayMonth, month), birthdayDays(year, month, day), notYet));
       // each server's birthday channel, looked up once per tick
       const birthdayChannels = new Map<string, Awaited<ReturnType<typeof birthdayChannel>>>();
       for (const person of people) {
@@ -157,11 +167,13 @@ async function tick(client: KnoxClient) {
           .send({ content: `Happy birthday <@${person.userId}>!`, allowedMentions: { users: [person.userId] } })
           .catch(() => undefined);
       }
-      await runAnniversaries(client, now);
-      await pruneStats(client).catch((err) => logger.debug({ err }, "stats prune failed"));
-      if (now.getUTCDay() === 1) await runWeeklyDigest(client, now);
-    }
+    });
+    await step("anniversaries", () => runAnniversaries(client, now));
+    await pruneStats(client).catch((err) => logger.debug({ err }, "stats prune failed"));
+    if (now.getUTCDay() === 1) await step("weekly digest", () => runWeeklyDigest(client, now));
+  }
 
+  await step("raid mode expiry", async () => {
     // raid mode switches itself off when its time is up
     for (const guild of client.guilds.cache.values()) {
       const mod = (await client.guildConfig.get(guild.id)).settings.moderation;
@@ -169,7 +181,9 @@ async function tick(client: KnoxClient) {
         await disableRaidMode(client, guild, "the time was up").catch((err) => logger.debug({ err, guildId: guild.id }, "raid mode auto-off failed"));
       }
     }
+  });
 
+  await step("stats channels", async () => {
     for (const guild of client.guilds.cache.values()) {
       const cached = await client.guildConfig.get(guild.id);
       const statsId = cached.settings.features.statsChannelId;
@@ -184,15 +198,28 @@ async function tick(client: KnoxClient) {
         }
       }
     }
-    await tickVoiceXp(client, 30);
-    await flushStats(client);
-    await runEventReminders(client);
+  });
+  await step("voice xp", () => tickVoiceXp(client, 30));
+  await step("stats flush", () => flushStats(client));
+  await step("event reminders", () => runEventReminders(client));
 
-    // creator and feed alerts run behind their own guard, so a slow feed never delays a reminder
-    void pollFeeds(client);
+  // creator and feed alerts run behind their own guard, so a slow feed never delays a reminder
+  void pollFeeds(client).catch((err) => logger.warn({ err }, "feed poll failed"));
+}
+
+async function step(name: string, run: () => Promise<unknown>) {
+  try {
+    await run();
   } catch (err) {
-    logger.warn({ err }, "job tick failed");
+    logger.warn({ err, job: name }, "job failed");
   }
+}
+
+/** today's birthday days: a 29 February birthday is wished on the 28th in years without a 29th */
+function birthdayDays(year: number, month: number, day: number) {
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  if (month === 2 && day === 28 && !leap) return or(eq(memberProfiles.birthdayDay, 28), eq(memberProfiles.birthdayDay, 29));
+  return eq(memberProfiles.birthdayDay, day);
 }
 
 /** the server's birthday channel when one is set and ZARU can post there, else null */

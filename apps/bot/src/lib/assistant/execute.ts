@@ -53,7 +53,10 @@ import { REPEATS, describeRule, nextRun, type Repeat } from "../schedule.js";
 import { plainName } from "../server-brain.js";
 import { logMoney } from "../money-log.js";
 import { addWallet, addXp, takeWallet } from "../xp.js";
-import { overrideDecision, resolveKnoxRank } from "../../permissions/resolve.js";
+import { SETTINGS_LOADING_REASON, overrideDecision, resolveKnoxRank } from "../../permissions/resolve.js";
+import { MAX_PRIZE_LENGTH } from "../../modules/community/lib/giveaway-finish.js";
+import { applyLevelUp } from "../level-up.js";
+import { logger } from "../../logger.js";
 import { AGENT_PREFIX, PERMISSION_FOR, RANK_FOR, SCAM_EVERYWHERE, channelPermissions, describeAction, isHere, needsExactTarget, pingsBeyond, postMentions, type Action, type ActionType } from "./actions.js";
 import { NO_BOT_PERMISSION, botPermissionLine, deniedByRank } from "./discord-perm.js";
 import { MAX_EMOJI_BYTES, safeImage } from "./image.js";
@@ -124,6 +127,8 @@ export async function executePlan(client: KnoxClient, guild: Guild, invoker: Gui
   const outcomes: Outcome[] = [];
   const me = guild.members.me ?? (await guild.members.fetchMe());
   const cached = await client.guildConfig.get(guild.id);
+  // stand-ins while the database is slow have no protected roles or overrides: wait rather than act on guesses
+  if (cached.degraded) return actions.map((action) => ({ ok: false, line: `${describeAction(action)}: ${SETTINGS_LOADING_REASON}` }));
   const rank = resolveKnoxRank(invoker, cached.permissionRows);
   const ctx: Ctx = { client, guild, invoker, origin, me, created, why: `ZARU assistant, asked by ${invoker.user.tag}`, settings: cached.settings, attachments, askedAt: options.askedAt ?? Date.now() };
   for (const action of actions) {
@@ -764,6 +769,11 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         return `took ${amount} coins from <@${member.id}>`;
       }
       const result = await addXp(client.db, guild.id, member.id, amount, 0);
+      // XP given by the assistant counts like earned XP: reward roles and the level-up announcement
+      if (result.leveled) {
+        await applyLevelUp(client, guild, member, result.level, ctx.settings.embedColor, ctx.settings.features.levelUpChannelId, null, "chat", result.previousLevel)
+          .catch((err) => logger.warn({ err, guildId: guild.id }, "level-up after give_xp failed"));
+      }
       return `<@${member.id}> now has ${result.xp} XP (level ${result.level})${result.leveled ? " · level up!" : ""}`;
     }
 
@@ -939,7 +949,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "start_giveaway": {
       const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
-      const prize = g.text ?? g.name ?? fail("what's the prize?");
+      const prize = (g.text ?? g.name ?? fail("what's the prize?")).slice(0, MAX_PRIZE_LENGTH);
       const minutes = g.minutes || 60;
       const winnerCount = Math.min(20, Math.max(1, g.amount || 1));
       const endsAt = new Date(Date.now() + minutes * 60_000);
@@ -953,11 +963,12 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     case "set_sticky": {
       const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const content = g.text ?? fail("what should the sticky note say?");
-      const previous = client.stickies.get(ch.id);
       await client.db
         .insert(stickyMessages)
         .values({ channelId: ch.id, guildId: guild.id, content, createdBy: invoker.id })
         .onConflictDoUpdate({ target: stickyMessages.channelId, set: { content, createdBy: invoker.id } });
+      // read after the insert, as /sticky set does: a repost that finished meanwhile has its copy replaced, not left
+      const previous = client.stickies.get(ch.id);
       await repostSticky(client, ch, { guildId: guild.id, content, lastMessageId: previous?.lastMessageId ?? null });
       return `sticky note set in <#${ch.id}>`;
     }

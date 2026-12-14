@@ -125,7 +125,8 @@ export const musicUnifiedCommand: KnoxCommand = {
   data,
   async execute(interaction, ctx) {
     const group = interaction.options.getSubcommandGroup(false);
-    const sub = interaction.options.getSubcommand(true);
+    // a folded group typed bare by prefix (?mix, ?playlist, ?stay) has no subcommand: the group's own command decides
+    const sub = interaction.options.getSubcommand(!group || group === "queue") ?? "";
     const cmd = group === "queue" ? dispatch.get(sub) : group ? dispatch.get(group) : dispatch.get(sub);
     if (!cmd) {
       await interaction.reply({ content: "Unknown music subcommand.", ephemeral: true });

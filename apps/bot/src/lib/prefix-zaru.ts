@@ -73,6 +73,8 @@ export async function handlePrefixZaruChat(message: Message, client: KnoxClient,
       return;
     }
     const cached = await client.guildConfig.get(message.guild.id);
+    // the Admin module switch turns the assistant off on every path, member chat included
+    if (!cached.settings.moduleFlags.admin) return;
     const asker = describeAsker(message.member, resolveKnoxRank(message.member, cached.permissionRows));
     const reply = await conversationalReply({
       client,

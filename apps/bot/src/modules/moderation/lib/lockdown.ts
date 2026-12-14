@@ -38,7 +38,15 @@ export async function lockdownGuild(client: KnoxClient, guild: Guild, mode: "on"
     // a channel open to everyone is not under /lock, whatever an old record says (a lock undone by hand): the record
     // goes, so ending the lockdown opens that channel again
     const lockRecords = await channelLockIds(client, guild.id);
-    for (const channel of openChannels(guild).slice(0, MAX_CHANNELS)) {
+    const candidates = openChannels(guild).slice(0, MAX_CHANNELS);
+    // record the list before locking: if the save is refused, nothing is locked that "lockdown off" wouldn't know about
+    try {
+      await persistGuildSettings(client, guild.id, { ...cached.settings, moderation: { ...mod, lockdownChannelIds: candidates.map((c) => c.id) } });
+    } catch (err) {
+      logger.warn({ err, guildId: guild.id }, "lockdown list could not be saved");
+      return { ok: false, error: "I couldn't save the lockdown list, so nothing was locked. Try again in a few seconds." };
+    }
+    for (const channel of candidates) {
       const ok = await channel.permissionOverwrites
         .edit(guild.roles.everyone, { SendMessages: false }, { reason: `Lockdown by ${actorTag}: ${reason}` })
         .then(() => true, () => false);

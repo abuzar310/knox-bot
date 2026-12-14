@@ -107,6 +107,14 @@ export async function saveModerationAction(formData: FormData) {
   const joinGateMinAccountAgeHours = boundedInt(formData.get("joinGateMinAccountAgeHours"), 8760, "Minimum account age");
   const raidJoinsPerMinute = boundedInt(formData.get("raidJoinsPerMinute"), 500, "Raid joins per minute");
 
+  // anti-nuke guards against a rogue or hacked admin, so only the server owner may switch it off (the bot's
+  // /antinuke and the assistant follow the same rule)
+  const antiNuke = formData.get("antiNuke") === "on";
+  if (!antiNuke && !guild.owner) {
+    const current = await getGuildSettings(guildId);
+    if (current.moderation.antiNuke) throw new FormError("Only the server owner can switch anti-nuke off.");
+  }
+
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   // raidMode / raidModeUntil are the bot's live state and are kept as they are (updateGuildSettings merges)
@@ -123,7 +131,7 @@ export async function saveModerationAction(formData: FormData) {
         joinGateRequireAvatar: formData.get("joinGateRequireAvatar") === "on",
         joinGateAction: formData.get("joinGateAction") === "ban" ? "ban" : "kick",
         raidJoinsPerMinute,
-        antiNuke: formData.get("antiNuke") === "on",
+        antiNuke,
         antiNukeAction: formData.get("antiNukeAction") === "ban" ? "ban" : formData.get("antiNukeAction") === "kick" ? "kick" : "strip",
       },
     },
@@ -474,6 +482,13 @@ export async function addFeedAction(formData: FormData) {
   const channelId = snowflakeOrNull(formData.get("channelId"));
   if (!channelId) throw new FormError("Channel id is required");
   const pingRoleId = snowflakeOrNull(formData.get("pingRoleId"));
+  // the @everyone role's id is the server's id: pinging everyone on every post needs Mention Everyone, as in Discord
+  const MENTION_EVERYONE = BigInt(1) << BigInt(17);
+  const ADMINISTRATOR = BigInt(8);
+  const perms = BigInt(guild.permissions ?? "0");
+  if (pingRoleId === guildId && !guild.owner && (perms & (MENTION_EVERYONE | ADMINISTRATOR)) === BigInt(0)) {
+    throw new FormError("Pinging @everyone needs the Mention Everyone permission.");
+  }
   const template = String(formData.get("template") ?? "").trim().slice(0, 500) || null;
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });

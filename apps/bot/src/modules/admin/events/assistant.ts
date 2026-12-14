@@ -10,6 +10,7 @@ import { describeAsker, resolveKnoxRank } from "../../../permissions/resolve.js"
 import { aliasRewrite } from "../../../lib/command-aliases.js";
 import { parseMusicAsk } from "../../../lib/music-words.js";
 import { DEFAULT_PREFIX, matchPrefix, tokenize, zaruInvocation } from "../../../lib/prefix.js";
+import { replayedByCatchUp } from "../../../lib/prefix-message.js";
 
 export function extractInstruction(content: string, botId: string | undefined): string | null {
   const trimmed = content.trim();
@@ -40,6 +41,8 @@ export const assistantEvent: KnoxBoundEvent = {
   async execute(...args: unknown[]) {
     const message = args[0] as Message;
     if (!message.guild || message.author.bot || !message.member) return;
+    // the reconnect catch-up already ran this one (the gateway delivered it late): don't run the order twice
+    if (replayedByCatchUp(message.id)) return;
     const client = message.client as KnoxClient;
     const named = zaruInvocation(message.content);
     if (named) {

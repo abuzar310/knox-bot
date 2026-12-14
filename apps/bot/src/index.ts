@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Agent, setGlobalDispatcher } from "undici";
 import { ActivityType, Events } from "discord.js";
+import { eq } from "drizzle-orm";
 import { applyMigrations, createDb, guilds } from "@knox/db";
 import { acquireInstanceLock, type InstanceLock } from "./lib/instance-lock.js";
 import { KnoxClient } from "./client.js";
@@ -32,7 +33,8 @@ if (process.env.RENDER) {
           _options: unknown,
           callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void,
         ) {
-          dns.lookup(hostname, { family: 4 }, callback);
+          // Node 22 asks for every address (all: true, for autoSelectFamily); answering with one broke every fetch
+          dns.lookup(hostname, { family: 4, all: !!(_options as { all?: boolean } | null)?.all }, callback as never);
         },
       } as never,
     }),
@@ -154,6 +156,9 @@ async function shutdown(code: number, why: string) {
 }
 process.on("SIGINT", () => void shutdown(0, "SIGINT"));
 process.on("SIGTERM", () => void shutdown(0, "SIGTERM"));
+// closing the console window (SIGHUP on Windows) or Ctrl+Break: shut down cleanly too, so open games settle
+process.on("SIGHUP", () => void shutdown(0, "SIGHUP"));
+process.on("SIGBREAK", () => void shutdown(0, "SIGBREAK"));
 process.on("unhandledRejection", (reason) => {
   logger.error({ err: reason }, "unhandled rejection");
 });
@@ -325,6 +330,18 @@ client.on(Events.GuildCreate, async (guild) => {
     ownerId: guild.ownerId,
   });
   logger.info({ guildId: guild.id, name: guild.name }, "joined guild");
+});
+
+// left (kicked or the server was deleted): the dashboard counts a server as "bot present" only while its owner id
+// is known, so mark it unknown. An outage (guild.available false) is not a leave.
+client.on(Events.GuildDelete, (guild) => {
+  if (guild.available === false) return;
+  void client.db
+    .update(guilds)
+    .set({ ownerId: "unknown" })
+    .where(eq(guilds.id, guild.id))
+    .catch((err) => logger.warn({ err, guildId: guild.id }, "could not mark the server as left"));
+  logger.info({ guildId: guild.id }, "left guild");
 });
 
 // login with backoff: a rate limit or a network blip waits and retries instead of crash-looping; a bad token stops

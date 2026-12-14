@@ -42,3 +42,4 @@ jobs:
           pnpm --filter @knox/shared test
           pnpm --filter @knox/config test
           pnpm --filter @knox/bot test
+          pnpm --filter @knox/web test

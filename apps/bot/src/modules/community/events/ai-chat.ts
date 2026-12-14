@@ -35,7 +35,8 @@ export const aiChatEvent: KnoxBoundEvent = {
     // prefix and also "?", "@ZARU …" and "zaru play …"; the assistant takes "zaru, …"
     const prefix = cached.settings.features.commandPrefix || DEFAULT_PREFIX;
     if (prefixRouterTakes(message.content, prefix, client)) return;
-    if (extractInstruction(message.content, client.user?.id)) return;
+    // "zaru, …" belongs to the assistant only while the Admin module is on; otherwise nobody would answer it
+    if (cached.settings.moduleFlags.admin && extractInstruction(message.content, client.user?.id)) return;
     if (!aiProvider()) return; // no key: stay quiet rather than nag every message
 
     if (onCooldown(`${message.channelId}:${message.author.id}`)) return;

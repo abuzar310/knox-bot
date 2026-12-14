@@ -16,7 +16,7 @@ import { VC_PREFIX, handleVoiceButton } from "../lib/temp-voice.js";
 import { BJ_PREFIX, handleBlackjackButton } from "../modules/levels/lib/blackjack.js";
 import { HLO_PREFIX, handleHigherLowerButton } from "../modules/levels/lib/higher-lower.js";
 import { knoxEmbed } from "./embed.js";
-import { resolveKnoxRank } from "../permissions/resolve.js";
+import { moduleOffMessage, resolveKnoxRank } from "../permissions/resolve.js";
 import { canGrantRole } from "../lib/roles.js";
 import { RANK_OPEN_ID, RANK_SAVE_ID, RANK_SKIP_ID, handleRankSetupButton } from "../lib/rank-setup.js";
 import { MOD_YESNO_PREFIX, handleModYesNo } from "../modules/moderation/lib/yes-no.js";
@@ -65,7 +65,7 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
   // the assistant's Confirm/Cancel belong to the Admin module (like "ZARU, …" itself), not to community
   if (id.startsWith(AGENT_PREFIX)) {
     if (!cached.settings.moduleFlags.admin) {
-      await interaction.reply({ content: "The admin module is off in this server.", ephemeral: true });
+      await interaction.reply({ content: moduleOffMessage(cached.settings, "admin"), ephemeral: true });
       return;
     }
     await handleAssistantButton(interaction, client);
@@ -74,7 +74,7 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
 
   // every button below belongs to the community module: a server that switched it off gets nothing
   if (!cached.settings.moduleFlags.community) {
-    await interaction.reply({ content: "The community module is off in this server.", ephemeral: true });
+    await interaction.reply({ content: moduleOffMessage(cached.settings, "community"), ephemeral: true });
     return;
   }
 

@@ -36,6 +36,7 @@ import { selfRoleCommand } from "./commands/selfrole.js";
 import { autoPurgeCommand, delayRoleCommand, freeGamesCommand } from "./commands/housekeeping.js";
 import {
   inviteCreateEvent,
+  guildCreateInvitesEvent,
   inviteDeleteEvent,
   readyInvitesEvent,
 } from "./events/invites-sync.js";
@@ -101,6 +102,7 @@ const module: KnoxModule = {
     aiChatEvent,
     readyInvitesEvent,
     inviteCreateEvent,
+    guildCreateInvitesEvent,
     inviteDeleteEvent,
     memberAddEvent,
     memberRemoveEvent,

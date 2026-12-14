@@ -30,7 +30,8 @@ export const zaruCommand: KnoxCommand = {
     await interaction.deferReply();
     if (staff) {
       const file = interaction.options.getAttachment("file");
-      const result = await handleInstruction(ctx.client, member, channel, text, file ? [file.url] : []);
+      // the interaction id carries Discord's own time, so "messages since I asked" doesn't depend on this PC's clock
+      const result = await handleInstruction(ctx.client, member, channel, text, file ? [file.url] : [], interaction.id);
       await interaction.editReply(result);
       return;
     }

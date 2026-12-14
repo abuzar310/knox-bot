@@ -1,6 +1,7 @@
 import { PermissionFlagsBits, type GuildMember, type Role } from "discord.js";
 import { DEFAULT_MODULE_FLAGS, RANK_ORDER, hasMinRank, type KnoxRank, type ModuleId } from "@knox/shared";
 import type { GuildSettings } from "@knox/config";
+import { standInReason } from "../config/settings-origin.js";
 import type {
   CommandOverrideRow,
   KnoxCommand,
@@ -24,6 +25,14 @@ export function isConfigUnknown(list: object | null | undefined): boolean {
 }
 
 export const SETTINGS_LOADING_REASON = "ZARU is still loading this server's settings. Try again in a few seconds.";
+
+/**
+ * what to tell someone whose button, menu or form belongs to a module that reads as off. While the database is slow
+ * the stand-in settings switch optional modules off, so "still loading" is the honest answer then.
+ */
+export function moduleOffMessage(settings: GuildSettings, label: string): string {
+  return standInReason(settings) === "loading" ? SETTINGS_LOADING_REASON : `The ${label} module is off in this server.`;
+}
 
 function betterRank(a: KnoxRank, b: KnoxRank): KnoxRank {
   return RANK_ORDER[a] >= RANK_ORDER[b] ? a : b;

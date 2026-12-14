@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start --port ${PORT:-3000}",
     "lint": "next lint",
-    "test": "node --experimental-strip-types --test src/lib/feed-source.test.ts"
+    "test": "node --experimental-strip-types --test src/lib/feed-source.test.ts src/app/dashboard/_lib/rules.test.ts"
   },
   "dependencies": {
     "@knox/config": "workspace:*",

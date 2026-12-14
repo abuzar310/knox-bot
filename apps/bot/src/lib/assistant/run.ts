@@ -5,7 +5,8 @@ import { hasMinRank, type KnoxRank } from "@knox/shared";
 import type { KnoxClient } from "../../client.js";
 import { persistGuildSettings } from "../../config/save-settings.js";
 import { knoxEmbed } from "../../interactions/embed.js";
-import { describeAsker, resolveKnoxRank } from "../../permissions/resolve.js";
+import { SETTINGS_LOADING_REASON, describeAsker, resolveKnoxRank } from "../../permissions/resolve.js";
+import { standInReason } from "../../config/settings-origin.js";
 import { askJson, type AskOptions } from "../ai-json.js";
 import { aiProvider } from "../ai-moderation.js";
 import { claudePausedUntil } from "../claude.js";
@@ -290,7 +291,9 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
   const guild = member.guild;
   const cached = await client.guildConfig.get(guild.id);
   // the Admin module switch turns the assistant off on every path ("zaru, …", "?zaru …", @ZARU, /zaru, catch-up)
-  if (!cached.settings.moduleFlags.admin) return { content: "The ZARU assistant is off in this server (the Admin module is turned off)." };
+  if (!cached.settings.moduleFlags.admin) {
+    return { content: standInReason(cached.settings) === "loading" ? SETTINGS_LOADING_REASON : "The ZARU assistant is off in this server (the Admin module is turned off)." };
+  }
   const color = cached.settings.embedColor;
   const key = `${guild.id}:${member.id}`;
   if (Date.now() - (client.assistantCooldown.get(key) ?? 0) < COOLDOWN_MS) {
