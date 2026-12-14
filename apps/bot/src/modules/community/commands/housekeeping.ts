@@ -5,6 +5,9 @@ import { persistGuildSettings } from "../../../config/save-settings.js";
 import { roleIdGrantProblem } from "../../../lib/roles.js";
 
 const TEXT = [ChannelType.GuildText, ChannelType.GuildAnnouncement] as const;
+// the settings schema keeps at most this many delayed roles and self-clearing channels
+const MAX_DELAYED_ROLES = 8;
+const MAX_SCHEDULED_PURGES = 8;
 
 export const delayRoleCommand: KnoxCommand = {
   moduleId: "community",
@@ -52,7 +55,13 @@ export const delayRoleCommand: KnoxCommand = {
       return;
     }
     const minutes = interaction.options.getInteger("minutes", true);
-    const delayedRoles = [...features.delayedRoles.filter((row) => row.roleId !== role.id), { roleId: role.id, delayMinutes: minutes }].slice(0, 8);
+    const others = features.delayedRoles.filter((row) => row.roleId !== role.id);
+    // say so instead of quietly dropping the new one
+    if (others.length >= MAX_DELAYED_ROLES) {
+      await interaction.reply({ content: `Up to ${MAX_DELAYED_ROLES} delayed roles; remove one first with \`/delayrole remove\`.`, ephemeral: true });
+      return;
+    }
+    const delayedRoles = [...others, { roleId: role.id, delayMinutes: minutes }];
     await persistGuildSettings(ctx.client, interaction.guild.id, { ...ctx.settings, features: { ...features, delayedRoles } });
     await interaction.reply({ content: `${role} is given ${minutes} minutes after someone joins.`, ephemeral: true });
   },
@@ -73,9 +82,14 @@ export const autoPurgeCommand: KnoxCommand = {
     const channel = interaction.options.getChannel("channel", true);
     const hours = interaction.options.getInteger("hours", true);
     const rest = ctx.settings.features.scheduledPurges.filter((row) => row.channelId !== channel.id);
+    // say so instead of quietly dropping the new one
+    if (hours !== 0 && rest.length >= MAX_SCHEDULED_PURGES) {
+      await interaction.reply({ content: `Up to ${MAX_SCHEDULED_PURGES} channels can clear themselves; turn one off first (\`/autopurge\` with 0 hours).`, ephemeral: true });
+      return;
+    }
     const scheduledPurges = hours === 0
       ? rest
-      : [...rest, { channelId: channel.id, everyHours: hours, lastRunAt: new Date().toISOString() }].slice(0, 8);
+      : [...rest, { channelId: channel.id, everyHours: hours, lastRunAt: new Date().toISOString() }];
     await persistGuildSettings(ctx.client, interaction.guild.id, {
       ...ctx.settings,
       features: { ...ctx.settings.features, scheduledPurges },

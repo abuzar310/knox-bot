@@ -5,7 +5,7 @@ import { suggestions, tempRoles } from "@knox/db";
 import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
-import { planEmojiRole } from "../../../lib/emoji-role-plan.js";
+import { planEmojiRole, temporaryMinutes } from "../../../lib/emoji-role-plan.js";
 import { roleIdGrantProblem } from "../../../lib/roles.js";
 
 function emojiMatches(stored: string, reaction: MessageReaction): boolean {
@@ -65,8 +65,10 @@ export const emojiRoleEvent: KnoxBoundEvent = {
       }
     }
     if (plan.dropReaction) await reaction.users.remove(user.id).catch(() => undefined);
-    if (panel.mode === "temporary" && plan.add.length && panel.durationMinutes) {
-      const expiresAt = new Date(Date.now() + panel.durationMinutes * 60_000);
+    // a temporary panel without a length (an old one, or one made on the website) still expires
+    const lasts = temporaryMinutes(panel);
+    if (lasts && plan.add.length) {
+      const expiresAt = new Date(Date.now() + lasts * 60_000);
       await client.db
         .insert(tempRoles)
         .values({
@@ -109,7 +111,9 @@ export const emojiRoleRemoveEvent: KnoxBoundEvent = {
       adding: false,
     });
     if (plan.remove.length) await member.roles.remove(plan.remove, "Self-role removed").catch(() => undefined);
-    if (plan.add.length) await member.roles.add(plan.add, "Self-role").catch(() => undefined);
+    // reversed mode gives the role back on un-react: the same checks as any other grant (no staff powers, not above ZARU)
+    const problem = plan.add.length ? await roleIdGrantProblem(message.guild!, pair.roleId) : null;
+    if (plan.add.length && !problem) await member.roles.add(plan.add, "Self-role").catch(() => undefined);
   },
 };
 

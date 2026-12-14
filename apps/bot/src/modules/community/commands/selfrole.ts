@@ -4,7 +4,7 @@ import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { persistGuildSettings } from "../../../config/save-settings.js";
 import { roleIdGrantProblem } from "../../../lib/roles.js";
-import type { EmojiRoleMode } from "../../../lib/emoji-role-plan.js";
+import { DEFAULT_TEMPORARY_MINUTES, type EmojiRoleMode } from "../../../lib/emoji-role-plan.js";
 
 const MODES: EmojiRoleMode[] = ["toggle", "unique", "verify", "reversed", "binding", "temporary"];
 
@@ -88,7 +88,7 @@ export const selfRoleCommand: KnoxCommand = {
           ...features,
           emojiRolePanels: [
             ...panels,
-            { messageId: msg.id, channelId: interaction.channelId, mode, durationMinutes: mode === "temporary" ? 60 : null, requiredRoleId: null, pairs: [] },
+            { messageId: msg.id, channelId: interaction.channelId, mode, durationMinutes: mode === "temporary" ? DEFAULT_TEMPORARY_MINUTES : null, requiredRoleId: null, pairs: [] },
           ],
         },
       });
@@ -109,19 +109,21 @@ export const selfRoleCommand: KnoxCommand = {
         return;
       }
       const requires = interaction.options.getRole("requires");
-      const minutes = interaction.options.getInteger("minutes");
+      // a panel switched to temporary without a length gets the default, or its roles would never expire
+      const minutes = interaction.options.getInteger("minutes") ?? panel.durationMinutes ?? (mode === "temporary" ? DEFAULT_TEMPORARY_MINUTES : null);
       const next = panels.map((row) =>
         row.messageId === messageId
           ? {
               ...row,
               mode,
               requiredRoleId: requires ? requires.id : row.requiredRoleId,
-              durationMinutes: minutes ?? row.durationMinutes,
+              durationMinutes: minutes,
             }
           : row,
       );
       await persistGuildSettings(ctx.client, interaction.guild.id, { ...ctx.settings, features: { ...features, emojiRolePanels: next } });
-      await interaction.reply({ content: `That message is now **${mode}**.`, ephemeral: true });
+      const lasts = mode === "temporary" && minutes ? ` Roles last **${minutes}** minutes.` : "";
+      await interaction.reply({ content: `That message is now **${mode}**.${lasts}`, ephemeral: true });
       return;
     }
 

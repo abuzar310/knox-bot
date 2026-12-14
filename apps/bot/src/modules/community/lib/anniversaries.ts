@@ -8,6 +8,22 @@ import { logger } from "../../../logger.js";
 const MAX_MEMBERS = 5000;
 const MAX_NAMED = 20;
 
+function isLeapYear(year: number) {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+/**
+ * how many years ago `joined` was, when `now` (UTC) is its anniversary; otherwise null. Someone who joined on
+ * 29 February is celebrated on the 28th in years without one.
+ */
+export function anniversaryYears(joined: Date, now: Date): number | null {
+  const years = now.getUTCFullYear() - joined.getUTCFullYear();
+  if (years < 1 || joined.getUTCMonth() !== now.getUTCMonth()) return null;
+  const leapDay = joined.getUTCMonth() === 1 && joined.getUTCDate() === 29;
+  const day = leapDay && !isLeapYear(now.getUTCFullYear()) ? 28 : joined.getUTCDate();
+  return now.getUTCDate() === day ? years : null;
+}
+
 export async function runAnniversaries(client: KnoxClient, now: Date) {
   const today = now.toISOString().slice(0, 10);
   for (const guild of client.guilds.cache.values()) {
@@ -25,12 +41,10 @@ export async function runAnniversaries(client: KnoxClient, now: Date) {
     try {
       const members = await guild.members.fetch();
       const celebrating = [...members.values()]
-        .filter((m) => {
-          if (m.user.bot || !m.joinedAt) return false;
-          const joined = m.joinedAt;
-          return joined.getUTCMonth() === now.getUTCMonth() && joined.getUTCDate() === now.getUTCDate() && now.getUTCFullYear() - joined.getUTCFullYear() >= 1;
+        .flatMap((m) => {
+          const years = m.user.bot || !m.joinedAt ? null : anniversaryYears(m.joinedAt, now);
+          return years === null ? [] : [{ id: m.id, years }];
         })
-        .map((m) => ({ id: m.id, years: now.getUTCFullYear() - (m.joinedAt as Date).getUTCFullYear() }))
         .sort((a, b) => b.years - a.years);
       if (!celebrating.length) continue;
       const channel = await guild.channels.fetch(channelId).catch(() => null);

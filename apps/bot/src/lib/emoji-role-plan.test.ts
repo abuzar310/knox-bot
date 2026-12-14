@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { planEmojiRole } from "./emoji-role-plan.js";
+import { DEFAULT_TEMPORARY_MINUTES, planEmojiRole, temporaryMinutes } from "./emoji-role-plan.js";
 
 const base = {
   roleId: "a",
@@ -37,5 +37,18 @@ describe("planEmojiRole", () => {
     expect(plan.error).toBeTruthy();
     expect(plan.add).toEqual([]);
     expect(plan.dropReaction).toBe(true);
+  });
+
+  it("binding still takes the role away on un-react after the required role is gone", () => {
+    const plan = planEmojiRole({ ...base, mode: "binding", requiredRoleId: "gate", adding: false, memberRoleIds: ["a"] });
+    expect(plan).toMatchObject({ remove: ["a"], error: null });
+  });
+});
+
+describe("temporaryMinutes", () => {
+  it("gives temporary panels a length even when none was set", () => {
+    expect(temporaryMinutes({ mode: "temporary", durationMinutes: 15 })).toBe(15);
+    expect(temporaryMinutes({ mode: "temporary", durationMinutes: null })).toBe(DEFAULT_TEMPORARY_MINUTES);
+    expect(temporaryMinutes({ mode: "toggle", durationMinutes: 15 })).toBeNull();
   });
 });
