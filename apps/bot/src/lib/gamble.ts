@@ -6,6 +6,12 @@ export type SlotSymbol = (typeof SLOT_SYMBOLS)[number];
 export const MIN_BET = 10;
 export const MAX_BET = 10_000;
 
+/** why a bet can't be placed, or null when it can. Text commands skip Discord's min/max, so every game checks itself */
+export function betProblem(bet: number, min = MIN_BET, max = MAX_BET): string | null {
+  if (!Number.isInteger(bet) || bet < min || bet > max) return `Bet a whole number of coins from ${min} to ${max}.`;
+  return null;
+}
+
 export function spinSlots(rng: () => number = Math.random): [SlotSymbol, SlotSymbol, SlotSymbol] {
   const pick = () => SLOT_SYMBOLS[Math.min(SLOT_SYMBOLS.length - 1, Math.floor(rng() * SLOT_SYMBOLS.length))] as SlotSymbol;
   return [pick(), pick(), pick()];
@@ -91,6 +97,16 @@ export type RouletteBet = {
     | "high";
   number?: number;
 };
+
+const ROULETTE_KINDS: ReadonlySet<string> = new Set<RouletteBet["kind"]>([
+  "red", "black", "odd", "even", "green", "number", "dozen1", "dozen2", "dozen3", "column1", "column2", "column3", "low", "high",
+]);
+
+/** a text command can send any word as the bet type; anything else would pay nothing and silently eat the bet */
+export function isRouletteBet(kind: string, number: number | null): boolean {
+  if (!ROULETTE_KINDS.has(kind)) return false;
+  return kind !== "number" || (number !== null && Number.isInteger(number) && number >= 0 && number <= 36);
+}
 
 export function spinRoulette(rng: () => number = Math.random): number {
   return Math.floor(rng() * 37);

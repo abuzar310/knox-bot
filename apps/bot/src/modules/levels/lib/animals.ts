@@ -2,6 +2,8 @@
 // keep its energy up, and enter it in races against same-type rivals. An animal is strongest in the middle of its
 // life, wins get easier with experience, and once it ages past its lifespan it retires. Exact UnbelievaBoat prices
 // and race maths aren't public, so these are a faithful reconstruction.
+// The rivals are fit racers, and a win pays by the animal's odds against them (a bookmaker's price less a 5% cut):
+// the old weak field let a fed, mid-life animal win about 99.7% of races at double the bet.
 import { and, eq, sql } from "drizzle-orm";
 import { animals, type KnoxDb } from "@knox/db";
 import { getProfile } from "../../../lib/profiles.js";
@@ -39,19 +41,53 @@ export function performance(a: AnimalStats, rng: () => number = Math.random): nu
   const energyF = 0.5 + 0.5 * (a.energy / 100);
   const healthF = 0.6 + 0.4 * (a.health / 100);
   const expF = 1 + Math.min(0.3, a.experience / 1000);
-  return t.base * energyF * healthF * ageFactor * expF + rng() * 20;
+  // race-day luck in proportion to the species, so a snail race and a horse race are equally open
+  return t.base * energyF * healthF * ageFactor * expF + rng() * t.base;
 }
 
-/** a random same-type rival to fill out the field */
+/** a random same-type rival: a fit racer near its prime, so a well-kept animal meets a real field */
 export function botOpponent(type: AnimalType, rng: () => number = Math.random): AnimalStats {
   const t = ANIMAL_TYPES[type];
+  const spread = t.lifespan * 0.2;
   return {
     type,
-    age: Math.floor(rng() * t.lifespan),
-    health: 50 + Math.floor(rng() * 50),
-    energy: 50 + Math.floor(rng() * 50),
-    experience: Math.floor(rng() * 300),
+    age: Math.round(t.lifespan / 2 - spread + rng() * 2 * spread),
+    health: 70 + Math.floor(rng() * 31),
+    energy: 70 + Math.floor(rng() * 31),
+    experience: 100 + Math.floor(rng() * 201),
   };
+}
+
+/** runners in a race: yours and three rivals */
+export const RACE_FIELD = 4;
+/** a win pays the fair price less this cut (0.95 = the house keeps 5% on average) */
+const RACE_HOUSE = 0.95;
+/** a long shot's win pays at most this many times the bet */
+export const MAX_RACE_MULTIPLIER = 10;
+
+/** how often this animal finishes first and second against a fresh field, from `samples` simulated races */
+export function raceOdds(a: AnimalStats, samples = 2_000, rng: () => number = Math.random): { first: number; second: number } {
+  let first = 0;
+  let second = 0;
+  for (let i = 0; i < samples; i += 1) {
+    const mine = performance(a, rng);
+    let ahead = 0;
+    for (let k = 1; k < RACE_FIELD; k += 1) if (performance(botOpponent(a.type, rng), rng) > mine) ahead += 1;
+    if (ahead === 0) first += 1;
+    else if (ahead === 1) second += 1;
+  }
+  return { first: first / samples, second: second / samples };
+}
+
+/**
+ * what a first place multiplies the bet by. Second place gets the bet back, so first pays what keeps the average
+ * return at RACE_HOUSE: (0.95 − P(2nd)) / P(1st), rounded down, at least ×1 and at most MAX_RACE_MULTIPLIER. A sure
+ * winner gets ×1 (nothing to gain), a long shot is capped (worse than fair), so no animal races at a profit on average.
+ */
+export function raceWinMultiplier(odds: { first: number; second: number }): number {
+  if (odds.first <= 0) return MAX_RACE_MULTIPLIER;
+  const fair = (RACE_HOUSE - odds.second) / odds.first;
+  return Math.min(MAX_RACE_MULTIPLIER, Math.max(1, Math.floor(fair * 100) / 100));
 }
 
 export type Animal = typeof animals.$inferSelect;

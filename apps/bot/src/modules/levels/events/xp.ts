@@ -1,10 +1,8 @@
 import { Events, type Message } from "discord.js";
-import { and, eq } from "drizzle-orm";
-import { levelRewards } from "@knox/db";
 import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { addXp } from "../../../lib/xp.js";
-import { canGrantRole } from "../../../lib/roles.js";
+import { grantLevelRewards } from "../../../lib/level-up.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 
 export const xpEvent: KnoxBoundEvent = {
@@ -34,16 +32,8 @@ export const xpEvent: KnoxBoundEvent = {
     );
     if (!result.leveled) return;
 
-    const rewards = await client.db
-      .select()
-      .from(levelRewards)
-      .where(
-        and(eq(levelRewards.guildId, message.guild.id), eq(levelRewards.level, result.level)),
-      );
-    for (const reward of rewards) {
-      const role = message.guild.roles.cache.get(reward.roleId);
-      if (canGrantRole(role)) await message.member.roles.add(role).catch(() => undefined);
-    }
+    // every level passed in one go gets its reward, not only the one landed on
+    await grantLevelRewards(client, message.guild, message.member, result.level, result.previousLevel);
 
     const channelId = features.levelUpChannelId ?? message.channelId;
     const channel = await message.guild.channels.fetch(channelId).catch(() => message.channel);

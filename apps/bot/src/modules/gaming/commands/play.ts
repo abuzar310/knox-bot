@@ -68,15 +68,16 @@ export const lfgCommand: KnoxCommand = {
   data: new SlashCommandBuilder()
     .setName("lfg")
     .setDescription("Post that you need players for a game")
-    .addStringOption((o) => o.setName("game").setRequired(true).setDescription("Game"))
-    .addStringOption((o) => o.setName("note").setRequired(false).setDescription("Rank / mode / extra"))
+    .addStringOption((o) => o.setName("game").setRequired(true).setDescription("Game").setMaxLength(100))
+    .addStringOption((o) => o.setName("note").setRequired(false).setDescription("Rank / mode / extra").setMaxLength(500))
     .addIntegerOption((o) =>
       o.setName("players").setDescription("How many you need").setMinValue(1).setMaxValue(10),
     ),
   async execute(interaction, ctx) {
-    const game = interaction.options.getString("game", true);
-    const note = interaction.options.getString("note");
-    const players = interaction.options.getInteger("players") ?? 1;
+    // cut to the option limits here too: a text command skips them, and an over-long embed is refused outright
+    const game = interaction.options.getString("game", true).slice(0, 100);
+    const note = interaction.options.getString("note")?.slice(0, 500);
+    const players = Math.min(10, Math.max(1, interaction.options.getInteger("players") ?? 1));
     await interaction.reply({
       embeds: [
         knoxEmbed(ctx.settings?.embedColor)
@@ -179,7 +180,7 @@ export const funCommand: KnoxCommand = {
       return;
     }
     if (sub === "roll") {
-      const max = interaction.options.getInteger("max") ?? 100;
+      const max = Math.min(1_000_000, Math.max(1, interaction.options.getInteger("max") ?? 100));
       await interaction.reply({ content: `🎲 You rolled **${1 + Math.floor(Math.random() * max)}** (1–${max}).` });
       return;
     }

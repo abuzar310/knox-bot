@@ -27,8 +27,14 @@ const PICK_RANKS = ["admin", "mod", "dj"] as const;
 export type StaffPickRank = (typeof PICK_RANKS)[number];
 
 type Picks = { admin?: string; mod?: string; dj?: string; at: number };
+/**
+ * menu choices per admin and per menu message (`guildId:userId:messageId`), so two admins filling in the menus at once
+ * don't overwrite each other, and a freshly opened menu starts from its own pre-filled guesses, not half-finished picks
+ * from an older one
+ */
 const pending = new Map<string, Picks>();
 const PENDING_TTL_MS = 30 * 60_000;
+const pickKey = (guildId: string, userId: string, messageId: string) => `${guildId}:${userId}:${messageId}`;
 
 export type RoleHint = {
   id: string;
@@ -81,14 +87,27 @@ export function guessStaffRoles(guild: Guild) {
   };
 }
 
-function remember(guildId: string, next: Partial<Picks>) {
-  const prev = pending.get(guildId);
+function remember(key: string, next: Partial<Picks>) {
   const at = Date.now();
-  if (prev && at - prev.at > PENDING_TTL_MS) {
-    pending.set(guildId, { ...next, at });
-    return;
+  // old choices nobody saved are dropped, so the map stays small
+  for (const [old, picks] of pending) if (at - picks.at > PENDING_TTL_MS) pending.delete(old);
+  pending.set(key, { ...pending.get(key), ...next, at });
+}
+
+/**
+ * what Save stores: the admin's own menu choices over the guesses the menus were pre-filled with. A menu the admin
+ * cleared stays cleared (its key is there, set to undefined).
+ */
+export function mergeStaffPicks(
+  guessed: Partial<Record<StaffPickRank, string>>,
+  picks: Partial<Record<StaffPickRank, string | undefined>> | undefined,
+): Partial<Record<StaffPickRank, string>> {
+  const out: Partial<Record<StaffPickRank, string>> = {};
+  for (const rank of PICK_RANKS) {
+    const roleId = picks && rank in picks ? picks[rank] : guessed[rank];
+    if (roleId) out[rank] = roleId;
   }
-  pending.set(guildId, { ...prev, ...next, at });
+  return out;
 }
 
 export async function saveRankMapping(client: KnoxClient, guild: Guild, rank: Exclude<KnoxRank, "owner">, roleId: string) {
@@ -129,7 +148,6 @@ function pickMenu(rank: StaffPickRank, defaultRoleId?: string) {
 
 export function rankSetupPayload(guild: Guild, color?: string) {
   const guessed = guessStaffRoles(guild);
-  remember(guild.id, { admin: guessed.admin?.id, mod: guessed.mod?.id, dj: guessed.dj?.id });
   const guessLine = [
     guessed.admin ? `Admin → ${guessed.admin}` : null,
     guessed.mod ? `Mod → ${guessed.mod}` : null,
@@ -177,7 +195,7 @@ export async function handleRankPick(interaction: RoleSelectMenuInteraction, _cl
     await interaction.reply({ content: "Pick a real role, not @everyone.", ephemeral: true });
     return;
   }
-  remember(guild.id, { [rank]: roleId || undefined });
+  remember(pickKey(guild.id, interaction.user.id, interaction.message.id), { [rank]: roleId || undefined });
   await interaction.deferUpdate();
 }
 
@@ -200,8 +218,9 @@ export async function handleRankSetupButton(interaction: ButtonInteraction, clie
     return;
   }
 
+  const key = pickKey(guild.id, interaction.user.id, interaction.message.id);
   if (interaction.customId === RANK_SKIP_ID) {
-    pending.delete(guild.id);
+    pending.delete(key);
     await interaction.update({
       embeds: [
         knoxEmbed(color)
@@ -216,11 +235,15 @@ export async function handleRankSetupButton(interaction: ButtonInteraction, clie
   }
 
   if (interaction.customId !== RANK_SAVE_ID) return;
-  const picks = pending.get(guild.id);
-  if (!picks || Date.now() - picks.at > PENDING_TTL_MS) {
+  const stored = pending.get(key);
+  const mine = stored && Date.now() - stored.at <= PENDING_TTL_MS ? stored : undefined;
+  // menus nobody touched for half an hour may show stale guesses: ask for fresh ones rather than save them blind
+  if (!mine && Date.now() - interaction.message.createdTimestamp > PENDING_TTL_MS) {
     await interaction.reply({ content: "Those menus expired. Press **Pick staff roles** again.", ephemeral: true });
     return;
   }
+  const guessed = guessStaffRoles(guild);
+  const picks = mergeStaffPicks({ admin: guessed.admin?.id, mod: guessed.mod?.id, dj: guessed.dj?.id }, mine);
   const saved: string[] = [];
   for (const rank of PICK_RANKS) {
     const roleId = picks[rank];
@@ -230,7 +253,7 @@ export async function handleRankSetupButton(interaction: ButtonInteraction, clie
     await saveRankMapping(client, guild, rank, role.id);
     saved.push(`**${rank}** → ${role}`);
   }
-  pending.delete(guild.id);
+  pending.delete(key);
   await interaction.update({
     embeds: [
       knoxEmbed(color)

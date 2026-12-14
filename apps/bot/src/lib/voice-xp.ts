@@ -7,17 +7,28 @@ import { applyLevelUp } from "./level-up.js";
 import { bumpVoiceMinute } from "./stats.js";
 import { logger } from "../logger.js";
 
+type VoiceLike = { channelId: string | null; bot: boolean; deaf: boolean };
+
+/** humans who can hear, per channel: a deafened member or the AFK channel is nobody's company */
+export function listenersPerChannel(states: Iterable<VoiceLike>, afkChannelId: string | null): Map<string, number> {
+  const listeners = new Map<string, number>();
+  for (const s of states) {
+    if (!s.channelId || s.bot || s.deaf || s.channelId === afkChannelId) continue;
+    listeners.set(s.channelId, (listeners.get(s.channelId) ?? 0) + 1);
+  }
+  return listeners;
+}
+
 export async function tickVoiceXp(client: KnoxClient, tickSeconds: number) {
   const active = new Set<string>();
   for (const guild of client.guilds.cache.values()) {
     const cached = await client.guildConfig.get(guild.id);
     const features = cached.settings.features;
     const xpOn = cached.settings.moduleFlags.levels && features.levelsEnabled && features.voiceXpEnabled && features.voiceXpPerMinute > 0;
-    const humans = new Map<string, number>();
-    for (const state of guild.voiceStates.cache.values()) {
-      if (!state.channelId || !state.member || state.member.user.bot) continue;
-      humans.set(state.channelId, (humans.get(state.channelId) ?? 0) + 1);
-    }
+    const humans = listenersPerChannel(
+      [...guild.voiceStates.cache.values()].map((s) => ({ channelId: s.channelId, bot: !s.member || s.member.user.bot, deaf: Boolean(s.deaf || s.selfDeaf) })),
+      guild.afkChannelId,
+    );
     for (const state of guild.voiceStates.cache.values()) {
       const member = state.member;
       if (!state.channelId || !member || member.user.bot) continue;
@@ -38,7 +49,7 @@ export async function tickVoiceXp(client: KnoxClient, tickSeconds: number) {
         return null;
       });
       if (result?.leveled) {
-        await applyLevelUp(client, guild, member, result.level, cached.settings.embedColor, features.levelUpChannelId, null, "voice");
+        await applyLevelUp(client, guild, member, result.level, cached.settings.embedColor, features.levelUpChannelId, null, "voice", result.previousLevel);
       }
     }
   }

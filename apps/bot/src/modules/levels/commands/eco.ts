@@ -1,7 +1,7 @@
 // Server coins, Dank-Memer style: earn with daily/work/fish/hunt/crime, rob other people's WALLETS (bank is safe),
 // and park coins in the bank with deposit/withdraw. Every money move is a single guarded UPDATE, so no race prints coins.
 import { SlashCommandBuilder } from "discord.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, gt, inArray, or } from "drizzle-orm";
 import { hasMinRank } from "@knox/shared";
 import { guildIncomeRoles, memberProfiles } from "@knox/db";
 import type { KnoxCommand } from "../../../types.js";
@@ -12,7 +12,25 @@ import { persistGuildSettings } from "../../../config/save-settings.js";
 import { getProfile } from "../../../lib/profiles.js";
 import { ecoEmbed } from "../../../lib/economy-ui.js";
 import { logMoney } from "../../../lib/money-log.js";
-import { addWallet, claimTimed, depositCoins, economyTotals, grantMoney, takeWallet, topWallet, tryCooldown, wealthRank, withdrawCoins } from "../../../lib/xp.js";
+import { getEconomyCaps, roomUnderCap } from "../../../lib/economy-caps.js";
+import { addWallet, claimTimed, depositCoins, economyTotals, grantMoney, takeWallet, topWallet, transferWallet, tryCooldown, wealthRank, withdrawCoins } from "../../../lib/xp.js";
+import { robChance, robLoot } from "../lib/rob.js";
+
+/** /eco config's number options as [min, max]: the guild-settings schema's limits, so a save can't be rejected */
+const CONFIG_LIMITS = {
+  work_min: [1, 1_000_000],
+  work_max: [1, 1_000_000],
+  daily_min: [1, 1_000_000],
+  daily_max: [1, 1_000_000],
+  crime_min: [1, 1_000_000],
+  crime_max: [1, 1_000_000],
+  chat_money_min: [0, 1_000_000],
+  chat_money_max: [0, 1_000_000],
+  chat_money_cooldown: [0, 86_400],
+  start_bank: [0, 10_000_000],
+  max_cash: [0, 1_000_000_000],
+  max_bank: [0, 1_000_000_000],
+} as const satisfies Record<string, readonly [number, number]>;
 
 function parseTransferAmount(raw: string | null | undefined, available: number): number | null {
   if (raw == null || !raw.trim()) return available;
@@ -21,6 +39,11 @@ function parseTransferAmount(raw: string | null | undefined, available: number):
   if (!Number.isFinite(n) || n <= 0) return null;
   return n;
 }
+
+/** the most an admin command moves at once (Discord enforces it for slash commands, this for text commands) */
+const MAX_GRANT = 10_000_000;
+/** a robber needs this much cash: it is what a caught robber is fined from, so an empty wallet can't rob risk-free */
+const ROB_MIN_WALLET = 100;
 
 const pick = <T,>(arr: T[]): T => arr[Math.floor(Math.random() * arr.length)]!;
 const between = (lo: number, hi: number) => lo + Math.floor(Math.random() * (hi - lo + 1));
@@ -119,18 +142,18 @@ export const ecoCommand: KnoxCommand = {
         .setDescription("Tune the economy: currency name/symbol and payout ranges (admin)")
         .addStringOption((o) => o.setName("currency_name").setDescription('e.g. "rupees"').setMaxLength(30))
         .addStringOption((o) => o.setName("currency_symbol").setDescription("e.g. ₹ or 💎").setMaxLength(8))
-        .addIntegerOption((o) => o.setName("work_min").setDescription("Lowest /eco work payout").setMinValue(1))
-        .addIntegerOption((o) => o.setName("work_max").setDescription("Highest /eco work payout").setMinValue(1))
-        .addIntegerOption((o) => o.setName("daily_min").setDescription("Lowest /eco daily payout").setMinValue(1))
-        .addIntegerOption((o) => o.setName("daily_max").setDescription("Highest /eco daily payout").setMinValue(1))
-        .addIntegerOption((o) => o.setName("crime_min").setDescription("Lowest crime win").setMinValue(1))
-        .addIntegerOption((o) => o.setName("crime_max").setDescription("Highest crime win").setMinValue(1))
-        .addIntegerOption((o) => o.setName("chat_money_min").setDescription("Lowest coins earned per message (chat money)").setMinValue(0))
-        .addIntegerOption((o) => o.setName("chat_money_max").setDescription("Highest coins per message (0 = chat money off)").setMinValue(0))
-        .addIntegerOption((o) => o.setName("chat_money_cooldown").setDescription("Seconds between chat-money earns").setMinValue(0))
-        .addIntegerOption((o) => o.setName("start_bank").setDescription("Starting bank for new members (0 = off)").setMinValue(0))
-        .addIntegerOption((o) => o.setName("max_cash").setDescription("Max wallet (0 = no cap)").setMinValue(0))
-        .addIntegerOption((o) => o.setName("max_bank").setDescription("Max bank (0 = no cap)").setMinValue(0)),
+        .addIntegerOption((o) => o.setName("work_min").setDescription("Lowest /eco work payout").setMinValue(1).setMaxValue(CONFIG_LIMITS.work_min[1]))
+        .addIntegerOption((o) => o.setName("work_max").setDescription("Highest /eco work payout").setMinValue(1).setMaxValue(CONFIG_LIMITS.work_max[1]))
+        .addIntegerOption((o) => o.setName("daily_min").setDescription("Lowest /eco daily payout").setMinValue(1).setMaxValue(CONFIG_LIMITS.daily_min[1]))
+        .addIntegerOption((o) => o.setName("daily_max").setDescription("Highest /eco daily payout").setMinValue(1).setMaxValue(CONFIG_LIMITS.daily_max[1]))
+        .addIntegerOption((o) => o.setName("crime_min").setDescription("Lowest crime win").setMinValue(1).setMaxValue(CONFIG_LIMITS.crime_min[1]))
+        .addIntegerOption((o) => o.setName("crime_max").setDescription("Highest crime win").setMinValue(1).setMaxValue(CONFIG_LIMITS.crime_max[1]))
+        .addIntegerOption((o) => o.setName("chat_money_min").setDescription("Lowest coins earned per message (chat money)").setMinValue(0).setMaxValue(CONFIG_LIMITS.chat_money_min[1]))
+        .addIntegerOption((o) => o.setName("chat_money_max").setDescription("Highest coins per message (0 = chat money off)").setMinValue(0).setMaxValue(CONFIG_LIMITS.chat_money_max[1]))
+        .addIntegerOption((o) => o.setName("chat_money_cooldown").setDescription("Seconds between chat-money earns").setMinValue(0).setMaxValue(CONFIG_LIMITS.chat_money_cooldown[1]))
+        .addIntegerOption((o) => o.setName("start_bank").setDescription("Starting bank for new members (0 = off)").setMinValue(0).setMaxValue(CONFIG_LIMITS.start_bank[1]))
+        .addIntegerOption((o) => o.setName("max_cash").setDescription("Max wallet (0 = no cap)").setMinValue(0).setMaxValue(CONFIG_LIMITS.max_cash[1]))
+        .addIntegerOption((o) => o.setName("max_bank").setDescription("Max bank (0 = no cap)").setMinValue(0).setMaxValue(CONFIG_LIMITS.max_bank[1])),
     )
     .addSubcommandGroup((g) =>
       g
@@ -191,7 +214,11 @@ export const ecoCommand: KnoxCommand = {
           await interaction.reply({ content: "Bots don't hold coins.", ephemeral: true });
           return;
         }
-        const amount = interaction.options.getInteger("amount", true);
+        const amount = Math.min(MAX_GRANT, interaction.options.getInteger("amount", true));
+        if (amount < 1) {
+          await interaction.reply({ content: "Give an amount of at least 1.", ephemeral: true });
+          return;
+        }
         const add = sub === "add-money";
         const toBank = (interaction.options.getString(add ? "to" : "from") ?? "cash") === "bank";
         const result = await grantMoney(db, guildId, target.id, add ? amount : -amount, toBank);
@@ -246,7 +273,11 @@ export const ecoCommand: KnoxCommand = {
         }
         if (sub === "add-money-role" || sub === "remove-money-role") {
           const role = interaction.options.getRole("role", true);
-          const amount = interaction.options.getInteger("amount", true);
+          const amount = Math.min(MAX_GRANT, interaction.options.getInteger("amount", true));
+          if (amount < 1) {
+            await interaction.reply({ content: "Give an amount of at least 1.", ephemeral: true });
+            return;
+          }
           const toBank = (interaction.options.getString(sub === "add-money-role" ? "to" : "from") ?? "cash") === "bank";
           const add = sub === "add-money-role";
           await interaction.guild.members.fetch();
@@ -274,26 +305,42 @@ export const ecoCommand: KnoxCommand = {
           return;
         }
         if (sub === "clean-leaderboard") {
-          const rows = await db.select({ userId: memberProfiles.userId }).from(memberProfiles).where(eq(memberProfiles.guildId, guildId));
-          let cleaned = 0;
-          for (const row of rows) {
-            const still = await interaction.guild.members.fetch(row.userId).catch(() => null);
-            if (!still) {
-              await db.update(memberProfiles).set({ wallet: 0, bank: 0 }).where(and(eq(memberProfiles.guildId, guildId), eq(memberProfiles.userId, row.userId)));
-              cleaned++;
-            }
+          await interaction.deferReply();
+          // the whole member list in one go, or nothing: one failed lookup used to count a member who is still here
+          // as gone and wipe their coins
+          const present = await interaction.guild.members.fetch().catch(() => null);
+          if (!present || present.size < interaction.guild.memberCount * 0.9) {
+            await interaction.editReply({ content: "I couldn't load the full member list just now, so nothing was changed. Try again in a minute." });
+            return;
           }
-          await interaction.reply({ content: `Cleaned **${cleaned}** profiles for people who left (balances zeroed).` });
+          const rows = await db
+            .select({ userId: memberProfiles.userId })
+            .from(memberProfiles)
+            .where(and(eq(memberProfiles.guildId, guildId), or(gt(memberProfiles.wallet, 0), gt(memberProfiles.bank, 0))));
+          const gone = rows.map((r) => r.userId).filter((id) => !present.has(id));
+          for (let i = 0; i < gone.length; i += 500) {
+            await db
+              .update(memberProfiles)
+              .set({ wallet: 0, bank: 0 })
+              .where(and(eq(memberProfiles.guildId, guildId), inArray(memberProfiles.userId, gone.slice(i, i + 500))));
+          }
+          await interaction.editReply({ content: `Cleaned **${gone.length}** profiles for people who left (balances zeroed).` });
           return;
         }
       }
       if (sub === "config") {
         if (!ctx.settings) return;
         const next = { ...ctx.settings.features };
-        const str = (name: string) => interaction.options.getString(name)?.trim();
-        const int = (name: string) => interaction.options.getInteger(name);
-        next.currencyName = str("currency_name") || next.currencyName;
-        next.currencySymbol = str("currency_symbol") || next.currencySymbol;
+        // cut to the schema's length in UTF-16 units; a cut through an emoji would leave half of it, shown as "�"
+        const str = (name: string, max: number) => interaction.options.getString(name)?.trim().slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+        // clamped to the schema's limits too: a text command skips Discord's, and an out-of-range value fails the save
+        const int = (name: keyof typeof CONFIG_LIMITS) => {
+          const v = interaction.options.getInteger(name);
+          const [lo, hi] = CONFIG_LIMITS[name];
+          return v === null ? null : Math.min(hi, Math.max(lo, v));
+        };
+        next.currencyName = str("currency_name", 30) || next.currencyName;
+        next.currencySymbol = str("currency_symbol", 8) || next.currencySymbol;
         next.workMin = int("work_min") ?? next.workMin;
         next.workMax = int("work_max") ?? next.workMax;
         next.dailyMin = int("daily_min") ?? next.dailyMin;
@@ -450,30 +497,52 @@ export const ecoCommand: KnoxCommand = {
         await interaction.reply({ content: `${target} is broke (wallet under 100). Not worth the risk.`, ephemeral: true });
         return;
       }
+      const robber = await getProfile(db, guildId, me);
+      // a caught robber is fined from their wallet, so an empty one would rob with nothing at risk
+      if (robber.wallet < ROB_MIN_WALLET) {
+        await interaction.reply({ content: `You need at least **${ROB_MIN_WALLET}** ${sym} in your wallet to rob someone — that's what you'd be fined from if you get caught.`, ephemeral: true });
+        return;
+      }
+      const room = roomUnderCap(robber.wallet, (await getEconomyCaps(db, guildId)).maxWallet);
+      if (room <= 0) {
+        await interaction.reply({ content: "Your wallet is at this server's cash limit, so you couldn't carry any loot. Deposit some first.", ephemeral: true });
+        return;
+      }
       if (!(await tryCooldown(db, guildId, me, "lastRobAt", 60))) {
         await interaction.reply({ content: "You already tried a robbery this hour. Patience. 🥷", ephemeral: true });
         return;
       }
-      const robber = await getProfile(db, guildId, me);
-      const robberNet = robber.wallet + robber.bank;
-      const successChance = victim.wallet / (robberNet + victim.wallet);
-      if (Math.random() < successChance) {
-        const steal = Math.max(25, Math.floor(victim.wallet * (0.1 + Math.random() * 0.25)));
-        const taken = await takeWallet(db, guildId, target.id, steal);
-        if (!taken) {
+      // at most 75% odds, and never more loot than the robber's own wallet, so a fresh account with the minimum
+      // can't take a big wallet almost risk-free; the loot also fits the robber's cash cap, which never eats it
+      if (Math.random() < robChance(robber.wallet + robber.bank, victim.wallet)) {
+        const steal = robLoot(victim.wallet, robber.wallet, room);
+        const moved = await transferWallet(db, guildId, target.id, me, steal);
+        if (!moved.ok) {
           await interaction.reply({ content: `${target} moved their coins before you got there. Nothing stolen.` });
           return;
         }
-        const wallet = await addWallet(db, guildId, me, steal);
         await logMoney(interaction.guild, ctx.settings, `<@${me}> robbed <@${target.id}> for **${steal}**.`);
-        await interaction.reply({ embeds: [ecoEmbed({ user: interaction.user, tone: "win", desc: `🥷 You robbed ${target} for **${steal}** ${sym}! Their **bank** was safe, though.`, footer: `Wallet: ${wallet} ${f?.currencyName ?? "coins"}` })], allowedMentions: { users: [target.id] } });
+        await interaction.reply({ embeds: [ecoEmbed({ user: interaction.user, tone: "win", desc: `🥷 You robbed ${target} for **${steal}** ${sym}! Their **bank** was safe, though.`, footer: `Wallet: ${moved.receiverWallet} ${f?.currencyName ?? "coins"}` })], allowedMentions: { users: [target.id] } });
       } else {
-        const robber = await getProfile(db, guildId, me);
-        const fine = Math.min(robber.wallet, Math.max(50, Math.floor(robber.wallet * 0.15)));
-        const after = await addWallet(db, guildId, me, -fine);
-        if (fine > 0) await addWallet(db, guildId, target.id, fine);
-        if (fine > 0) await logMoney(interaction.guild, ctx.settings, `<@${me}> failed a rob and paid <@${target.id}> **${fine}**.`);
-        await interaction.reply({ embeds: [ecoEmbed({ user: interaction.user, tone: "loss", desc: `🚔 Caught red-handed! You paid ${target} **${fine}** ${sym} as compensation.`, footer: `Wallet: ${after} ${f?.currencyName ?? "coins"}` })], allowedMentions: { users: [target.id] } });
+        // the fine leaves the robber's wallet before it reaches the victim, so two at once can't pay out more than was there
+        const latest = await getProfile(db, guildId, me);
+        const fine = Math.min(latest.wallet, Math.max(50, Math.floor(latest.wallet * 0.15)));
+        let paid: "victim" | "court" | null = null;
+        if (fine > 0) {
+          const moved = await transferWallet(db, guildId, me, target.id, fine);
+          if (moved.ok) paid = "victim";
+          // the victim's wallet is at the cash cap: the fine is still paid, it just goes to the court
+          else if (moved.reason === "full" && (await takeWallet(db, guildId, me, fine))) paid = "court";
+        }
+        const after = (await getProfile(db, guildId, me)).wallet;
+        if (paid) await logMoney(interaction.guild, ctx.settings, `<@${me}> failed a rob and ${paid === "victim" ? `paid <@${target.id}>` : "was fined"} **${fine}**.`);
+        const desc =
+          paid === "victim"
+            ? `🚔 Caught red-handed! You paid ${target} **${fine}** ${sym} as compensation.`
+            : paid === "court"
+              ? `🚔 Caught red-handed! You paid a **${fine}** ${sym} fine (${target}'s wallet was full, so the court kept it).`
+              : "🚔 Caught red-handed! Your coins were gone by then, so there was nothing to fine.";
+        await interaction.reply({ embeds: [ecoEmbed({ user: interaction.user, tone: "loss", desc, footer: `Wallet: ${after} ${f?.currencyName ?? "coins"}` })], allowedMentions: { users: [target.id] } });
       }
       return;
     }
@@ -482,23 +551,38 @@ export const ecoCommand: KnoxCommand = {
       const deposit = sub === "deposit";
       const profile = await getProfile(db, guildId, me);
       const available = deposit ? profile.wallet : profile.bank;
-      const parsed = parseTransferAmount(interaction.options.getString("amount"), available);
-      if (parsed === null || available <= 0) {
+      if (available <= 0) {
         await interaction.reply({ content: deposit ? "Nothing in your wallet to deposit." : "Your bank is empty.", ephemeral: true });
         return;
       }
-      const amount = Math.min(parsed, available);
-      const result = deposit ? await depositCoins(db, guildId, me, amount) : await withdrawCoins(db, guildId, me, amount);
-      if (result === null) {
-        await interaction.reply({ content: "Those coins aren't there any more.", ephemeral: true });
+      const parsed = parseTransferAmount(interaction.options.getString("amount"), available);
+      if (parsed === null) {
+        await interaction.reply({ content: "Give a number of coins, or `all`.", ephemeral: true });
         return;
       }
+      // what fits under the server's cap on the receiving side; a full bank or wallet says so instead of "not there"
+      const caps = await getEconomyCaps(db, guildId);
+      const cap = deposit ? caps.maxBank : caps.maxWallet;
+      const room = roomUnderCap(deposit ? profile.bank : profile.wallet, cap);
+      const wanted = Math.min(parsed, available);
+      const amount = Math.min(wanted, room);
+      if (amount <= 0) {
+        await interaction.reply({ content: deposit ? `Your bank is full: this server caps it at **${cap}** ${sym}.` : `Your wallet is full: this server caps cash at **${cap}** ${sym}.`, ephemeral: true });
+        return;
+      }
+      // exactly `amount` moves or nothing does, so the reply below always says what really happened
+      const result = deposit ? await depositCoins(db, guildId, me, amount, true) : await withdrawCoins(db, guildId, me, amount, true);
+      if (result === null) {
+        await interaction.reply({ content: "Your balance changed while that was going through. Try again.", ephemeral: true });
+        return;
+      }
+      const capped = amount < wanted ? ` (all your ${deposit ? "bank" : "wallet"} can hold under the server's cap)` : "";
       await interaction.reply({
         embeds: [
           ecoEmbed({
             user: interaction.user,
             tone: "info",
-            desc: deposit ? `🏦 Deposited **${amount}** ${sym} — safe from robbers.` : `👛 Withdrew **${amount}** ${sym}.`,
+            desc: deposit ? `🏦 Deposited **${amount}** ${sym}${capped} — safe from robbers.` : `👛 Withdrew **${amount}** ${sym}${capped}.`,
             footer: deposit ? `Bank: ${result} ${f?.currencyName ?? "coins"}` : `Wallet: ${result} ${f?.currencyName ?? "coins"}`,
           }),
         ],
@@ -517,12 +601,20 @@ export const ecoCommand: KnoxCommand = {
         await interaction.reply({ content: "Bots don't take coins.", ephemeral: true });
         return;
       }
-      // the coins leave the sender only if they are all there (checked and taken in one statement)
-      if (!(await takeWallet(db, guildId, me, amount))) {
-        await interaction.reply({ content: "Not enough coins in your wallet.", ephemeral: true });
+      if (!Number.isInteger(amount) || amount < 1) {
+        await interaction.reply({ content: "Pay at least 1 coin.", ephemeral: true });
         return;
       }
-      await addWallet(db, guildId, user.id, amount);
+      // all or nothing: the sender is charged only if every coin fits in the receiver's wallet (cash cap)
+      const moved = await transferWallet(db, guildId, me, user.id, amount);
+      if (!moved.ok) {
+        await interaction.reply({
+          content: moved.reason === "short" ? "Not enough coins in your wallet." : `${user}'s wallet is at this server's cash limit, so it can't take **${amount}** right now. Nothing was sent.`,
+          ephemeral: true,
+          allowedMentions: { parse: [] },
+        });
+        return;
+      }
       await logMoney(interaction.guild, ctx.settings, `<@${me}> paid <@${user.id}> **${amount}**.`);
       await interaction.reply({ embeds: [ecoEmbed({ user: interaction.user, tone: "gain", desc: `💸 Paid ${user} **${amount}** ${sym}.` })], allowedMentions: { users: [user.id] } });
       return;

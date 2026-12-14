@@ -1,11 +1,14 @@
 // Higher-lower, UnbelievaBoat style. A number 1–100 is shown; guess whether the next one is higher or lower. Each
 // correct guess multiplies your pot by how risky the guess was; a wrong guess (or a tie) loses it all. Cash out any
-// time to bank bet × multiplier. The bet is taken up front; the ladder waits in memory and auto-cashes-out after 90s.
+// time to bank bet × multiplier. The bet is taken up front; the ladder waits in memory and auto-cashes-out after 90s
+// (or when the bot is stopped, see settleOpenHigherLower; a crash pays the bet back on the next start, see
+// stake-journal.ts).
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type ButtonInteraction, type ChatInputCommandInteraction, type Message } from "discord.js";
 import { randomUUID } from "node:crypto";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { addWallet } from "../../../lib/xp.js";
+import { stakeJournal } from "./stake-journal.js";
 
 export const HLO_PREFIX = "knox:hl:";
 const TTL_MS = 90_000;
@@ -41,20 +44,37 @@ function tableEmbed(game: HiLoGame, line?: string) {
     .setDescription(`The number is **${game.current}** (1–100).\nMultiplier **×${game.multiplier.toFixed(2)}** · cash out for **${cashValue(game)}** ${game.sym}\n\nWill the next number be higher or lower?${line ? `\n\n${line}` : ""}`);
 }
 
-async function resolve(client: KnoxClient, id: string, game: HiLoGame, via: ButtonInteraction | null, outcome: { kind: "cash" } | { kind: "loss"; next: number }) {
+async function resolve(
+  client: KnoxClient,
+  id: string,
+  game: HiLoGame,
+  via: ButtonInteraction | null,
+  outcome: { kind: "cash" } | { kind: "loss"; next: number },
+  note?: string,
+) {
   clearTimeout(game.timer);
   client.higherLower.delete(id);
+  stakeJournal.release(`hl:${id}`);
   let line: string;
   if (outcome.kind === "cash") {
     const payout = cashValue(game);
-    const wallet = await addWallet(client.db, game.guildId, game.userId, payout);
+    // the bet is the stake: it always comes back, a cash cap only limits the winnings
+    const wallet = await addWallet(client.db, game.guildId, game.userId, payout, game.bet);
     line = `💰 Cashed out **${payout}** ${game.sym} (net **${payout - game.bet >= 0 ? "+" : ""}${payout - game.bet}**). Wallet **${wallet}**.`;
   } else {
     line = `It was **${outcome.next}** — wrong. You lose **${game.bet}** ${game.sym}.`;
   }
+  if (note) line = `${note}\n${line}`;
   const payload = { embeds: [tableEmbed(game, line)], components: [row(id, cashValue(game), true)] };
   if (via) await via.update(payload).catch(() => undefined);
   else await game.message?.edit(payload).catch(() => undefined);
+}
+
+/** cashes out every open ladder now, as its 90 s timer would; called before the bot stops (games live in memory) */
+export async function settleOpenHigherLower(client: KnoxClient) {
+  const open = [...client.higherLower.entries()];
+  await Promise.allSettled(open.map(([id, game]) => resolve(client, id, game, null, { kind: "cash" }, "⏹️ ZARU is restarting, so you were cashed out.")));
+  return open.length;
 }
 
 /** the /gamble higher-lower entry: assumes the bet is already taken */
@@ -79,6 +99,7 @@ export async function startHigherLower(interaction: ChatInputCommandInteraction,
     if (live) void resolve(client, id, live, null, { kind: "cash" });
   }, TTL_MS);
   client.higherLower.set(id, game);
+  stakeJournal.hold(`hl:${id}`, { guildId: game.guildId, userId: game.userId, bet });
   await interaction.reply({ embeds: [tableEmbed(game)], components: [row(id, cashValue(game))] });
   game.message = await interaction.fetchReply().catch(() => null);
 }

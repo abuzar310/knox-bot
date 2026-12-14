@@ -1,4 +1,4 @@
-import { AttachmentBuilder, PermissionFlagsBits, SlashCommandBuilder } from "discord.js";
+import { AttachmentBuilder, ChannelType, PermissionFlagsBits, SlashCommandBuilder } from "discord.js";
 import { and, count, eq, gt } from "drizzle-orm";
 import { levelRewards, memberProfiles } from "@knox/db";
 import type { KnoxCommand } from "../../../types.js";
@@ -9,6 +9,20 @@ import { roleIdGrantProblem } from "../../../lib/roles.js";
 import { topVoice, topXp } from "../../../lib/xp.js";
 import { formatVoiceTime } from "../../../lib/voice-xp.js";
 import { renderProfileCard, renderRankCard } from "../../../lib/cards.js";
+import { MAX_COINS } from "../../../lib/economy-caps.js";
+
+/** where a level-up can be posted */
+const ANNOUNCE_TYPES = [ChannelType.GuildText, ChannelType.GuildAnnouncement] as const;
+/** where members chat and earn XP: text, announcement, voice and stage chats, and threads (not categories or forums) */
+const CHAT_TYPES = [
+  ChannelType.GuildText,
+  ChannelType.GuildAnnouncement,
+  ChannelType.GuildVoice,
+  ChannelType.GuildStageVoice,
+  ChannelType.PublicThread,
+  ChannelType.PrivateThread,
+  ChannelType.AnnouncementThread,
+] as const;
 
 export const rankCommand: KnoxCommand = {
   moduleId: "levels",
@@ -142,7 +156,7 @@ export const levelAdminCommand: KnoxCommand = {
         .setName("set")
         .setDescription("Set a member's XP")
         .addUserOption((o) => o.setName("user").setRequired(true).setDescription("Member"))
-        .addIntegerOption((o) => o.setName("xp").setRequired(true).setDescription("XP amount").setMinValue(0)),
+        .addIntegerOption((o) => o.setName("xp").setRequired(true).setDescription("XP amount").setMinValue(0).setMaxValue(MAX_COINS)),
     )
     .addSubcommand((s) =>
       s
@@ -155,7 +169,7 @@ export const levelAdminCommand: KnoxCommand = {
       s
         .setName("channel")
         .setDescription("Level-up announce channel")
-        .addChannelOption((o) => o.setName("channel").setRequired(true).setDescription("Channel")),
+        .addChannelOption((o) => o.setName("channel").setRequired(true).setDescription("Channel").addChannelTypes(...ANNOUNCE_TYPES)),
     )
     .addSubcommand((s) =>
       s
@@ -169,7 +183,7 @@ export const levelAdminCommand: KnoxCommand = {
         .setName("noxp")
         .setDescription("Channels where chatting earns no XP")
         .addSubcommand((s) =>
-          s.setName("add").setDescription("Stop XP in a channel").addChannelOption((o) => o.setName("channel").setDescription("The channel").setRequired(true)),
+          s.setName("add").setDescription("Stop XP in a channel").addChannelOption((o) => o.setName("channel").setDescription("The channel").setRequired(true).addChannelTypes(...CHAT_TYPES)),
         )
         .addSubcommand((s) =>
           s.setName("remove").setDescription("Allow XP in a channel again").addChannelOption((o) => o.setName("channel").setDescription("The channel").setRequired(true)),
@@ -201,6 +215,11 @@ export const levelAdminCommand: KnoxCommand = {
         return;
       }
       const channel = interaction.options.getChannel("channel", true);
+      // a category or forum never has messages of its own, so XP would never stop there (text commands skip the option's types)
+      if (sub === "add" && !(CHAT_TYPES as readonly ChannelType[]).includes(channel.type)) {
+        await interaction.reply({ content: "Pick a channel people chat in (text, voice, stage or a thread), not a category or forum.", ephemeral: true });
+        return;
+      }
       const next = sub === "add" ? [...new Set([...current, channel.id])].slice(0, 50) : current.filter((id) => id !== channel.id);
       await persistGuildSettings(ctx.client, interaction.guild.id, { ...ctx.settings, features: { ...ctx.settings.features, noXpChannelIds: next } });
       await interaction.reply({ content: sub === "add" ? `No XP in <#${channel.id}> any more.` : `<#${channel.id}> earns XP again.`, ephemeral: true });
@@ -230,7 +249,7 @@ export const levelAdminCommand: KnoxCommand = {
     }
     if (sub === "set") {
       const user = interaction.options.getUser("user", true);
-      const xp = interaction.options.getInteger("xp", true);
+      const xp = Math.min(MAX_COINS, Math.max(0, interaction.options.getInteger("xp", true)));
       const level = levelFromXp(xp);
       await getProfile(ctx.client.db, interaction.guild.id, user.id);
       await ctx.client.db
@@ -276,6 +295,10 @@ export const levelAdminCommand: KnoxCommand = {
       return;
     }
     const channel = interaction.options.getChannel("channel", true);
+    if (!(ANNOUNCE_TYPES as readonly ChannelType[]).includes(channel.type)) {
+      await interaction.reply({ content: "Pick a text or announcement channel for level-ups.", ephemeral: true });
+      return;
+    }
     await persistGuildSettings(ctx.client, interaction.guild.id, {
       ...ctx.settings,
       features: { ...ctx.settings.features, levelUpChannelId: channel.id },
