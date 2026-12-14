@@ -44,6 +44,8 @@ export async function refreshAlwaysVoice(client: KnoxClient) {
   for (const guild of client.guilds.cache.values()) {
     const cached = await client.guildConfig.get(guild.id);
     if (cached.degraded) continue;
-    setAlwaysVoice(guild.id, cached.settings.features.alwaysVoiceChannelId ?? null);
+    // with the Music module switched off there is no 24/7 room either
+    const on = cached.settings.moduleFlags.music !== false;
+    setAlwaysVoice(guild.id, on ? (cached.settings.features.alwaysVoiceChannelId ?? null) : null);
   }
 }

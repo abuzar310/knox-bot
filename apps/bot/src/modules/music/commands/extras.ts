@@ -1,6 +1,6 @@
 import { SlashCommandBuilder, ChannelType, PermissionFlagsBits, type GuildMember, type VoiceBasedChannel } from "discord.js";
 import type { KnoxCommand } from "../../../types.js";
-import { controlRefusal } from "../../../lib/voice-gate.js";
+import { controlRefusal, listeners } from "../../../lib/voice-gate.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { guildQueue } from "../../../lib/player-queue.js";
 import { musicPanelPayload, upsertMusicPanel } from "../../../lib/music-panel.js";
@@ -398,6 +398,12 @@ export const joinCommand: KnoxCommand = {
       return;
     }
     const existing = guildQueue(ctx.client, interaction.guild.id);
+    // join really moves ZARU now, so it must not pull the music away from people listening somewhere else
+    const botChannel = interaction.guild.members.me?.voice.channel ?? null;
+    if (existing?.current && botChannel && botChannel.id !== channel.id && listeners(botChannel) > 0) {
+      await interaction.reply({ content: `I'm playing in ${botChannel} right now. Join there, or stop the music first.`, ephemeral: true });
+      return;
+    }
     const session = manager.getOrCreate(interaction.guild, channel, {
       textChannelId: existing?.meta.textChannelId ?? interaction.channelId,
       color: existing?.meta.color ?? ctx.settings?.embedColor,

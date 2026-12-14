@@ -1,6 +1,7 @@
-import { SlashCommandBuilder, SlashCommandSubcommandGroupBuilder } from "discord.js";
-import type { KnoxCommand } from "../../../types.js";
+import { SlashCommandBuilder, SlashCommandSubcommandGroupBuilder, type ChatInputCommandInteraction } from "discord.js";
+import type { CommandContext, KnoxCommand } from "../../../types.js";
 import { applyLeafOptions, mergeIntoSubcommands } from "../../../lib/slash-merge.js";
+import { canRunCommand } from "../../../permissions/resolve.js";
 import {
   playCommand,
   addCommand,
@@ -70,6 +71,33 @@ const GROUPED = [mixCommand, playlistCommand, stayCommand, roomCommand];
 const dispatch = new Map<string, KnoxCommand>();
 for (const c of [...PLAYBACK, ...QUEUE_GROUP, ...GROUPED]) dispatch.set(c.data.name, c);
 
+// Folded into /music, an inner command loses what Discord and the dispatcher checked for it on its own (/music room
+// and /music stay are admin-rank and Manage Server). Those are checked here before it runs.
+const innerPermissions = new Map<string, string>();
+for (const c of dispatch.values()) {
+  const needed = c.data.toJSON().default_member_permissions;
+  if (needed) innerPermissions.set(c.data.name, needed);
+}
+
+async function innerRefusal(interaction: ChatInputCommandInteraction, ctx: CommandContext, cmd: KnoxCommand) {
+  const needed = innerPermissions.get(cmd.data.name);
+  if (!cmd.requiredRank && !needed) return null;
+  const guild = interaction.guild;
+  if (!guild) return "This command only works in a server.";
+  const member = guild.members.cache.get(interaction.user.id) ?? (await guild.members.fetch(interaction.user.id).catch(() => null));
+  if (!member) return "Could not check your permissions. Try again.";
+  if (needed && !member.permissions.has(BigInt(needed))) return "You don't have the Discord permission this command needs.";
+  const cached = await ctx.client.guildConfig.get(guild.id);
+  const gate = canRunCommand({
+    member,
+    command: cmd,
+    settings: cached.settings,
+    permissionRows: cached.permissionRows,
+    overrides: cached.overrides,
+  });
+  return gate.ok ? null : gate.reason;
+}
+
 function appendAsSubcommand(group: SlashCommandSubcommandGroupBuilder, cmd: KnoxCommand) {
   const j = cmd.data.toJSON();
   group.addSubcommand((s) => {
@@ -101,6 +129,11 @@ export const musicUnifiedCommand: KnoxCommand = {
     const cmd = group === "queue" ? dispatch.get(sub) : group ? dispatch.get(group) : dispatch.get(sub);
     if (!cmd) {
       await interaction.reply({ content: "Unknown music subcommand.", ephemeral: true });
+      return;
+    }
+    const refusal = await innerRefusal(interaction, ctx, cmd);
+    if (refusal) {
+      await interaction.reply({ content: refusal, ephemeral: true });
       return;
     }
     await cmd.execute(interaction, ctx);

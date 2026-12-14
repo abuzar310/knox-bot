@@ -169,6 +169,16 @@ export function ytDlpOptions(extra: Record<string, unknown> = {}, youtube = true
   return options;
 }
 
+/** the arguments for one yt-dlp run; "--" ends the options, so a link that starts with "-" can never be read as one */
+export function ytDlpArgs(url: string, flags: string[], youtube = true) {
+  return [...(youtube ? youtubeJsArgs() : []), ...flags, "--", url];
+}
+
+/** taskkill for one run's process tree: yt-dlp.exe is a launcher with a child, and other servers' downloads must live */
+export function windowsKillArgs(pid: number) {
+  return ["/PID", String(pid), "/T", "/F"];
+}
+
 export async function runYtDlp(
   url: string,
   extra: Record<string, unknown> = {},
@@ -178,22 +188,34 @@ export async function runYtDlp(
   await ensureYtDlp();
   // ponytail: youtube-dl-exec uses cmd.exe on Windows, so paths with spaces
   // (D:\zaru verce\...) and Hindi titles get split into extra commands.
+  const windows = process.platform === "win32";
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const flags = flagsToArgs(ytDlpOptions(extra, youtube));
-    const args = [...(youtube ? youtubeJsArgs() : []), ...flags, url];
-    const { stdout } = await execFileAsync(binaryPath, args, {
-      timeout: timeoutMs,
+    const run = execFileAsync(binaryPath, ytDlpArgs(url, flags, youtube), {
+      // on Windows Node's own timeout kills only the launcher and leaves the real download running, so the tree is
+      // killed by pid below instead
+      timeout: windows ? 0 : timeoutMs,
       windowsHide: true,
       maxBuffer: 20 * 1024 * 1024,
     });
+    const pid = run.child.pid;
+    if (windows && pid) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        execFile("taskkill", windowsKillArgs(pid), { windowsHide: true }, () => undefined);
+      }, timeoutMs);
+    }
+    const { stdout } = await run;
     const text = String(stdout ?? "").trim();
     return text.startsWith("{") ? JSON.parse(text) : stdout;
   } catch (error) {
     const err = error as { killed?: boolean; stderr?: string; stdout?: string; message?: string };
-    if (err.killed && process.platform === "win32") {
-      execFile("taskkill", ["/IM", "yt-dlp.exe", "/F"], () => undefined);
-    }
+    if (timedOut || err.killed) throw new Error(`yt-dlp timeout after ${Math.round(timeoutMs / 1000)}s`);
     throw new Error((err.stderr || err.stdout || err.message || "yt-dlp failed").toString().slice(-2000));
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

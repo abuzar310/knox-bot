@@ -51,8 +51,10 @@ function trackFromEntry(entry: Record<string, unknown>, fallbackUrl?: string): K
   };
 }
 
+// These are anchored at the start and allow no spaces: "http://192.168.1.1/?x=https://soundcloud.com/a" must not pass
+// as SoundCloud, or yt-dlp would fetch a local address from the owner's PC.
 export function isYouTubeURL(url: string) {
-  return /https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//i.test(url);
+  return /^https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)\/\S*$/i.test(url.trim());
 }
 
 export function isYouTubePlaylist(url: string) {
@@ -60,11 +62,19 @@ export function isYouTubePlaylist(url: string) {
 }
 
 export function isSpotifyURL(url: string) {
-  return /open\.spotify\.com\/(track|album|playlist|artist)\//i.test(url) || /^spotify:(track|album|playlist|artist):/.test(url);
+  return (
+    /^https?:\/\/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?(track|album|playlist|artist)\/\S*$/i.test(url.trim()) ||
+    /^spotify:(track|album|playlist|artist):/.test(url.trim())
+  );
 }
 
 export function isSoundCloudURL(url: string) {
-  return /https?:\/\/(www\.)?soundcloud\.com\//i.test(url);
+  return /^https?:\/\/(?:www\.|m\.)?soundcloud\.com\/\S*$/i.test(url.trim());
+}
+
+/** a link yt-dlp may open: YouTube, SoundCloud, or another address on the public internet */
+async function mayFetch(url: string) {
+  return isYouTubeURL(url) || isSoundCloudURL(url) || (await isSafePublicUrl(url));
 }
 
 export function isDirectAudioURL(url: string) {
@@ -155,6 +165,7 @@ export async function youtubePlaylist(url: string): Promise<{ title: string; tra
 }
 
 export async function youtubeStreamUrl(url: string) {
+  if (!(await mayFetch(url))) throw new Error("That link points somewhere ZARU won't open.");
   const raw = await runYtDlp(
     url,
     {
@@ -203,11 +214,23 @@ export function youtubeBlocked(error: unknown) {
   return /sign in to confirm|not a bot/i.test(message);
 }
 
-export async function downloadTrackAudio(url: string, youtube = true) {
-  fs.mkdirSync(CACHE_DIR, { recursive: true });
+// one download per file: the prefetch of the next song and its real play share it instead of both writing the same file
+const downloading = new Map<string, Promise<string>>();
+
+export function downloadTrackAudio(url: string, youtube = true): Promise<string> {
   const dest = cachePathFor(url);
+  const running = downloading.get(dest);
+  if (running) return running;
+  const job = fetchTrackAudio(url, dest, youtube).finally(() => downloading.delete(dest));
+  downloading.set(dest, job);
+  return job;
+}
+
+async function fetchTrackAudio(url: string, dest: string, youtube: boolean) {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
   const existing = resolveDownloadedFile(dest);
   if (existing) return existing;
+  if (!(await mayFetch(url))) throw new Error("That link points somewhere ZARU won't open.");
   if (fs.existsSync(dest)) fs.unlinkSync(dest);
 
   // default clients use the JS runtime. android/18 is only a second try when YouTube did not ask for a sign-in.
@@ -224,6 +247,8 @@ export async function downloadTrackAudio(url: string, youtube = true) {
           output: `${dest.replace(/\.opus$/i, "")}.%(ext)s`,
           format: DISCORD_AUDIO_FORMAT,
           noPlaylist: true,
+          // the file's date is the download time, so the cache sweep can tell old files from new ones
+          noMtime: true,
           ...extra,
         },
         youtube,
@@ -235,19 +260,47 @@ export async function downloadTrackAudio(url: string, youtube = true) {
       const found = resolveDownloadedFile(dest);
       if (found) return found;
       lastError = error;
+      // a killed or failed run leaves a half file behind; drop it so the next try starts clean
+      removePartialFiles(dest);
       if (youtube && youtubeBlocked(error)) break;
     }
   }
   throw lastError instanceof Error ? lastError : new Error("Downloaded file is empty");
 }
 
+/** yt-dlp writes <name>.part (and .ytdl, .part-FragN) while downloading; only a finished file is audio */
+export function isFinishedAudioName(name: string, base: string) {
+  if (!name.startsWith(`${base}.`)) return false;
+  return !/\.(?:part|ytdl|tmp|temp)$|\.part-frag\d+|\.temp\./i.test(name);
+}
+
+function sizeOf(file: string) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
 function resolveDownloadedFile(dest: string) {
-  if (fs.existsSync(dest) && fs.statSync(dest).size > 1000) return dest;
+  if (sizeOf(dest) > 1000) return dest;
   const dir = path.dirname(dest);
   const base = path.basename(dest, ".opus");
   if (!fs.existsSync(dir)) return null;
-  const match = fs.readdirSync(dir).find((name) => name.startsWith(base) && fs.statSync(path.join(dir, name)).size > 1000);
+  const match = fs.readdirSync(dir).find((name) => isFinishedAudioName(name, base) && sizeOf(path.join(dir, name)) > 1000);
   return match ? path.join(dir, match) : null;
+}
+
+function removePartialFiles(dest: string) {
+  const dir = path.dirname(dest);
+  const base = path.basename(dest, ".opus");
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith(`${base}.`) && !isFinishedAudioName(name, base)) fs.rmSync(path.join(dir, name), { force: true });
+    }
+  } catch {
+    /* still held open on Windows; the cache sweep gets it later */
+  }
 }
 
 export function deleteCachedFile(url: string) {
@@ -255,14 +308,52 @@ export function deleteCachedFile(url: string) {
   const dest = cachePathFor(url);
   const dir = path.dirname(dest);
   const base = path.basename(dest, ".opus");
+  if (downloading.has(dest)) return; // the next song's prefetch is still writing it
   try {
     if (!fs.existsSync(dir)) return;
     for (const name of fs.readdirSync(dir)) {
-      if (name === path.basename(dest) || name.startsWith(`${base}.`)) fs.unlinkSync(path.join(dir, name));
+      if (name !== path.basename(dest) && !name.startsWith(`${base}.`)) continue;
+      try {
+        fs.unlinkSync(path.join(dir, name));
+      } catch {
+        /* still open (Windows); the cache sweep gets it later */
+      }
     }
   } catch {
     /* ignore */
   }
+}
+
+/**
+ * Removes cached audio older than maxAgeMs (0 = everything), except the files in keep. Prefetched songs that never
+ * played, files Windows still held open when a song ended, and whatever a restart left behind are not deleted one by
+ * one, so without this the cache only ever grows.
+ */
+export function sweepAudioCache(maxAgeMs: number, keep: Iterable<string> = []) {
+  const kept = new Set<string>();
+  for (const file of keep) kept.add(path.basename(file, path.extname(file)));
+  const busy = new Set([...downloading.keys()].map((file) => path.basename(file, ".opus")));
+  let removed = 0;
+  try {
+    if (!fs.existsSync(CACHE_DIR)) return 0;
+    const now = Date.now();
+    for (const name of fs.readdirSync(CACHE_DIR)) {
+      const base = name.split(".")[0] ?? name;
+      if (kept.has(base) || busy.has(base)) continue;
+      const file = path.join(CACHE_DIR, name);
+      try {
+        const stat = fs.statSync(file);
+        if (maxAgeMs > 0 && now - Math.max(stat.mtimeMs, stat.ctimeMs) < maxAgeMs) continue;
+        fs.unlinkSync(file);
+        removed += 1;
+      } catch {
+        /* open or already gone */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return removed;
 }
 
 async function spotifyOembed(url: string) {

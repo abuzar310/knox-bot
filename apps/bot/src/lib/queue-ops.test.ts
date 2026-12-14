@@ -56,4 +56,35 @@ describe("fairInsert", () => {
     ]);
     expect(queue.map((t) => t.title)).toEqual(["a1", "b1", "b2", "a2"]);
   });
+
+  it("keeps one person's separate requests in the order they asked", () => {
+    const queue = [
+      { title: "a1", requestedBy: "A" },
+      { title: "a2", requestedBy: "A" },
+      { title: "a3", requestedBy: "A" },
+    ];
+    fairInsert(queue, [{ title: "b1", requestedBy: "B" }]);
+    fairInsert(queue, [{ title: "b2", requestedBy: "B" }]);
+    fairInsert(queue, [{ title: "b3", requestedBy: "B" }]);
+    expect(queue.map((t) => t.title)).toEqual(["a1", "b1", "a2", "b2", "a3", "b3"]);
+  });
+
+  it("takes turns between three people", () => {
+    const queue: Array<{ title: string; requestedBy: string }> = [];
+    for (const [title, who] of [["a1", "A"], ["a2", "A"], ["b1", "B"], ["c1", "C"], ["b2", "B"]]) {
+      fairInsert(queue, [{ title, requestedBy: who }]);
+    }
+    expect(queue.map((t) => t.title)).toEqual(["a1", "b1", "c1", "a2", "b2"]);
+  });
+
+  it("never puts a song ahead of the same person's earlier one", () => {
+    const queue = [
+      { title: "a1", requestedBy: "A" },
+      { title: "a2", requestedBy: "A" },
+      { title: "a3", requestedBy: "A" },
+      { title: "b1", requestedBy: "B" },
+    ];
+    fairInsert(queue, [{ title: "b2", requestedBy: "B" }]);
+    expect(queue.map((t) => t.title)).toEqual(["a1", "a2", "a3", "b1", "b2"]);
+  });
 });

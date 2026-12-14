@@ -1,10 +1,11 @@
 import { createRequire } from "node:module";
 import fs from "node:fs";
-import { Readable } from "node:stream";
+import { Readable, pipeline } from "node:stream";
 import {
   AudioPlayerStatus,
   NoSubscriberBehavior,
   StreamType,
+  VoiceConnectionDisconnectReason,
   VoiceConnectionStatus,
   createAudioPlayer,
   createAudioResource,
@@ -16,13 +17,14 @@ import {
   type AudioResource,
   type VoiceConnection,
 } from "@discordjs/voice";
-import { ChannelType, type Guild, type VoiceBasedChannel } from "discord.js";
+import { ChannelType, Status, type Guild, type VoiceBasedChannel } from "discord.js";
 import type { KnoxClient } from "../client.js";
 import { logger } from "../logger.js";
 
 /** longest queue a server may build */
 const MAX_QUEUE = 250;
 import {
+  cachePathFor,
   deleteCachedFile,
   downloadTrackAudio,
   isSoundCloudURL,
@@ -32,10 +34,13 @@ import {
   youtubeStreamUrl,
   searchByName,
   isJunkTrack,
+  sweepAudioCache,
   type KnoxTrack,
 } from "./youtube.js";
+import { isSafePublicUrl } from "./safe-url.js";
 import { refreshYtDlp } from "./yt-stream.js";
 import { moveQueueItem, stripQueueDupes, fairInsert, isFillerTrack } from "./queue-ops.js";
+import { listeners } from "./voice-gate.js";
 import {
   alwaysVoiceChannel,
   alwaysVoiceGuilds,
@@ -83,6 +88,9 @@ export function playErrorMessage(error: unknown) {
   if (/format is not available/i.test(raw)) {
     return "YouTube had no audio for that link. Try the name again.";
   }
+  if (/queue is full/i.test(raw)) {
+    return `The queue is full (${MAX_QUEUE} songs). Skip or clear some first.`;
+  }
   return "Could not play that. Try a YouTube link or another name.";
 }
 
@@ -103,6 +111,14 @@ export const AUDIO_FILTERS: Record<string, string | null> = {
 /** clicking the effect that is already on turns the sound back to normal */
 export function toggleFilter(current: string, picked: string) {
   return current === picked ? "off" : picked;
+}
+
+/** how fast a filter chain plays the song (nightcore 1.25×, slowed 0.85×…); ffmpeg decodes Opus at 48 kHz */
+export function filterSpeed(filter: string | null) {
+  const rate = filter?.match(/asetrate=(\d+)\*([\d.]+)/);
+  if (!rate) return 1;
+  const speed = (Number(rate[1]) * Number(rate[2])) / 48_000;
+  return Number.isFinite(speed) && speed > 0 ? speed : 1;
 }
 
 export type MusicQueueMeta = {
@@ -145,6 +161,12 @@ export class GuildMusic {
   private reconnecting = false;
   private ignoreDisconnect = false;
   private autoReconnectAt: number[] = [];
+  /** bumped by every new play, stop and destroy, so an older play still downloading knows it was replaced */
+  private playRun = 0;
+  /** how fast the playing resource runs against the clock (tempo filters), for the position */
+  private speed = 1;
+  /** a voice disconnect is being looked at; the silence watchdog must not rejoin under it (that undid a kick) */
+  private checkingDisconnect = false;
 
   constructor(
     readonly client: KnoxClient,
@@ -173,7 +195,7 @@ export class GuildMusic {
     });
     this.player.on(AudioPlayerStatus.AutoPaused, () => {
       setTimeout(() => {
-        if (this.destroyed || this.reconnecting || !this.current) return;
+        if (this.destroyed || this.reconnecting || this.checkingDisconnect || !this.current) return;
         if (this.player.state.status !== AudioPlayerStatus.AutoPaused) return;
         logger.warn({ guildId: this.guild.id }, "voice went silent, reconnecting");
         void this.reconnectVoice();
@@ -188,7 +210,15 @@ export class GuildMusic {
   playbackMs() {
     if (!this.startedAt) return this.startOffsetMs;
     const extra = this.pauseStarted ? Date.now() - this.pauseStarted : 0;
-    return this.startOffsetMs + (Date.now() - this.startedAt) - this.pausedMs - extra;
+    // a tempo filter (nightcore, slowed…) moves through the song faster or slower than the clock
+    return this.startOffsetMs + (Date.now() - this.startedAt - this.pausedMs - extra) * this.speed;
+  }
+
+  /** a request trimmed to the room left in the queue; a full queue refuses it */
+  private fit(tracks: KnoxTrack[]) {
+    const room = MAX_QUEUE - this.queue.length;
+    if (room <= 0) throw new Error(`The queue is full (${MAX_QUEUE} tracks). Skip or clear some first.`);
+    return tracks.length > room ? tracks.slice(0, room) : tracks;
   }
 
   async addAndPlay(tracks: KnoxTrack[]) {
@@ -197,10 +227,14 @@ export class GuildMusic {
     this.cancelLeave();
     if (this.current && isFillerTrack(this.current) && !isFillerTrack(tracks[0])) {
       this.queue = this.queue.filter((track) => !isFillerTrack(track));
+      tracks = this.fit(tracks);
       await this.playSkip(tracks);
-      return { alreadyPlaying: false, preview: tracks[0] };
+      return { alreadyPlaying: false, preview: tracks[0], added: tracks.length };
     }
-    if (this.current && this.player.state.status === AudioPlayerStatus.Idle) this.current = null;
+    // the player is idle while the first song downloads; that song is still "playing", or a second request would
+    // start a second download and the two songs would cut each other off
+    if (this.current && !this.transitioning && this.player.state.status === AudioPlayerStatus.Idle) this.current = null;
+    tracks = this.fit(tracks);
     const alreadyPlaying = Boolean(this.current);
     if (alreadyPlaying) fairInsert(this.queue, tracks);
     else this.queue.push(...tracks);
@@ -210,12 +244,14 @@ export class GuildMusic {
     } else {
       await this.emitChange();
     }
-    return { alreadyPlaying, preview: tracks[0] };
+    // `added`: how many songs went in after the queue limit trimmed the request
+    return { alreadyPlaying, preview: tracks[0], added: tracks.length };
   }
 
   async addNext(tracks: KnoxTrack[]) {
     if (!this.current) return this.addAndPlay(tracks);
     if (!tracks.length) throw new Error("No tracks found");
+    tracks = this.fit(tracks);
     this.queue.unshift(...tracks);
     await this.emitChange();
     return { alreadyPlaying: true as const, preview: tracks[0] };
@@ -224,9 +260,7 @@ export class GuildMusic {
   async enqueue(tracks: KnoxTrack[]) {
     if (!tracks.length) throw new Error("No tracks found");
     // a queue has a ceiling: a 2,000-track playlist must not eat the memory of a small host
-    const room = MAX_QUEUE - this.queue.length;
-    if (room <= 0) throw new Error(`The queue is full (${MAX_QUEUE} tracks). Skip or clear some first.`);
-    if (tracks.length > room) tracks = tracks.slice(0, room);
+    tracks = this.fit(tracks);
     if (!isFillerTrack(tracks[0])) releaseAlwaysVoice(this.guild.id);
     this.cancelLeave();
     if (!this.current) {
@@ -259,6 +293,7 @@ export class GuildMusic {
     if (!tracks.length) throw new Error("No tracks found");
     this.cancelLeave();
     this.queue = this.queue.filter((track) => !isFillerTrack(track));
+    tracks = this.fit(tracks);
     this.queue.unshift(...tracks);
     this.skipRequested = true;
     this.player.stop(true);
@@ -268,9 +303,11 @@ export class GuildMusic {
   async join() {
     this.cancelLeave();
     try {
-      if (this.connection?.state.status === VoiceConnectionStatus.Ready) return true;
+      // connected somewhere else is not "joined": move to the channel that was asked for
+      const conn = this.connection;
+      if (conn?.state.status === VoiceConnectionStatus.Ready && conn.joinConfig.channelId === this.voiceChannel.id) return true;
       if (this.current) return this.reconnectVoice(true);
-      await this.connect();
+      await this.connect(true);
       return true;
     } catch (error) {
       logger.warn({ err: error, guildId: this.guild.id }, "join failed");
@@ -325,7 +362,7 @@ export class GuildMusic {
     if (index < 0 || index >= this.queue.length) return false;
     const target = this.queue.splice(index, 1)[0];
     if (!target) return false;
-    if (this.current) this.history.push(this.current);
+    // the skip below files the current song in history; pushing it here too listed it twice
     this.queue.unshift(target);
     this.skipRequested = true;
     this.player.stop(true);
@@ -340,17 +377,47 @@ export class GuildMusic {
     if (!this.current || !this.currentFile) return false;
     const duration = this.current.duration || 0;
     const clamped = Math.max(0, duration ? Math.min(seconds, Math.max(0, duration - 1)) : seconds);
+    const run = this.playRun;
+    const file = this.currentFile;
+    let resource: AudioResource;
+    try {
+      resource = await this.resourceFromFile(file, clamped * 1000);
+    } catch (error) {
+      // nothing was swapped yet, so the song keeps playing where it was
+      logger.warn({ err: error, guildId: this.guild.id }, "seek failed");
+      return false;
+    }
+    // a stop or another song came in while the file was opening
+    if (run !== this.playRun || this.destroyed || this.currentFile !== file) {
+      resource.playStream.destroy();
+      return false;
+    }
     this.startOffsetMs = clamped * 1000;
     this.pausedMs = 0;
     this.pauseStarted = null;
     this.startedAt = null;
     this.transitioning = true;
-    this.resource = await this.resourceFromFile(this.currentFile, this.startOffsetMs);
-    this.resource.volume?.setVolume(this.volume / 100);
-    this.player.play(this.resource);
-    await entersState(this.player, AudioPlayerStatus.Playing, 15_000);
+    this.resource = resource;
+    this.speed = filterSpeed(this.filter);
+    try {
+      resource.volume?.setVolume(this.volume / 100);
+      this.player.play(resource);
+      await entersState(this.player, AudioPlayerStatus.Playing, 15_000);
+    } catch (error) {
+      logger.warn({ err: error, guildId: this.guild.id }, "seek failed");
+      if (run !== this.playRun || this.destroyed) return false;
+      // the restarted audio never began. Left "transitioning", the player ignored every later skip, so move on.
+      this.transitioning = false;
+      this.pendingEnd = null;
+      this.skipRequested = true;
+      if (this.player.state.status === AudioPlayerStatus.Idle) await this.handleTrackEnd("skip");
+      else this.player.stop(true);
+      return false;
+    }
+    if (run !== this.playRun) return false;
     this.startedAt = Date.now();
     this.transitioning = false;
+    this.pendingEnd = null;
     await this.emitChange();
     return true;
   }
@@ -427,16 +494,19 @@ export class GuildMusic {
       return;
     }
     // Opus packets have no volume knob, so a change restarts the file at the same moment.
-    if (this.currentFile && this.current) void this.seekTo(this.playbackMs() / 1000);
+    if (this.currentFile && this.current) void this.seekTo(this.playbackMs() / 1000).catch(() => undefined);
   }
 
   async stop() {
     const stay = isAlwaysVoice(this.guild.id, this.voiceChannel.id);
+    // a song still downloading must not start after the stop (in the 24/7 room it used to)
+    this.cancelPlay();
     this.stopRequested = true;
     this.queue = [];
     this.player.stop(true);
     if (stay) {
       this.stopRequested = false;
+      if (this.current) this.dropFiles(this.current);
       this.current = null;
       await this.emitChange();
       return;
@@ -451,9 +521,10 @@ export class GuildMusic {
     this.ignoreDisconnect = true;
     this.destroyed = true;
     this.cancelLeave();
+    this.cancelPlay();
     this.stopRequested = true;
     this.queue = [];
-    const url = this.current?.youtubeUrl || this.current?.url;
+    const last = this.current;
     this.current = null;
     try {
       this.player.stop(true);
@@ -466,7 +537,7 @@ export class GuildMusic {
       /* ignore */
     }
     this.connection = null;
-    if (url) deleteCachedFile(url);
+    if (last) this.dropFiles(last);
     this.client.music?.drop(this.guild.id);
     void this.emitChange();
   }
@@ -491,20 +562,57 @@ export class GuildMusic {
   }
 
   private async playNext() {
-    if (!this.queue.length && this.autoplay) await this.enqueueRadio();
+    if (!this.queue.length && this.autoplay) {
+      // the radio search takes seconds; a stop, a leave or a new /play in that gap wins over the radio song
+      const run = this.playRun;
+      await this.enqueueRadio(run);
+      if (run !== this.playRun || this.destroyed) return;
+    }
     const next = this.queue.shift();
     if (!next) {
-      this.current = null;
-      this.transitioning = false;
-      if (!isAlwaysVoice(this.guild.id, this.voiceChannel.id)) this.scheduleLeave();
-      await this.emitChange();
+      await this.idleOut();
       return;
     }
     this.current = next;
     await this.playCurrent();
   }
 
-  private async enqueueRadio() {
+  /** nothing left to play: free the player, leave in a minute unless this is the 24/7 room, grey out the panel */
+  private async idleOut() {
+    this.current = null;
+    this.transitioning = false;
+    if (!isAlwaysVoice(this.guild.id, this.voiceChannel.id)) this.scheduleLeave();
+    await this.emitChange();
+  }
+
+  /** a play that is still downloading or opening gives up at its next step */
+  private cancelPlay() {
+    this.playRun += 1;
+    this.transitioning = false;
+    this.pendingEnd = null;
+  }
+
+  /** deletes a song's cached audio under every link it was fetched by (a SoundCloud stand-in too), unless it is next */
+  private dropFiles(track: KnoxTrack) {
+    const next = this.queue[0];
+    const nextUrls = new Set([next?.youtubeUrl, next?.url]);
+    for (const url of new Set([track.youtubeUrl, track.url])) {
+      if (url && !nextUrls.has(url)) deleteCachedFile(url);
+    }
+  }
+
+  /** cache files this session may still play, which the periodic sweep must leave alone */
+  cachedFiles() {
+    const files = this.currentFile ? [this.currentFile] : [];
+    for (const track of [this.current, ...this.queue]) {
+      if (track?.youtubeUrl) files.push(cachePathFor(track.youtubeUrl));
+      if (track?.url) files.push(cachePathFor(track.url));
+    }
+    return files;
+  }
+
+  /** `run`: the play this search is for; a stop or another play since then leaves the queue alone */
+  private async enqueueRadio(run = this.playRun) {
     const seed = this.current || this.history.at(-1);
     if (!seed) return;
     const exclude = [seed.url, seed.youtubeUrl, ...this.history.map((track) => track.url)].filter(
@@ -512,15 +620,19 @@ export class GuildMusic {
     );
     try {
       const found = await searchByName(seed.query || seed.title, exclude);
-      if (found[0]) this.queue.push({ ...found[0], requestedBy: "autoplay" });
+      if (found[0] && run === this.playRun && !this.destroyed) this.queue.push({ ...found[0], requestedBy: "autoplay" });
     } catch (error) {
       logger.warn({ err: error }, "autoplay search failed");
     }
   }
 
   private async playCurrent() {
+    // a session that was left (or switched off) is out of the manager; playing would rejoin voice with no way to stop it
+    if (this.destroyed) return;
     const track = this.current;
     if (!track) return;
+    // two plays at once cut each other off; the newest one wins and an older one stops at its next step
+    const run = ++this.playRun;
     this.stopRequested = false;
     this.skipRequested = false;
     this.transitioning = true;
@@ -531,6 +643,7 @@ export class GuildMusic {
     this.currentFile = null;
     try {
       const playUrl = await this.resolvePlayUrl(track);
+      if (run !== this.playRun) return;
       if (this.skipRequested || this.stopRequested) {
         this.transitioning = false;
         this.skipRequested = false;
@@ -551,7 +664,7 @@ export class GuildMusic {
       } catch (error) {
         this.lastError = error;
         logger.warn({ err: error, url: playUrl }, "yt-dlp download failed, trying SoundCloud");
-        if (!isSoundCloudURL(playUrl)) {
+        if (run === this.playRun && !isSoundCloudURL(playUrl)) {
           try {
             const alt = await backup;
             const pick = alt.find(
@@ -569,28 +682,42 @@ export class GuildMusic {
           }
         }
       }
+      if (run !== this.playRun) {
+        void connecting.catch(() => undefined);
+        return;
+      }
       if (this.skipRequested || this.stopRequested) {
         void connecting.catch(() => undefined);
         this.transitioning = false;
         this.skipRequested = false;
         if (this.stopRequested) return;
+        this.dropFiles(track);
         this.current = null;
         await this.playNext();
         return;
       }
 
       await connecting;
+      if (run !== this.playRun) return;
+      let resource: AudioResource;
       if (file) {
         this.currentFile = file;
-        this.resource = await this.resourceFromFile(file);
+        resource = await this.resourceFromFile(file);
       } else if (!isYouTubeURL(playUrl)) {
-        this.resource = await this.resourceFromStream(playUrl);
+        resource = await this.resourceFromStream(playUrl);
       } else {
         throw this.lastError instanceof Error ? this.lastError : new Error("YouTube blocked this download (403)");
       }
-      this.resource.volume?.setVolume(this.volume / 100);
-      this.player.play(this.resource);
+      if (run !== this.playRun) {
+        resource.playStream.destroy();
+        return;
+      }
+      this.resource = resource;
+      this.speed = filterSpeed(this.filter);
+      resource.volume?.setVolume(this.volume / 100);
+      this.player.play(resource);
       await entersState(this.player, AudioPlayerStatus.Playing, 20_000);
+      if (run !== this.playRun) return;
       this.transitioning = false;
       const endedEarly = this.pendingEnd;
       this.pendingEnd = null;
@@ -601,12 +728,17 @@ export class GuildMusic {
         await this.handleTrackEnd(endedEarly ?? "idle");
       }
     } catch (error) {
+      if (run !== this.playRun) return;
       this.transitioning = false;
       this.pendingEnd = null;
       this.lastError = error;
       logger.warn({ err: error, title: track.title }, "track play failed");
+      // a broken download must not be reused on the next try
+      this.dropFiles(track);
       this.current = null;
+      // with nothing queued, leave later and clear the panel instead of sitting in voice showing the dead song
       if (this.queue.length) await this.playNext();
+      else await this.idleOut();
     }
   }
 
@@ -656,6 +788,7 @@ export class GuildMusic {
 
   private async resourceFromStream(url: string) {
     const info = await youtubeStreamUrl(url);
+    if (!(await isSafePublicUrl(info.url))) throw new Error("The stream link is not on the public internet");
     const response = await fetch(info.url, {
       headers: {
         "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -669,8 +802,7 @@ export class GuildMusic {
       command: ffmpegPath ?? undefined,
       args: this.opusEncodeArgs(["-i", "pipe:0"]),
     });
-    audioStream.pipe(ffmpeg);
-    return this.opusResource(ffmpeg);
+    return this.opusResource(audioStream, ffmpeg);
   }
 
   /** One 64 kbps Opus encode. Discord voice cannot carry the raw PCM the old path produced. */
@@ -692,10 +824,13 @@ export class GuildMusic {
     ];
   }
 
-  private opusResource(ffmpeg: Readable) {
+  private opusResource(...stages: Array<NodeJS.ReadableStream | NodeJS.ReadWriteStream>) {
     const demuxer = new prism.opus.OggDemuxer();
-    demuxer.on("error", (error) => logger.warn({ err: error }, "opus demux failed"));
-    ffmpeg.pipe(demuxer);
+    // pipeline hands an error from any stage on and closes the rest: a dropped download or a dead ffmpeg ends the
+    // song instead of throwing an unhandled stream error (which exits the bot), and a skipped song's ffmpeg is stopped
+    pipeline([...stages, demuxer], (error) => {
+      if (error && error.code !== "ERR_STREAM_PREMATURE_CLOSE") logger.warn({ err: error }, "audio stream failed");
+    });
     return createAudioResource(demuxer, {
       inputType: StreamType.Opus,
       inlineVolume: false,
@@ -711,6 +846,7 @@ export class GuildMusic {
     }
     if (this.stopRequested) {
       this.stopRequested = false;
+      if (this.current) this.dropFiles(this.current);
       this.current = null;
       this.queue = [];
       if (isAlwaysVoice(this.guild.id, this.voiceChannel.id)) {
@@ -726,8 +862,12 @@ export class GuildMusic {
     if (!this.startedAt && reason !== "skip" && !this.skipRequested) {
       this.instantFails += 1;
       logger.warn({ title: finished.title, reason, instantFails: this.instantFails }, "track ended before playback started");
+      this.dropFiles(finished);
       this.current = null;
-      if (this.instantFails >= 3) return;
+      if (this.instantFails >= 3) {
+        await this.idleOut();
+        return;
+      }
       await this.playNext();
       return;
     }
@@ -736,6 +876,8 @@ export class GuildMusic {
       this.skipRequested = false;
       this.history.push(finished);
       if (this.history.length > 20) this.history.shift();
+      // skipped songs used to keep their download forever
+      this.dropFiles(finished);
       this.current = null;
       await this.playNext();
       return;
@@ -746,7 +888,7 @@ export class GuildMusic {
     }
     this.history.push(finished);
     if (this.history.length > 20) this.history.shift();
-    deleteCachedFile(finished.youtubeUrl || finished.url);
+    this.dropFiles(finished);
     if (this.loop === "queue") this.queue.push(finished);
     this.current = null;
     await this.playNext();
@@ -776,29 +918,48 @@ export class GuildMusic {
     conn.on("stateChange", (_old, next) => {
       if (this.ignoreDisconnect || this.destroyed || this.stopRequested || this.reconnecting) return;
       if (next.status !== VoiceConnectionStatus.Disconnected) return;
-      void this.recoverDisconnect(conn);
+      // 4014: the voice server closed on us, which is what a moderator's "Disconnect" (or a deleted channel) looks like
+      const closed4014 = next.reason === VoiceConnectionDisconnectReason.WebSocketClose && next.closeCode === 4014;
+      void this.recoverDisconnect(conn, closed4014);
     });
     conn.on("error", (error) => {
       logger.warn({ err: error, guildId: this.guild.id }, "voice connection error");
-      if (this.ignoreDisconnect || this.destroyed || this.reconnecting) return;
+      if (this.ignoreDisconnect || this.destroyed || this.reconnecting || this.checkingDisconnect) return;
       void this.reconnectVoice();
     });
   }
 
-  private async recoverDisconnect(conn: VoiceConnection) {
+  private async recoverDisconnect(conn: VoiceConnection, closed4014 = false) {
+    this.checkingDisconnect = true;
     try {
-      await Promise.race([
+      const recovering = [
         entersState(conn, VoiceConnectionStatus.Signalling, 5_000),
         entersState(conn, VoiceConnectionStatus.Connecting, 5_000),
-      ]);
+      ];
+      // the one that loses the race rejects later; without a handler that is an "unhandled rejection" in the log
+      for (const wait of recovering) wait.catch(() => undefined);
+      await Promise.race(recovering);
     } catch {
+      // not a move to another channel, the gateway is fine, and Discord says ZARU is in no voice channel: someone
+      // disconnected it on purpose. That is final; rejoining would undo a moderator (and the 24/7 room waits for a play).
+      if (closed4014 && this.client.ws.status === Status.Ready && !this.guild.members.me?.voice.channelId) {
+        logger.info({ guildId: this.guild.id }, "disconnected from voice by someone in the server; not rejoining");
+        holdAlwaysVoice(this.guild.id);
+        this.destroy();
+        return;
+      }
+      this.checkingDisconnect = false;
       await this.reconnectVoice();
+    } finally {
+      this.checkingDisconnect = false;
     }
   }
 
-  private async connect() {
-    if (this.connection?.state.status === VoiceConnectionStatus.Ready) {
-      this.connection.subscribe(this.player);
+  /** `move`: a connection in another channel does not count, so the bot moves to this.voiceChannel */
+  private async connect(move = false) {
+    const conn = this.connection;
+    if (conn?.state.status === VoiceConnectionStatus.Ready && (!move || conn.joinConfig.channelId === this.voiceChannel.id)) {
+      conn.subscribe(this.player);
       return;
     }
     if (this.connection) this.dropConnection();
@@ -812,12 +973,7 @@ export class GuildMusic {
     this.watchConnection(this.connection);
     this.connection.subscribe(this.player);
     await entersState(this.connection, VoiceConnectionStatus.Ready, 30_000);
-    if (
-      (this.voiceChannel.type === ChannelType.GuildVoice || this.voiceChannel.type === ChannelType.GuildStageVoice) &&
-      this.voiceChannel.rtcRegion !== "india"
-    ) {
-      void this.voiceChannel.setRTCRegion("india").catch(() => undefined);
-    }
+    // the channel's voice region is the server's choice; ZARU used to quietly set every channel it joined to "india"
     const ping = this.connection.ping;
     logger.info({ guildId: this.guild.id, channelId: this.voiceChannel.id, udpMs: ping.udp, wsMs: ping.ws }, "voice connected");
   }
@@ -865,6 +1021,15 @@ export class MusicManager {
 
   get(guildId: string) {
     return this.sessions.get(guildId) ?? null;
+  }
+
+  all() {
+    return [...this.sessions.values()];
+  }
+
+  /** every cache file a session may still play */
+  cachedFiles() {
+    return this.all().flatMap((session) => session.cachedFiles());
   }
 
   /** sessions with a song on, so the panel progress can move without a button press */
@@ -928,6 +1093,11 @@ export async function attachPlayer(client: KnoxClient) {
   logger.info({ ffmpeg: ffmpegPath, voice: warmUpVoice() }, "music player ready (Beatra yt-dlp cache + ffmpeg)");
   client.music = new MusicManager(client);
   void refreshYtDlp();
+  // skipped, prefetched and half-downloaded songs are not always deleted one by one (a file still open on Windows
+  // can't be), so the cache is cleared at boot and old files that no session needs are swept every 20 minutes
+  const swept = sweepAudioCache(0);
+  if (swept) logger.info({ files: swept }, "audio cache cleared");
+  setInterval(() => sweepAudioCache(60 * 60_000, client.music?.cachedFiles() ?? []), 20 * 60_000);
   // every minute: mirror each server's 24/7 setting and make sure the bot is sitting where it should
   const tick = () => void keepAlwaysVoice(client);
   tick();
@@ -963,6 +1133,11 @@ export function keepAlwaysVoice(client: KnoxClient) {
 async function runAlwaysVoice(client: KnoxClient) {
   if (!client.music) return;
   await refreshAlwaysVoice(client);
+  // the Music switch turned off on the dashboard: /music is blocked then, so nobody could stop what is still playing
+  for (const session of client.music.all()) {
+    const cached = client.guildConfig.peek(session.guild.id);
+    if (cached && !cached.degraded && cached.settings.moduleFlags.music === false) session.destroy();
+  }
   for (const guildId of alwaysVoiceGuilds()) {
     if (alwaysVoiceHeld(guildId)) continue;
     const channelId = alwaysVoiceChannel(guildId);
@@ -974,6 +1149,11 @@ async function runAlwaysVoice(client: KnoxClient) {
     const cached = client.guildConfig.peek(guildId);
     const textId = cached?.settings.features.musicChannelId || channelId;
     let session = client.music.get(guildId);
+    // join() really moves the bot: music playing to people in another channel (a moderator dragged ZARU there, or
+    // /reconnect) is not pulled into the room mid-song. The room takes the bot back once the music stops or they leave.
+    // voiceChannel is left alone too, so a later auto-reconnect stays where the listeners are.
+    const here = guild.members.me?.voice.channel;
+    if (session?.current && here && here.id !== channelId && listeners(here) > 0) continue;
     if (!session) {
       session = client.music.getOrCreate(guild, channel, { textChannelId: textId, color: cached?.settings.embedColor });
     } else {
