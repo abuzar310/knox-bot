@@ -12,13 +12,16 @@ import { parseMusicAsk } from "./music-words.js";
 import { runMusicAsk } from "./music-request.js";
 import { mayCommand } from "./assistant/run.js";
 import { handlePrefixZaruChat, prefixGamesHint } from "./prefix-zaru.js";
+import { extractInstruction } from "../modules/admin/events/assistant.js";
 import {
   DEFAULT_PREFIX,
+  leafOptions,
   matchPrefix,
   parsePrefixArgs,
   prefixUsage,
   snowflakeTime,
   tokenize,
+  userOptionIds,
   zaruInvocation,
 } from "./prefix.js";
 
@@ -38,10 +41,16 @@ function stripEphemeral(input: string | MessagePayload | Record<string, unknown>
   return rest;
 }
 
+/** what the prefix path throws when a command needs a subcommand the member didn't type; the dispatcher shows the message */
+class PrefixUsageError extends Error {
+  override name = "PrefixUsageError";
+}
+
 function prefixInteraction(
   message: Message,
   commandName: string,
   parsed: ReturnType<typeof parsePrefixArgs>,
+  usage = "",
 ): ChatInputCommandInteraction {
   let replied = false;
   let deferred = false;
@@ -109,12 +118,15 @@ function prefixInteraction(
       return message.channel.send(stripEphemeral(opts) as MessageCreateOptions);
     },
     options: {
-      getSubcommand() {
-        return parsed.subcommand ?? "";
+      // like discord.js: a command that can do without one asks with getSubcommand(false) (bare "?mix" shows the mix)
+      getSubcommand(required = true) {
+        if (parsed.subcommand) return parsed.subcommand;
+        if (required) throw new PrefixUsageError(usage);
+        return null;
       },
       getSubcommandGroup(required?: boolean) {
         if (parsed.group) return parsed.group;
-        if (required) throw new Error("Missing subcommand group");
+        if (required) throw new PrefixUsageError(usage);
         return null;
       },
       getString(name: string, required?: boolean) {
@@ -157,10 +169,11 @@ function prefixInteraction(
           null
         );
       },
+      // null when that user isn't in the server, as for a slash command (never the author instead)
       getMember(name: string) {
         const id = raw(name);
         if (!id || !message.guild) return null;
-        return message.guild.members.cache.get(id) ?? message.member;
+        return message.guild.members.cache.get(id) ?? null;
       },
       getChannel(name: string, required?: boolean) {
         const id = raw(name);
@@ -197,8 +210,10 @@ function prefixInteraction(
   return interaction as unknown as ChatInputCommandInteraction;
 }
 
-export async function handlePrefixMessage(message: Message, client: KnoxClient) {
+export async function handlePrefixMessage(message: Message, client: KnoxClient, replay = false) {
   if (message.author.bot || !message.guild) return;
+  // the gateway delivered it after a catch-up had already answered it
+  if (!replay && replayedByCatchUp(message.id)) return;
 
   const cached = await client.guildConfig.get(message.guild.id);
   const prefix = cached.settings.features.commandPrefix || DEFAULT_PREFIX;
@@ -240,7 +255,7 @@ export async function handlePrefixMessage(message: Message, client: KnoxClient) 
 
   const json = command.data.toJSON() as {
     name: string;
-    options?: { name: string; type: number; required?: boolean; options?: never[] }[];
+    options?: Parameters<typeof parsePrefixArgs>[0];
   };
   const parsed = parsePrefixArgs(json.options, argTokens);
   if (parsed.missing) {
@@ -255,7 +270,7 @@ export async function handlePrefixMessage(message: Message, client: KnoxClient) 
       return;
     }
     // show the usage for the exact subcommand they used and point at the missing argument
-    type Opt = { name: string; type: number; required?: boolean; options?: Opt[] };
+    type Opt = { name: string; type: number; required?: boolean; options?: Opt[]; choices?: { name: string; value: string | number }[] };
     let opts = (json.options as Opt[] | undefined) ?? [];
     const path = [json.name];
     if (parsed.group) {
@@ -267,18 +282,54 @@ export async function handlePrefixMessage(message: Message, client: KnoxClient) 
       path.push(parsed.subcommand);
     }
     const leafOpts = opts.filter((o) => o.type !== 1 && o.type !== 2); // not SUB/GROUP
+    const missingOpt = leafOpts.find((o) => o.name === parsed.missing);
     if (leafOpts.length) {
       const args = leafOpts.map((o) => (o.required ? `<${o.name}>` : `[${o.name}]`)).join(" ");
-      await message.reply(`\`${prefix}${path.join(" ")} ${args}\` — you're missing **${parsed.missing}**.`);
+      // a fixed-choice option says what it accepts, since a word outside the list also lands here
+      const choices = missingOpt?.choices?.length ? ` Pick one of: ${missingOpt.choices.map((c) => `\`${c.value}\``).join(", ")}.` : "";
+      await message.reply(`\`${prefix}${path.join(" ")} ${args}\` — you're missing **${parsed.missing}**.${choices}`);
+    } else if (opts.some((o) => o.type === 1 || o.type === 2)) {
+      await message.reply(`Usage: \`${prefix}${path.join(" ")} <${parsed.missing}>\``);
     } else {
       await message.reply(`Usage: ${prefixUsage(prefix, json.name, json.options)}`);
     }
     return;
   }
+  // the limits the slash command has (e.g. purge 1–100, bets within the table limits) hold for the prefix too
+  if (parsed.invalid) {
+    await message.reply(parsed.invalid);
+    return;
+  }
+  // Discord resolves a slash command's users; "?ban <id>" of someone ZARU hasn't seen yet has to fetch them
+  for (const { name, id, mentionable } of userOptionIds(json.options, parsed)) {
+    if (mentionable && message.guild.roles.cache.has(id)) continue;
+    const user = message.mentions.users.get(id) ?? client.users.cache.get(id) ?? (await client.users.fetch(id).catch(() => null));
+    if (!user) {
+      if (mentionable) continue;
+      await message.reply(`I can't find a user with the id \`${id}\` for **${name}**.`);
+      return;
+    }
+    if (!message.guild.members.cache.has(id)) await message.guild.members.fetch(id).catch(() => undefined);
+  }
 
-  const interaction = prefixInteraction(message, command.data.name, parsed);
+  // said if the command needs a subcommand the member left out (bare "?eco")
+  const path = [json.name, parsed.group, parsed.subcommand].filter(Boolean).join(" ");
+  let level = json.options ?? [];
+  if (parsed.group) level = level.find((o) => o.type === 2 && o.name === parsed.group)?.options ?? [];
+  const subs = parsed.subcommand ? [] : level.filter((o) => o.type === 1 || o.type === 2).map((o) => o.name);
+  const usage = subs.length ? `Usage: \`${prefix}${path} <${subs.join("|")}>\`` : `Usage: ${prefixUsage(prefix, path, leafOptions(json.options, parsed))}`;
+  const interaction = prefixInteraction(message, command.data.name, parsed, usage);
   logger.info({ command: command.data.name, prefix }, "prefix command");
   await executeChatCommand(client, interaction, command);
+}
+
+/**
+ * true when the prefix router answers this message: the server's prefix, the ever-present "?", "@ZARU …", a bare
+ * "zaru" or "zaru play …". Other chat handlers (the AI chat channel) stay out of it, or it is answered twice.
+ */
+export function prefixRouterTakes(content: string, prefix: string, client: KnoxClient): boolean {
+  const botId = client.user?.id;
+  return Boolean(matchPrefix(content, prefix || DEFAULT_PREFIX, botId ? [botId] : []) ?? zaruCommandCall(content, client));
 }
 
 /** "zaru play …" runs the command. "zaru create a channel" stays a sentence for the assistant. */
@@ -295,6 +346,32 @@ function zaruCommandCall(content: string, client: KnoxClient): { rest: string } 
 const CATCHUP_MS = 15 * 60_000;
 let catchingUp: Promise<void> | null = null;
 
+/**
+ * who took each recent message: "live" = the gateway delivered it, "replay" = a catch-up ran it. Kept as long as the
+ * catch-up looks back. A delivered message belongs to the live handlers, whether they are still planning it, answered
+ * it, or ignored it on purpose ("zaru hi", a cooldown), so a catch-up after a reconnect never runs it a second time;
+ * and a message a catch-up already ran is skipped if the gateway delivers it late.
+ */
+const taken = new Map<string, { by: "live" | "replay"; at: number }>();
+let takenSinceSweep = 0;
+
+function take(id: string, by: "live" | "replay", now = Date.now()) {
+  if (!taken.has(id)) taken.set(id, { by, at: now });
+  if (++takenSinceSweep < 500) return;
+  takenSinceSweep = 0;
+  for (const [key, entry] of taken) if (now - entry.at > CATCHUP_MS + 60_000) taken.delete(key);
+}
+
+/** call for every message the gateway delivers (index.ts) */
+export function noteLiveMessage(id: string, now = Date.now()) {
+  take(id, "live", now);
+}
+
+/** true when a catch-up already ran this message, so a live handler that sees it late must not run it again */
+export function replayedByCatchUp(id: string): boolean {
+  return taken.get(id)?.by === "replay";
+}
+
 /** commands sent while Discord dropped the gateway never arrive, so look for unanswered ones */
 export function catchUpRecentPrefix(client: KnoxClient) {
   if (catchingUp) return catchingUp;
@@ -306,6 +383,7 @@ export function catchUpRecentPrefix(client: KnoxClient) {
 
 async function runCatchUp(client: KnoxClient) {
   if (!client.user) return;
+  const botId = client.user.id;
   const cutoff = Date.now() - CATCHUP_MS;
   for (const guild of client.guilds.cache.values()) {
     const cached = client.guildConfig.peek(guild.id) ?? (await client.guildConfig.get(guild.id));
@@ -321,24 +399,33 @@ async function runCatchUp(client: KnoxClient) {
       const ordered = [...recent.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
       for (const message of ordered) {
         if (message.author.bot || message.webhookId || message.createdTimestamp < cutoff) continue;
+        // only what the gateway never delivered: anything else is a live handler's (possibly still being planned)
+        if (taken.has(message.id)) continue;
         const prefix = cached.settings.features.commandPrefix || DEFAULT_PREFIX;
         const text = message.content.trim();
         const named = zaruInvocation(text);
         if (!text.startsWith(prefix) && !text.startsWith("?") && !named) continue;
         const answered = ordered.some((other) => {
-          if (other.author.id !== client.user?.id || other.reference?.messageId !== message.id) return false;
+          if (other.author.id !== botId || other.reference?.messageId !== message.id) return false;
           return other.content !== "This command only works in a server.";
         });
         if (answered) continue;
+        // the same route, with the same filters, the message would have taken live. "zaru, <sentence>" is the
+        // assistant's (modules/admin/events/assistant.ts), which stays quiet when the Admin module is off or the
+        // sentence is under 3 letters ("zaru hi")
+        const asCommand = Boolean(matchPrefix(text, prefix, [botId]) || zaruCommandCall(text, client));
+        const instruction = asCommand ? null : extractInstruction(text, botId);
+        if (!asCommand && (!cached.settings.moduleFlags.admin || !instruction || instruction.length < 3)) continue;
+        // taken now, so neither a later catch-up nor a late live delivery runs it again while this one works on it
+        take(message.id, "replay");
         if (message.guild && !message.member) await message.guild.members.fetch(message.author.id).catch(() => undefined);
-        // "zaru hi" is a sentence. "zaru play …" and "?" stay commands.
-        if (named && !zaruCommandCall(text, client)) {
+        if (asCommand) {
+          logger.info({ channelId: channel.id }, "answering a command missed while the gateway was down");
+          await handlePrefixMessage(message, client, true);
+        } else {
           logger.info({ channelId: channel.id }, "answering zaru missed while the gateway was down");
-          await handlePrefixZaruChat(message, client, named.rest);
-          continue;
+          await handlePrefixZaruChat(message, client, instruction!);
         }
-        logger.info({ channelId: channel.id }, "answering a command missed while the gateway was down");
-        await handlePrefixMessage(message, client);
       }
     }
   }

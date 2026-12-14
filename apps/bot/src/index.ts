@@ -20,7 +20,7 @@ import { startJobs } from "./jobs.js";
 import { publishApplicationProfile, applyBotDisplayName } from "./lib/about.js";
 import { cutGatewaySocket, dropGatewaySession, replaceGatewayShard } from "./lib/gateway-recover.js";
 import { createGatewayWatch } from "./lib/gateway-watch.js";
-import { catchUpRecentPrefix } from "./lib/prefix-message.js";
+import { catchUpRecentPrefix, noteLiveMessage } from "./lib/prefix-message.js";
 
 dns.setDefaultResultOrder("ipv4first");
 if (process.env.RENDER) {
@@ -235,6 +235,10 @@ for (const mod of modules) {
 }
 
 registerInteractionRouter(client);
+// every message the gateway delivers is a live handler's; the catch-up after a reconnect replays only the ones it missed
+client.on(Events.MessageCreate, (message) => noteLiveMessage(message.id));
+// cooldowns and other per-member maps drop entries nothing reads any more (a slow leak over weeks otherwise)
+setInterval(() => client.sweepStale(), 10 * 60_000).unref();
 
 client.once(Events.ClientReady, async (readyClient) => {
   gatewayWasReady = true;

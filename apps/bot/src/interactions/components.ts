@@ -8,7 +8,7 @@ import { GIVEAWAY_JOIN_ID } from "../modules/community/commands/giveaway.js";
 import { VERIFY_ID } from "../modules/community/commands/tools.js";
 import { closeTicket, reopenTicket } from "../modules/community/lib/ticket-close.js";
 import { openTicketModal } from "../modules/community/lib/ticket-open.js";
-import { SETUP_AUTO_ID, TIDY_ID, thinkAbout } from "../modules/community/lib/server-report.js";
+import { SETUP_AUTO_ID, isTidyButton, takeShownTidy } from "../modules/community/lib/server-report.js";
 import { autoSetup } from "../modules/community/lib/auto-setup.js";
 import { applyTidy } from "../lib/server-tidy.js";
 import { AGENT_PREFIX, handleAssistantButton } from "./assistant-buttons.js";
@@ -60,15 +60,21 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
     return;
   }
 
-  // every button below belongs to the community module: a server that switched it off gets nothing
   const cached = await client.guildConfig.get(interaction.guild.id);
-  if (!cached.settings.moduleFlags.community) {
-    await interaction.reply({ content: "The community module is off in this server.", ephemeral: true });
+
+  // the assistant's Confirm/Cancel belong to the Admin module (like "ZARU, …" itself), not to community
+  if (id.startsWith(AGENT_PREFIX)) {
+    if (!cached.settings.moduleFlags.admin) {
+      await interaction.reply({ content: "The admin module is off in this server.", ephemeral: true });
+      return;
+    }
+    await handleAssistantButton(interaction, client);
     return;
   }
 
-  if (id.startsWith(AGENT_PREFIX)) {
-    await handleAssistantButton(interaction, client);
+  // every button below belongs to the community module: a server that switched it off gets nothing
+  if (!cached.settings.moduleFlags.community) {
+    await interaction.reply({ content: "The community module is off in this server.", ephemeral: true });
     return;
   }
 
@@ -77,15 +83,20 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
     return;
   }
 
-  if (id === TIDY_ID) {
+  if (isTidyButton(id)) {
     const member = await interaction.guild.members.fetch(interaction.user.id);
     if (!member.permissions.has(PermissionFlagsBits.ManageGuild) && interaction.user.id !== interaction.guild.ownerId) {
       await interaction.reply({ content: "Someone with **Manage Server** has to press this.", ephemeral: true });
       return;
     }
+    // only the plan this report showed: a fresh scan could propose changes the admin never saw
+    const plan = takeShownTidy(interaction.guild.id, id);
+    if (!plan) {
+      await interaction.reply({ content: "This tidy-up plan has expired. Run `/setup scan` to see a fresh one.", ephemeral: true });
+      return;
+    }
     await interaction.deferReply();
-    const brain = await thinkAbout(client, interaction.guild);
-    const result = await applyTidy(interaction.guild, brain.analysis.tidy, interaction.user.tag);
+    const result = await applyTidy(interaction.guild, plan, interaction.user.tag);
     client.serverBrain.delete(interaction.guild.id);
     const embed = knoxEmbed(cached.settings.embedColor).setTitle("Tidy-up done").setDescription(result.done.join("\n").slice(0, 4000) || "Nothing needed doing.");
     if (result.skipped.length) embed.addFields({ name: "Skipped", value: result.skipped.join("\n").slice(0, 1024) });

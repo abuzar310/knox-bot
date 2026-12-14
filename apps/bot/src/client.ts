@@ -5,6 +5,59 @@ import { GuildConfigCache } from "./config/guild-cache.js";
 import type { MusicManager } from "./lib/music-session.js";
 import { emptyStatsBuffer } from "./lib/stats.js";
 
+const HOUR_MS = 60 * 60_000;
+/** longer than any cooldown or window these maps are read with (the longest, chat money, is at most a day) */
+const STALE_MS = 25 * HOUR_MS;
+
+type SweptMaps = Pick<
+  KnoxClient,
+  | "gambleCooldown"
+  | "chatMoneyCooldown"
+  | "highlightCooldown"
+  | "autoResponseCooldown"
+  | "confessCooldown"
+  | "assistantCooldown"
+  | "nukePunished"
+  | "modmailNudged"
+  | "lastSeen"
+  | "modmailChoice"
+  | "nukeActions"
+  | "joinTimes"
+  | "assistantPending"
+  | "assistantHistory"
+  | "serverBrain"
+>;
+
+/**
+ * drops entries nothing will read again: cooldowns long over, expired plans, old activity. Without this the maps keep
+ * one entry for every member who ever gambled, chatted or was highlighted, a slow leak on a PC that runs for weeks.
+ */
+export function sweepStaleMaps(maps: SweptMaps, now = Date.now()) {
+  const old = (at: number) => now - at > STALE_MS;
+  for (const map of [
+    maps.gambleCooldown,
+    maps.chatMoneyCooldown,
+    maps.highlightCooldown,
+    maps.autoResponseCooldown,
+    maps.confessCooldown,
+    maps.assistantCooldown,
+    maps.nukePunished,
+    maps.modmailNudged,
+  ]) {
+    for (const [key, at] of map) if (old(at)) map.delete(key);
+  }
+  for (const map of [maps.lastSeen, maps.modmailChoice]) {
+    for (const [key, entry] of map) if (old(entry.at)) map.delete(key);
+  }
+  for (const map of [maps.nukeActions, maps.joinTimes]) {
+    for (const [key, times] of map) if (times.every(old)) map.delete(key);
+  }
+  for (const [key, plan] of maps.assistantPending) if (plan.expires < now) maps.assistantPending.delete(key);
+  for (const [key, list] of maps.assistantHistory) if (list.every((h) => old(h.at))) maps.assistantHistory.delete(key);
+  // the report buttons use a scan for an hour (community/lib/server-report.ts); a whole-server snapshot is big
+  for (const [key, brain] of maps.serverBrain) if (now - brain.at > HOUR_MS) maps.serverBrain.delete(key);
+}
+
 export class KnoxClient extends Client {
   commands = new Collection<string, KnoxCommand>();
   modules = new Map<string, KnoxModule>();
@@ -95,5 +148,10 @@ export class KnoxClient extends Client {
     });
     // message, voice, and member handlers across modules exceed the default of 10
     this.setMaxListeners(30);
+  }
+
+  /** see sweepStaleMaps; index.ts runs it every few minutes */
+  sweepStale(now = Date.now()) {
+    sweepStaleMaps(this, now);
   }
 }

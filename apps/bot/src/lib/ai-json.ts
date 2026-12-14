@@ -74,7 +74,7 @@ const CHAT_MODELS = {
 } as const;
 const FAST_MODELS = {
   gemini: process.env.GEMINI_FAST_MODEL || "gemini-flash-lite-latest",
-  openai: "gpt-4.1-mini",
+  openai: process.env.OPENAI_FAST_MODEL || "gpt-4.1-mini",
 } as const;
 /** Gemini and OpenAI only: Claude's model and effort per job are chosen in claude.ts */
 function modelFor(provider: "gemini" | "openai", tier: ModelTier): string {
@@ -163,11 +163,13 @@ export async function askJson<T>(system: string, user: string, schema: JsonSchem
   const enforce = options.enforceSchema ?? true;
   try {
     if (provider === "gemini") {
+      // the fast model (GEMINI_FAST_MODEL, default the lite one) is the fastest this key has (a few seconds to ~20 s
+      // depending on Google's load); the standard "thinking" model took minutes and is often overloaded (it also
+      // rejects a thinking-off flag, so none is sent)
+      const model = modelFor("gemini", "fast");
       const ask = () =>
         fetchJson<{ candidates?: Array<{ finishReason?: string; content?: { parts?: GeminiPart[] } }> }>(
-          // the lite model is the fastest this key has (a few seconds to ~20 s depending on Google's load); the standard
-          // "thinking" model took minutes and is often overloaded (it also rejects a thinking-off flag, so none is sent)
-          "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent",
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
           {
             method: "POST",
             headers: { "content-type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
@@ -214,7 +216,7 @@ export async function askJson<T>(system: string, user: string, schema: JsonSchem
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
         body: JSON.stringify({
-          model: "gpt-4.1-mini",
+          model: modelFor("openai", "fast"),
           response_format: { type: "json_object" },
           max_tokens: maxTokens,
           temperature: 0.2,

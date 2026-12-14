@@ -6,10 +6,20 @@ import type { KnoxClient } from "../../../client.js";
 import { aiProvider } from "../../../lib/ai-moderation.js";
 import { conversationalReply } from "../../../lib/assistant/chat.js";
 import { extractInstruction } from "../../admin/events/assistant.js";
+import { prefixRouterTakes } from "../../../lib/prefix-message.js";
+import { DEFAULT_PREFIX } from "../../../lib/prefix.js";
 import { logger } from "../../../logger.js";
 
 const cooldown = new Map<string, number>();
 const COOLDOWN_MS = 3_000;
+
+/** a cooldown that has run out says nothing, so drop it; the map would otherwise keep every member who ever spoke */
+export function onCooldown(key: string, now = Date.now(), map = cooldown): boolean {
+  if (now - (map.get(key) ?? 0) < COOLDOWN_MS) return true;
+  if (map.size >= 200) for (const [k, at] of map) if (now - at >= COOLDOWN_MS) map.delete(k);
+  map.set(key, now);
+  return false;
+}
 
 export const aiChatEvent: KnoxBoundEvent = {
   name: Events.MessageCreate,
@@ -21,15 +31,14 @@ export const aiChatEvent: KnoxBoundEvent = {
     if (!cached.settings.moduleFlags.community) return;
     if (message.channelId !== cached.settings.features.aiChatChannelId) return;
 
-    // let commands and admin instructions fall through to their own handlers
-    const prefix = cached.settings.features.commandPrefix || "?";
-    if (message.content.startsWith(prefix)) return;
+    // let commands and admin instructions fall through to their own handlers: the prefix router takes the server's
+    // prefix and also "?", "@ZARU …" and "zaru play …"; the assistant takes "zaru, …"
+    const prefix = cached.settings.features.commandPrefix || DEFAULT_PREFIX;
+    if (prefixRouterTakes(message.content, prefix, client)) return;
     if (extractInstruction(message.content, client.user?.id)) return;
     if (!aiProvider()) return; // no key: stay quiet rather than nag every message
 
-    const key = `${message.channelId}:${message.author.id}`;
-    if (Date.now() - (cooldown.get(key) ?? 0) < COOLDOWN_MS) return;
-    cooldown.set(key, Date.now());
+    if (onCooldown(`${message.channelId}:${message.author.id}`)) return;
 
     const guild = message.guild;
     const channel = message.channel;

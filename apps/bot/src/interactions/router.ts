@@ -18,28 +18,14 @@ import { MODMAIL_PICK_ID } from "../modules/community/lib/modmail.js";
 import { handleModmailPick } from "../modules/community/events/modmail.js";
 import { TICKET_TOPIC_ID, openTicketModal } from "../modules/community/lib/ticket-open.js";
 import { ROLE_MENU_ID, applyRoleMenu } from "../modules/community/lib/role-menu.js";
+import { guardAcks } from "./ack-guard.js";
+import { forgetIntegrationPermissions } from "./command-permissions.js";
 
 export { knoxEmbed };
 
-function patchReplyAfterDefer(interaction: Interaction) {
-  if (!interaction.isRepliable()) return;
-  const original = interaction.reply.bind(interaction);
-  // ponytail: Discord needs an ack in 3s; if we defer, later reply() must become editReply
-  Object.assign(interaction, {
-    reply(options: Parameters<typeof original>[0]) {
-      if (interaction.deferred) {
-        return interaction.editReply(
-          (typeof options === "string" ? options : { ...options, ephemeral: undefined }) as Parameters<
-            typeof interaction.editReply
-          >[0],
-        );
-      }
-      return original(options);
-    },
-  });
-}
-
 export function registerInteractionRouter(client: KnoxClient) {
+  // an admin changed who may use ZARU's commands (Server Settings → Integrations): prefix commands re-read it
+  client.on(Events.ApplicationCommandPermissionsUpdate, (data) => forgetIntegrationPermissions(data.guildId));
   client.on(Events.InteractionCreate, async (interaction: Interaction) => {
     logger.info(
       {
@@ -49,15 +35,9 @@ export function registerInteractionRouter(client: KnoxClient) {
       },
       "interaction",
     );
-    patchReplyAfterDefer(interaction);
-    const watchdog = setTimeout(() => {
-      if (!interaction.isRepliable() || interaction.replied || interaction.deferred) return;
-      if (interaction.isMessageComponent()) {
-        void interaction.deferUpdate().catch(() => undefined);
-        return;
-      }
-      void interaction.deferReply().catch(() => undefined);
-    }, 2500); // Discord drops the interaction at 3 s; defer before that if the handler is slow
+    const guard = guardAcks(interaction);
+    // Discord drops the interaction at 3 s; answer for a slow handler before that (privately, see ack-guard.ts)
+    const watchdog = setTimeout(() => guard?.autoAck(), 2500);
 
     try {
     if (interaction.isButton() && interaction.customId === TEMPLATE_APPLY_ID) {
