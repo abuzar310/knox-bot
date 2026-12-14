@@ -2,7 +2,7 @@ import { PermissionFlagsBits, SlashCommandBuilder } from "discord.js";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/router.js";
 import { createCase, deactivateActiveMutes } from "../lib/cases.js";
-import { sendModLog } from "../lib/modlog.js";
+import { canModerate, sendModLog } from "../lib/modlog.js";
 
 export const unmuteCommand: KnoxCommand = {
   moduleId: "moderation",
@@ -14,7 +14,8 @@ export const unmuteCommand: KnoxCommand = {
     .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
     .addUserOption((o) => o.setName("user").setDescription("Member").setRequired(true))
     .addStringOption((o) =>
-      o.setName("reason").setDescription("Reason").setRequired(false),
+      // Discord takes at most 512 characters of audit-log reason
+      o.setName("reason").setDescription("Reason").setRequired(false).setMaxLength(500),
     ),
   async execute(interaction, ctx) {
     if (!interaction.guild) return;
@@ -26,8 +27,24 @@ export const unmuteCommand: KnoxCommand = {
       await interaction.reply({ content: "Member not found.", ephemeral: true });
       return;
     }
+    // the same rank rules as /mute: a junior moderator can't lift a timeout a senior one gave a higher member
+    const moderator = await interaction.guild.members.fetch(interaction.user.id);
+    const blocked = canModerate(moderator, member);
+    if (blocked) {
+      await interaction.reply({ content: blocked, ephemeral: true });
+      return;
+    }
+    if (!member.moderatable) {
+      await interaction.reply({ content: "I can't change that member's timeout (role above mine, or an admin).", ephemeral: true });
+      return;
+    }
 
-    await member.timeout(null, reason);
+    try {
+      await member.timeout(null, reason);
+    } catch (error) {
+      await interaction.reply({ content: `Unmute failed: ${error instanceof Error ? error.message : "unknown error"}`, ephemeral: true });
+      return;
+    }
     await deactivateActiveMutes(ctx.client.db, interaction.guild.id, user.id);
 
     const modCase = await createCase(ctx.client.db, {

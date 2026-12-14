@@ -27,6 +27,18 @@ describe("phishing detection", () => {
     expect(lookalikeReason("nitrome.com")).toBeNull();
   });
 
+  it("leaves the bot libraries' sites and real gift links alone, but not a real-spelt name next to bait", () => {
+    for (const host of ["discord.js.org", "discordjs.guide", "discordjs.dev", "discordpy.readthedocs.io", "discord.gift", "discordbotlist.com", "steamgifts.com"]) {
+      expect(lookalikeReason(host), host).toBeNull();
+    }
+    expect(findPhishingHost("docs: https://discord.js.org/docs and https://discordjs.guide/slash-commands", new Set())).toBeNull();
+    expect(lookalikeReason("discord-gift.ru")).toBe("looks like Discord");
+    expect(lookalikeReason("discordnitro.xyz")).toBe("looks like Discord");
+    expect(lookalikeReason("dis-cord-verify.com")).toBe("looks like Discord");
+    expect(lookalikeReason("d1sc0rd.app")).toBe("looks like Discord");
+    expect(lookalikeReason("discord.dlscord.ru")).toBe("looks like Discord");
+  });
+
   it("applies look-alike rules to real links only", () => {
     expect(findPhishingHost("claim here https://dlscord-gifts.com/nitro", new Set())).toEqual({ host: "dlscord-gifts.com", reason: "lookalike" });
     expect(findPhishingHost("I saved it as discord.txt and dlscord.com is a typo", new Set())).toBeNull();

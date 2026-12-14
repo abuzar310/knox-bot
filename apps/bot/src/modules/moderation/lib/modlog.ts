@@ -7,7 +7,12 @@ import {
 import type { GuildSettings } from "@knox/config";
 import { formatDuration } from "./duration.js";
 import { postLog, streamChannelId, type LogStream } from "../../../lib/log-target.js";
+import { logger } from "../../../logger.js";
 
+/**
+ * Posts a case to the log channel. Never throws: the action it records has already happened, so a log channel ZARU
+ * can't write in must not turn a done ban into an error, or stop a warn before its DM and escalation.
+ */
 export async function sendModLog(
   guild: Guild,
   settings: GuildSettings | null,
@@ -56,7 +61,7 @@ export async function sendModLog(
     });
   }
 
-  await channel.send({ embeds: [embed] });
+  await channel.send({ embeds: [embed] }).catch((err: unknown) => logger.debug({ err, guildId: guild.id, channelId }, "mod log post failed"));
 }
 
 /** a one-line entry in the log channel for actions that have no case (purge, lock, slowmode, lifted bans) */

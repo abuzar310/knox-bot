@@ -35,8 +35,20 @@ export function joinVerdict(mod: GateSettings, facts: JoinFacts): JoinVerdict {
   return null;
 }
 
-/** the DM a turned-away member gets, so they know it isn't personal and what to do */
-export function joinGateMessage(serverName: string, verdict: NonNullable<JoinVerdict>, minHours: number) {
+/**
+ * How a turned-away member is removed. A raid lockdown (raid mode, or a burst of joins) always kicks: real people
+ * join in bursts too, and they are told to try again later. The server's own choice applies to the other gates.
+ */
+export function joinGateRemoval(verdict: NonNullable<JoinVerdict>, configured: "kick" | "ban"): "kick" | "ban" {
+  return verdict.reason === "lockdown" ? "kick" : configured;
+}
+
+/** the DM a turned-away member gets, so they know it isn't personal and what to do; a ban is never "try again later" */
+export function joinGateMessage(serverName: string, verdict: NonNullable<JoinVerdict>, minHours: number, banned = false) {
+  if (banned) {
+    const why = verdict.reason === "age" ? `only lets in Discord accounts older than ${minHours} hours` : verdict.reason === "avatar" ? "asks members to set a profile picture" : "is turning new members away";
+    return `**${serverName}** ${why}, so you were banned. Ask the server's moderators if you think this is a mistake.`;
+  }
   switch (verdict.reason) {
     case "lockdown":
       return `**${serverName}** is in lockdown against a raid right now. Please try again later.`;

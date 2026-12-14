@@ -12,7 +12,9 @@ async function autoClean(member: GuildMember, why: string) {
   const next = fixedName(member.displayName);
   if (!next || !member.manageable) return;
   const before = member.displayName;
-  await member.setNickname(next, `Auto decancer (${why})`).catch(() => undefined);
+  // logged only when Discord took the new name (a missing Manage Nicknames permission fails quietly)
+  const renamed = await member.setNickname(next, `Auto decancer (${why})`).then(() => true, () => false);
+  if (!renamed) return;
   await logLine(member.guild, cached.settings, "Nickname cleaned", `<@${member.id}>: "${before}" → "${next}" (${why})`);
 }
 

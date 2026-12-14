@@ -17,10 +17,11 @@ const SOURCES: Source[] = [
 const REFRESH_MS = 6 * 60 * 60_000;
 const RETRY_MS = 10 * 60_000;
 
-/** hosts that are allowed to look like Discord or Steam, because they are */
+/** hosts that are allowed to look like Discord or Steam, because they are (or are well-known sites about them) */
 const OFFICIAL = new Set([
   "discord.com",
   "discord.gg",
+  "discord.gift",
   "discordapp.com",
   "discordapp.net",
   "discord.media",
@@ -30,7 +31,15 @@ const OFFICIAL = new Set([
   "discordstatus.com",
   "discordmerch.com",
   "discord-activities.com",
+  "discordsays.com",
   "dis.gd",
+  // the libraries people use to build bots: posting their docs is everyday talk in a dev server
+  "discord.js.org",
+  "discordjs.guide",
+  "discordjs.dev",
+  "discord-api-types.dev",
+  "discordpy.readthedocs.io",
+  // Steam itself
   "steamcommunity.com",
   "steampowered.com",
   "steamgames.com",
@@ -39,6 +48,9 @@ const OFFICIAL = new Set([
   "steamcontent.com",
   "s.team",
   "steam.tv",
+  // the long-running Steam giveaway and trading sites
+  "steamgifts.com",
+  "steamtrades.com",
 ]);
 
 let domains = new Set<string>();
@@ -111,11 +123,22 @@ function isOfficial(host: string) {
   return false;
 }
 
-/** fake-brand hosts: "discord" spelled with look-alike letters, "nitro" next to free/gift words, fake Steam */
+/** words a scam puts next to a brand name: free stuff, gifts, claims, logins */
+const BAIT = /(free|g[il1]ft|pr[o0]m[o0]|a[il1]rdr[o0]p|m[o0]nth|steam|b[o0]{2}st|claim|n[il1]tr[o0]|g[il1]veaway|reward|ver[il1]f|l[o0]g[il1]n)/;
+
+/**
+ * Fake-brand hosts: "discord" spelled with look-alike letters, "discord" or "nitro" next to free/gift words, fake
+ * Steam. Each label (the parts between dots) is read on its own, so "discord.js.org" is not read as one
+ * "discordjsorg"; a dash inside a label is skipped, so "dis-cord" is still read as "discord".
+ */
 export function lookalikeReason(host: string): string | null {
   if (isOfficial(host)) return null;
-  const flat = normalizeHost(host).replace(/[-.]/g, "");
-  if (/d[il1]sc[o0]rd/.test(flat)) return "looks like Discord";
+  const labels = normalizeHost(host).split(".").map((label) => label.replace(/-/g, ""));
+  const flat = labels.join("");
+  // a misspelt "discord" (dlscord, d1sc0rd) is never a real site
+  if (labels.some((label) => [...label.matchAll(/d[il1]sc[o0]rd/g)].some((m) => m[0] !== "discord"))) return "looks like Discord";
+  // spelt right, it is only a fake next to a bait word: discordjs.guide is a real site, discord-gift.ru is not
+  if (labels.some((label) => label.includes("discord")) && BAIT.test(flat)) return "looks like Discord";
   if (/n[il1]tr[o0]/.test(flat) && /(free|g[il1]ft|pr[o0]m[o0]|a[il1]rdr[o0]p|m[o0]nth|steam|b[o0]{2}st|claim)/.test(flat)) return "fake Nitro offer";
   if (/ste[a4]m/.test(flat) && /(c[o0]mmun[il1]ty|p[o0]wered|g[il1]ft|trade|wallet|c[o0]nnect)/.test(flat)) return "looks like Steam";
   return null;

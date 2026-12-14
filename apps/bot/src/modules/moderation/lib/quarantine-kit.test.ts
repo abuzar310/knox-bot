@@ -7,6 +7,7 @@ import {
   quarantinedRoleSet,
   quarantinesDue,
   roleChangeRefusal,
+  rolesAboveReleaser,
   rolesToRestore,
   rolesToStrip,
   stillVisible,
@@ -39,6 +40,16 @@ describe("roles in and out of quarantine", () => {
   it("gives back what still exists and names what it cannot", () => {
     const state = (id: string) => (id === "2" ? "ok" : id === "4" ? "gone" : "blocked");
     expect(rolesToRestore(["2", "4", "5", "2"], state)).toEqual({ give: ["2"], lost: ["4", "5"] });
+  });
+
+  it("names the remembered roles at or above the releaser's top role", () => {
+    const positions: Record<string, number> = { admin: 20, mod: 10, member: 2 };
+    const positionOf = (id: string) => positions[id] ?? null;
+    // a junior moderator (top role at 10) may not hand back Admin, nor a role level with their own
+    expect(rolesAboveReleaser(["member", "admin", "mod", "admin"], positionOf, 10)).toEqual(["admin", "mod"]);
+    // a senior one may give them all back; a role deleted since is no obstacle
+    expect(rolesAboveReleaser(["member", "admin", "deleted"], positionOf, 30)).toEqual([]);
+    expect(rolesAboveReleaser(["admin"], positionOf, Number.POSITIVE_INFINITY)).toEqual([]);
   });
 });
 

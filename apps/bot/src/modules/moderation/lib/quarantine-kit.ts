@@ -44,6 +44,18 @@ export function rolesToRestore(kept: readonly string[], state: (roleId: string) 
   return { give, lost };
 }
 
+/**
+ * The remembered roles at or above the releaser's own top role. A release gives every remembered role back, so a
+ * junior moderator letting someone out would otherwise hand a quarantined admin their admin role again. Roles that
+ * no longer exist are left out: they can't come back anyway. The server owner passes Infinity.
+ */
+export function rolesAboveReleaser(kept: readonly string[], positionOf: (roleId: string) => number | null, releaserTop: number): string[] {
+  return [...new Set(kept)].filter((id) => {
+    const position = positionOf(id);
+    return position !== null && position >= releaserTop;
+  });
+}
+
 /** when a quarantine of this length ends: null for one that lasts until a mod lifts it */
 export function quarantineUntil(ms: number | null, now: number): Date | null {
   if (ms === null) return null;

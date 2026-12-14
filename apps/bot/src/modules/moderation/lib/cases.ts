@@ -1,4 +1,4 @@
-import { desc, eq, and, sql } from "drizzle-orm";
+import { desc, eq, and, gt, inArray, sql } from "drizzle-orm";
 import { modCases, type KnoxDb } from "@knox/db";
 
 export type ModCaseType =
@@ -133,12 +133,41 @@ export async function getUserHistory(
     .limit(limit);
 }
 
-/** a ban that was lifted is no longer in force */
+/**
+ * A ban that was lifted is no longer in force. Also called before a new ban's case is written: an older temporary
+ * ban left open would otherwise lift the new ban when its time runs out.
+ */
 export async function deactivateActiveBans(db: KnoxDb, guildId: string, targetId: string) {
   await db
     .update(modCases)
     .set({ active: false })
     .where(and(eq(modCases.guildId, guildId), eq(modCases.targetId, targetId), eq(modCases.type, "ban"), eq(modCases.active, true)));
+}
+
+/** the ban cases still in force for this user, newest first */
+export async function activeBanCases(db: KnoxDb, guildId: string, targetId: string) {
+  return db
+    .select()
+    .from(modCases)
+    .where(and(eq(modCases.guildId, guildId), eq(modCases.targetId, targetId), eq(modCases.type, "ban"), eq(modCases.active, true)))
+    .orderBy(desc(modCases.caseNumber));
+}
+
+/** true when a ban or unban came after this case: then that one decides, and this case must not lift anything */
+export async function hasNewerBanCase(db: KnoxDb, guildId: string, targetId: string, caseNumber: number) {
+  const [row] = await db
+    .select({ id: modCases.id })
+    .from(modCases)
+    .where(
+      and(
+        eq(modCases.guildId, guildId),
+        eq(modCases.targetId, targetId),
+        inArray(modCases.type, ["ban", "unban"]),
+        gt(modCases.caseNumber, caseNumber),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
 }
 
 export async function deactivateActiveMutes(

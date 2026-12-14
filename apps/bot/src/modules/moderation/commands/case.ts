@@ -80,12 +80,15 @@ export const caseCommand: KnoxCommand = {
       return;
     }
 
+    // the record of a case is changed only by the moderator who acted, or by someone who manages the server
+    const by = {
+      userId: interaction.user.id,
+      managesServer: interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false,
+      botId: ctx.client.user?.id ?? "",
+    };
+
     if (sub === "evidence") {
-      const refusal = evidenceRefusal(modCase, {
-        userId: interaction.user.id,
-        managesServer: interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false,
-        botId: ctx.client.user?.id ?? "",
-      });
+      const refusal = evidenceRefusal(modCase, by);
       if (refusal) {
         await interaction.reply({ content: refusal, ephemeral: true });
         return;
@@ -105,6 +108,11 @@ export const caseCommand: KnoxCommand = {
     }
 
     if (sub === "edit") {
+      const refusal = evidenceRefusal(modCase, by, "change the reason on");
+      if (refusal) {
+        await interaction.reply({ content: refusal, ephemeral: true });
+        return;
+      }
       const reason = interaction.options.getString("reason", true);
       await ctx.client.db
         .update(modCases)

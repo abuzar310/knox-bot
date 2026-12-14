@@ -7,8 +7,10 @@ import {
 } from "discord.js";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
-import { createCase } from "../lib/cases.js";
-import { formatDuration, parseDuration } from "../lib/duration.js";
+import { activeBanCases, createCase, deactivateActiveBans } from "../lib/cases.js";
+import { MAX_YEAR_MS, formatDuration, parseDuration } from "../lib/duration.js";
+import { lockEdit, lockRecordPlan, overwriteState, unlockEdit } from "../lib/lock-kit.js";
+import { findChannelLock, forgetChannelLock, rememberChannelLock } from "../lib/lockdown.js";
 import { canModerate, logLine, notifyTarget, protectedBlock, sendModLog } from "../lib/modlog.js";
 import { deleteMessages } from "../lib/purge-messages.js";
 import { askYesNo } from "../lib/yes-no.js";
@@ -44,8 +46,10 @@ export const purgeCommand: KnoxCommand = {
     const user = interaction.options.getUser("user");
     const contains = interaction.options.getString("contains")?.toLowerCase();
     const scope = `${user ? ` from ${user.tag}` : ""}${contains ? ` containing "${contains}"` : ""}`;
-    await askYesNo(interaction, `Delete up to **${amount}** message${amount === 1 ? "" : "s"} in <#${channel.id}>${scope}?`, async () => {
-      const fetched = await channel.messages.fetch({ limit: amount });
+    await askYesNo(interaction, `Delete up to **${amount}** message${amount === 1 ? "" : "s"} in <#${channel.id}>${scope}?`, async (card) => {
+      // only what came before the Yes/No card: the card itself carries the result, and must not be counted or deleted
+      const before = card.channelId === channel.id ? { before: card.id } : {};
+      const fetched = await channel.messages.fetch({ limit: amount, ...before });
       const targets = fetched.filter(
         (m) =>
           !m.pinned &&
@@ -94,12 +98,25 @@ async function setLocked(interaction: Parameters<KnoxCommand["execute"]>[0], ctx
     return;
   }
   const reason = interaction.options.getString("reason") ?? "";
-  const value = locked ? false : null; // null = back to whatever the role normally allows
-  await channel.permissionOverwrites.edit(
-    interaction.guild.roles.everyone,
-    { SendMessages: value, SendMessagesInThreads: value, AddReactions: value },
-    { reason: `${locked ? "locked" : "unlocked"} by ${interaction.user.tag}${reason ? `: ${reason}` : ""}` },
-  );
+  const guild = interaction.guild;
+  const auditReason = `${locked ? "locked" : "unlocked"} by ${interaction.user.tag}${reason ? `: ${reason}` : ""}`;
+  // the @everyone overwrite as it was before the lock is remembered and put back on unlock, so a deny or allow that
+  // was there before (no reactions in an announcements channel, say) survives a lock and unlock
+  const remembered = await findChannelLock(ctx.client, guild.id, channel.id).catch(() => null);
+  if (locked) {
+    // which record to keep: see lockRecordPlan (a second lock, a lock undone by hand, a lock during a lockdown)
+    const plan = lockRecordPlan(overwriteState(channel.permissionOverwrites.cache.get(guild.id)), {
+      hasRecord: remembered !== null,
+      inLockdown: ctx.settings?.moderation.lockdownChannelIds.includes(channel.id) ?? false,
+      everyoneRoleCanSend: guild.roles.everyone.permissions.has(PermissionFlagsBits.SendMessages),
+    });
+    await channel.permissionOverwrites.edit(guild.roles.everyone, lockEdit(), { reason: auditReason });
+    if (plan.replaceOld) await forgetChannelLock(ctx.client, guild.id, channel.id);
+    if (plan.save) await rememberChannelLock(ctx.client, guild.id, channel.id, interaction.user.id, plan.save);
+  } else {
+    await channel.permissionOverwrites.edit(guild.roles.everyone, unlockEdit(remembered?.state), { reason: auditReason });
+    if (remembered) await forgetChannelLock(ctx.client, guild.id, channel.id);
+  }
   const line = `${locked ? "🔒 Locked" : "🔓 Unlocked"} by ${interaction.user.tag}${reason ? ` — ${reason}` : ""}`;
   await interaction.reply({ embeds: [knoxEmbed(ctx.settings?.embedColor).setDescription(line)] });
   await logLine(interaction.guild, ctx.settings, locked ? "Channel locked" : "Channel unlocked", `<#${channel.id}>: ${line}`);
@@ -147,9 +164,9 @@ export const tempbanCommand: KnoxCommand = {
     if (!interaction.guild) return;
     const user = interaction.options.getUser("user", true);
     const reason = interaction.options.getString("reason") ?? "No reason provided";
-    const durationMs = parseDuration(interaction.options.getString("duration", true));
+    const durationMs = parseDuration(interaction.options.getString("duration", true), MAX_YEAR_MS);
     if (!durationMs) {
-      await interaction.reply({ content: "Bad duration. Use formats like `1h`, `3d`, `2w`.", ephemeral: true });
+      await interaction.reply({ content: "Bad duration. Use formats like `1h`, `3d`, `2w` (up to a year).", ephemeral: true });
       return;
     }
     const deleteDays = interaction.options.getInteger("delete_days") ?? 0;
@@ -170,6 +187,15 @@ export const tempbanCommand: KnoxCommand = {
         await interaction.reply({ content: "I can't ban that member.", ephemeral: true });
         return;
       }
+    } else {
+      // already banned for good (by /ban, or by hand): a temporary ban on top would lift that ban when it runs out.
+      // Only the newest ban counts: an older tempban left open next to a later /ban does not make the ban temporary
+      const banned = await interaction.guild.bans.fetch(user.id).catch(() => null);
+      const [latest] = banned ? await activeBanCases(ctx.client.db, interaction.guild.id, user.id) : [];
+      if (banned && !latest?.durationMs) {
+        await interaction.reply({ content: `${user.tag} is already banned without an end date. Use /unban first if the ban should end.`, ephemeral: true });
+        return;
+      }
     }
     await askYesNo(interaction, `Temp-ban **${user.tag}** for **${formatDuration(durationMs)}**?\n${reason}`, async () => {
       if (member) await notifyTarget(user, interaction.guild!, "banned", reason, durationMs);
@@ -178,6 +204,8 @@ export const tempbanCommand: KnoxCommand = {
       } catch (error) {
         throw new Error(`Ban failed: ${error instanceof Error ? error.message : "unknown error"}`);
       }
+      // this ban replaces any earlier one, so only this case's time decides when it ends
+      await deactivateActiveBans(ctx.client.db, interaction.guild!.id, user.id);
       const modCase = await createCase(ctx.client.db, {
         guildId: interaction.guild!.id,
         type: "ban",

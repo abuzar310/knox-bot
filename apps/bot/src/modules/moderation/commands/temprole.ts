@@ -5,11 +5,11 @@ import { tempRoles } from "@knox/db";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { roleIdGrantProblem } from "../../../lib/roles.js";
-import { formatDuration, parseDuration } from "../lib/duration.js";
+import { MAX_YEAR_MS, formatDuration, parseDuration } from "../lib/duration.js";
 import { logLine } from "../lib/modlog.js";
 
 const MIN_MS = 60_000;
-const MAX_MS = 365 * 24 * 60 * 60_000;
+const MAX_MS = MAX_YEAR_MS;
 
 export const temproleCommand: KnoxCommand = {
   moduleId: "moderation",
@@ -72,13 +72,30 @@ export const temproleCommand: KnoxCommand = {
       await interaction.reply({ content: "That person isn't in the server.", ephemeral: true });
       return;
     }
+    // Discord's own rule for Manage Roles: only roles below your own top role (the owner may hand out or take any)
+    const invoker = await guild.members.fetch(interaction.user.id);
+    if (invoker.id !== guild.ownerId && role.position >= invoker.roles.highest.position) {
+      await interaction.reply({ content: `<@&${role.id}> is at or above your own top role, so you can't ${sub === "remove" ? "take it back" : "give it"}.`, ephemeral: true, allowedMentions: { parse: [] } });
+      return;
+    }
     if (sub === "remove") {
-      const removed = await client.db
-        .delete(tempRoles)
-        .where(and(eq(tempRoles.guildId, guild.id), eq(tempRoles.userId, user.id), eq(tempRoles.roleId, role.id)))
-        .returning({ id: tempRoles.id });
-      if (member.roles.cache.has(role.id)) await member.roles.remove(role.id, `Temporary role removed by ${interaction.user.tag}`).catch(() => undefined);
-      await interaction.reply({ content: removed.length ? `Took <@&${role.id}> back from ${user.username}.` : `${user.username} had no temporary <@&${role.id}>; the role was removed anyway if they had it.`, ephemeral: true, allowedMentions: { parse: [] } });
+      // only a role this command gave: /temprole remove is not a way round the server's own role rules
+      const match = and(eq(tempRoles.guildId, guild.id), eq(tempRoles.userId, user.id), eq(tempRoles.roleId, role.id));
+      const [running] = await client.db.select({ id: tempRoles.id }).from(tempRoles).where(match).limit(1);
+      if (!running) {
+        await interaction.reply({ content: `${user.username} has no temporary <@&${role.id}>, so I left their roles alone.`, ephemeral: true, allowedMentions: { parse: [] } });
+        return;
+      }
+      const gone = member.roles.cache.has(role.id)
+        ? await member.roles.remove(role.id, `Temporary role removed by ${interaction.user.tag}`).then(() => true, () => false)
+        : true;
+      if (!gone) {
+        // the timer keeps running, so the role still comes off on time once ZARU is allowed to take it
+        await interaction.reply({ content: `I couldn't take <@&${role.id}> off ${user.username} (it may be above my role). It still ends on time.`, ephemeral: true, allowedMentions: { parse: [] } });
+        return;
+      }
+      await client.db.delete(tempRoles).where(match);
+      await interaction.reply({ content: `Took <@&${role.id}> back from ${user.username}.`, ephemeral: true, allowedMentions: { parse: [] } });
       return;
     }
 
@@ -87,7 +104,7 @@ export const temproleCommand: KnoxCommand = {
       await interaction.reply({ content: `I can't give that role: ${problem}.`, ephemeral: true });
       return;
     }
-    const ms = parseDuration(interaction.options.getString("duration", true));
+    const ms = parseDuration(interaction.options.getString("duration", true), MAX_MS);
     if (!ms || ms < MIN_MS || ms > MAX_MS) {
       await interaction.reply({ content: "Give a duration between 1 minute and 1 year, like 30m, 2h, 3d or 1w.", ephemeral: true });
       return;

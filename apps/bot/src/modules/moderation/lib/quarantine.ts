@@ -19,6 +19,7 @@ import {
   quarantineUntil,
   quarantinedRoleSet,
   quarantinesDue,
+  rolesAboveReleaser,
   rolesToRestore,
   rolesToStrip,
   stillVisible,
@@ -26,6 +27,9 @@ import {
 
 /** a refusal or a failure whose text is meant for the moderator */
 export class QuarantineError extends Error {}
+
+/** a release refused because of who asked for it: nothing changed, the member stays quarantined */
+export class ReleaseRefused extends QuarantineError {}
 
 const HIDE = Object.fromEntries(HIDDEN_PERMISSIONS.map((name) => [name, false])) as Record<(typeof HIDDEN_PERMISSIONS)[number], false>;
 
@@ -236,14 +240,35 @@ export async function quarantineMember(
 }
 
 /**
+ * Why this person may not let this member out, or null. A release gives back every remembered role, so the releaser
+ * must be able to moderate the member and must outrank each of those roles. ZARU itself (a timed release) always
+ * may: the moderator who set the time passed the same checks when they quarantined the member.
+ */
+async function releaseRefusal(client: KnoxClient, guild: Guild, releaser: User, member: GuildMember | null, keptRoleIds: readonly string[]): Promise<string | null> {
+  // someone who left gets nothing back now, so there is nothing to outrank
+  if (releaser.id === client.user?.id || !member) return null;
+  const moderator = await guild.members.fetch(releaser.id).catch(() => null);
+  if (!moderator) return "The person who released them is no longer in the server.";
+  const blocked = canModerate(moderator, member);
+  if (blocked) return blocked;
+  const top = moderator.id === guild.ownerId ? Number.POSITIVE_INFINITY : moderator.roles.highest.position;
+  const above = rolesAboveReleaser(keptRoleIds, (id) => guild.roles.cache.get(id)?.position ?? null, top);
+  if (!above.length) return null;
+  const names = above.map((id) => guild.roles.cache.get(id)?.name ?? id).join(", ");
+  return `Releasing them gives back roles at or above ${releaser.tag}'s top role (${names}). Someone higher has to release them.`;
+}
+
+/**
  * Lets a member out: their remembered roles come back, as far as they still exist and ZARU may give them. The
- * record goes only after the roles are back.
+ * record goes only after the roles are back. Throws ReleaseRefused when the releaser may not (see releaseRefusal).
  */
 export async function releaseMember(client: KnoxClient, guild: Guild, userId: string, input: { moderator: User; reason: string; settings: GuildSettings | null; byHand?: boolean }) {
   const record = await getRecord(client, guild.id, userId);
   if (!record) return { ok: false as const };
   const config = await getQuarantineConfig(client, guild.id);
   const member = await guild.members.fetch(userId).catch(() => null);
+  const refusal = await releaseRefusal(client, guild, input.moderator, member, record.roleIds);
+  if (refusal) throw new ReleaseRefused(refusal);
   const lost: string[] = [];
   if (member) {
     // their own roles, staff roles among them: only a role that is gone, managed, or above ZARU cannot come back
@@ -343,7 +368,21 @@ export async function quarantineRoleByHand(client: KnoxClient, entry: GuildAudit
   const reason = entry.reason?.trim() || "No reason given (done by hand in Discord)";
 
   if (removed) {
-    await releaseMember(client, guild, entry.targetId, { moderator: executor, reason, settings, byHand: true });
+    try {
+      await releaseMember(client, guild, entry.targetId, { moderator: executor, reason, settings, byHand: true });
+    } catch (error) {
+      if (!(error instanceof ReleaseRefused)) throw error;
+      // the role came off by hand, but this person may not let them out: it goes back on
+      const target = await guild.members.fetch(entry.targetId).catch(() => null);
+      const back = target ? await asQuarantine(() => target.roles.add(config.roleId, "Release by hand refused")).then(() => true, () => false) : false;
+      await logLine(
+        guild,
+        settings,
+        "Release by hand refused",
+        `${executor.tag} took the Quarantined role off <@${entry.targetId}>. ${back ? "I put it back" : "I couldn't put it back, so check their roles"}: ${error.message}`,
+        0xff5c5c,
+      ).catch(() => undefined);
+    }
     return true;
   }
   const [target, moderator] = await Promise.all([guild.members.fetch(entry.targetId).catch(() => null), guild.members.fetch(entry.executorId).catch(() => null)]);

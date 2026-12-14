@@ -1,3 +1,4 @@
+import { PermissionFlagsBits } from "discord.js";
 import { and, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { giveaways, memberProfiles, modCases, reminders } from "@knox/db";
 import type { KnoxClient } from "./client.js";
@@ -18,9 +19,16 @@ import { runLotteryDraws } from "./modules/levels/lib/lottery.js";
 import { postSelfRoleDrafts, runDelayedRoles, runFreeGames, runScheduledPurges } from "./lib/house-jobs.js";
 import { runQuarantineExpiry } from "./modules/moderation/lib/quarantine.js";
 import { runModmailReminders } from "./modules/community/lib/modmail.js";
+import { hasNewerBanCase } from "./modules/moderation/lib/cases.js";
+import { sweepAutomodState } from "./modules/moderation/events/automod.js";
 
 /** when each guild's member-count channel was last renamed (Discord allows two renames per ten minutes) */
 const statsRenamedAt = new Map<string, number>();
+/** temporary bans whose unban failed, by case id and when: tried again after a pause, and reported only once */
+const unbanFailedAt = new Map<number, number>();
+const UNBAN_RETRY_MS = 10 * 60_000;
+/** Discord's "Unknown Ban": nobody to unban, so the case is simply over */
+const UNKNOWN_BAN = 10026;
 let running = false;
 
 export function startJobs(client: KnoxClient) {
@@ -39,6 +47,12 @@ async function tick(client: KnoxClient) {
   await runQuarantineExpiry(client).catch((err) => logger.warn({ err }, "quarantine expiry failed"));
   await runModmailReminders(client).catch((err) => logger.warn({ err }, "mod-mail reminder failed"));
   try {
+    // the message filter's in-memory counters only matter for a few minutes: drop the old ones (anti-nuke's are
+    // swept with the client's other maps, see sweepStaleMaps in client.ts)
+    sweepAutomodState();
+    // a failing unban is tried again every ten minutes; an entry left that long is for a case closed some other way
+    for (const [id, at] of unbanFailedAt) if (Date.now() - at > 3 * UNBAN_RETRY_MS) unbanFailedAt.delete(id);
+
     const dueGiveaways = await client.db
       .select()
       .from(giveaways)
@@ -87,12 +101,31 @@ async function tick(client: KnoxClient) {
       );
     for (const ban of expiredBans) {
       const guild = client.guilds.cache.get(ban.guildId);
-      const lifted = guild ? await guild.members.unban(ban.targetId, `Temporary ban (case #${ban.caseNumber}) ran out`).then(() => true, () => false) : false;
-      await client.db.update(modCases).set({ active: false }).where(eq(modCases.id, ban.id));
-      if (guild) {
-        const cached = await client.guildConfig.get(guild.id);
-        await logLine(guild, cached.settings, "Temporary ban ended", `<@${ban.targetId}> · case #${ban.caseNumber}${lifted ? "" : " (was already unbanned)"}`);
+      // ZARU is not in that server right now (or it is down): the case stays open and the ban lifts once it is back
+      if (!guild?.available) continue;
+      const failedAt = unbanFailedAt.get(ban.id);
+      if (failedAt && Date.now() - failedAt < UNBAN_RETRY_MS) continue;
+      // a later ban or unban decides now: this case only closes, so it can never lift a newer permanent ban
+      if (await hasNewerBanCase(client.db, ban.guildId, ban.targetId, ban.caseNumber)) {
+        await client.db.update(modCases).set({ active: false }).where(eq(modCases.id, ban.id));
+        unbanFailedAt.delete(ban.id);
+        continue;
       }
+      const result = await guild.members
+        .unban(ban.targetId, `Temporary ban (case #${ban.caseNumber}) ran out`)
+        .then(() => "lifted" as const, (err: { code?: number }) => (err?.code === UNKNOWN_BAN ? ("gone" as const) : ("failed" as const)));
+      const cached = await client.guildConfig.get(guild.id);
+      if (result === "failed") {
+        // only a lifted (or already gone) ban closes the case: closing it now would make the ban permanent
+        if (!failedAt) {
+          await logLine(guild, cached.settings, "Temporary ban could not be lifted", `<@${ban.targetId}> · case #${ban.caseNumber} · I'll keep trying every 10 minutes. Check that ZARU has Ban Members.`, 0xff5c5c);
+        }
+        unbanFailedAt.set(ban.id, Date.now());
+        continue;
+      }
+      unbanFailedAt.delete(ban.id);
+      await client.db.update(modCases).set({ active: false }).where(eq(modCases.id, ban.id));
+      await logLine(guild, cached.settings, "Temporary ban ended", `<@${ban.targetId}> · case #${ban.caseNumber}${result === "lifted" ? "" : " (was already unbanned)"}`);
     }
 
     const now = new Date();
@@ -106,23 +139,23 @@ async function tick(client: KnoxClient) {
         .select()
         .from(memberProfiles)
         .where(and(eq(memberProfiles.birthdayMonth, month), eq(memberProfiles.birthdayDay, day), notYet));
+      // each server's birthday channel, looked up once per tick
+      const birthdayChannels = new Map<string, Awaited<ReturnType<typeof birthdayChannel>>>();
       for (const person of people) {
+        // the channel first: a wish that can't be posted yet (no channel set, or it can't be reached) is not used
+        // up, so it still goes out today once the channel is there
+        if (!birthdayChannels.has(person.guildId)) birthdayChannels.set(person.guildId, await birthdayChannel(client, person.guildId));
+        const channel = birthdayChannels.get(person.guildId);
+        if (!channel) continue;
         const claimed = await client.db
           .update(memberProfiles)
           .set({ birthdayLastYear: year })
           .where(and(eq(memberProfiles.guildId, person.guildId), eq(memberProfiles.userId, person.userId), notYet))
           .returning({ userId: memberProfiles.userId });
         if (!claimed.length) continue;
-        const cached = await client.guildConfig.get(person.guildId);
-        const channelId = cached.settings.features.birthdayChannelId;
-        if (!channelId) continue;
-        const guild = client.guilds.cache.get(person.guildId);
-        const channel = guild ? await guild.channels.fetch(channelId).catch(() => null) : null;
-        if (channel?.isTextBased() && !channel.isDMBased()) {
-          await channel
-            .send({ content: `Happy birthday <@${person.userId}>!`, allowedMentions: { users: [person.userId] } })
-            .catch(() => undefined);
-        }
+        await channel
+          .send({ content: `Happy birthday <@${person.userId}>!`, allowedMentions: { users: [person.userId] } })
+          .catch(() => undefined);
       }
       await runAnniversaries(client, now);
       await pruneStats(client).catch((err) => logger.debug({ err }, "stats prune failed"));
@@ -160,4 +193,18 @@ async function tick(client: KnoxClient) {
   } catch (err) {
     logger.warn({ err }, "job tick failed");
   }
+}
+
+/** the server's birthday channel when one is set and ZARU can post there, else null */
+async function birthdayChannel(client: KnoxClient, guildId: string) {
+  const cached = await client.guildConfig.get(guildId);
+  const channelId = cached.settings.features.birthdayChannelId;
+  const guild = client.guilds.cache.get(guildId);
+  if (!channelId || !guild) return null;
+  const channel = await guild.channels.fetch(channelId).catch(() => null);
+  if (!channel?.isTextBased() || channel.isDMBased()) return null;
+  // a channel ZARU can't see or write in would use the wish up without posting it
+  const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+  const send = channel.isThread() ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages;
+  return me && channel.permissionsFor(me)?.has([PermissionFlagsBits.ViewChannel, send]) ? channel : null;
 }

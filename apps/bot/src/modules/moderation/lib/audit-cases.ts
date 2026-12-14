@@ -112,12 +112,16 @@ export function auditCaseLabel(type: ModCaseType): { title: string; action: stri
   }
 }
 
-/** who may add evidence to a case: the moderator who acted, or someone who manages the server */
+/**
+ * Who may add evidence to a case, or change its reason (`what` names the change in the refusal): the moderator who
+ * acted, or someone who manages the server.
+ */
 export function evidenceRefusal(
   modCase: { moderatorId: string },
   by: { userId: string; managesServer: boolean; botId: string },
+  what = "add evidence to",
 ): string | null {
-  if (modCase.moderatorId === by.botId && !by.managesServer) return "ZARU acted on this one: only someone who manages the server can add evidence to it.";
-  if (modCase.moderatorId !== by.userId && !by.managesServer) return "Only the moderator who acted, or someone who manages the server, can add evidence to this case.";
+  if (modCase.moderatorId === by.botId && !by.managesServer) return `ZARU acted on this one: only someone who manages the server can ${what} it.`;
+  if (modCase.moderatorId !== by.userId && !by.managesServer) return `Only the moderator who acted, or someone who manages the server, can ${what} this case.`;
   return null;
 }

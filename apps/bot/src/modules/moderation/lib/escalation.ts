@@ -6,7 +6,7 @@ import { modCases } from "@knox/db";
 import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import { createCase } from "./cases.js";
-import { logLine, notifyTarget } from "./modlog.js";
+import { logLine, notifyTarget, protectedBlock } from "./modlog.js";
 
 /** returns a short note to append to the warn reply, or null when nothing was triggered */
 export async function applyWarnEscalation(client: KnoxClient, guild: Guild, member: GuildMember | null, settings: GuildSettings): Promise<string | null> {
@@ -24,6 +24,10 @@ export async function applyWarnEscalation(client: KnoxClient, guild: Guild, memb
   const action: "ban" | "kick" | "mute" | null =
     mod.warnBanAt > 0 && count === mod.warnBanAt ? "ban" : mod.warnKickAt > 0 && count === mod.warnKickAt ? "kick" : mod.warnMuteAt > 0 && count === mod.warnMuteAt ? "mute" : null;
   if (!action) return null;
+  // a protected role is never muted, kicked or banned by ZARU, also not by counting warns
+  if (protectedBlock(member, settings.features.protectedRoleIds)) {
+    return `· reached ${count} warns, but they have a protected role, so I didn't auto-${action}`;
+  }
 
   const reason = `Auto: reached ${count} warns in ${mod.warnWindowDays} days`;
   const by = client.user?.id ?? "knox";

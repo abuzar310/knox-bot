@@ -70,18 +70,28 @@ async function punish(client: KnoxClient, guild: Guild, executorId: string, kind
     outcome = "it's the server owner, so I left them alone";
   } else if (me && member.roles.highest.comparePositionTo(me.roles.highest) >= 0) {
     // the attacker outranks the bot (e.g. an owner-level role) — ZARU can't touch them, so just raise the alarm loudly
-    outcome = `⚠️ I can't stop <@${executorId}>: their top role is above mine. Move ZARU's role up or remove their role now.`;
-  } else if (action === "ban" && member.bannable) {
-    await member.ban({ reason }).catch(() => undefined);
-    outcome = `banned <@${executorId}>`;
-  } else if (action === "kick" && member.kickable) {
-    await member.kick(reason).catch(() => undefined);
-    outcome = `kicked <@${executorId}>`;
+    outcome = `⚠️ I can't stop <@${executorId}>: their top role is above mine. Move ZARU's role up or remove their role now`;
   } else {
-    // "strip" (the default), or a ban/kick we can't do: take away every role ZARU can remove
-    const removable = member.roles.cache.filter((r) => r.id !== guild.id && !r.managed && me !== null && r.comparePositionTo(me.roles.highest) < 0);
-    await member.roles.remove(removable, reason).catch(() => undefined);
-    outcome = `stripped ${removable.size} role${removable.size === 1 ? "" : "s"} from <@${executorId}> (their powers are gone)`;
+    // the owner is told what really happened: a ban or kick Discord refused falls back to stripping the roles
+    let done: string | null = null;
+    if (action === "ban" && member.bannable) {
+      done = await member.ban({ reason }).then(() => `banned <@${executorId}>`, () => null);
+    } else if (action === "kick" && member.kickable) {
+      done = await member.kick(reason).then(() => `kicked <@${executorId}>`, () => null);
+    }
+    if (done) {
+      outcome = done;
+    } else {
+      // "strip" (the default), or a ban/kick we can't do: take away every role ZARU can remove
+      const removable = member.roles.cache.filter((r) => r.id !== guild.id && !r.managed && me !== null && r.comparePositionTo(me.roles.highest) < 0);
+      const stripped = removable.size ? await member.roles.remove(removable, reason).then(() => true, () => false) : false;
+      const roles = `${removable.size} role${removable.size === 1 ? "" : "s"}`;
+      const fellBack = action === "strip" ? "" : `I couldn't ${action} them, so I `;
+      const why = removable.size ? "Discord refused" : "none I'm allowed to remove";
+      if (stripped) outcome = `${fellBack}stripped ${roles} from <@${executorId}>${fellBack ? " instead" : ""} (their powers are gone)`;
+      else if (action === "strip") outcome = `⚠️ I couldn't take <@${executorId}>'s roles (${why}). Remove their roles or ban them now`;
+      else outcome = `⚠️ I couldn't ${action} <@${executorId}> or take their roles (${why}). Remove their roles or ban them now`;
+    }
   }
 
   logger.warn({ guildId: guild.id, executorId, kind, count, outcome }, "anti-nuke triggered");

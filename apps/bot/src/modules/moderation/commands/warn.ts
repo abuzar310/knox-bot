@@ -15,7 +15,8 @@ export const warnCommand: KnoxCommand = {
     .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
     .addUserOption((o) => o.setName("user").setDescription("Member").setRequired(true))
     .addStringOption((o) =>
-      o.setName("reason").setDescription("Reason").setRequired(false),
+      // a case keeps 1000 characters, and a longer reason would break the reply after the case is written
+      o.setName("reason").setDescription("Reason").setRequired(false).setMaxLength(1000),
     ),
   async execute(interaction, ctx) {
     if (!interaction.guild) return;
