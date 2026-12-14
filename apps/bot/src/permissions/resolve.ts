@@ -9,6 +9,22 @@ import type {
 
 const P = PermissionFlagsBits;
 
+// Rank and override lists served while the database hasn't answered are marked unknown. Checks then fail closed:
+// no rank is guessed from role names or Discord powers, and commands wait instead of skipping a deny we can't see.
+const unknownLists = new WeakSet<object>();
+
+/** marks a stand-in rank-role or override list as unknown; returns the same list */
+export function markConfigUnknown<T extends object>(list: T): T {
+  unknownLists.add(list);
+  return list;
+}
+
+export function isConfigUnknown(list: object | null | undefined): boolean {
+  return !!list && unknownLists.has(list);
+}
+
+export const SETTINGS_LOADING_REASON = "ZARU is still loading this server's settings. Try again in a few seconds.";
+
 function betterRank(a: KnoxRank, b: KnoxRank): KnoxRank {
   return RANK_ORDER[a] >= RANK_ORDER[b] ? a : b;
 }
@@ -67,7 +83,9 @@ export function resolveKnoxRank(
   // Once the owner has saved an admin or mod role, that list is the staff list.
   // A role named "Staff" or Kick Members alone no longer makes someone a mod.
   // Discord Administrator still counts, so the server isn't locked out of its own bot.
-  const staffMapped = permissionRows.some((row) => row.rank === "admin" || row.rank === "mod");
+  // While the list hasn't loaded, act as if one is saved: guessing could make the wrong people staff.
+  const staffMapped =
+    isConfigUnknown(permissionRows) || permissionRows.some((row) => row.rank === "admin" || row.rank === "mod");
   let best: KnoxRank = "member";
   if (!staffMapped) {
     best = rankFromPermissions(member);
@@ -113,18 +131,19 @@ export function overrideDecision(
   commandName: string,
   overrides: CommandOverrideRow[],
 ): "allow" | "deny" | null {
-  const relevant = overrides.filter((o) => o.commandName === commandName);
-  let decision: "allow" | "deny" | null = null;
-
-  for (const row of relevant) {
-    const matches =
-      (row.allowType === "user" && row.allowId === member.id) ||
-      (row.allowType === "role" && member.roles.cache.has(row.allowId));
-    if (!matches) continue;
-    decision = row.effect;
+  // a rule for this person beats a rule for one of their roles, and deny beats allow at the same level, so the
+  // answer never depends on the order the database returns the rows in
+  let forUser: "allow" | "deny" | null = null;
+  let forRole: "allow" | "deny" | null = null;
+  for (const row of overrides) {
+    if (row.commandName !== commandName) continue;
+    if (row.allowType === "user" && row.allowId === member.id) {
+      forUser = forUser === "deny" ? "deny" : row.effect;
+    } else if (row.allowType === "role" && member.roles.cache.has(row.allowId)) {
+      forRole = forRole === "deny" ? "deny" : row.effect;
+    }
   }
-
-  return decision;
+  return forUser ?? forRole;
 }
 
 export function canRunCommand(input: {
@@ -138,6 +157,11 @@ export function canRunCommand(input: {
 
   if (command.guildOnly && !member) {
     return { ok: false, reason: "This command only works in a server." };
+  }
+
+  // stand-ins while the database is slow: no staff list, no overrides, modules unknown. Wait rather than guess.
+  if (member && (isConfigUnknown(permissionRows) || isConfigUnknown(overrides))) {
+    return { ok: false, reason: SETTINGS_LOADING_REASON };
   }
 
   const flags = settings?.moduleFlags ?? DEFAULT_MODULE_FLAGS;

@@ -3,6 +3,8 @@
 // @everyone must be refused when it is configured and skipped when it is granted.
 import { PermissionFlagsBits, type Guild, type Role } from "discord.js";
 
+// every staff-only power: changing or deleting other people's things, voice moderation, and the audit log and
+// server insights. Plain member powers (posting, reacting, creating emojis or events) are fine to hand out.
 const POWER = [
   PermissionFlagsBits.Administrator,
   PermissionFlagsBits.ManageGuild,
@@ -16,6 +18,16 @@ const POWER = [
   PermissionFlagsBits.MentionEveryone,
   PermissionFlagsBits.ManageNicknames,
   PermissionFlagsBits.ManageThreads,
+  PermissionFlagsBits.ManageGuildExpressions,
+  PermissionFlagsBits.ManageEvents,
+  PermissionFlagsBits.MoveMembers,
+  PermissionFlagsBits.MuteMembers,
+  PermissionFlagsBits.DeafenMembers,
+  PermissionFlagsBits.ViewAuditLog,
+  PermissionFlagsBits.ViewGuildInsights,
+  PermissionFlagsBits.ViewCreatorMonetizationAnalytics,
+  PermissionFlagsBits.PinMessages,
+  PermissionFlagsBits.BypassSlowmode,
 ];
 
 /** why this role must not be given out automatically, or null when it is fine */
