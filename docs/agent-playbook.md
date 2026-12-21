@@ -219,7 +219,7 @@ Each of these needs setup outside the repo's text files: in an agent tool, a mod
 ### Factory
 
 **Meaning.** Two meanings:
-- Factory (factory.com) is a company whose coding agents, called "Droids", turn tickets into tested pull requests.
+- Factory (factory.ai) is a company whose coding agents, called "Droids", turn tickets into tested pull requests.
 - More loosely, a "software factory" is a setup where many agents produce changes from a queue.
 
 **Rule.**
