@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SETTINGS, TOGGLES, toggleState } from "../../../assistant/settings-map.js";
+import { setQuarantineRole } from "../../../role-guard.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { contentWorld, perform, press, refusal, say, step, takeBack, type ContentWorld } from "./testing/harness.js";
 import { ALARM_SWITCHES, CHANNEL_SETTINGS, LOG_SETTINGS, ROLE_SETTINGS, SWITCHES } from "./zaru.js";
@@ -108,6 +109,35 @@ describe("zaru_channel_setting", () => {
     expect((await step(w, "zaru_channel_setting", w.members.admin, set("ai_chat_channel", "off"))).risk).toBe("low");
   });
 
+  it("asks before counting starts in a channel, and the count goes on", async () => {
+    const features = () => w.live().features;
+    Object.assign(features(), { countingChannelId: w.channels.staff.id, countingCurrent: 57 });
+    const done = await perform(w, "zaru_channel_setting", w.members.admin, set("counting_channel", "general"));
+    expect(done.prepared).toMatchObject({ risk: "confirm", warnings: [expect.stringContaining("deletes every message")] });
+    expect(features()).toMatchObject({ countingChannelId: w.channels.general.id, countingCurrent: 57 });
+    await takeBack(w, done.row!.id, w.members.admin);
+    expect(features()).toMatchObject({ countingChannelId: w.channels.staff.id, countingCurrent: 57 });
+  });
+
+  it("never counts in a channel ZARU logs to", async () => {
+    w.live().logChannelId = w.channels.log.id;
+    expect(await refusal(w, "zaru_channel_setting", w.members.owner, set("counting_channel", w.channels.log.id))).toMatch(/ZARU logs to/);
+  });
+
+  it("shows the member count only on a voice channel, and says its name is lost", async () => {
+    expect(await refusal(w, "zaru_channel_setting", w.members.admin, set("stats_channel", "general"))).toMatch(/can't find/);
+    const done = await perform(w, "zaru_channel_setting", w.members.admin, set("stats_channel", "Lounge"));
+    expect(done.prepared).toMatchObject({ risk: "confirm", warnings: [expect.stringContaining("renames that channel")] });
+    expect(done.row!.undo!.fidelity).toBe("partial");
+  });
+
+  it("leaves a log where it is when it moved after the card was made", async () => {
+    w.live().logChannelId = w.channels.log.id;
+    const done = await perform(w, "zaru_channel_setting", w.members.admin, set("log_channel", "staff"), {}, () => (w.live().logChannelId = w.channels.vault.id));
+    expect(done.executed.ok).toBe(false);
+    expect(w.live().logChannelId).toBe(w.channels.vault.id);
+  });
+
   it("sets any other feature at once and puts it back, switch included", async () => {
     const done = await perform(w, "zaru_channel_setting", w.members.admin, set("welcome_channel", "here"));
     expect(done.prepared).toMatchObject({ risk: "low", effect: { alarm: false } });
@@ -179,11 +209,12 @@ describe("zaru_channel_setting", () => {
     w.live().logChannelId = null;
     for (const name of CHANNEL_SETTINGS) {
       const { kind } = SETTINGS[name]!;
-      const value = kind === "voice" ? "Lounge" : kind === "category" ? w.channels.category.id : "staff";
+      const value = kind === "voice" || kind === "any" ? "Lounge" : kind === "category" ? w.channels.category.id : "staff";
       const module = name in owner ? owner[name] : "community";
       const ready = await step(w, "zaru_channel_setting", w.members.admin, set(name, value));
       expect((ready.warnings ?? []).filter((line) => line.includes("module is off")), name).toEqual(module ? [off(module)] : []);
-      expect(ready.risk, name).toBe(name === "ai_chat_channel" ? "confirm" : "low");
+      // these ask for a reason of their own
+      expect(ready.risk, name).toBe(["ai_chat_channel", "counting_channel", "stats_channel"].includes(name) ? "confirm" : "low");
     }
     const done = await perform(w, "zaru_channel_setting", w.members.admin, set("welcome_channel", "general"));
     expect(done.outcome!.summary).toBe(`ZARU's welcome channel is now <#${w.channels.general.id}>. ${off("community")}`);
@@ -226,6 +257,25 @@ describe("zaru_role_setting", () => {
       }
       expect((await step(w, "zaru_role_setting", w.members.admin, set(name, plain.id))).risk).toBe("low");
     }
+  });
+
+  it("asks first, with the channels, when the role opens some that @everyone can't see", async () => {
+    const pass = w.home.addRole({ name: "Pass", position: 1 });
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: pass.id, allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
+    for (const [name, who] of [["auto_role", "Everyone who joins"], ["verify_role", "Everyone who presses Verify"]] as const) {
+      expect(await step(w, "zaru_role_setting", w.members.admin, set(name, pass.id)), name).toMatchObject({ risk: "confirm", warnings: [`${who} will see <#${w.channels.staff.id}>, which @everyone can't.`] });
+    }
+    // another channel opened to it after the card was made
+    const done = await perform(w, "zaru_role_setting", w.members.admin, set("auto_role", pass.id), {}, () => w.home.setOverwrites(w.channels.vault.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: pass.id, allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]));
+    expect(done.executed.ok).toBe(false);
+    expect(w.live().community.autoRoleId).toBeNull();
+  });
+
+  it("refuses the quarantine role", async () => {
+    const cage = w.home.addRole({ name: "Quarantined", position: 1 });
+    setQuarantineRole(w.guild.id, cage.id);
+    for (const name of ["auto_role", "verify_role"]) expect(await refusal(w, "zaru_role_setting", w.members.owner, set(name, cage.id)), name).toMatch(/quarantine role/);
+    setQuarantineRole(w.guild.id, null);
   });
 
   it("refuses a ping role the asker can't ping", async () => {
@@ -301,6 +351,15 @@ describe("zaru_switch", () => {
       expect((await say(w, "zaru_switch", w.members.admin, flip(name, false), { tainted: true })).ok, name).toBe(!alarm);
       start(name, false);
       expect(await step(w, "zaru_switch", w.members.admin, flip(name, true)), name).toMatchObject({ risk: "low", effect: { raises: true, alarm: false } });
+    }
+  });
+
+  it("says so on a card when the avatar gate would ban", async () => {
+    for (const [action, risk] of [["kick", "low"], ["ban", "confirm"]] as const) {
+      Object.assign(w.live().moderation, { joinGateAction: action, joinGateRequireAvatar: false });
+      const { warnings, ...ready } = await step(w, "zaru_switch", w.members.admin, flip("join_gate_avatar", true));
+      expect(ready.risk).toBe(risk);
+      expect(warnings ?? []).toEqual(action === "ban" ? [expect.stringContaining("ban everyone who joins without an avatar")] : []);
     }
   });
 

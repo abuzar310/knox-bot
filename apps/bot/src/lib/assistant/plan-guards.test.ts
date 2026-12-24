@@ -53,6 +53,7 @@ describe("what a plan may do, and where", () => {
     const mentionable = (id: string) => id === "222222222222222222";
     expect(pingsBeyond("@everyone event at 9", false, mentionable)).toBe(true);
     expect(pingsBeyond("@here quick vote", false, mentionable)).toBe(true);
+    expect(pingsBeyond("@everyones turn", false, mentionable)).toBe(true);
     expect(pingsBeyond("<@&111111111111111111> come to voice", false, mentionable)).toBe(true);
     expect(pingsBeyond("<@&222222222222222222> come to voice, <@333333333333333333>", false, mentionable)).toBe(false);
     expect(pingsBeyond("@everyone event at 9", true, () => false)).toBe(false);

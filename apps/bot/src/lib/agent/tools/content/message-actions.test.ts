@@ -88,6 +88,9 @@ describe("message_action", () => {
     expect(done.outcome!.summary).toMatch(/that can't be undone$/);
     expect(done.outcome!.undo).toBeUndefined();
     expect(await refusal(w, "message_action", w.members.mod, act(link(post({ flags: MessageFlags.Crossposted }, news)), "publish"))).toMatch(/already published/);
+    // Discord wants both permissions for someone else's post
+    w.home.setOverwrites(news.id, [{ id: w.roles.mod.id, deny: ["SendMessages"] }]);
+    expect(await refusal(w, "message_action", w.members.mod, act(link(post({}, news)), "publish"))).toMatch(/You need \*\*Send Messages\*\*/);
   });
 
   it("ends only ZARU's own running polls", async () => {

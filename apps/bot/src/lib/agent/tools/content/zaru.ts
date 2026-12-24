@@ -7,14 +7,15 @@ import { z } from "zod";
 import type { GuildSettings } from "@knox/config";
 import type { ModuleId } from "@knox/shared";
 import { SETTINGS, TEXT_SETTINGS, TOGGLES, applySetting, applyText, applyToggle, toggleState } from "../../../assistant/settings-map.js";
+import { quarantineRoleOf } from "../../../role-guard.js";
 import { isSafePublicUrl } from "../../../safe-url.js";
 import { ToolRefusal } from "../../errors.js";
 import { canPingRole, checkPostText, contextConfig, nonStaffCanView, requireChannelPerms, requireGrantable } from "../../gate.js";
-import { stepEffect } from "../../policy.js";
+import { logChannelReached, stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveChannel, resolveRole, type ChannelKind } from "../../resolve.js";
 import type { AgentTool, JsonObject, PermissionKey, Prepared, StepEffect, ToolContext, ToolOutcome } from "../../types.js";
-import { P, TEXT_KINDS, driftSince, legacy, moduleOffWarning, readUndo, requireLatest, saveSettings, settingTarget, warned } from "./shared.js";
+import { P, TEXT_KINDS, driftSince, legacy, moduleOffWarning, readUndo, requireLatest, saveSettings, settingTarget, shortHash, warned } from "./shared.js";
 
 const OFF = /^(?:off|none|disable|disabled)$/i;
 
@@ -73,7 +74,7 @@ const KINDS_FOR: Record<"text" | "voice" | "category" | "any", readonly ChannelK
   text: TEXT_KINDS,
   voice: ["voice", "stage"],
   category: ["category"],
-  any: ["text", "announcement", "voice", "stage"],
+  any: ["voice", "stage"],
 };
 const BOT_NEEDS: Record<"text" | "voice" | "category" | "any", readonly PermissionKey[]> = {
   text: ["SendMessages", "EmbedLinks"],
@@ -128,13 +129,15 @@ function channelInUse(settings: GuildSettings, name: string, value: string | nul
 function channelEffect(name: string, before: string | null, after: string | null, restores = false): StepEffect {
   if (!LOG_SETTINGS.has(name)) return stepEffect({ restores });
   if (before === null || before === after) return stepEffect({ raises: true, restores });
-  return stepEffect({ lowers: true, alarm: true, restores });
+  return stepEffect({ lowers: true, alarm: true, restores, gains: shortHash(`${before}>${after}`) });
 }
 
 /** who would read what ZARU sends there, for the settings where that matters */
 function exposure(ctx: ToolContext, name: string, channelId: string | null): string[] {
   const channel = channelId ? ctx.guild.channels.cache.get(channelId) : undefined;
   if (!channel) return [];
+  if (name === "counting_channel") return ["ZARU deletes every message people write in that channel that isn't the next number."];
+  if (name === "stats_channel") return ["ZARU renames that channel to the member count and keeps it that way; Undo doesn't bring its name back."];
   if (name === "ai_chat_channel") return ["ZARU's AI will answer everyone who writes in that channel."];
   if (!LOG_SETTINGS.has(name) || !nonStaffCanView(channel, contextConfig(ctx)?.rows ?? [])) return [];
   const what = name === "modmail_channel" ? "members' private modmail" : name === "ticket_log_channel" ? "ticket transcripts" : "staff logs";
@@ -178,6 +181,7 @@ export const zaruChannelSetting: AgentTool<ChannelSettingInput, ChannelSettingPl
       const channel = await resolveChannel(ctx, input.value, { kinds: KINDS_FOR[kind] });
       await requireChannelPerms(ctx, channel, BOT_NEEDS[kind], "bot");
       requirePingThere(ctx, input.name, channel);
+      if (input.name === "counting_channel" && logChannelReached(channel, ctx.settings)) throw new ToolRefusal("protected", `ZARU logs to <#${channel.id}>, and it would delete what staff write there.`);
       value = channel.id;
     }
     const turnsOn = value !== null && switchOf(ctx.settings, input.name) === false;
@@ -207,7 +211,7 @@ export const zaruChannelSetting: AgentTool<ChannelSettingInput, ChannelSettingPl
         tool: "zaru_channel_setting",
         data: { name: input.name, before: input.before, after: input.value, toggled: input.toggled, pinged: pingedRole(ctx, input.name)?.id ?? null },
         summary: undoText(input.name, input.before, input.toggled),
-        fidelity: "full",
+        fidelity: input.name === "stats_channel" ? "partial" : "full",
       },
     };
   },
@@ -264,6 +268,7 @@ function requireRoleFor(ctx: ToolContext, name: RoleSettingName, roleId: string)
   const role = ctx.guild.roles.cache.get(roleId);
   if (!role) throw new ToolRefusal("drift", "The role it was before is gone.");
   if (name === "auto_role" || name === "verify_role") {
+    if (role.id === quarantineRoleOf(ctx.guild.id)) throw new ToolRefusal("protected", `<@&${role.id}> is the quarantine role, so ZARU won't hand it out automatically.`);
     requireGrantable(ctx, role, "automatic");
     return;
   }
@@ -273,6 +278,16 @@ function requireRoleFor(ctx: ToolContext, name: RoleSettingName, roleId: string)
   if (channel ? canPingRole(ctx, role, channel) : canPingAnywhere(ctx, role)) return;
   const where = channel ? `in <#${channel.id}>` : "in every channel of this server";
   throw new ToolRefusal("asker_permission", `You can't ping <@&${role.id}> ${where} yourself, so ZARU can't be told to.`);
+}
+
+/** the channels everyone who gets this role by itself could then see, and @everyone can't */
+function opened(ctx: ToolContext, name: RoleSettingName, roleId: string | null): string[] {
+  const role = roleId && (name === "auto_role" || name === "verify_role") ? ctx.guild.roles.cache.get(roleId) : undefined;
+  if (!role) return [];
+  const ids = [...ctx.guild.channels.cache.values()].filter((c) => !c.isThread() && c.permissionsFor(role)?.has(P.ViewChannel) && !c.permissionsFor(ctx.guild.id)?.has(P.ViewChannel)).map((c) => `<#${c.id}>`);
+  if (!ids.length) return [];
+  const who = name === "auto_role" ? "Everyone who joins" : "Everyone who presses Verify";
+  return [`${who} will see ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? ` and ${ids.length - 10} more` : ""}, which @everyone can't.`];
 }
 
 const roleText = (name: RoleSettingName, value: string | null) => (value === null ? `turn ZARU's ${SETTINGS[name]!.label} off` : `set ZARU's ${SETTINGS[name]!.label} to <@&${value}>`);
@@ -301,13 +316,15 @@ export const zaruRoleSetting: AgentTool<RoleSettingInput, RoleSettingPlan> = {
     const value = OFF.test(input.value) ? null : resolveRole(ctx, input.value).id;
     if (value === before) throw new ToolRefusal("invalid", value === null ? `ZARU's ${def.label} is already off.` : `ZARU's ${def.label} is already <@&${value}>.`);
     if (value !== null) requireRoleFor(ctx, input.name, value);
+    const warnings = opened(ctx, input.name, value);
     return {
       input: { name: input.name, value, before },
       summary: `${roleText(input.name, value)}${before ? ` (now <@&${before}>)` : ""}`,
-      risk: "low",
+      // a module that is off is worth saying, not worth a card
+      risk: warnings.length ? "confirm" : "low",
       targets: [zaruTarget(ctx, input.name, def.label)],
-      warnings: idleWarning(ctx, input.name, value),
-      effect: stepEffect({}),
+      warnings: [...warnings, ...idleWarning(ctx, input.name, value)],
+      effect: stepEffect(warnings.length ? { gains: shortHash(warnings.join()) } : {}),
     };
   },
   async execute({ input }, ctx) {
@@ -370,8 +387,9 @@ const MODERATION_OFF = "Anti-nuke, and cases for moderation done by hand, stop w
 function switchStep(ctx: ToolContext, name: string, on: boolean, restores: boolean): Omit<Prepared<SwitchInput>, "input"> {
   if (!on && ALWAYS_ON.has(name)) throw new ToolRefusal("protected", `The ${TOGGLES[name]!.label} can't be switched off: ZARU itself runs on it.`);
   const effect = switchEffect(name, on, restores);
-  const warnings = name === "moderation" && !on ? [MODERATION_OFF] : [];
-  return { summary: `turn ${TOGGLES[name]!.label} ${on ? "on" : "off"}`, risk: effect.alarm ? "confirm" : "low", targets: [zaruTarget(ctx, `switch:${name}`, TOGGLES[name]!.label)], effect, ...(warnings.length ? { warnings } : {}) };
+  const bans = on && name === "join_gate_avatar" && ctx.settings.moderation.joinGateAction === "ban";
+  const warnings = [...(name === "moderation" && !on ? [MODERATION_OFF] : []), ...(bans ? ["The join gate is set to ban, so ZARU will ban everyone who joins without an avatar."] : [])];
+  return { summary: `turn ${TOGGLES[name]!.label} ${on ? "on" : "off"}`, risk: effect.alarm || bans ? "confirm" : "low", targets: [zaruTarget(ctx, `switch:${name}`, TOGGLES[name]!.label)], effect, ...(warnings.length ? { warnings } : {}) };
 }
 
 export const zaruSwitch: AgentTool<SwitchInput, SwitchInput> = {

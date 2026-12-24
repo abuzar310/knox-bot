@@ -25,7 +25,7 @@ const undoSchema = z
 const ASKER_PERMS: Record<MessageActionName, readonly PermissionKey[]> = {
   pin: ["PinMessages"],
   unpin: ["PinMessages"],
-  publish: ["ManageMessages"],
+  publish: ["SendMessages", "ManageMessages"],
   react: ["AddReactions"],
   unreact: ["AddReactions"],
   end_poll: ["ManageMessages"],

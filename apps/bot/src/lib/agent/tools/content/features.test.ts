@@ -5,6 +5,7 @@ import { contextFor } from "../../testing/fakes.js";
 import { feed } from "./features.js";
 import { contentWorld, perform, press, refusal, say, step, takeBack, type ContentWorld } from "./testing/harness.js";
 import { memoryTables, type Tables } from "./testing/tables.js";
+import { runScheduledPosts } from "../../../../modules/community/lib/scheduled-posts.js";
 
 vi.mock("../../../../config/save-settings.js", async (original) => ({ ...(await original<object>()), persistGuildSettings: (await import("./testing/settings.js")).saveInPlace }));
 // what a feed's address leads to is another service's; the tests never go there
@@ -47,6 +48,29 @@ describe("schedule_post", () => {
     w.home.guild.name = "everyone";
     expect(await refusal(w, "schedule_post", w.members.owner, create({ text: "@{server}" }))).toMatch(/ping/);
     expect(tables.rows(scheduledPosts)).toEqual([]);
+  });
+
+  it("counts a ping with letters right behind it", async () => {
+    for (const text of ["@everyones here", "@everyone\u200bs here", "@here_ now"]) expect(await refusal(w, "schedule_post", w.members.owner, create({ text })), text).toMatch(/ping/);
+    expect((await step(w, "schedule_post", w.members.owner, create({ text: "@heroes meet at 8, write to me@home.com" }))).risk).toBe("low");
+  });
+
+  it("checks links with the server's name filled in", async () => {
+    w.home.guild.name = "dlscord-gift.com";
+    expect(await refusal(w, "schedule_post", w.members.owner, create({ text: "see https://{server}/x" }))).toMatch(/scam/);
+  });
+
+  it("pings what the saved text names, not what the server's name adds", async () => {
+    const send = async (content: string) => {
+      tables.rows(scheduledPosts).length = 0;
+      tables.add(scheduledPosts, { guildId: w.guild.id, channelId: w.channels.general.id, content, repeat: "daily", atUtc: "10:00", nextRunAt: new Date(0), createdBy: "1" });
+      await runScheduledPosts(w.client);
+      return w.discord.postsIn(w.channels.general.id).at(-1);
+    };
+    w.home.guild.name = "@everyone club";
+    expect(await send("Hi {server}")).toMatchObject({ content: "Hi @everyone club", allowed_mentions: { parse: ["users"] } });
+    expect(await send("@everyone hi")).toMatchObject({ allowed_mentions: { parse: ["users", "everyone"] } });
+    expect(await send("<@&123456789012345678> hi")).toMatchObject({ allowed_mentions: { parse: ["users", "roles"] } });
   });
 
   it("checks the text, the time, the limit and the channel", async () => {

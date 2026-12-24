@@ -1122,7 +1122,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         .insert(customTags)
         .values({ guildId: guild.id, name, content: content.slice(0, 1800), authorId: invoker.id })
         .onConflictDoUpdate({ target: [customTags.guildId, customTags.name], set: { content: content.slice(0, 1800), authorId: invoker.id } });
-      return `tag \`${name}\` saved; ?${name} or /tag show posts it`;
+      return `tag \`${name}\` saved; /tag get ${name} posts it`;
     }
     case "add_auto_response":
     case "remove_auto_response": {

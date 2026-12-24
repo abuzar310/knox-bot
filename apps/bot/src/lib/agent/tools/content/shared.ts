@@ -101,7 +101,8 @@ export async function boundMessage(ctx: ToolContext, channelId: string, messageI
 
 // ───────────────────────────────────────────────────────────── texts
 
-const MASS_PING = /@\s*(?:everyone|here)\b/i;
+// no word end: discord.js, for one, reads "@everyones" as a ping too
+const MASS_PING = /@\s*(?:everyone|here)/i;
 const ROLE_PING = /<@&\d+>/;
 const ANY_MENTION = /<@!?\d+>/;
 /** a placeholder right behind an @ is filled in later, when nobody looks at it any more */
@@ -113,6 +114,7 @@ const FILLED_PING = /@[!&]?\{/;
  */
 export function checkStoredText(ctx: ToolContext, text: string, opts: { slash: string; rendered?: string; noPeople?: boolean }): string {
   const clean = checkPostText(ctx, text);
+  if (opts.rendered) checkPostText(ctx, opts.rendered);
   for (const said of [clean, opts.rendered ?? ""].map((t) => cleanText(t, 4_000))) {
     if (MASS_PING.test(said) || ROLE_PING.test(said)) {
       throw new ToolRefusal("blocked_text", `ZARU posts that again later on its own, so through me it can't ping @everyone, @here or a role. ${opts.slash} can.`);

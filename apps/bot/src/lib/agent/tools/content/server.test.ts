@@ -121,6 +121,23 @@ describe("block_words", () => {
     expect(now()).toEqual(["alpha", "beta", "*gamma*", "later"]);
   });
 
+  it("names the words it adds", async () => {
+    expect((await step(w, "block_words", w.members.admin, words("add", "Delta", "alpha", "*eps*"))).warnings).toEqual(["ℹ️ New blocked words: ||delta|| ||*eps*||."]);
+  });
+
+  it("clears only the words its card listed", async () => {
+    const done = await perform(w, "block_words", w.members.admin, words("clear"), {}, () => now().splice(0, 1, "later"));
+    expect(done.executed.ok).toBe(false);
+    expect(now()).toEqual(["later", "beta", "*gamma*"]);
+  });
+
+  it("asks before an Undo takes out a word when the list changed since", async () => {
+    const done = await perform(w, "block_words", w.members.admin, words("add", "delta"));
+    expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: true, prepared: { risk: "low" } });
+    for (const action of ["remove", "add"]) await perform(w, "block_words", w.members.owner, words(action, "delta"));
+    expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: true, prepared: { risk: "confirm", warnings: [expect.stringContaining("||delta||")] } });
+  });
+
   it("writes Discord's own rule in the asker's name", async () => {
     await perform(w, "block_words", w.members.admin, words("add", "delta"));
     const rule = w.rest.find("POST", /\/auto-moderation\/rules$/)!;

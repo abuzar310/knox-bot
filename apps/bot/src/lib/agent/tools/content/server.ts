@@ -13,7 +13,7 @@ import { resolveChannel } from "../../resolve.js";
 import { oneLine, quoted } from "../../sanitize.js";
 import type { ActionType } from "../../../assistant/actions.js";
 import type { AgentTool, JsonObject, Prepared, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { TEXT_KINDS, driftSince, legacy, plural, readUndo, requireLatest, settingTarget, shownLink } from "./shared.js";
+import { TEXT_KINDS, driftSince, legacy, plural, readUndo, requireLatest, settingTarget, shortHash, shownLink } from "./shared.js";
 
 // ───────────────────────────────────────────────────────────── server_setting
 
@@ -251,7 +251,7 @@ function spoilers(words: readonly string[]): string {
 }
 
 function wordEffect(plan: { add: readonly string[]; drop: readonly string[] }, restores = false): StepEffect {
-  return plan.drop.length ? stepEffect({ lowers: true, restores, fanout: plan.drop.length }) : stepEffect({ raises: true, restores });
+  return plan.drop.length ? stepEffect({ lowers: true, restores, fanout: plan.drop.length, gains: shortHash([...plan.drop].sort().join(",")) }) : stepEffect({ raises: true, restores });
 }
 
 /** adds and removes exactly these entries; the note is there when Discord refused its own rule */
@@ -314,7 +314,7 @@ export const blockWords: AgentTool<BlockWordsInput, BlockWordsPlan> = {
       risk: drop.length ? "confirm" : "low",
       targets: [wordsTarget(ctx)],
       ...(drop.length ? { count: drop.length } : {}),
-      warnings: [...(drop.length ? [`These words won't be blocked any more: ${spoilers(drop)}.`] : []), ...(missing ? [`${plural(missing, "word")} you named ${missing === 1 ? "isn't" : "aren't"} on the list.`] : [])],
+      warnings: [...(input.action === "add" ? [`ℹ️ New blocked words: ${spoilers(add)}.`] : []), ...(drop.length ? [`These words won't be blocked any more: ${spoilers(drop)}.`] : []), ...(missing ? [`${plural(missing, "word")} you named ${missing === 1 ? "isn't" : "aren't"} on the list.`] : [])],
       effect: wordEffect(plan),
     };
   },
@@ -338,7 +338,8 @@ export const blockWords: AgentTool<BlockWordsInput, BlockWordsPlan> = {
     return {
       input: plan as JsonObject,
       summary: changeLine(plan),
-      risk: "low",
+      // someone changed the list since, maybe adding the same word again on purpose: the card names what goes
+      risk: plan.drop.length && (await requireLatest(ctx, [wordsTarget(ctx).id]).then(() => false, () => true)) ? "confirm" : "low",
       targets: [wordsTarget(ctx)],
       ...(plan.drop.length ? { count: plan.drop.length, warnings: [`These words won't be blocked any more: ${spoilers(plan.drop)}.`] } : {}),
       effect: wordEffect(plan, true),

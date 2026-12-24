@@ -84,6 +84,10 @@ describe("runLegacyAction", () => {
     }
   });
 
+  it("names the command that posts a saved tag", async () => {
+    expect((await run({ type: "create_tag", args: { name: "Big rules", text: "Be kind" } })).line).toBe("tag `big-rules` saved; /tag get big-rules posts it");
+  });
+
   it("finds what a plan calls by a nickname of its own", async () => {
     const created = new Map([["nickname-for-it", w.channels.staff.id], ["role:the-helpers", w.roles.vip.id]]);
     const { touchedIds } = await run({ type: "set_slowmode", args: { channel: "nickname-for-it", seconds: 3 } }, { created });

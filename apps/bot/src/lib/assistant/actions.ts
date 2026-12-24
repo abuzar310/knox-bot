@@ -430,7 +430,7 @@ export function postMentions(text: string, pingAll: boolean, mentionable: (roleI
  */
 export function pingsBeyond(text: string, pingAll: boolean, mentionable: (roleId: string) => boolean): boolean {
   if (pingAll) return false;
-  if (/@(everyone|here)\b/.test(text)) return true;
+  if (/@(everyone|here)/.test(text)) return true;
   return [...text.matchAll(/<@&(\d{17,20})>/g)].some((m) => !mentionable(m[1]!));
 }
 
