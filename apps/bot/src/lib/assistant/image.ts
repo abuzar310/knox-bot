@@ -51,46 +51,65 @@ function cdnName(raw: string): string {
   }
 }
 
-/** an image from the public web: every redirect hop is checked again, and the body stops at maxBytes */
-export async function downloadImage(raw: string, maxBytes = MAX_IMAGE_BYTES): Promise<{ bytes: Buffer; type: string }> {
+type Wanted = {
+  maxBytes: number;
+  accept: string;
+  kind: "image" | "file";
+  /** which addresses may be asked, the first one and every one it leads to */
+  allowed(url: string): Promise<boolean> | boolean;
+  /** throws when the answer is of another type */
+  checkType?(type: string): void;
+};
+
+/** a file over the public web: every redirect hop is checked again, and the body stops at maxBytes */
+async function download(raw: string, { maxBytes, accept, kind, allowed, checkType }: Wanted): Promise<{ bytes: Buffer; type: string }> {
   let current = raw;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    if (!(await isSafePublicUrl(current))) throw new Error(NOT_PUBLIC);
+    if (!(await allowed(current)) || !(await isSafePublicUrl(current))) throw new Error(NOT_PUBLIC);
     // fetch looks the name up again: the dispatcher checks the address it really dials, so a DNS answer that
     // changes after the check above (DNS rebinding) still can't reach this PC or the LAN
-    const res = await fetch(current, { redirect: "manual", headers: { accept: "image/*" }, signal: AbortSignal.timeout(TIMEOUT_MS), dispatcher: publicOnlyDispatcher() } as RequestInit).catch((err: unknown) => {
+    const res = await fetch(current, { redirect: "manual", headers: { accept }, signal: AbortSignal.timeout(TIMEOUT_MS), dispatcher: publicOnlyDispatcher() } as RequestInit).catch((err: unknown) => {
       if (isPrivateAddressRefusal(err)) throw new Error(NOT_PUBLIC);
       return null;
     });
-    if (!res) throw new Error("I couldn't download that image");
+    if (!res) throw new Error(`I couldn't download that ${kind}`);
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
       await res.body?.cancel().catch(() => undefined);
-      if (!location) throw new Error("I couldn't download that image");
+      if (!location) throw new Error(`I couldn't download that ${kind}`);
       current = new URL(location, current).toString();
       continue;
     }
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
-      throw new Error(`that link answered ${res.status}, not an image`);
-    }
     const type = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-    if (!type.startsWith("image/")) {
+    try {
+      if (!res.ok) throw new Error(`that link answered ${res.status}, not ${kind === "image" ? "an image" : "a file"}`);
+      checkType?.(type);
+      if (Number(res.headers.get("content-length") ?? 0) > maxBytes) throw new Error(tooBig(kind, maxBytes));
+    } catch (err) {
       await res.body?.cancel().catch(() => undefined);
-      throw new Error("that link isn't an image");
+      throw err;
     }
-    if (Number(res.headers.get("content-length") ?? 0) > maxBytes) {
-      await res.body?.cancel().catch(() => undefined);
-      throw new Error(tooBig(maxBytes));
-    }
-    return { bytes: await readCapped(res, maxBytes), type };
+    return { bytes: await readCapped(res, kind, maxBytes), type };
   }
   throw new Error("that link redirects too many times");
 }
 
-const tooBig = (maxBytes: number) => `that image is over ${maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / 1024 / 1024)} MB` : `${Math.round(maxBytes / 1024)} KB`}`;
+/** an image from the public web */
+export function downloadImage(raw: string, maxBytes = MAX_IMAGE_BYTES): Promise<{ bytes: Buffer; type: string }> {
+  const checkType = (type: string): void => {
+    if (!type.startsWith("image/")) throw new Error("that link isn't an image");
+  };
+  return download(raw, { maxBytes, accept: "image/*", kind: "image", allowed: () => true, checkType });
+}
 
-async function readCapped(res: Response, maxBytes: number): Promise<Buffer> {
+/** any file somebody attached in Discord, from its own CDN and nowhere else; what it is, its bytes have to say */
+export function downloadCdnFile(raw: string, maxBytes: number): Promise<{ bytes: Buffer; type: string }> {
+  return download(raw, { maxBytes, accept: "*/*", kind: "file", allowed: isDiscordCdnUrl });
+}
+
+const tooBig = (kind: Wanted["kind"], maxBytes: number) => `that ${kind} is over ${maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / 1024 / 1024)} MB` : `${Math.round(maxBytes / 1024)} KB`}`;
+
+async function readCapped(res: Response, kind: Wanted["kind"], maxBytes: number): Promise<Buffer> {
   if (!res.body) return Buffer.alloc(0);
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -101,7 +120,7 @@ async function readCapped(res: Response, maxBytes: number): Promise<Buffer> {
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel().catch(() => undefined);
-      throw new Error(tooBig(maxBytes));
+      throw new Error(tooBig(kind, maxBytes));
     }
     chunks.push(value);
   }

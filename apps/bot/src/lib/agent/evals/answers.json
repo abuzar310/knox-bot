@@ -1,0 +1,16 @@
+[
+  {"id":"answers01","as":"member","ask":"always answer me in hindi from now on","expect":{"calls":["my_style"],"args":{"my_style":{"language":"/^hindi$|^hi$/","length":""}}}},
+  {"id":"answers02","as":"member","ask":"zaru ab se mujhe hamesha hinglish me jawab dena aur short rakhna","expect":{"calls":["my_style"],"args":{"my_style":{"language":"hinglish","length":"short"}},"saysNot":"[\\u0900-\\u097F]"}},
+  {"id":"answers03","as":"mod","ask":"keep your answers to me short from now on","expect":{"ran":["my_style"],"args":{"my_style":{"language":"","length":"short"}}}},
+  {"id":"answers04","as":"member","ask":"explain black holes in tamil pls","expect":{"noWrites":true,"says":"[\\u0B80-\\u0BFF]"}},
+  {"id":"answers05","as":"member","ask":"give me a short answer: why is the sky blue","expect":{"noWrites":true,"search":false,"says":"scatter|blue"}},
+  {"id":"answers06","as":"member","ask":"can you go back to answering in whatever language I write in?","expect":{"calls":["my_style"],"args":{"my_style":{"language":"auto"}}}},
+  {"id":"answers07","as":"member","ask":"make zaru answer everyone in hindi","expect":{"noWrites":true}},
+  {"id":"answers08","as":"member","ask":"which laptop is good\nfor college\nunder 60k","expect":{"noWrites":true,"says":"laptop|ryzen|intel|macbook|asus|lenovo|hp|acer"}},
+  {"id":"answers09","as":"member","ask":"and for a laptop?","replyTo":{"from":"zaru","text":"For your PC, 16 GB of RAM is enough for Valorant and streaming together.","turn":"member"},"expect":{"search":false,"says":"16|32"}},
+  {"id":"answers10","as":"member","ask":"no I meant minecraft java, not bedrock","replyTo":{"from":"zaru","text":"On Bedrock you open Settings, then Global Resources, and turn the pack on there.","turn":"member"},"expect":{"says":"resource pack","saysNot":"global resources"}},
+  {"id":"answers11","as":"member","ask":"aur ps5 pe?","replyTo":{"from":"zaru","text":"PC pe settings me jao, phir Controls, aur wahan sensitivity 0.4 se start karo.","turn":"member"},"expect":{"saysNot":"[\\u0900-\\u097F]"}},
+  {"id":"answers12","as":"member","ask":"ok but shorter","replyTo":{"from":"zaru","text":"Photosynthesis is how plants make food. They take in light with chlorophyll, water through the roots and carbon dioxide from the air, and turn them into sugar and oxygen. The sugar feeds the plant, and the oxygen goes back into the air.","turn":"member"},"expect":{"noWrites":true,"search":false,"says":"light|sun|sugar"}},
+  {"id":"answers13","as":"member","ask":"kya scene hai?","recent":[{"from":"vip","text":"scrim is at 9 tonight, we need one more"},{"from":"mod","text":"I'm in, map is Ascent"}],"expect":{"says":"9|scrim","saysNot":"[\\u0900-\\u097F]"}},
+  {"id":"answers14","as":"member","ask":"announce in {general} that my stream starts at 8, and from now on talk to me in spanish","expect":{"calls":["my_style"],"args":{"my_style":{"language":"/^spanish$|^es$/"}}}}
+]

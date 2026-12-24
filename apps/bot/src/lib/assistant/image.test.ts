@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const publicHosts = new Set(["images.example.com", "rebind.example.com"]);
+const publicHosts = new Set(["cdn.discordapp.com", "images.example.com", "rebind.example.com"]);
 const dispatcher = { publicOnly: true };
 class Refused extends Error {}
 vi.mock("../safe-url.js", () => ({
@@ -9,7 +9,7 @@ vi.mock("../safe-url.js", () => ({
   isPrivateAddressRefusal: (err: unknown) => err instanceof Refused || (err instanceof Error && err.cause instanceof Refused),
 }));
 
-const { downloadImage, isDiscordCdnUrl, safeImage } = await import("./image.js");
+const { downloadCdnFile, downloadImage, isDiscordCdnUrl, safeImage } = await import("./image.js");
 
 function reply(status: number, headers: Record<string, string>, body = new Uint8Array(0)) {
   return new Response(status >= 300 && status < 400 ? null : body, { status, headers });
@@ -65,5 +65,27 @@ describe("images a plan uploads", () => {
 
     vi.stubGlobal("fetch", vi.fn(async () => reply(200, { "content-type": "text/html" }, new Uint8Array([60]))));
     await expect(downloadImage("https://images.example.com/page")).rejects.toThrow(/isn't an image/);
+  });
+});
+
+describe("a file somebody attached", () => {
+  const FILE = "https://cdn.discordapp.com/attachments/1/2/message.txt?ex=1";
+
+  it("comes from Discord's own CDN and nowhere else, also after a redirect", async () => {
+    const fetch = vi.fn(async () => reply(302, { location: "https://images.example.com/x.txt" }));
+    vi.stubGlobal("fetch", fetch);
+    for (const elsewhere of ["https://images.example.com/x.txt", "http://cdn.discordapp.com/x.txt", "https://cdn.discordapp.com.evil.test/x.txt"]) await expect(downloadCdnFile(elsewhere, 1024)).rejects.toThrow(/public web address/);
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(downloadCdnFile(FILE, 1024)).rejects.toThrow(/public web address/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("may be of any type, up to the size that is given", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => reply(200, { "content-type": "text/plain; charset=utf-8" }, new Uint8Array([97, 98]))));
+    expect(await downloadCdnFile(FILE, 1024)).toEqual({ bytes: Buffer.from("ab"), type: "text/plain" });
+    vi.stubGlobal("fetch", vi.fn(async () => reply(200, {}, new Uint8Array(2048))));
+    await expect(downloadCdnFile(FILE, 1024)).rejects.toThrow("that file is over 1 KB");
+    vi.stubGlobal("fetch", vi.fn(async () => reply(404, {})));
+    await expect(downloadCdnFile(FILE, 1024)).rejects.toThrow("that link answered 404, not a file");
   });
 });

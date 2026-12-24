@@ -10,6 +10,7 @@ const ai = vi.hoisted(() => {
 vi.mock("../../../lib/agent/entry.js", async (original) => ({ ...(await original<object>()), startAgentTurn: ai.start }));
 vi.mock("../../../lib/assistant/chat.js", async (original) => ({ ...(await original<object>()), conversationalReply: ai.chat }));
 
+import { clearAgentRuntimeForTests, setAgentRuntime } from "../../../lib/agent/runtime.js";
 import { createWorld, type World } from "../../../lib/agent/testing/fakes.js";
 import { handlePrefixMessage } from "../../../lib/prefix-message.js";
 import adminModule from "../index.js";
@@ -29,7 +30,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-type Given = { question?: string; image?: unknown; private?: boolean; member?: GuildMember; channel?: GuildTextBasedChannel };
+type Given = { question?: string; image?: unknown; private?: boolean; deep?: boolean; member?: GuildMember; channel?: GuildTextBasedChannel };
 function use(given: Given = {}) {
   const member = given.member ?? w.members.member;
   const channel = given.channel ?? w.channels.general;
@@ -44,7 +45,7 @@ function use(given: Given = {}) {
     memberPermissions: channel.permissionsFor(member),
     deferred: false,
     replied: false,
-    options: { getString: () => given.question ?? "who made discord", getAttachment: () => given.image ?? null, getBoolean: () => given.private ?? null },
+    options: { getString: () => given.question ?? "who made discord", getAttachment: () => given.image ?? null, getBoolean: (name: string) => (name === "deep" ? given.deep : given.private) ?? null },
     deferReply: async (o: unknown) => {
       steps.push(["defer", o]);
       interaction.deferred = true;
@@ -62,8 +63,9 @@ describe("/ask", () => {
     expect(json.default_member_permissions ?? null).toBeNull();
     expect(json.options!.map((o) => [o.name, o.type, o.required ?? false])).toEqual([
       ["question", ApplicationCommandOptionType.String, true],
-      ["image", ApplicationCommandOptionType.Attachment, false],
+      ["file", ApplicationCommandOptionType.Attachment, false],
       ["private", ApplicationCommandOptionType.Boolean, false],
+      ["deep", ApplicationCommandOptionType.Boolean, false],
     ]);
     expect(adminModule.commands).toContain(askCommand);
   });
@@ -76,6 +78,27 @@ describe("/ask", () => {
     expect(started().source.interaction).toBe(a.interaction);
     // the AI defers and answers by itself
     expect(a.steps).toEqual([]);
+  });
+
+  it("asks the stronger model with deep:True, and is answered the normal way past its limits", async () => {
+    await use().run();
+    expect(started().profile).toBeUndefined();
+    ai.start.mockClear();
+    await use({ deep: true }).run();
+    // the AI isn't running in this world: nothing of it is loaded, and the chat from before may answer
+    expect(started()).not.toHaveProperty("profile");
+    setAgentRuntime({ registry: {} as never, store: w.store });
+    vi.stubEnv("ANTHROPIC_API_KEY", "test");
+    vi.stubEnv("AI_DEEP_DAILY_USD", "0");
+    try {
+      ai.start.mockClear();
+      await use({ deep: true, private: true }).run();
+      expect(started()).toMatchObject({ label: "deep", private: true, profile: { job: "deep" } });
+      expect(await started().profile.allowed()).toEqual({ go: "plain", line: "Answered the normal way: Think harder isn't available right now." });
+    } finally {
+      clearAgentRuntimeForTests();
+      vi.unstubAllEnvs();
+    }
   });
 
   it("answers in private when asked to, and where the member could not have written", async () => {

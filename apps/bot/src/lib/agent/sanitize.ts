@@ -188,6 +188,34 @@ export function defangUrls(text: string): string {
   return out.replace(BARE_HOST, (host) => host.replace(DOT_CHARS, "[.]")).replace(IPV4, "$1[.]$2[.]$3[.]$4");
 }
 
+// ───────────────────────────────────────────────────────────── the text of a file
+
+/** what nobody sees in a file, except line breaks, tabs, and what joins letters and emoji (U+200C, U+200D, U+FE0F) */
+const UNSEEN_IN_FILE = /(?![\n\t\u200C\u200D\uFE0F])[\p{Cc}\p{Cf}\p{Co}\p{Cs}\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u{E0000}-\u{E007F}\u034F\u115F\u1160\u3164\uFFA0]/gu;
+const WWW_HOST = /(?<![\p{L}\p{N}.])www[.。｡．][^\s<>"'`\\/?#]+/giu;
+
+/** links with "://" or "www." broken; "config.json" and "message.content" are no links and stay */
+function defangAddresses(text: string): string {
+  let out = text;
+  for (let before = ""; before !== out; ) {
+    before = out;
+    out = out.replace(SCHEME_URL, (_url, host: string) => host.replace(DOT_CHARS, "[.]"));
+  }
+  return out.replace(WWW_HOST, (host) => host.replace(DOT_CHARS, "[.]"));
+}
+
+/**
+ * The text of an attached file as Claude may see it: tabs, indentation, letters and names in code stay as they are, so
+ * code comes back the way it was sent. What nobody can see goes, links are broken, and ZARU's own tags are taken apart;
+ * when only the fully cleaned text shows such a tag, that text is used instead.
+ */
+export function fileText(text: string): string {
+  const typed = defangAddresses(stripTrustedTags(String(text ?? "").replace(/\r\n?/g, "\n").replace(UNSEEN_IN_FILE, "")));
+  const clean = cleanText(typed, Infinity);
+  // tags again at the end: taking "x://" away can put a bracket right before a tag name
+  return stripTrustedTags(stripTrustedTags(clean) === clean ? typed : clean);
+}
+
 // ───────────────────────────────────────────────────────────── untrusted blocks
 
 const NONCE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -203,15 +231,18 @@ function attribute(value: string): string {
   return value.replace(/["<>\\]/g, "").replace(/\s+/g, " ");
 }
 
-/** <untrusted n="nonce" source=… author_id=…>cleaned, tag-stripped, URL-defanged text</untrusted n="nonce"> */
-export function untrustedBlock(u: Omit<UntrustedText, "source"> & { source: UntrustedSource }, nonce: string): string {
+/**
+ * <untrusted n="nonce" source=… author_id=…>cleaned, tag-stripped, URL-defanged text</untrusted n="nonce">
+ * asFile: the text of a file, which keeps its shape (fileText)
+ */
+export function untrustedBlock(u: Omit<UntrustedText, "source"> & { source: UntrustedSource }, nonce: string, opts: { asFile?: boolean } = {}): string {
   const attrs = [`n="${attribute(nonce)}"`, `source="${attribute(u.source)}"`];
   if (u.authorId && SNOWFLAKE.test(u.authorId)) attrs.push(`author_id="${u.authorId}"`);
   if (u.channelId && SNOWFLAKE.test(u.channelId)) attrs.push(`channel_id="${u.channelId}"`);
   if (u.messageId && SNOWFLAKE.test(u.messageId)) attrs.push(`message_id="${u.messageId}"`);
   if (u.url) attrs.push(`url="${attribute(defangUrls(cleanText(u.url, 300)))}"`);
   // tags again at the end: taking "x://" away can put a bracket right before a tag name
-  const body = stripTrustedTags(defangUrls(stripTrustedTags(cleanText(u.text, UNTRUSTED_MAX))));
+  const body = opts.asFile ? cut(fileText(u.text), UNTRUSTED_MAX) : stripTrustedTags(defangUrls(stripTrustedTags(cleanText(u.text, UNTRUSTED_MAX))));
   return `<untrusted ${attrs.join(" ")}>${body}</untrusted n="${attribute(nonce)}">`;
 }
 

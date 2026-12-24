@@ -183,6 +183,21 @@ export const AGENT_LIMITS: Record<AgentMode, TurnLimits> = {
   },
 };
 
+/** Think harder: a member's answer on the staff's model. The members' tools and their few writes, with more time and room to think */
+export const DEEP_LIMITS: TurnLimits = {
+  ...AGENT_LIMITS.answer,
+  maxRequests: 6,
+  wallClockMs: 120_000,
+  // a request that searches can cost $0.10 on that model: with less, the money would be spent and the answer cut off
+  maxUsd: 0.2,
+  maxToolResultTokens: 30_000,
+  maxReads: 5,
+  streamIdleMs: 45_000,
+};
+/** uses a day (UTC), of one member and of one server */
+export const DEEP_PER_MEMBER = 2;
+export const DEEP_PER_GUILD = 10;
+
 /** the rest of §1.4's table, which TurnLimits doesn't carry: per-call caps the registry and the loop apply */
 export const AGENT_EXTRA_LIMITS: Record<AgentMode, { readMessagesLimit: number; webSearchMaxUses: number; webFetchMaxUses: number; pauseTurnResumes: number; parallelReads: number; timeToFirstByteMs: number }> = {
   agent: { readMessagesLimit: 50, webSearchMaxUses: 5, webFetchMaxUses: 3, pauseTurnResumes: 3, parallelReads: 8, timeToFirstByteMs: 120_000 },
@@ -244,5 +259,24 @@ export function agentCaps(env: Env = process.env): AgentCaps {
     confirmTtlMinutes: int("AI_CONFIRM_TTL_MIN", 10, 1),
     undoHours: int("AI_UNDO_HOURS", 24, 1),
     logExpired: envSwitch(env, "AI_LOG_EXPIRED", false),
+  };
+}
+
+// ───────────────────────────────────────────────────────────── answers (design-wave2.md §6.3)
+
+export type AnswerSettings = {
+  /** what Think harder may cost in a day, in the whole bot; 0 switches it off */
+  deepDailyUsd: number;
+  /** the rest of a long public answer goes in a thread */
+  answerThreads: boolean;
+  /** how long the AI channel waits for the next of several quick messages; 0: not at all */
+  burstMs: number;
+};
+
+export function answerSettings(env: Env = process.env): AnswerSettings {
+  return {
+    deepDailyUsd: envNumber(env, "AI_DEEP_DAILY_USD", 0.6, { min: 0 }),
+    answerThreads: envSwitch(env, "AI_ANSWER_THREADS", true),
+    burstMs: envNumber(env, "AI_BURST_MS", 1_200, { min: 0, max: 4_000, integer: true }),
   };
 }

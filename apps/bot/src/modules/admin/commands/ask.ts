@@ -1,9 +1,9 @@
-// /ask: a question to ZARU's AI from anyone, with a picture if they like, and only for themselves if they like
+// /ask: a question to ZARU's AI from anyone, with a picture or text file if they like, and only for themselves if they like
 // (design.md §1.1, N3). It obeys the same limits as every other question, but always says why when there is no answer.
 import { ChannelType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder, type ChatInputCommandInteraction, type Message } from "discord.js";
 import type { KnoxCommand } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
-import { startAgentTurn } from "../../../lib/agent/entry.js";
+import { agentReady, startAgentTurn } from "../../../lib/agent/entry.js";
 import { conversationalReply } from "../../../lib/assistant/chat.js";
 import { replayedByCatchUp } from "../../../lib/prefix-message.js";
 import { describeAsker, resolveKnoxRank } from "../../../permissions/resolve.js";
@@ -46,10 +46,11 @@ export const askCommand: KnoxCommand = {
   requiredRank: "member",
   data: new SlashCommandBuilder()
     .setName("ask")
-    .setDescription("Ask ZARU anything: this server, a picture, the web")
+    .setDescription("Ask ZARU anything: this server, a picture or file, the web")
     .addStringOption((o) => o.setName("question").setDescription("What do you want to know?").setRequired(true).setMaxLength(1500))
-    .addAttachmentOption((o) => o.setName("image").setDescription("A picture to look at (JPEG, PNG, GIF or WebP, up to 5 MB)").setRequired(false))
-    .addBooleanOption((o) => o.setName("private").setDescription("Only you see the answer").setRequired(false)),
+    .addAttachmentOption((o) => o.setName("file").setDescription("A picture (up to 5 MB) or a text file (up to 1 MB) to look at").setRequired(false))
+    .addBooleanOption((o) => o.setName("private").setDescription("Only you see the answer").setRequired(false))
+    .addBooleanOption((o) => o.setName("deep").setDescription("Think harder: slower and more careful, a few times a day").setRequired(false)),
   async execute(interaction, { client }) {
     let text = interaction.options.getString("question", true);
     if (isTyped(interaction)) {
@@ -64,8 +65,11 @@ export const askCommand: KnoxCommand = {
       return;
     }
     const inPrivate = answersInPrivate(interaction);
-    const source = { kind: "interaction", interaction, attachment: interaction.options.getAttachment("image") } as const;
-    if ((await startAgentTurn({ client, source, text, entry: "slash_ask", private: inPrivate })) === "handled") return;
+    const source = { kind: "interaction", interaction, attachment: interaction.options.getAttachment("file") } as const;
+    const { guild } = interaction;
+    // past its limits the question is answered the normal way, with a line that says so
+    const deep = interaction.options.getBoolean("deep") && guild && agentReady() ? { label: "deep", profile: (await import("../../../lib/agent/more/deep.js")).deepProfile(client, guild, interaction.user.id, "plain") } : {};
+    if ((await startAgentTurn({ client, source, text, entry: "slash_ask", private: inPrivate, ...deep })) === "handled") return;
     if (!interaction.deferred) await interaction.deferReply(inPrivate ? { flags: MessageFlags.Ephemeral } : {});
     await interaction.editReply({ content: (await chatAnswer(interaction, client, text))?.slice(0, 1900) || NO_ANSWER, allowedMentions: { parse: [] } });
   },
