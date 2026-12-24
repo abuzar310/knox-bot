@@ -78,10 +78,16 @@ describe("contact_staff", () => {
     const end = (toolsUsed: string[], over: object = {}) => ({ turnId: "t1", mode: "answer", settings: w.settings, result: { toolsUsed }, ...over }) as unknown as TurnEnd;
     await contactStaff.execute({ input: { about: "report" }, summary: "", risk: "read", targets: [] }, await contextFor(w, member, { turnId: "t1" }));
     expect(underAnswer(end(["contact_staff"]))!.rows[0]!.toJSON().components).toMatchObject([{ custom_id: "knox:ai:kb:staff:t1:report", label: "Talk to staff" }]);
-    expect(underAnswer(end(["contact_staff", "staff_list"]))).toBeNull();
-    w.settings.features.ticketCategoryId = null;
-    expect(underAnswer(end(["contact_staff", "staff_list"]))).not.toBeNull();
+    expect(underAnswer(end(["contact_staff", "staff_list"]))!.rows).toHaveLength(1);
     expect(underAnswer(end([], { turnId: "other" }))).toBeNull();
+  });
+
+  it("also goes under an answer that named the staff, where members can open tickets", () => {
+    const end = (over: object = {}) => ({ turnId: "t3", mode: "answer", settings: w.settings, result: { toolsUsed: ["staff_list"] }, ...over }) as unknown as TurnEnd;
+    expect(underAnswer(end())!.rows[0]!.toJSON().components).toMatchObject([{ custom_id: "knox:ai:kb:staff:t3:question" }]);
+    expect(underAnswer(end({ mode: "agent" }))).toBeNull();
+    w.settings.features.ticketCategoryId = null;
+    expect(underAnswer(end())).toBeNull();
   });
 });
 

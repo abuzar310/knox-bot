@@ -44,7 +44,7 @@ export const knowledge: AgentArea = {
     return topic && (await contact()).lineFor(turn, topic);
   },
   async under(turn) {
-    return notesOf(turn.turnId).contact ? (await contact()).underAnswer(turn) : null;
+    return notesOf(turn.turnId).contact || turn.result.toolsUsed.includes("staff_list") ? (await contact()).underAnswer(turn) : null;
   },
   async after(turn, messageIds) {
     if (Object.keys(notesOf(turn.turnId)).length) await (await import("../kb/report.js")).keepGap(turn, messageIds);

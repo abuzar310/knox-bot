@@ -135,7 +135,8 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async recent(guildId, { requesterId, sinceMinutes, limit }) {
         const rows = [...plans.values()].filter((p) => p.guildId === guildId && p.requesterId === requesterId && p.createdAt.getTime() >= now() - sinceMinutes * 60_000);
-        rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        // two made in the same millisecond: the later one first
+        rows.reverse().sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
         return copy(rows.slice(0, limit)).map((p) => (p.status === "pending" && !live(p.expiresAt) ? { ...p, status: "expired" as const } : p));
       },
       async expireDue() {

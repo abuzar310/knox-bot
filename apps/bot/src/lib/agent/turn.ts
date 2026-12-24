@@ -30,7 +30,7 @@ import { agentRuntime } from "./runtime.js";
 import { cut } from "./sanitize.js";
 import { contextBaseFor, createdRegistry, makeToolContext, prepareCall } from "./step.js";
 import type { AgentMode, AgentRuntime, Asker, PlanRecord, TurnEntry, TurnFinish, TurnResult, TurnSpec } from "./types.js";
-import { CANCELLED, DROPPED, NO_PINGS, REPLACED, REPLACED_ELSEWHERE, closeCard, cutLine, isUndoPlan, safeLine, ticketButton, wasPersonal } from "./ui/cards.js";
+import { CANCELLED, DROPPED, NO_PINGS, REPLACED, REPLACED_ELSEWHERE, closeCard, cutLine, isUndoPlan, safeLine, wasPersonal } from "./ui/cards.js";
 import { HELD_NOTICE } from "./ui/leak-guard.js";
 import { resetPlansForTests, stopAllPlans, stopReason } from "./ui/plan-runner.js";
 import { registerRunningTurn, runningPlansOf } from "./ui/running.js";
@@ -606,7 +606,6 @@ async function close(turn: Turn, turnId: string, streamer: TurnStreamer, result:
   const { settings } = turn.config;
   const { store } = turn.runtime;
   const { guild } = member;
-  const staffButton = who.mode === "answer" && result.toolsUsed.includes("staff_list") && !!settings.features.ticketCategoryId && settings.moduleFlags.community;
 
   // nobody could open a held answer after the restart, so half of one isn't kept for [Show me] either
   const interrupted = result.status === "stopped" && turn.controller.signal.reason === GOING_DOWN;
@@ -630,7 +629,7 @@ async function close(turn: Turn, turnId: string, streamer: TurnStreamer, result:
   // behind [Show me] nobody would read it, and a card without words has no place for it
   const apart = end.held || !result.text;
   const extras: FinishExtras = {
-    rows: [...(staffButton ? [new ActionRowBuilder<ButtonBuilder>().addComponents(ticketButton())] : []), ...(under?.rows ?? [])],
+    rows: [...(under?.rows ?? [])],
     line: [line, under?.line, apart ? null : cards].filter(Boolean).join(" · ") || undefined,
   };
   // a card that this turn changes: once its plan is cancelled the new card may count, and never both

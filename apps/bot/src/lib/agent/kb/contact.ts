@@ -46,13 +46,12 @@ const ABOUT: ReadonlySet<string> = new Set<ContactAbout>(["question", "appeal", 
 /** ref: a turn's id, q-<question id>, or p-<key> for words that are only in memory */
 export const staffRow = (ref: string, about: ContactAbout): ActionRowBuilder<ButtonBuilder>[] => rowsOf([ticketButton(`${KB_PREFIX}staff:${ref}:${about}`)]);
 
-/** [Talk to staff] under an answer that said so */
+/** [Talk to staff] under an answer that offered it, or that only named the staff where members can open tickets */
 export function underAnswer(turn: TurnEnd): FinishExtras | null {
-  const { contact } = notesOf(turn.turnId);
   const { features, moduleFlags } = turn.settings;
-  // turn.ts still puts the ticket panel's own button under an answer that used staff_list; once it doesn't, this one goes there too
-  const hasOne = turn.result.toolsUsed.includes("staff_list") && !!features.ticketCategoryId && moduleFlags.community;
-  return turn.mode === "answer" && contact && !hasOne ? { rows: staffRow(turn.turnId, contact) } : null;
+  const named = turn.result.toolsUsed.includes("staff_list") && !!features.ticketCategoryId && moduleFlags.community;
+  const about = notesOf(turn.turnId).contact ?? (named ? "question" : null);
+  return turn.mode === "answer" && about ? { rows: staffRow(turn.turnId, about) } : null;
 }
 
 type Words = { guildId: string; userId: string; text: string; channelId: string; messageId: string | null; at: number };
