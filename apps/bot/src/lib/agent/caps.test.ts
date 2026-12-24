@@ -94,6 +94,16 @@ describe("who gets no answers", () => {
     ok(await ask()).release();
   });
 
+  it("rests nobody longer, and quiets no channel longer, when the clock is set back", async () => {
+    const channelId = nextId();
+    for (let i = 0; i < 6; i++) ok(await ask({ channelId })).release();
+    expect(no(await ask({ channelId })).reason).toBe("channel_rate");
+    for (let i = 0; i < 5; i++) noteRefusedAnswer(w.guild.id, w.members.member.id, at);
+    expect(no(await ask({ channelId })).reason).toBe("paused");
+    at -= 2 * HOUR;
+    ok(await ask({ channelId })).release();
+  });
+
   it("forgets refusals older than an hour", () => {
     for (let i = 0; i < 4; i++) expect(noteRefusedAnswer("g", "u", at)).toBe(false);
     expect(noteRefusedAnswer("g", "u", at + HOUR + 1)).toBe(false);

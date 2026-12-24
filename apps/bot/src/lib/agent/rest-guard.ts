@@ -17,6 +17,8 @@ type Entry = { at: number; status: number };
 const state: { entries: Entry[]; pausedUntil: number; watched: WeakSet<object> } = { entries: [], pausedUntil: 0, watched: new WeakSet() };
 
 function prune(now: number): void {
+  // the newest is still to come: the PC's clock was set back since
+  if ((state.entries.at(-1)?.at ?? 0) > now) state.entries = state.entries.filter((entry) => entry.at <= now);
   const cutoff = now - INVALID_WINDOW_MS;
   let drop = 0;
   while (drop < state.entries.length && state.entries[drop]!.at <= cutoff) drop++;
@@ -40,7 +42,7 @@ export function noteRestResponse(status: number, headers?: HeaderBag, now = Date
   if (status === 429 && header(headers, "x-ratelimit-scope")?.toLowerCase() === "shared") return false;
   prune(now);
   state.entries.push({ at: now, status });
-  if (state.entries.length >= INVALID_TRIP && state.pausedUntil <= now) {
+  if (state.entries.length >= INVALID_TRIP && aiDiscordPausedUntil(now) === null) {
     state.pausedUntil = now + PAUSE_MS;
     const byStatus: Record<string, number> = {};
     for (const entry of state.entries) byStatus[entry.status] = (byStatus[entry.status] ?? 0) + 1;
@@ -61,7 +63,8 @@ export function watchInvalidRequests(client: KnoxClient): void {
 
 /** while the count is at or over 1,000 (Discord blocks an IP at 10,000), AI Discord reads and writes pause: when they resume (10 minutes after the trip), else null */
 export function aiDiscordPausedUntil(now: number = Date.now()): number | null {
-  return state.pausedUntil > now ? state.pausedUntil : null;
+  // further off than a pause lasts: the PC's clock was set back since
+  return state.pausedUntil > now && state.pausedUntil - now <= PAUSE_MS ? state.pausedUntil : null;
 }
 
 /** how many invalid responses the last 10 minutes hold (for logs and get_settings) */
