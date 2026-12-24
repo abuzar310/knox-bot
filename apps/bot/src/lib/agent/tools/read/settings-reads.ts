@@ -16,6 +16,7 @@ import {
   tickets,
 } from "@knox/db";
 import { parseGuildSettings, sameSettingValue, type GuildSettings } from "@knox/config";
+import { hasMinRank } from "@knox/shared";
 import { zaruSummary } from "../../../assistant/settings-map.js";
 import { claudeSpendToday } from "../../../claude.js";
 import { describeRule, type ScheduleRule } from "../../../schedule.js";
@@ -366,7 +367,8 @@ async function managedItems(ctx: ToolContext, kind: Managed): Promise<Item[]> {
     case "open_tickets":
       return ofGuild(ctx, await db.select().from(tickets).where(and(eq(tickets.guildId, guildId), eq(tickets.open, true))).orderBy(asc(tickets.createdAt)).limit(FETCH))
         .filter((row) => row.open)
-        .map((row) => ({
+        // whose it is and what it says is for admins only, also when its channel is gone
+        .map((row) => (row.audience === "admins" && !hasMinRank(ctx.rank, "admin") ? { channelId: row.channelId, row: lean({ id: row.id, opened: timeOf(row.createdAt) }) } : {
           channelId: row.channelId,
           row: lean({ id: row.id, openedBy: `<@${row.openerId}>`, claimedBy: who(row.claimedBy), opened: timeOf(row.createdAt) }),
           text: row.topic || row.reason ? `ticket ${row.id}: ${[row.topic && `topic ${flat(row.topic, 60)}`, row.reason && flat(row.reason, 300)].filter(Boolean).join(" - ")}` : undefined,

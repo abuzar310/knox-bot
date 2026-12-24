@@ -8,7 +8,7 @@ import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { persistGuildSettings } from "../../../config/save-settings.js";
 import { buildTranscript, buildTranscriptHtml, closeTicket, renameChannel, reopenTicket } from "../lib/ticket-close.js";
-import { panelComponents } from "../lib/ticket-open.js";
+import { ADMINS_ONLY_TICKET, audienceOf, mayWorkOn, panelComponents } from "../lib/ticket-open.js";
 
 export { TICKET_CLAIM_ID, TICKET_CLOSE_ID, TICKET_OPEN_ID, TICKET_REOPEN_ID } from "../lib/ticket-open.js";
 
@@ -154,6 +154,15 @@ export const ticketCommand: KnoxCommand = {
       return;
     }
 
+    /** an admins-only ticket is worked on by admins, also when somebody else was let into it */
+    const notTheirs = async (row: { audience: string }): Promise<boolean> => {
+      if (audienceOf(row) !== "admins") return false;
+      const member = await guild.members.fetch(interaction.user.id).catch(() => null);
+      if (member && mayWorkOn(row, member, (await client.guildConfig.get(guild.id)).permissionRows)) return false;
+      await interaction.reply({ content: ADMINS_ONLY_TICKET, ephemeral: true });
+      return true;
+    };
+
     // a closed ticket is what reopen is for, so it comes before the open-ticket check below
     if (sub === "reopen") {
       const closed = await ticketHere(client, guild, interaction.channelId, false);
@@ -161,6 +170,7 @@ export const ticketCommand: KnoxCommand = {
         await interaction.reply({ content: "This channel is not a closed ticket.", ephemeral: true });
         return;
       }
+      if (await notTheirs(closed)) return;
       await reopenTicket(client, interaction, closed);
       return;
     }
@@ -170,6 +180,8 @@ export const ticketCommand: KnoxCommand = {
       await interaction.reply({ content: "This isn't an open ticket.", ephemeral: true });
       return;
     }
+    // its opener may close it, as with the button; reading it again is for everyone who is in it
+    if (sub !== "transcript" && !(sub === "close" && row.openerId === interaction.user.id) && (await notTheirs(row))) return;
     const channel = interaction.channel;
     if (!channel || !channel.isTextBased() || channel.isDMBased() || channel.isThread()) return;
 

@@ -7,7 +7,7 @@ import { KB_LIMITS } from "@knox/config";
 import { spoken, fold } from "../../kb/fold.js";
 import { originOf } from "../../kb/origin.js";
 import { groupQuestions } from "../../kb/report.js";
-import { kbRuntime, type KbRuntime } from "../../kb/runtime.js";
+import { kbRuntime, noteForTurn, type ContactAbout, type KbRuntime } from "../../kb/runtime.js";
 import { linkTo, plainPlaces, titleOf } from "../../kb/search.js";
 import { KbFull, type KbAudience, type KbEntry, type KbPatch } from "../../kb/types.js";
 import { ToolRefusal } from "../../errors.js";
@@ -305,7 +305,7 @@ export const knowledge: AgentTool<Input, Step> = {
   description:
     'What you may tell people about this server: answers, and facts like event times. add: "remember that…", "save this as the answer to…". edit, remove: ids from knowledge_list. Not one person\'s notes (my_memory).',
   inputSchema: toolSchema({
-    action: p.str("What to do", ["add", "edit", "remove"]),
+    action: p.str("What", ["add", "edit", "remove"]),
     id: p.int("edit, remove: the entry; else 0"),
     question: p.str('As a member asks it; "" for a plain fact or no change'),
     answer: p.str('≤ 1,800 characters; "" with message or no change'),
@@ -454,7 +454,7 @@ type ListInput = { what: "entries" | "unanswered"; search: string; page: number 
 export const knowledgeList = readTool<ListInput>({
   name: "knowledge_list",
   group: "knowledge",
-  description: "The server's saved answers and facts with their ids, or members' questions that nothing answered. Use it before edit or remove.",
+  description: "The server's saved answers and facts with their ids, or members' questions that nothing answered. Use it before edit, remove.",
   inputSchema: toolSchema({ what: p.str("Which list", ["entries", "unanswered"]), search: p.str('Words, or ""'), page: p.int("From 1") }),
   input: z.object({ what: lowerEnum(["entries", "unanswered"]), search: z.string().max(200), page: z.number().int().min(1).max(1_000) }).strict(),
   modes: STAFF_ONLY,
@@ -534,3 +534,26 @@ async function listGaps({ search, page }: ListInput, ctx: ToolContext): Promise<
   };
 }
 
+
+// ───────────────────────────────────────────────────────────── contact_staff
+
+/** reads only: a person has to press the button and send the form, so no text can open a ticket in somebody's name */
+export const contactStaff = readTool<{ about: ContactAbout }>({
+  name: "contact_staff",
+  group: "knowledge",
+  description:
+    "Puts a [Talk to staff] button under your answer. It opens a form with the asker's own question in it, which they check and send. Use it when they ask for a person, for an appeal or a report, when the tools don't answer a question about this server, or when they are still stuck. It sends nothing by itself: never say you told staff or opened a ticket.",
+  inputSchema: toolSchema({ about: p.str("What it is about", ["question", "appeal", "report", "about_staff", "server_problem"]) }),
+  input: z.object({ about: lowerEnum(["question", "appeal", "report", "about_staff", "server_problem"]) }).strict(),
+  modes: ["answer"],
+  minRank: "member",
+  askerPerms: [],
+  botPerms: [],
+  async run({ about }, ctx) {
+    const { routeOf } = await import("../../kb/contact.js");
+    const route = await routeOf(ctx.client, ctx.guild, ctx.settings, ctx.member.user);
+    if (!route) return found({ summary: "There is no ticket or modmail here. Name the staff instead (staff_list).", open: true });
+    noteForTurn(ctx.turnId, { contact: about });
+    return found({ summary: "A Talk to staff button will be under your answer.", open: true });
+  },
+});

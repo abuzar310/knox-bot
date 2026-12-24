@@ -2,6 +2,7 @@
 // decides: for hits, titles, quotes and what the judge gets alike, also for what comes from memory. The store's SQL
 // holds the same rules, so entries nobody here may see never take a place among the first.
 import type { Guild, GuildBasedChannel } from "discord.js";
+import type { KbSettings } from "@knox/config";
 import { audienceCovers } from "../gate.js";
 import { label, oneLine } from "../sanitize.js";
 import { coverage, fold, type Folded } from "./fold.js";
@@ -57,11 +58,14 @@ export async function titlesHere(store: KbStore, guildId: string, place: KbPlace
 }
 
 const TITLES_MS = 5 * 60_000;
+const SETTINGS_MS = 60_000;
 
-/** a store that keeps each server's titles for five minutes and drops them on every write */
-export function withTitles(store: KbStore): KbStore {
-  const kept = new Map<string, { at: number; titles: Promise<KbTitle[]> }>();
-  const after = async <T>(guildId: string, write: Promise<T>): Promise<T> => {
+/** a store that keeps each server's titles for five minutes and its settings for one, and drops them on every write */
+export function withMemory(store: KbStore): KbStore {
+  type Kept<T> = Map<string, { at: number; value: Promise<T> }>;
+  const titles: Kept<KbTitle[]> = new Map();
+  const settings: Kept<KbSettings> = new Map();
+  const after = async <T>(kept: { delete(guildId: string): boolean }, guildId: string, write: Promise<T>): Promise<T> => {
     // before, so nobody gets the old ones meanwhile, and after, because a read may have begun in between
     kept.delete(guildId);
     try {
@@ -70,18 +74,25 @@ export function withTitles(store: KbStore): KbStore {
       kept.delete(guildId);
     }
   };
+  const recall = <T>(kept: Kept<T>, guildId: string, ms: number, read: () => Promise<T>): Promise<T> => {
+    const known = kept.get(guildId);
+    if (known && Math.abs(Date.now() - known.at) < ms) return known.value;
+    const value = read();
+    const entry = { at: Date.now(), value };
+    kept.set(guildId, entry);
+    value.catch(() => kept.get(guildId) === entry && kept.delete(guildId));
+    return value;
+  };
   return {
     ...store,
-    add: (row) => after(row.guildId, store.add(row)),
-    edit: (guildId, ...rest) => after(guildId, store.edit(guildId, ...rest)),
-    remove: (guildId, ...rest) => after(guildId, store.remove(guildId, ...rest)),
-    async titles(guildId) {
-      const known = kept.get(guildId);
-      if (known && Math.abs(Date.now() - known.at) < TITLES_MS) return known.titles;
-      const titles = store.titles(guildId);
-      kept.set(guildId, { at: Date.now(), titles });
-      titles.catch(() => kept.delete(guildId));
-      return titles;
+    add: (row) => after(titles, row.guildId, store.add(row)),
+    edit: (guildId, ...rest) => after(titles, guildId, store.edit(guildId, ...rest)),
+    remove: (guildId, ...rest) => after(titles, guildId, store.remove(guildId, ...rest)),
+    titles: (guildId) => recall(titles, guildId, TITLES_MS, () => store.titles(guildId)),
+    settings: {
+      ...store.settings,
+      get: (guildId) => recall(settings, guildId, SETTINGS_MS, () => store.settings.get(guildId)),
+      save: (guildId, ...rest) => after(settings, guildId, store.settings.save(guildId, ...rest)),
     },
   };
 }
