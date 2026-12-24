@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-24T22:58:29.299Z",
-  "commandCount": 305,
+  "generatedAt": "2026-12-24T23:36:09.371Z",
+  "commandCount": 311,
   "modules": [
     {
       "id": "admin",
@@ -51,6 +51,51 @@
       "description": "Set AFK",
       "prefixExamples": [
         "?afk"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai channels",
+      "description": "Admins: where the AI stays out, and where it leaves plain replies alone",
+      "prefixExamples": [
+        "?ai channels"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai mode",
+      "description": "Admins: switch the AI on or off, or to answers or staff only",
+      "prefixExamples": [
+        "?ai mode"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai status",
+      "description": "Does the AI work here, and for whom",
+      "prefixExamples": [
+        "?ai status"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai trust",
+      "description": "Server owner: who counts as owner for the AI, and which roles it trusts to use 2FA",
+      "prefixExamples": [
+        "?ai trust"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai usage",
+      "description": "Admins: what the AI cost here",
+      "prefixExamples": [
+        "?ai usage"
       ]
     },
     {
@@ -2062,6 +2107,15 @@
       "description": "Show or change this server's text prefix (slash commands still work)",
       "prefixExamples": [
         "?prefix"
+      ]
+    },
+    {
+      "moduleId": "core",
+      "moduleName": "Core",
+      "slash": "/privacy",
+      "description": "What ZARU knows about you: see it, switch it off, delete it",
+      "prefixExamples": [
+        "?privacy"
       ]
     },
     {

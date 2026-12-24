@@ -73,7 +73,7 @@ Undo is offered for 24 hours; deleted channels, roles and emojis can't be brough
 
 ZARU works best with anti-nuke on: it then counts what staff do through the AI in the same way as what they do by hand. See `/antiraid`.
 
-**Servers that require 2FA for moderation:** Discord doesn't tell ZARU who has 2FA switched on, so there only the server's owner moderates through the AI. List the roles you trust in `AI_MFA_TRUSTED_ROLE_IDS` to let them do it too.
+**Servers that require 2FA for moderation:** Discord doesn't tell ZARU who has 2FA switched on, so there only the server's owner moderates through the AI. Pick the roles you trust in `/ai trust` to let them do it too.
 
 ## Saved answers and help channels
 
@@ -114,11 +114,24 @@ Everyone signs in once more after this update, because the page has to know whic
 
 ## Switches for a server's admins
 
+Every answer to `/ai` is private.
+
+| Command | Who | What it does |
+| --- | --- | --- |
+| `/ai status` | everyone | whether the AI works here, for whom, and why not. Staff see more than members |
+| `/ai mode` | admins with **Manage Server** | `on`; `answers`: questions only; `staff`: staff only; `off`: no question, order or button of this server reaches Claude any more. The AI spam check keeps its own switch (`/antiraid ai`). Admins can't go past what the owner chose last |
+| `/ai channels` | the same | channels and categories where the AI neither answers nor reads, for the owner too, and channels where a plain reply to ZARU gets no answer |
+| `/ai trust` | the server's owner | up to five **co-owners**: they count as owner for the AI only, still need their own Discord permissions for every step, and can't change this list. And up to five roles that may moderate through the AI where the server requires 2FA; once saved, this list replaces `AI_MFA_TRUSTED_ROLE_IDS`. After a change of owner both lists rest until the new owner saves them |
+| `/ai usage` | admins with **Manage Server** | what the AI cost today, in 7 and in 30 days, and for what |
+
+It all counts at once and after a restart, without a change in `.env`. When these settings can't be read, the AI rests; Undo, Cancel and Stop keep working.
+
 | To … | Do this |
 | --- | --- |
-| give the AI to staff only | `/safety`: deny `ask` for @everyone. Staff still use `zaru, …` |
+| give the AI to staff only | `/ai mode set:staff` |
 | let someone ask but not act | `/safety`: deny `zaru` for them |
-| turn the AI off in the server | switch the Admin module off (the AI channel follows the Community module) |
+| turn the AI off in the server | `/ai mode set:off` |
+| keep it out of a channel | `/ai channels` |
 | tell ZARU about the server | "zaru, remember for the members: the tournament is on Sunday", or `/kb add`. An answer is for members or for staff only |
 
 Members who joined under 10 minutes ago, accounts younger than 7 days, and everyone but staff during raid mode or a lockdown get no answers. A lockdown counts as over when its channels are open again, also when they were opened by hand.
@@ -191,7 +204,8 @@ With `members`, `/ask` answers staff too. Staff work that still waits on a card 
 | --- | --- | --- |
 | `AI_CONFIRM_TTL_MIN` | `10` | minutes a card waits |
 | `AI_UNDO_HOURS` | `24` | hours Undo is offered |
-| `AI_MFA_TRUSTED_ROLE_IDS` | none | roles that may moderate through the AI in a server that requires 2FA |
+| `AI_MFA_TRUSTED_ROLE_IDS` | none | roles that may moderate through the AI in a server that requires 2FA, until `/ai trust` is saved there |
+| `AI_POLICY_OWNER_IDS` | none | accounts that count as the server's owner for `/ai`, in the servers of `AI_HOME_GUILDS` only |
 | `AI_LINK_ALLOWLIST` | none | domains ZARU may link to without having opened the page, and staff may link to in a DM that ZARU sends for them |
 | `AI_LOG_EXPIRED` | `off` | also write expired cards to the log channel |
 
@@ -225,14 +239,18 @@ To go back, put `AI_AGENT=off` in `.env` and restart. Cards and Undo buttons tha
 | changes made for staff, with what is needed to undo them | 90 days |
 | counters for the hourly limits | 2 days |
 | pauses after too many heavy changes, once they are lifted | 90 days |
-| the language and length a member chose for their answers | until they go back to automatic |
+| the language and length a member chose for their answers, and their two switches in `/privacy` | until they go back to automatic |
+| what the AI cost: sums per day, server, kind of work and model, without names | 400 days |
+| the choices of `/ai` | as long as ZARU is in the server |
 | what the dashboard's AI page asked the bot | 5 minutes, and an empty line for a day |
 | questions about the server that ZARU answered in a help channel, had no answer for, or passed to staff, also while it only watches: the words, channel and member | 30 days, and not longer than the message, its thread or its channel |
 | notes a member asked it to keep, and answers admins saved about the server | until someone removes them; a saved answer with a last day isn't used after it |
 
 Questions asked with `/ask` and answers only the asker saw are also kept in memory for a day, so that the buttons under them work; a restart clears them. What stands in an attached file isn't stored.
 
-**Removing it:** members ask "zaru, what do you remember about me?" and have it forget any of their notes, or all of them at once; admins can remove saved answers the same way, or with `/kb remove`. Deleting a question in a help channel deletes what ZARU stored of it. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
+**`/privacy`** is for every member, in a server and in a DM with ZARU, also with the AI off. It shows what ZARU reads and keeps about them, and has two switches: whether ZARU remembers things about them, and whether answers to other people may use their messages (staff requests, AutoMod and the AI spam check still read them). **[Delete my data…]** deletes what they tick: notes, questions and answers, reminders, highlight words, birthday and AFK note. There is no Undo for it. What stays is listed with the reason, for example moderation cases. Limits of the day stay used up. A question that used private notes or reminders is kept without its words.
+
+**Removing single things:** members ask "zaru, what do you remember about me?" and have it forget any of their notes, or all of them at once; admins can remove saved answers the same way, or with `/kb remove`. Deleting a question in a help channel deletes what ZARU stored of it. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
 
 ## For developers
 
