@@ -5,12 +5,17 @@ import { APP_PREFIX, handleApplyModal } from "../modules/community/lib/applicati
 import { createTicketFromModal, parseTicketModalId } from "../modules/community/lib/ticket-open.js";
 import { VC_PREFIX, handleVoiceModal } from "../lib/temp-voice.js";
 import { finishDecision, isAppealModal, submitAppeal } from "../modules/moderation/lib/appeals.js";
-import { AI_PREFIX, handleAiPress } from "./components.js";
+import { PRIVACY_PREFIX } from "../lib/privacy/ids.js";
+import { AI_PREFIX, handleAiPress, handlePrivacyPress } from "./components.js";
 
 /** every modal ZARU shows has a "knox:" custom id; this hands it to the feature that opened it */
 export async function handleKnoxModal(interaction: ModalSubmitInteraction, client: KnoxClient) {
   if (interaction.customId.startsWith(AI_PREFIX)) {
     await handleAiPress(interaction, client);
+    return;
+  }
+  if (interaction.customId.startsWith(PRIVACY_PREFIX)) {
+    await handlePrivacyPress(interaction, client);
     return;
   }
   if (interaction.customId.startsWith(VC_PREFIX)) {

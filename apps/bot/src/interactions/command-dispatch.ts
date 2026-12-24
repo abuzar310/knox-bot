@@ -15,7 +15,8 @@ export async function executeChatCommand(
 ) {
   const errorId = randomUUID().slice(0, 8);
   try {
-    if (command.data.name === "ping") {
+    // /privacy is everybody's, whatever a server switched off or forbade
+    if (command.data.name === "ping" || command.data.name === "privacy") {
       await command.execute(interaction, { client, settings: null });
       return;
     }

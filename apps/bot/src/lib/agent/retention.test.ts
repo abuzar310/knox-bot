@@ -1,7 +1,7 @@
 // Retention: the shape of what it deletes, always; the real thing against a scratch database when TEST_DATABASE_URL
 // names a Postgres server (CI does), with every row's time and the clock fixed.
 import { applyMigrations, createDb, guilds, type KnoxDb, type KnoxPool } from "@knox/db";
-import { getTableName, sql } from "drizzle-orm";
+import { eq, getTableName, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { pruneAgentData } from "./retention.js";
 import { agentTables, createDbStore } from "./store-db.js";
@@ -21,13 +21,13 @@ const NOTHING = { turns: 0, messages: 0, plans: 0, actions: 0, undoExpired: 0, v
 
 describe("what retention sends", () => {
   /** every statement it sends; nothing connects, and one that `refuse` matches fails */
-  function recorded(refuse?: RegExp) {
+  function recorded(refuse?: (text: string) => boolean) {
     const { db, pool } = createDb("postgres://nobody@127.0.0.1:1/none");
     const sent: Array<{ sql: string; params: unknown[] }> = [];
     pool.unsafe = ((text: string, params: unknown[]) => {
       sent.push({ sql: text, params });
       const answer = async <T>(value: T) => {
-        if (refuse?.test(text)) throw new Error("refused");
+        if (refuse?.(text)) throw new Error("refused");
         return value;
       };
       // drizzle waits for one of the two: the rows, or only their values
@@ -45,9 +45,16 @@ describe("what retention sends", () => {
     expect(left!.sql).toMatch(/^select "id" from "guilds" where .* for update$/);
     expect(left!.params).toEqual(["unknown", ...Array<string>(17).fill("2026-11-24T12:00:00.000Z")]);
     for (const table of Object.values(agentTables)) expect(left!.sql).toContain(` from "${getTableName(table)}" where `);
+    // the words that go sooner than their row: what they do is played on Postgres below
+    const words = rest.splice(-6);
+    expect(words.map((s) => /^update "(\w+)" set "(\w+)"/.exec(s.sql)?.slice(1).join("."))).toEqual(["ai_actions.undo", "ai_actions.input", "ai_plans.steps", "ai_plans.instruction", "ai_turns.question", "ai_turns.question"]);
+    for (const { sql: text } of words) expect(text).toContain(" where ");
     expect(rest.map((s) => [s.sql, ...s.params])).toEqual([
       ['delete from "ai_turn_messages" where "ai_turn_messages"."created_at" < $1', "2026-12-17T12:00:00.000Z"],
-      ['delete from "ai_turns" where "ai_turns"."created_at" < $1', "2026-11-24T12:00:00.000Z"],
+      [
+        `delete from "ai_turns" where ("ai_turns"."created_at" < $1 or ("ai_turns"."status" is not null and "ai_turns"."answer" is null and "ai_turns"."question" = coalesce(substring("ai_turns"."question" from '^\\[[a-z]+\\] '), '') and "ai_turns"."created_at" < date_trunc('day', $2::timestamptz, 'UTC')))`,
+        ...["2026-11-24T12:00:00.000Z", "2026-12-24T12:00:00.000Z"],
+      ],
       ['delete from "ai_plans" where "ai_plans"."created_at" < $1', "2026-11-24T12:00:00.000Z"],
       ['delete from "ai_actions" where "ai_actions"."created_at" < $1', "2026-09-25T12:00:00.000Z"],
       ['delete from "ai_velocity" where "ai_velocity"."created_at" < $1', "2026-12-22T12:00:00.000Z"],
@@ -71,15 +78,16 @@ describe("what retention sends", () => {
   it("clears every other table when one can't be cleared, and then fails with its name, so that the job tries again", async () => {
     const all = recorded();
     await pruneAgentData(all.db, NOW);
-    const names: Record<string, string> = { select: "servers ZARU left", update: "Undos" };
-    for (const { sql: text } of all.sent) {
-      const start = text.startsWith("delete") ? text.slice(0, text.indexOf(" where")) : text.slice(0, 6);
-      const { db, sent } = recorded(new RegExp(`^${start}`));
-      const name = names[start] ?? /"(\w+)"/.exec(start)![1];
+    const updates = ["Undos", "private Undos", "private steps", "private cards", "private cards", "private requests", "private requests"];
+    const names = all.sent.map(({ sql: text }) => (text.startsWith("select") ? "servers ZARU left" : text.startsWith("update") ? updates.shift()! : /"(\w+)"/.exec(text)![1]!));
+    for (const [at, { sql: text }] of all.sent.entries()) {
+      const { db, sent } = recorded((one) => one === text);
+      const name = names[at]!;
       await expect(pruneAgentData(db, NOW)).rejects.toMatchObject({ message: `old AI records could not be cleared: ${name}`, errors: [{ message: "refused" }] });
-      expect(sent).toEqual(all.sent);
+      // what belongs to the same step comes after it and waits for the next try
+      expect(sent).toEqual(all.sent.filter((_, i) => i <= at || names[i] !== name));
     }
-    await expect(pruneAgentData(recorded(/^delete from "(ai_plans|kb_questions)"/).db, NOW)).rejects.toThrow("old AI records could not be cleared: ai_plans, kb_questions");
+    await expect(pruneAgentData(recorded((one) => /^delete from "(ai_plans|kb_questions)"/.test(one)).db, NOW)).rejects.toThrow("old AI records could not be cleared: ai_plans, kb_questions");
   });
 });
 
@@ -282,6 +290,56 @@ describe.skipIf(!SERVER)("retention on Postgres", () => {
     }
     expect(await rows(g)).toEqual({ ...each(0), aiPlans: 1 });
     expect(await pruneAgentData(db, NOW)).toEqual({ ...NOTHING, plans: 1 });
+  });
+
+  it("takes private words out of rows that are there already, once nothing needs them", async () => {
+    const g = await guild();
+    const WORDS = "allergic to walnuts";
+    const old = async (id: string, over: Partial<typeof aiTurns.$inferInsert>) => void (await db.insert(aiTurns).values({ id, guildId: g, channelId: CHANNEL, userId: USER, mode: "answer", entry: "mention", question: WORDS, status: "answered", answer: WORDS, tools: ["web_search"], createdAt: ago(3), ...over }));
+    await old("a", { tools: ["my_memory"], question: `[deep] ${WORDS}` });
+    // twice further down the talk, and one that was cut off
+    await old("b", { parentTurnId: "a" });
+    await old("c", { parentTurnId: "b" });
+    await old("d", { status: "failed", tools: null });
+    await old("plain", { question: "why", answer: "because" });
+    await old("from-plain", { parentTurnId: "plain", question: "and then", answer: "this" });
+    await old("runs", { status: null, answer: null, tools: null, question: "still going" });
+
+    const undo = { tool: "my_memory", data: { text: WORDS }, summary: "x", fidelity: "full" };
+    const mine = { tool: "my_memory", input: { action: "remember", text: WORDS, id: 0 }, undo };
+    const open = await action(g, ago(0), { ...mine, undoState: "available", undoExpiresAt: ago(-1) });
+    const over = await action(g, ago(2), { ...mine, undoState: "available", undoExpiresAt: ago(1) });
+    const refused = await action(g, ago(2), { ...mine, undo: null, status: "refused" });
+    const other = await action(g, ago(2), { input: { text: "a topic" }, undo, undoState: "expired" });
+    const step = { step: 1, tool: "my_memory", rawInput: { text: WORDS }, prepared: { input: { text: WORDS }, text: WORDS, summary: "remember a note" }, why: "forced" };
+    const card = async (createdAt: Date, over: Partial<typeof aiPlans.$inferInsert>) => {
+      const id = await plan(g, createdAt);
+      await db.update(aiPlans).set({ steps: [step], instruction: WORDS, ...over }).where(eq(aiPlans.id, id));
+      return id;
+    };
+    const [done, recent, waits, others] = [await card(ago(3), { status: "done" }), await card(ago(1), { status: "done" }), await card(ago(3), { status: "pending" }), await card(ago(3), { status: "done", steps: [{ ...step, tool: "lock_channel" }], instruction: "lock it" })];
+
+    expect(await pruneAgentData(db, NOW)).toEqual({ ...NOTHING, undoExpired: 1 });
+    expect((await db.select().from(aiTurns).orderBy(aiTurns.id)).map((row) => [row.id, row.question, row.answer])).toEqual([
+      ["a", "[deep] ", ""],
+      ["b", "", ""],
+      ["c", "", ""],
+      ["d", "", ""],
+      ["from-plain", "and then", "this"],
+      ["plain", "why", "because"],
+      ["runs", "still going", null],
+    ]);
+    const actions = new Map((await db.select().from(aiActions)).map((row) => [row.id, row]));
+    // an Undo that can still be pressed keeps what it needs
+    expect(actions.get(open)).toMatchObject({ input: { action: "remember", id: 0 }, undo });
+    for (const id of [over, refused]) expect(actions.get(id)).toMatchObject({ input: { action: "remember", id: 0 }, undo: null });
+    expect(actions.get(other)).toMatchObject({ input: { text: "a topic" }, undo });
+    const plans = new Map((await db.select().from(aiPlans)).map((row) => [row.id, row]));
+    expect(plans.get(done)).toMatchObject({ instruction: "", steps: [{ step: 1, tool: "my_memory", rawInput: {}, prepared: { input: {}, summary: "remember a note" } }] });
+    expect(JSON.stringify(plans.get(done))).not.toContain("walnuts");
+    for (const id of [recent, waits]) expect(plans.get(id)).toMatchObject({ instruction: WORDS, steps: [step] });
+    expect(plans.get(others)).toMatchObject({ instruction: "lock it", steps: [{ rawInput: { text: WORDS } }] });
+    expect(await pruneAgentData(db, NOW)).toEqual(NOTHING);
   });
 
   it("expires Undos past their deadline and no others", async () => {

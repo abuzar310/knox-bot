@@ -56,6 +56,13 @@ describe("systemFor", () => {
     }
   });
 
+  it("points to /privacy and /ai for what it can't change itself", () => {
+    for (const mode of MODES) {
+      expect(text(mode)).toContain("`/privacy` shows it, deletes it and keeps their messages out of your answers");
+      expect(text(mode)).toContain("set and shown with `/ai`, by its admins and owner. You can change neither");
+    }
+  });
+
   it("keeps ZARU's own names out of answers, and looks at an unknown link without opening it", () => {
     for (const mode of MODES) {
       expect(text(mode)).toContain("name your tools");

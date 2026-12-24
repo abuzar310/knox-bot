@@ -7,7 +7,8 @@ import { executeChatCommand } from "./command-dispatch.js";
 import { TEMPLATE_APPLY_ID, installBlueprint, resultEmbed } from "../modules/community/lib/server-template-ui.js";
 import { takePendingTemplate } from "../modules/community/lib/server-template-pending.js";
 import { knoxEmbed } from "./embed.js";
-import { AI_PREFIX, handleAiPress, handleKnoxButton } from "./components.js";
+import { PRIVACY_PREFIX } from "../lib/privacy/ids.js";
+import { AI_PREFIX, handleAiPress, handleKnoxButton, handlePrivacyPress } from "./components.js";
 import { handleMusicButton, MUSIC_PREFIX } from "../lib/music-panel.js";
 import { handleSearchButton, SEARCH_PREFIX } from "../modules/music/commands/search.js";
 import { ABOUT_TOPIC_ID, handleAboutSelect } from "../lib/about.js";
@@ -89,9 +90,9 @@ export function registerInteractionRouter(client: KnoxClient) {
       return;
     }
 
-    if (interaction.isAnySelectMenu() && interaction.customId.startsWith(AI_PREFIX)) {
+    if (interaction.isAnySelectMenu() && (interaction.customId.startsWith(AI_PREFIX) || interaction.customId.startsWith(PRIVACY_PREFIX))) {
       try {
-        await handleAiPress(interaction, client);
+        await (interaction.customId.startsWith(AI_PREFIX) ? handleAiPress : handlePrivacyPress)(interaction, client);
       } catch (error) {
         logger.error({ err: error }, "AI menu failed");
         if (!interaction.replied && !interaction.deferred) {

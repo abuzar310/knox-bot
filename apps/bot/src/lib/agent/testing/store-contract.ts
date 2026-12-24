@@ -154,6 +154,27 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.turns.guildToday(h.guildA)).toEqual({ costUsd: 0, webSearches: 0 });
       });
 
+      it("keeps no words of a turn that used somebody's notes or reminders, nor of what goes on from it", async () => {
+        const words = async (id: string) => {
+          const row = await s.turns.get(h.guildA, id);
+          return [row?.question, row?.answer];
+        };
+        const [quiet, deep, plain] = [turn(), turn({ question: "[deep] what did I tell you" }), turn()];
+        const next = turn({ parentTurnId: quiet.id });
+        const last = turn({ parentTurnId: next.id });
+        const other = turn({ parentTurnId: plain.id });
+        for (const t of [quiet, deep, plain, next, last, other]) {
+          await s.turns.start(t);
+          await s.turns.finish(t.id, h.guildA, finish({ tools: t === quiet || t === deep ? ["my_memory"] : ["edit_channel"] }));
+        }
+        for (const t of [quiet, next, last]) expect(await words(t.id)).toEqual(["", ""]);
+        // the label counts toward the day's limit for the stronger model
+        expect(await words(deep.id)).toEqual(["[deep] ", ""]);
+        for (const t of [plain, other]) expect(await words(t.id)).toEqual(["set the slowmode", "done"]);
+        // what it cost and used is no secret
+        expect(await s.turns.get(h.guildA, quiet.id)).toMatchObject({ status: "answered", tools: ["my_memory"], costUsd: 0.25 });
+      });
+
       it("fails turns a restart interrupted, and only those", async () => {
         const [old, ended, fresh] = [turn(), turn(), turn()];
         const silent = turn({ guildId: h.guildB, mode: "answer" });
@@ -175,7 +196,7 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         ]);
         expect(await s.turns.failInterrupted(before)).toEqual([]);
         // nobody knows what it had read by then
-        expect(await s.turns.get(h.guildA, old.id)).toMatchObject({ status: "failed", tainted: true, sensitive: true });
+        expect(await s.turns.get(h.guildA, old.id)).toMatchObject({ status: "failed", tainted: true, sensitive: true, question: "" });
         expect(await s.turns.get(h.guildA, ended.id)).toMatchObject({ status: "answered", tainted: false, sensitive: false });
         expect((await s.turns.get(h.guildA, fresh.id))?.status ?? null).toBeNull();
       });

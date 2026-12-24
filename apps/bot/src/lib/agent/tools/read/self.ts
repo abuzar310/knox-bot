@@ -4,6 +4,7 @@ import { ChannelType, PermissionFlagsBits, type GuildBasedChannel } from "discor
 import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { reminders } from "@knox/db";
+import { memoryOn } from "../../../ai-prefs.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, commandFamily, contextConfig, memberCanView, nonStaffCanView } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
@@ -320,7 +321,9 @@ async function memoryToForget(ctx: ToolContext, input: MemoryInput): Promise<Mem
   throw new ToolRefusal("not_found", "None of your notes has those words (list shows them).");
 }
 
+/** nothing new is kept, and no Undo brings a note back, for someone who switched that off */
 async function requireMemoryRoom(ctx: ToolContext, notes = 1): Promise<void> {
+  if (!(await memoryOn(ctx.client.db, ctx.guild.id, ctx.member.id))) throw new ToolRefusal("disabled", "You switched off in `/privacy` that I remember things about you, so I keep no notes. Switch it on there first.");
   if ((await ctx.store.memories.count(ctx.guild.id, "self", ctx.member.id)) + notes > MAX_MEMORIES) throw new ToolRefusal("limit", `I already keep ${MAX_MEMORIES} notes about you, which is the most; forget one first.`);
 }
 

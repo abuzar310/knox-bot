@@ -22,6 +22,7 @@ import {
   kbSettings,
   type KnoxDb,
 } from "@knox/db";
+import { PRIVATE_TEXT_TOOLS } from "@knox/config";
 import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, sum, type SQL } from "drizzle-orm";
 import { logger } from "../../logger.js";
 import { agentCaps } from "./flags.js";
@@ -80,6 +81,14 @@ function storable<T>(value: T): T {
   if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, inner]) => [storable(key), storable(inner)])) as T;
   return value;
 }
+
+// ───────────────────────────────────────────────────────────── turns that keep no words (design-wave2.md §7.6)
+
+/** what is left of an emptied question: "[deep] " counts toward a daily limit and says nothing about the person */
+export const onlyLabel = sql<string>`coalesce(substring(${aiTurns.question} from '^\\[[a-z]+\\] '), '')`;
+export const usesTool = (tools: readonly string[]): SQL => sql`case when jsonb_typeof(${aiTurns.tools}) = 'array' then ${aiTurns.tools} else '[]'::jsonb end ?| ${sql.param([...tools], aiActions.targetIds)}::text[]`;
+/** it goes on from a turn that kept no words, and may repeat them */
+export const goesOnFromNothing: SQL = sql`exists (select 1 from ${aiTurns} as p where p.guild_id = ${aiTurns}.guild_id and p.id = ${aiTurns}.parent_turn_id and p.answer = '' and p.question = coalesce(substring(p.question from '^\\[[a-z]+\\] '), ''))`;
 
 // ───────────────────────────────────────────────────────────── rows as the contract's types (JSON columns are cast here)
 
@@ -148,9 +157,11 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
         await db.insert(aiTurns).values(storable({ ...row, question: cut(row.question, QUESTION_MAX) }));
       },
       async finish(id, guildId, patch) {
+        const { answer, ...rest } = storable({ ...patch, answer: cut(patch.answer, ANSWER_MAX) });
+        const quiet = patch.tools.some((tool) => PRIVATE_TEXT_TOOLS.has(tool)) ? sql`true` : goesOnFromNothing;
         await db
           .update(aiTurns)
-          .set(storable({ ...patch, answer: cut(patch.answer, ANSWER_MAX) }))
+          .set({ ...rest, question: sql`case when ${quiet} then ${onlyLabel} else ${aiTurns.question} end`, answer: sql`case when ${quiet} then '' else ${answer}::text end` })
           .where(turnIs(guildId, id));
       },
       async linkMessages(turnId, guildId, channelId, messageIds) {
@@ -209,8 +220,8 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
           .from(aiTurns)
           .leftJoin(aiTurnMessages, eq(aiTurnMessages.turnId, aiTurns.id))
           .where(cutOff());
-        // nothing says what the turn had read by then: a turn that continues it must assume the worst
-        await db.update(aiTurns).set({ status: "failed", tainted: true, sensitive: true }).where(cutOff());
+        // nothing says what the turn had read or used by then: a turn that continues it must assume the worst, and no words of it stay
+        await db.update(aiTurns).set({ status: "failed", tainted: true, sensitive: true, question: onlyLabel, answer: "" }).where(cutOff());
         const turns = new Map<string, CutOffTurn>();
         for (const { id, guildId, mode, channelId, messageId } of rows) {
           const turn = turns.get(id) ?? { id, guildId, mode: mode as AgentMode, messages: [] };

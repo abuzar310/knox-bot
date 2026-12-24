@@ -4,6 +4,7 @@
 // "running" ledger row, the write, the finished row. Nothing here ever throws to its caller except makeToolContext
 // and defaultRecheck, whose refusals the callers turn into lines.
 import { PermissionFlagsBits, type Guild, type GuildBasedChannel, type GuildMember, type GuildTextBasedChannel } from "discord.js";
+import { PRIVATE_TEXT_TOOLS } from "@knox/config";
 import { RANK_ORDER, hasMinRank } from "@knox/shared";
 import type { KnoxClient } from "../../client.js";
 import type { CommandOverrideRow, PermissionRoleRow } from "../../types.js";
@@ -266,11 +267,22 @@ function ledgerInput(value: unknown): JsonValue {
   return text.length <= LEDGER_INPUT_MAX ? clipped : { cut: cut(text, LEDGER_INPUT_MAX - 100) };
 }
 
+/** where the calls of a private tool hold the person's own words; retention.ts clears the same ones from older rows */
+const PRIVATE_KEYS = ["text", "notes", "when", "cut"];
+
+/** what is stored of a call. A person's own words never are, not of a refused call either */
+function inputFor(tool: AnyAgentTool, value: unknown): JsonValue {
+  const kept = ledgerInput(value);
+  if (!PRIVATE_TEXT_TOOLS.has(tool.name)) return kept;
+  if (!kept || typeof kept !== "object" || Array.isArray(kept)) return null;
+  return Object.fromEntries(Object.entries(kept).filter(([key]) => !PRIVATE_KEYS.includes(key)));
+}
+
 function redacted(tool: AnyAgentTool, prepared: Prepared): JsonValue {
   try {
-    return ledgerInput(tool.redact ? tool.redact(prepared.input) : prepared.input);
+    return inputFor(tool, tool.redact ? tool.redact(prepared.input) : prepared.input);
   } catch {
-    return ledgerInput(prepared.input);
+    return inputFor(tool, prepared.input);
   }
 }
 
@@ -347,7 +359,7 @@ export async function prepareCall(
   } catch (err) {
     const failure = failureOf(err, tool, prepared, ctx);
     // a malformed call is the model's typo, not something a person was refused
-    if (!invalid && tool.risk !== "read") await recordRefused(tool, ctx, ctx.member.id, ledgerInput(rawInput), prepared, failure.reason);
+    if (!invalid && tool.risk !== "read") await recordRefused(tool, ctx, ctx.member.id, inputFor(tool, rawInput), prepared, failure.reason);
     return { ok: false, error: failure.reason, candidates: failure.candidates };
   }
 }

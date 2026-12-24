@@ -2,7 +2,8 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { AGENT_LIMITS, DEEP_LIMITS, agentCaps, agentFlag, answerSettings, envFileFlag } from "./flags.js";
+import { AGENT_LIMITS, DEEP_LIMITS, agentCaps, agentFlag, answerSettings, envFileFlag, isNamedHome, ownsPolicy, showsHostSpend } from "./flags.js";
+import { createWorld } from "./testing/fakes.js";
 
 describe("AI_AGENT", () => {
   it.each([
@@ -38,6 +39,20 @@ describe("agentCaps", () => {
   it("logs expired cards only when asked to", () => {
     expect(agentCaps({}).logExpired).toBe(false);
     expect(agentCaps({ AI_LOG_EXPIRED: "yes" }).logExpired).toBe(true);
+  });
+});
+
+describe("whose server it is", () => {
+  const { guild, away } = createWorld();
+  it("goes by the host's line, and without one by the Owner role; it is never guessed", () => {
+    expect([isNamedHome(guild, { AI_HOME_GUILDS: guild.id }), isNamedHome(away.guild, { AI_HOME_GUILDS: guild.id }), showsHostSpend(away.guild, { AI_HOME_GUILDS: guild.id })]).toEqual([true, false, false]);
+    expect(isNamedHome(away.guild, {})).toBe(false);
+  });
+
+  it("the host's accounts count for the settings there and nowhere else", () => {
+    const env = { AI_HOME_GUILDS: guild.id, AI_POLICY_OWNER_IDS: "123456789012345678, 223456789012345678" };
+    expect([ownsPolicy(guild, "223456789012345678", env), ownsPolicy(away.guild, "223456789012345678", env), ownsPolicy(guild, "323456789012345678", env)]).toEqual([true, false, false]);
+    expect(ownsPolicy(guild, "223456789012345678", { AI_HOME_GUILDS: guild.id })).toBe(false);
   });
 });
 

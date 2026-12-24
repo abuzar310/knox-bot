@@ -13,6 +13,7 @@ import { autoSetup } from "../modules/community/lib/auto-setup.js";
 import { applyTidy } from "../lib/server-tidy.js";
 import { AGENT_PREFIX, handleAssistantButton } from "./assistant-buttons.js";
 import { agentReady } from "../lib/agent/entry.js";
+import { PRIVACY_PREFIX } from "../lib/privacy/ids.js";
 import { VC_PREFIX, handleVoiceButton } from "../lib/temp-voice.js";
 import { BJ_PREFIX, handleBlackjackButton } from "../modules/levels/lib/blackjack.js";
 import { HLO_PREFIX, handleHigherLowerButton } from "../modules/levels/lib/higher-lower.js";
@@ -37,6 +38,12 @@ export async function handleAiPress(interaction: AnySelectMenuInteraction | Moda
   await handleAgentPress(interaction, client);
 }
 
+/** a button, menu or form of /privacy, also with the AI off */
+export async function handlePrivacyPress(interaction: AnySelectMenuInteraction | ButtonInteraction | ModalSubmitInteraction, client: KnoxClient): Promise<void> {
+  const { pressPrivacy } = await import("../modules/core/commands/privacy.js");
+  await pressPrivacy(interaction, client);
+}
+
 export async function handleKnoxButton(interaction: ButtonInteraction, client: KnoxClient) {
   const id = interaction.customId;
   // before the server-only check: the owner gets one of these in a DM
@@ -47,6 +54,11 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
     }
     const { handleAgentButton } = await import("../lib/agent/ui/buttons.js");
     await handleAgentButton(interaction, client);
+    return;
+  }
+  // /privacy works in a DM too
+  if (id.startsWith(PRIVACY_PREFIX)) {
+    await handlePrivacyPress(interaction, client);
     return;
   }
   if (!interaction.guild) {

@@ -1,6 +1,7 @@
 // An AgentStore in memory with the database store's rules: every read and claim is bound to a guild, claims are
 // atomic (JavaScript runs them in one step), and all times come from one clock a test can move. Rows are copied in
 // and out, so a caller can never change a stored row by keeping a reference. Tests only.
+import { PRIVATE_TEXT_TOOLS } from "@knox/config";
 import { agentCaps } from "../flags.js";
 import type { ActionRow, AgentStore, HoldRow, MemoryRow, PlanRecord, TurnRow, VelocityCharge, VelocityKind } from "../types.js";
 
@@ -12,6 +13,8 @@ export type MemoryStoreOptions = {
 };
 
 const HOUR_MS = 3_600_000;
+/** what stays of a question whose words aren't kept */
+const labelOf = (question: string): string => /^\[[a-z]+\] /.exec(question)?.[0] ?? "";
 const INTERRUPTED = "interrupted by a restart";
 
 export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
@@ -56,7 +59,10 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async finish(id, guildId, patch) {
         const row = turnOf(guildId, id);
-        if (row) Object.assign(row, copy(patch));
+        if (!row) return;
+        const parent = row.parentTurnId ? turnOf(guildId, row.parentTurnId) : undefined;
+        const quiet = patch.tools?.some((tool) => PRIVATE_TEXT_TOOLS.has(tool)) || (parent?.answer === "" && parent.question === labelOf(parent.question));
+        Object.assign(row, copy(patch), quiet ? { question: labelOf(row.question), answer: "" } : {});
       },
       async linkMessages(turnId, guildId, channelId, messageIds) {
         for (const messageId of messageIds) links.set(`${guildId}:${messageId}`, { guildId, turnId, channelId, messageId });
@@ -83,7 +89,7 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       async failInterrupted(before) {
         const rows = [...turns.values()].filter((t) => t.status === undefined && t.createdAt < before);
         // nobody knows what it had read by then
-        for (const row of rows) Object.assign(row, { status: "failed", tainted: true, sensitive: true });
+        for (const row of rows) Object.assign(row, { status: "failed", tainted: true, sensitive: true, question: labelOf(row.question), answer: "" });
         return rows.map(({ id, guildId, mode }) => {
           const posted = [...links.values()].filter((link) => link.guildId === guildId && link.turnId === id);
           return { id, guildId, mode, messages: posted.map(({ channelId, messageId }) => ({ channelId, messageId })) };

@@ -12,6 +12,7 @@ import { scamSweepIsWholeServer } from "../../modules/moderation/lib/purge-messa
 import type { CommandOverrideRow, PermissionRoleRow } from "../../types.js";
 import { chatOnCooldown, greetingReply, makerReply, ownershipRefusal } from "../assistant/chat.js";
 import { isScamSweepOrder } from "../assistant/run.js";
+import { memoryOn } from "../ai-prefs.js";
 import { currentApiFlags } from "../claude.js";
 import { DAY_MINUTES, cardNow, newPlanId } from "./change-card.js";
 import { afterAnswer, beforeTurn, headerLines, underAnswer } from "./areas/index.js";
@@ -525,6 +526,8 @@ async function answer(turn: Turn): Promise<void> {
   let stored = false;
   let result: TurnResult | null = null;
   try {
+    // whoever switched the notes off (/privacy) gets answers without them; the notes stay until they are deleted
+    const remembers = await memoryOn(client.db, guild.id, asker.userId);
     const built = await buildTurnContent({
       client,
       asker,
@@ -533,7 +536,7 @@ async function answer(turn: Turn): Promise<void> {
       entry,
       settings: config.settings,
       rows: config.permissionRows,
-      store,
+      store: remembers ? store : { ...store, memories: { ...store.memories, list: async () => [] } },
       searchesLeft: caps.searchesLeft,
       rerun,
       burst,

@@ -27,6 +27,8 @@ vi.mock("./ui/streamer.js", async (original) => {
   return { ...real, createStreamer };
 });
 
+import { aiMemberPrefs } from "@knox/db";
+import { resetPrefsForTests } from "../ai-prefs.js";
 import { chatOnCooldown } from "../assistant/chat.js";
 import { logger } from "../../logger.js";
 import { hands } from "./areas/hands.js";
@@ -82,6 +84,7 @@ afterEach(() => {
   resetRestGuardForTests();
   resetCapsForTests();
   resetTurnsForTests();
+  resetPrefsForTests();
   clearAgentRuntimeForTests();
   forgetAnswersForTests();
 });
@@ -125,6 +128,24 @@ const system = (n = 0): string => script.requests[n]!.system.map((block) => (typ
 const toolNames = (n = 0): string[] => (script.requests[n]!.tools ?? []).map((tool) => ("name" in tool ? tool.name : ""));
 
 // ───────────────────────────────────────────────────────────── one turn per person
+
+describe("notes", () => {
+  it("are used for the asker's answers, and not once they switched them off in /privacy", async () => {
+    const { member } = w.members;
+    await w.store.memories.add({ guildId: w.guild.id, scope: "self", subjectId: member.id, text: "main game is chess", authorId: member.id, audience: "staff", originTainted: false, sourceUrl: null });
+    answers(says("They pull."), says("They pull."));
+    await ask(member, QUESTION);
+    expect(JSON.stringify(script.requests[0])).toContain("main game is chess");
+    w.db.rows.set(aiMemberPrefs, [{ memory: false }]);
+    resetPrefsForTests();
+    await pause();
+    await ask(member, "tell me about white holes");
+    expect(script.requests).toHaveLength(2);
+    expect(JSON.stringify(script.requests[1])).not.toContain("main game is chess");
+    // switching off deletes nothing
+    expect(await w.store.memories.count(w.guild.id, "self", member.id)).toBe(1);
+  });
+});
 
 describe("two messages at once", () => {
   it("give one turn, and one line that it is still running", async () => {

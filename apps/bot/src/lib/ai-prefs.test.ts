@@ -4,7 +4,7 @@ import { aiMemberPrefs, applyMigrations, createDb, guilds, type KnoxDb, type Kno
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AI_LANGUAGES, languageOf } from "./ai-languages.js";
-import { DEFAULT_PREFS, forgetStyle, prefsOf, resetPrefsForTests, setPref } from "./ai-prefs.js";
+import { DEFAULT_PREFS, aiHidden, forgetStyle, memoryOn, prefsOf, resetPrefsForTests, setPref } from "./ai-prefs.js";
 import { fakeDb } from "./agent/testing/fakes.js";
 import { snowflake } from "./agent/testing/ids.js";
 
@@ -74,6 +74,31 @@ describe("reading a setting", () => {
   });
 });
 
+describe("the switches", () => {
+  it("count as off for the notes when nobody can say", async () => {
+    const db = fakeDb();
+    expect(await memoryOn(db.db, G, ANA)).toBe(true);
+    db.rows.set(aiMemberPrefs, [{ memory: false }]);
+    expect([await memoryOn(db.db, G, ANA), await memoryOn(db.db, G, BEN)]).toEqual([true, false]);
+    db.failing.on = true;
+    resetPrefsForTests();
+    expect(await memoryOn(db.db, G, ANA)).toBe(false);
+  });
+
+  it("name whose messages stay out, also when the database fails later", async () => {
+    const db = fakeDb();
+    db.failing.on = true;
+    await expect(aiHidden(db.db, G)).rejects.toThrow("database down");
+    db.failing.on = false;
+    db.rows.set(aiMemberPrefs, [{ guildId: G, userId: ANA, readable: false }]);
+    expect([...(await aiHidden(db.db, G))]).toEqual([ANA]);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 61_000 });
+    db.failing.on = true;
+    expect([...(await aiHidden(db.db, G))]).toEqual([ANA]);
+    vi.useRealTimers();
+  });
+});
+
 it("a row that was just deleted is read again each time, because the deletion may not count yet", async () => {
   const db = fakeDb();
   const select = vi.spyOn(db.db, "select");
@@ -112,6 +137,15 @@ describe.skipIf(!SERVER)("the row on Postgres", () => {
     expect(await prefsOf(db, G, ANA)).toEqual({ language: null, length: "short", memory: true, readable: false });
     expect(await prefsOf(db, H, ANA)).toEqual(DEFAULT_PREFS);
     expect(await prefsOf(db, G, BEN)).toEqual(DEFAULT_PREFS);
+  });
+
+  it("a change counts at once for whose messages stay out", async () => {
+    expect((await aiHidden(db, G)).size).toBe(0);
+    await setPref(db, G, ANA, { readable: false });
+    expect([...(await aiHidden(db, G))]).toEqual([ANA]);
+    expect((await aiHidden(db, H)).size).toBe(0);
+    await setPref(db, G, ANA, { readable: true });
+    expect((await aiHidden(db, G)).size).toBe(0);
   });
 
   it("goes when it says nothing any more; other switches in it stay", async () => {

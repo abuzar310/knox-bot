@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ChannelType, type GuildMember, type GuildTextBasedChannel } from "discord.js";
+import { aiMemberPrefs } from "@knox/db";
+import { resetPrefsForTests } from "../../../ai-prefs.js";
 import { createRegistry } from "../../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../../runtime.js";
 import { executeStep, prepareCall, prepareUndoStep } from "../../step.js";
@@ -169,6 +171,41 @@ describe("my_reminders", () => {
     const late = { ...cancelled, undo: { ...cancelled.undo!, data: { ...(cancelled.undo!.data as object), fireAt: "2020-01-01T00:00:00.000Z" } } } as ToolOutcome;
     await expect(undo(member, late)).rejects.toThrow(/has passed/);
   });
+});
+
+describe("with the notes switched off in /privacy", () => {
+  beforeEach(() => void world.db.rows.set(aiMemberPrefs, [{ memory: false }]));
+  afterEach(resetPrefsForTests);
+  const member = () => world.members.member;
+  const list = () => world.store.memories.list(world.guild.id, "self", member().id, { limit: 100 });
+
+  it("nothing new is kept and no Undo brings a note back, but what is there can be forgotten", async () => {
+    resetPrefsForTests();
+    expect(await refusalAs(world, member(), "my_memory", { action: "remember", text: "likes tea", id: 0 })).toContain("/privacy");
+    const id = (await world.store.memories.add({ guildId: world.guild.id, scope: "self", subjectId: member().id, text: "likes tea", authorId: member().id, audience: "staff", originTainted: false, sourceUrl: null })).id;
+    const gone = await callAs(world, member(), "my_memory", { action: "forget", text: "", id });
+    expect(await list()).toEqual([]);
+    await expect(undo(member(), gone)).rejects.toThrow(/privacy/);
+    expect(await list()).toEqual([]);
+  });
+
+  it("nor when nobody can say whether they are on", async () => {
+    resetPrefsForTests();
+    world.db.failing.on = true;
+    expect(await refusalAs(world, member(), "my_memory", { action: "remember", text: "likes tea", id: 0 })).not.toBeNull();
+    expect(await list()).toEqual([]);
+  });
+});
+
+it("a refused note or reminder leaves none of its words in the ledger", async () => {
+  world.settings.moderation.blockedWords = ["walnutty"];
+  const { member } = world.members;
+  for (const [name, input] of [["my_memory", { action: "remember", text: "walnutty me", id: 0 }], ["my_reminders", { action: "create", text: "walnutty cat", when: "", minutes: 30, id: 0 }]] as const) {
+    expect(await refusalAs(world, member, name, input)).toMatch(/blocked words/);
+  }
+  const rows = await world.store.actions.recent(world.guild.id, { limit: 10 });
+  expect(rows.map((row) => row.status)).toEqual(["refused", "refused"]);
+  expect(JSON.stringify(rows)).not.toContain("walnutty");
 });
 
 describe("my_memory", () => {
