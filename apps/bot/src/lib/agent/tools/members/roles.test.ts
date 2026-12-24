@@ -89,6 +89,13 @@ describe("edit_role", () => {
     expect(await w.refusalCode("edit_role", edit(w.roles.vip, "move_above", ref(w.roles.admin)), w.members.admin)).toBe("hierarchy");
   });
 
+  it("letting everyone mention a role that many people hold waits for a card that says how many", async () => {
+    const mention = (value: string) => w.prepare("edit_role", edit(w.roles.vip, "mentionable", value), w.members.admin);
+    expect((await mention("true")).prepared.risk).toBe("low");
+    for (let i = 0; i < 49; i++) w.home.addMember({ username: `fan${i}`, roles: [w.roles.vip.id] });
+    expect((await mention("true")).prepared).toMatchObject({ risk: "confirm", warnings: [expect.stringContaining("its 50 members")] });
+  });
+
   it("a staff name in an unmapped server waits for a card; roles out of reach are refused", async () => {
     unmapped();
     expect((await w.prepare("edit_role", edit(w.roles.vip, "name", "Admin team"), w.members.owner)).prepared.risk).toBe("confirm");
@@ -131,6 +138,26 @@ describe("set_role_permissions", () => {
     expect(both.prepared.effect!.access).toContain("held by about 2 members");
     w.home.setPerms(w.roles.vip.id, ["AttachFiles"]);
     expect((await w.prepare("set_role_permissions", perms(w.roles.vip, { remove: ["attach"] }), w.members.admin)).prepared.risk).toBe("low");
+  });
+
+  it("taking a power from the one holder waits for a card and counts as a punishment; from a protected role only the owner does", async () => {
+    w.home.setPerms(w.roles.vip.id, ["ManageMessages"]);
+    const step = perms(w.roles.vip, { remove: ["manage_messages"] });
+    expect((await w.prepare("set_role_permissions", step, w.members.admin)).prepared).toMatchObject({ risk: "confirm", effect: { punishes: true }, velocity: [{ kind: "punish" }] });
+    w.settings.features.protectedRoleIds = [w.roles.vip.id];
+    expect(await w.refusalCode("set_role_permissions", step, w.members.admin)).toBe("protected");
+    expect((await w.prepare("set_role_permissions", step, w.members.owner)).prepared.risk).toBe("confirm");
+    const mapped = await w.prepare("set_role_permissions", perms(w.roles.mod, { remove: ["manage_messages"] }), w.members.admin);
+    expect(mapped.prepared.warnings).toEqual([expect.stringContaining("mapped to ZARU rank mod")]);
+  });
+
+  it("leaves a power ZARU has only through that role, and deleting the role says ZARU loses it", async () => {
+    const extra = w.home.addRole({ name: "Extra", position: 3, perms: ["ManageEvents", "AttachFiles"] });
+    w.home.setPerms(w.roles.zaru.id, ["ManageRoles", "ViewChannel"]);
+    w.home.setRoles(w.me.id, [w.roles.zaru.id, extra.id]);
+    expect(await w.refusal("set_role_permissions", perms(extra, { remove: ["manage_events"] }), w.members.admin)).toContain("ZARU gets Manage Events from this role");
+    expect((await w.prepare("set_role_permissions", perms(extra, { remove: ["attach"] }), w.members.admin)).prepared.risk).toBe("low");
+    expect((await w.prepare("delete_role", { role: ref(extra) }, w.members.admin)).prepared.warnings).toEqual([expect.stringContaining("ZARU itself gets Manage Events")]);
   });
 
   it("a powerful permission coming back through Undo waits for a card, and drift refuses it", async () => {

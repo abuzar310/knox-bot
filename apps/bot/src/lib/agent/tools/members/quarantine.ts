@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import type { GuildMember } from "discord.js";
 import { z } from "zod";
 import { modCases, quarantines } from "@knox/db";
+import { hasMinRank, type KnoxRank } from "@knox/shared";
 import { formatDuration } from "../../../../modules/moderation/lib/duration.js";
 import { MAX_QUARANTINE_MS, rolesAboveReleaser } from "../../../../modules/moderation/lib/quarantine-kit.js";
 import { QuarantineError, ReleaseRefused, getQuarantineConfig, quarantineMember, quarantineRefusal, releaseMember } from "../../../../modules/moderation/lib/quarantine.js";
@@ -15,7 +16,7 @@ import { p, toolSchema } from "../../registry.js";
 import { resolveMember, resolveUser, targetOf } from "../../resolve.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, Prepared, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { MEMBER_REF, MODES, caseLine, caseNote, caseReason, charge, cleanReason, fingerprint, freshMember, isServerOwner, memberStillHere, mentions, roleCarriesDanger, stamp, undoData, undoneRow, withReason } from "./shared.js";
+import { MEMBER_REF, MODES, caseLine, caseNote, caseReason, charge, cleanReason, fingerprint, freshMember, isServerOwner, mappedRank, memberStillHere, mentions, roleCarriesDanger, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
 const NOT_SET_UP = "Quarantine isn't set up here yet: an admin runs /quarantine setup first.";
@@ -43,7 +44,7 @@ function releaseEffect(ctx: ToolContext, userId: string, record: Held, member: G
   return stepEffect({
     lowers: true,
     restores,
-    grants: back.some(roleCarriesDanger),
+    grants: back.some((role) => roleCarriesDanger(role) || hasMinRank((mappedRank(ctx, role.id) ?? "member") as KnoxRank, "mod")),
     access: back.length ? [`<@${userId}> will gain back ${mentions(back.map((r) => r.id), "@&", 10)}`] : [],
     // the line names ten of them and none of their permissions
     gains: fingerprint(back.map((r) => `${r.id}:${r.permissions.bitfield}`).sort()),

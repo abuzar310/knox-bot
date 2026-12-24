@@ -101,6 +101,31 @@ describe("member_role", () => {
     expect(await w.refusal("member_role", change(w.members.member, w.roles.vip, "remove"), w.members.admin)).toContain("Release them first");
   });
 
+  it("a role that closes most channels is a punishment on a card; one that hides a single channel is given at once", async () => {
+    const rooms = Array.from({ length: 5 }, (_, i) => w.home.addChannel({ name: `room${i}` }));
+    const [muted, region] = [w.home.addRole({ name: "Muted", position: 2 }), w.home.addRole({ name: "Region", position: 2 })];
+    for (const room of rooms) w.home.setOverwrites(room.id, [{ id: muted.id, deny: ["SendMessages"] }, ...(room === rooms[0] ? [{ id: region.id, deny: ["ViewChannel" as const] }] : [])]);
+    const punishing = { risk: "confirm", effect: { punishes: true }, velocity: [{ kind: "punish" }] };
+    const temp = (who: { id: string }) => ({ member: at(who), role: role(muted), hours: 1, reason: "" });
+    expect((await w.prepare("member_role", change(w.members.member, muted), w.members.admin)).prepared).toMatchObject(punishing);
+    expect((await w.prepare("temp_role", temp(w.members.member), w.members.mod)).prepared).toMatchObject(punishing);
+    expect((await w.prepare("member_role", change(w.members.member, region), w.members.admin)).prepared.risk).toBe("low");
+    w.settings.features.protectedRoleIds = [w.roles.vip.id];
+    expect(await w.refusalCode("member_role", change(w.members.vip, muted), w.members.admin)).toBe("protected");
+    expect(await w.refusalCode("temp_role", temp(w.members.vip), w.members.mod)).toBe("protected");
+  });
+
+  it("a staff name in a server without a staff mapping waits for a card, and can't be given for a while", async () => {
+    w.home.setConfig({ permissionRows: [] });
+    const created = createdRegistry();
+    created.set("role", "Moderator", "pending");
+    const asked = { risk: "confirm", effect: { grants: true }, velocity: [{ kind: "grant" }], warnings: [expect.stringContaining("treat a role with this name as a mod role")] };
+    expect((await w.prepare("member_role", { member: at(w.members.member), role: "Moderator", action: "add", reason: "" }, w.members.admin, { created })).prepared).toMatchObject(asked);
+    const named = w.home.addRole({ name: "Moderator", position: 2 });
+    expect((await w.prepare("member_role", change(w.members.member, named), w.members.admin)).prepared).toMatchObject(asked);
+    expect(await w.refusalCode("temp_role", { member: at(w.members.member), role: role(named), hours: 1, reason: "" }, w.members.admin)).toBe("protected");
+  });
+
   it("the Undo is refused when someone changed it since", async () => {
     const ran = await w.run("member_role", change(w.members.member, w.roles.vip), w.members.admin);
     w.home.setRoles(w.members.member.id, [w.roles.member.id]);

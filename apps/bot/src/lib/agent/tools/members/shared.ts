@@ -6,6 +6,7 @@ import { and, eq } from "drizzle-orm";
 import type { ZodType } from "zod";
 import { tickets } from "@knox/db";
 import { hasMinRank } from "@knox/shared";
+import { guessRankFromRoleName } from "../../../../permissions/resolve.js";
 import type { PermissionRoleRow } from "../../../../types.js";
 import type { Action } from "../../../assistant/actions.js";
 import { runLegacyAction } from "../../../assistant/execute.js";
@@ -22,7 +23,6 @@ import type { ActionRow, AgentMode, JsonValue, PermissionKey, ToolContext, Veloc
 
 export const MODES: readonly AgentMode[] = ["agent"];
 const REASON_MAX = 400;
-const REASON_SHOWN = 150;
 
 export const MEMBER_REF = "A mention like <@123>, a user id, or the exact username or display name";
 export const ROLE_REF = "A mention like <@&123>, a role id, or the exact role name";
@@ -43,12 +43,12 @@ export const rowsOf = (ctx: ToolContext): readonly PermissionRoleRow[] => contex
 
 // ───────────────────────────────────────────────────────────── reasons, velocity, executors
 
-/** the asker's reason on one line; "" when none was given */
-export const cleanReason = (raw: string): string => oneLine(raw, REASON_MAX);
+/** the asker's reason on one line, its links not clickable (it goes to the member as a DM); "" when none was given */
+export const cleanReason = (raw: string): string => oneLine(raw, REASON_MAX).replace(/:\/\//g, ":⁄⁄");
 /** what the case and the DM say, as today's commands do when no reason was given */
 export const caseReason = (ctx: ToolContext, reason: string): string => reason || `asked by ${ctx.member.user.tag}`;
 /** the step line with its reason, so the person approving reads what the case and the DM will say */
-export const withReason = (summary: string, reason: string): string => (reason ? `${summary} (reason: ${cut(reason, REASON_SHOWN)})` : summary);
+export const withReason = (summary: string, reason: string): string => (reason ? `${summary} (reason: ${cut(reason, REASON_MAX)})` : summary);
 /** a case on the card: what a lowering lifts. The reason is staff text, for people only */
 export const caseLine = (caseNumber: number, reason: string | null | undefined): string => `🧾 case #${caseNumber}${reason ? `: ${label(reason, 200)}` : ""}`;
 
@@ -290,6 +290,13 @@ export function roleCarriesDanger(role: Role): boolean {
 
 /** the server has told ZARU which roles are staff; without that, commands guess from role names */
 export const hasStaffMapping = (ctx: ToolContext): boolean => rowsOf(ctx).some((row) => row.rank === "admin" || row.rank === "mod" || row.rank === "owner");
+/** while no staff role is mapped, commands take a role's rank from its name, so the name alone gives power */
+export function staffLike(ctx: ToolContext, name: string): "admin" | "mod" | null {
+  if (hasStaffMapping(ctx)) return null;
+  const rank = guessRankFromRoleName(name);
+  return rank === "admin" || rank === "mod" ? rank : null;
+}
+export const staffLikeWarning = (rank: string): string => `This server hasn't told ZARU which roles are staff, so commands treat a role with this name as ${rank === "admin" ? "an admin" : "a mod"} role.`;
 export const mappedRank = (ctx: ToolContext, roleId: string): string | null => rowsOf(ctx).find((row) => row.roleId === roleId)?.rank ?? null;
 export const isProtectedRole = (ctx: ToolContext, roleId: string): boolean => ctx.settings.features.protectedRoleIds.includes(roleId);
 

@@ -56,7 +56,17 @@ describe("quarantine_member", () => {
     w.home.setRoles(w.members.member.id, [helper.id]);
     const ran = await w.run("quarantine_member", q(w.members.member), w.members.admin);
     const { prepared } = await w.prepareUndo(ran, w.members.admin);
-    expect(prepared).toMatchObject({ risk: "confirm", effect: { grants: true, access: [`${at(w.members.member)} will gain back <@&${helper.id}>`] } });
+    expect(prepared).toMatchObject({ risk: "confirm", effect: { grants: true, access: [`${at(w.members.member)} will gain back <@&${helper.id}>`] }, velocity: [{ kind: "grant" }] });
+    expect((await w.prepare("release_member", { member: at(w.members.member), reason: "" }, w.members.admin)).prepared.velocity).toMatchObject([{ kind: "grant" }]);
+  });
+
+  it("a role mapped to staff since keeps the card on the Undo too", async () => {
+    const team = w.home.addRole({ name: "Team", position: 3 });
+    w.home.setRoles(w.members.member.id, [team.id]);
+    const ran = await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    expect((await w.prepareUndo(ran, w.members.admin)).prepared.risk).toBe("low");
+    w.home.mapRank(team.id, "mod");
+    expect((await w.prepareUndo(ran, w.members.admin)).prepared).toMatchObject({ risk: "confirm", effect: { grants: true }, velocity: [{ kind: "grant" }] });
   });
 
   it("refuses the owner, bots, higher members and protected roles, and a server without a quarantine", async () => {

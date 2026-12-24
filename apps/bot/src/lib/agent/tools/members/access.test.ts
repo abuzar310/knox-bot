@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { auditLogs } from "@knox/db";
 import { lockEdit } from "../../../../modules/moderation/lib/lock-kit.js";
 import { findChannelLock, rememberChannelLock } from "../../../../modules/moderation/lib/lockdown.js";
-import { setQuarantineRole } from "../../../role-guard.js";
+import { markQuarantined, setQuarantineRole } from "../../../role-guard.js";
+import { setSelfRolePanelsForTests } from "../../gate.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { ZARU_PERMS, bits, type OverwriteSpec } from "../../testing/fakes.js";
 import type { PermissionKey } from "../../types.js";
@@ -335,6 +336,24 @@ describe("set_channel_access", () => {
     } finally {
       setQuarantineRole(w.guild.id, null);
     }
+  });
+
+  it("opens nothing for a quarantined member, but may take from them", async () => {
+    const { member, admin } = w.members;
+    markQuarantined(w.guild.id, member.id, true);
+    try {
+      expect(await w.refusal("set_channel_access", access(`<@${member.id}>`, { allow: ["send"] }), admin)).toContain("is quarantined");
+      expect((await w.prepare("set_channel_access", access(`<@${member.id}>`, { deny: ["send"] }), admin)).prepared.risk).toBe("confirm");
+    } finally {
+      markQuarantined(w.guild.id, member.id, false);
+    }
+  });
+
+  it("the card says when a self-role panel hands the role out", async () => {
+    const open = async () => (await w.prepare("set_channel_access", { ...access(role(w.roles.vip), { allow: ["view"] }), channel: ch(w.channels.staff) }, w.members.admin)).prepared.warnings ?? [];
+    expect(await open()).toEqual([]);
+    setSelfRolePanelsForTests(w.guild.id, [w.roles.vip.id]);
+    expect(await open()).toEqual([expect.stringContaining("from a self-role panel")]);
   });
 
   it("closing Connect in a voice channel lets ZARU in first: without Connect it couldn't change anything more there", async () => {

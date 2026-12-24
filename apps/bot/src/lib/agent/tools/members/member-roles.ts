@@ -1,14 +1,14 @@
 // temp_role and member_role (design.md §2.3): one role for one member. What a role opens is worked out from the live
 // server (accessDiff), so a role that carries power or shows a staff-only channel waits for a card.
 import { and, eq } from "drizzle-orm";
-import { Role, type GuildMember } from "discord.js";
+import { PermissionFlagsBits, Role, type GuildMember } from "discord.js";
 import { z } from "zod";
 import { tempRoles } from "@knox/db";
 import { formatDuration } from "../../../../modules/moderation/lib/duration.js";
 import { logLine } from "../../../../modules/moderation/lib/modlog.js";
 import { isQuarantined, quarantineRoleOf } from "../../../role-guard.js";
 import { roleGrantProblem } from "../../../roles.js";
-import { accessDiff, refreshRoleCounts, type AccessDiff } from "../../access-diff.js";
+import { accessDataOf, accessDiff, memberPermissionsIn, refreshRoleCounts, type AccessDiff } from "../../access-diff.js";
 import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { commandFamily, requireGrantable, requireMemberTarget, requireRoleInReach } from "../../gate.js";
@@ -18,7 +18,7 @@ import { pendingTarget, resolveMember, resolveRole, targetOf } from "../../resol
 import { quoted } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, ToolContext } from "../../types.js";
-import { MEMBER_REF, MODES, REASON_REF, ROLE_REF, charge, cleanReason, isServerOwner, legacy, memberStillHere, roleCarriesDanger, roleOrPending, roleStillHere, rowsOf, stamp, undoData, undoneRow, untilSeen, withReason } from "./shared.js";
+import { MEMBER_REF, MODES, REASON_REF, ROLE_REF, charge, cleanReason, isServerOwner, legacy, memberStillHere, roleCarriesDanger, roleOrPending, roleStillHere, rowsOf, staffLike, staffLikeWarning, stamp, undoData, undoneRow, untilSeen, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
 
@@ -32,6 +32,38 @@ export function refuseQuarantine(ctx: ToolContext, role: Role, member: GuildMemb
 async function memberRolesDiff(ctx: ToolContext, member: GuildMember, change: { add?: string; remove?: string }): Promise<AccessDiff> {
   await refreshRoleCounts(ctx.guild);
   return accessDiff(ctx.guild, { kind: "member_roles", memberId: member.id, add: change.add ? [change.add] : [], remove: change.remove ? [change.remove] : [] }, rowsOf(ctx));
+}
+
+const TALK = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages;
+const SPEAK = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect | PermissionFlagsBits.Speak;
+
+/**
+ * A role like "Muted" or "Jail": it shuts someone else out of more than half the channels they can talk in now. A role
+ * that hides a few channels (a region, a game, spoilers) isn't one
+ */
+function silences(ctx: ToolContext, member: GuildMember, roleId: string): boolean {
+  if (member.id === ctx.member.id || member.roles.cache.has(roleId)) return false;
+  const before = accessDataOf(ctx.guild, rowsOf(ctx));
+  const own = before.members.get(member.id);
+  if (!own) return false;
+  const after = { ...before, members: new Map(before.members).set(member.id, { ...own, roleIds: new Set([...own.roleIds, roleId]) }) };
+  let had = 0;
+  let lost = 0;
+  for (const channel of ctx.guild.channels.cache.values()) {
+    if (channel.isThread() || "children" in channel) continue;
+    const needs = channel.isVoiceBased() ? SPEAK : TALK;
+    if ((memberPermissionsIn(before, member.id, channel.id) & needs) !== needs) continue;
+    had++;
+    if ((memberPermissionsIn(after, member.id, channel.id) & needs) !== needs) lost++;
+  }
+  return lost * 2 > had;
+}
+
+/** giving such a role is a punishment: the same people are safe from it as from a timeout */
+function givingPunishes(ctx: ToolContext, member: GuildMember, roleId: string): boolean {
+  const punishes = silences(ctx, member, roleId);
+  if (punishes) requireMemberTarget(ctx, member, { rule: "punish", protectedApplies: true });
+  return punishes;
 }
 
 // ───────────────────────────────────────────────────────────── temp_role
@@ -68,6 +100,8 @@ const tempRole: AgentTool<z.infer<typeof tempInput>, { member: string; role: str
     requireGrantable(ctx, role, member);
     const problem = roleGrantProblem(role);
     if (problem) throw new ToolRefusal("protected", `<@&${role.id}> can't be given for a while: ${problem}.`);
+    const like = staffLike(ctx, role.name);
+    if (like) throw new ToolRefusal("protected", `<@&${role.id}> can't be given for a while: ${staffLikeWarning(like)}`);
     refuseQuarantine(ctx, role, member, true);
     // a timer left from a time they had it before is none for the role they get now
     const running = member.roles.cache.has(role.id) ? await runningTemp(ctx, member.id, role.id) : null;
@@ -75,13 +109,14 @@ const tempRole: AgentTool<z.infer<typeof tempInput>, { member: string; role: str
     if (member.roles.cache.has(role.id) && !running) throw new ToolRefusal("invalid", `<@${member.id}> already has <@&${role.id}> for good.`);
     const reason = cleanReason(input.reason);
     const diff = await memberRolesDiff(ctx, member, { add: role.id });
+    const punishes = givingPunishes(ctx, member, role.id);
     return {
       input: { member: member.id, role: role.id, hours: input.hours, reason, before: running?.expiresAt.toISOString() ?? null },
       summary: withReason(`${running ? "set" : "give"} <@${member.id}> ${running ? "'s temporary " : ""}<@&${role.id}> ${running ? "to end in" : "for"} ${formatDuration(input.hours * HOUR_MS)}`.replace("> 's", ">'s"), reason),
       risk: "low",
       targets: [targetOf(member), targetOf(role)],
-      effect: stepEffect({ grants: diff.grants, access: diff.lines, gains: diff.gains }),
-      ...(diff.grants ? { velocity: [charge("grant", member)] } : {}),
+      effect: stepEffect({ grants: diff.grants, punishes, access: diff.lines, gains: diff.gains }),
+      velocity: [...(diff.grants ? [charge("grant", member)] : []), ...(punishes ? [charge("punish", member)] : [])],
     };
   },
   async execute({ input }, ctx) {
@@ -189,12 +224,14 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     if (!(role instanceof Role)) {
       // a role an earlier step on this card creates: it has no powers yet, and Approve checks it again once it exists
       if (!(isServerOwner(ctx) && member.id === ctx.member.id)) requireMemberTarget(ctx, member, { rule: "affect", protectedApplies: false });
+      const like = staffLike(ctx, role.pending);
       return {
         input: { member: member.id, role: null, action: input.action, reason },
         summary: withReason(`give <@${member.id}> the new role ${quoted(role.pending)}`, reason),
         risk: "low",
         targets: [targetOf(member), pendingTarget("role", role.pending)],
-        effect: stepEffect({}),
+        ...(like ? { warnings: [staffLikeWarning(like)], velocity: [charge("grant", member)] } : {}),
+        effect: stepEffect({ grants: like !== null }),
       };
     }
     requireRoleChange(ctx, member, role, input.action);
@@ -207,13 +244,17 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     if (!has && input.action === "remove") throw new ToolRefusal("invalid", `<@${member.id}> doesn't have <@&${role.id}>.`);
     const adding = input.action === "add";
     const diff = await memberRolesDiff(ctx, member, adding ? { add: role.id } : { remove: role.id });
+    const like = adding ? staffLike(ctx, role.name) : null;
+    const grants = adding && (diff.grants || like !== null);
+    const punishes = !adding || givingPunishes(ctx, member, role.id);
     return {
       input: { member: member.id, role: role.id, action: input.action, reason },
       summary: withReason(adding ? `give <@${member.id}> <@&${role.id}>` : `take <@&${role.id}> from <@${member.id}>`, reason),
       risk: "low",
       targets: [targetOf(member), targetOf(role)],
-      effect: stepEffect({ grants: adding && diff.grants, punishes: !adding, access: diff.lines, gains: diff.gains }),
-      ...(adding ? (diff.grants ? { velocity: [charge("grant", member)] } : {}) : { velocity: [charge("punish", member)] }),
+      ...(like ? { warnings: [staffLikeWarning(like)] } : {}),
+      effect: stepEffect({ grants, punishes, access: diff.lines, gains: diff.gains }),
+      velocity: [...(grants ? [charge("grant", member)] : []), ...(punishes ? [charge("punish", member)] : [])],
     };
   },
   async execute({ input }, ctx) {

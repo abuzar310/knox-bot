@@ -81,6 +81,12 @@ describe("purge_messages", () => {
     expect(await w.refusalCode("purge_messages", purge({ author: `<@${w.members.admin.id}>` }), w.members.mod)).toBe("hierarchy");
   });
 
+  it("clears one bot's messages, as /purge does", async () => {
+    say("beep", { authorId: w.members.bot.id });
+    say("hello");
+    expect((await w.prepare("purge_messages", purge({ author: `<@${w.members.bot.id}>` }), w.members.mod)).prepared.count).toBe(1);
+  });
+
   it("everywhere is only for scam image pings, and leaves out channels it can't or mustn't touch", async () => {
     expect(await w.refusalCode("purge_messages", purge({ channel: "everywhere" }), w.members.mod)).toBe("invalid");
     const scam = say("@everyone", { attachments: 4, mentionEveryone: true });

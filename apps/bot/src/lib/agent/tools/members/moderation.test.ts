@@ -62,6 +62,14 @@ describe("timeout_member", () => {
     expect(w.rest.find("PATCH", new RegExp(`/members/${w.members.member.id}$`))!.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.mod.id}`));
   });
 
+  it("the card shows the whole reason, with links nobody can click", async () => {
+    const reason = `${"long ".repeat(60)}see https://example.com/rules`;
+    const step = await w.prepare("timeout_member", { ...timeout(w.members.member), reason }, w.members.mod);
+    expect(step.prepared.summary).toContain("see https:⁄⁄example.com/rules)");
+    await w.approve(step);
+    expect(cases("mute")[0]!.reason).toContain("https:⁄⁄example.com/rules");
+  });
+
   it("its Undo ends it at once; refused after an admin changed the end", async () => {
     const ran = await w.run("timeout_member", timeout(w.members.member), w.members.mod);
     const undone = await w.undo(ran, w.members.mod);

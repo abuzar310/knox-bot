@@ -11,7 +11,7 @@ import { quoted } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, ToolContext } from "../../types.js";
 import { channelName } from "./channels.js";
-import { byPerson } from "./created.js";
+import { LOOK_BACK, usedMessages } from "./created.js";
 import { CHANNEL_REF, MODES, channelStillHere, charge, legacy, undoData, undoneRow } from "./shared.js";
 
 const MESSAGE_MAX = 2_000;
@@ -87,8 +87,8 @@ const createThread: AgentTool<z.infer<typeof threadInput>, { channel: string; na
     // ZARU's own thread, made for them: only ZARU needs the right to delete it, and to read who posted (without that,
     // Discord answers with an empty list instead of an error)
     await requireChannelPerms(ctx, thread, ["ManageThreads", "ReadMessageHistory"], "bot");
-    const posts = await thread.messages.fetch({ limit: 50 });
-    if (posts.some(byPerson(ctx))) throw new ToolRefusal("drift", `I left <#${thread.id}> alone: people have posted in it.`);
+    const used = usedMessages(ctx, await thread.messages.fetch({ limit: LOOK_BACK }), "posted");
+    if (used) throw new ToolRefusal("drift", `I left <#${thread.id}> alone: ${used}.`);
     await requireNoNewerAction(ctx, row, [thread.id]);
     return {
       input: data,

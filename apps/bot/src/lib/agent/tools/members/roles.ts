@@ -1,7 +1,6 @@
 // Role tools (design.md §2.4): create, edit one thing, permissions, delete (after a snapshot).
 import { PermissionFlagsBits, PermissionsBitField, type Role } from "discord.js";
 import { z } from "zod";
-import { guessRankFromRoleName } from "../../../../permissions/resolve.js";
 import { quarantineRoleOf } from "../../../role-guard.js";
 import { accessDiff, hiddenChannels, refreshRoleCounts } from "../../access-diff.js";
 import { auditReason } from "../../audit.js";
@@ -16,10 +15,12 @@ import { driftFields, fieldUndo, requireNoNewerAction, type FieldUndoData } from
 import type { AgentTool, JsonObject, JsonValue, PermissionKey, TargetRef, ToolContext } from "../../types.js";
 import { permissionList, permissionWords, requireNoOverlap } from "./access.js";
 import { roleSnapshot, settingsKeysFor } from "./snapshots.js";
-import { MODES, ROLE_REF, charge, hasStaffMapping, isProtectedRole, isServerOwner, legacy, mappedRank, plural, refuseOpeningQuarantine, roleStillHere, rowsOf, undoData, undoneRow, untilSeen } from "./shared.js";
+import { MODES, ROLE_REF, charge, isProtectedRole, isServerOwner, legacy, mappedRank, plural, refuseOpeningQuarantine, roleStillHere, rowsOf, staffLike, staffLikeWarning, undoData, undoneRow, untilSeen } from "./shared.js";
 
 const NAME_MAX = 100;
 const ROLES_MAX = 250;
+/** from here on, letting everyone ping a role is close to letting them ping @everyone */
+const MANY_HOLDERS = 50;
 const HEX = /^#?([0-9a-f]{6})$/i;
 
 function roleName(ctx: ToolContext, raw: string): string {
@@ -38,14 +39,6 @@ function hexColor(raw: string): string {
   if (!hex) throw new ToolRefusal("invalid", "Give the colour as a hex code like #5865f2.");
   return `#${hex.toLowerCase()}`;
 }
-
-/** while no staff role is mapped, commands take a role's rank from its name, so the name alone gives power */
-function staffLike(ctx: ToolContext, name: string): string | null {
-  if (hasStaffMapping(ctx)) return null;
-  const rank = guessRankFromRoleName(name);
-  return rank === "admin" || rank === "mod" ? rank : null;
-}
-const staffLikeWarning = (rank: string): string => `This server hasn't told ZARU which roles are staff, so commands treat a role with this name as ${rank === "admin" ? "an admin" : "a mod"} role.`;
 
 /** how many members have the role: Discord's own count, or the cached members when it can't be read */
 async function holderCount(ctx: ToolContext, role: Role): Promise<number> {
@@ -259,6 +252,10 @@ const editRole: AgentTool<z.infer<typeof editInput>, RoleEdit> = {
     const before = readField(role, field);
     if (JSON.stringify(before) === JSON.stringify(after)) throw new ToolRefusal("invalid", `Nothing to change: the ${WORDS[field]} of <@&${role.id}> is already that.`);
     const warnings = editWarnings(ctx, role, field, after);
+    if (setting === "mentionable" && value === true) {
+      const held = await holderCount(ctx, role);
+      if (held >= MANY_HOLDERS) warnings.push(`Everyone will be able to ping its ${held} members at once.`);
+    }
     return {
       input: { role: role.id, setting, value, before, after },
       summary: what,
@@ -331,6 +328,17 @@ function requireZaruCan(ctx: ToolContext, role: Role, added: readonly Permission
   if (role.id !== ctx.guild.id && !ctx.me.roles.cache.has(role.id)) return;
   const rest = ctx.me.roles.cache.filter((r) => r.id !== role.id).reduce((sum, r) => sum | r.permissions.bitfield, 0n);
   if (!new PermissionsBitField(rest | next).has("ManageRoles")) throw new ToolRefusal("bot_permission", "ZARU gets **Manage Roles** from this role, so it couldn't put the change back.");
+  if (role.id === ctx.guild.id) return;
+  const lost = powersFrom(ctx, role, next);
+  if (lost.length) throw new ToolRefusal("bot_permission", `ZARU gets ${permissionList(lost)} from this role, so it couldn't put the change back.`);
+}
+
+/** the powers ZARU has only through this role and wouldn't have once the role has these permissions */
+function powersFrom(ctx: ToolContext, role: Role, next: bigint): PermissionKey[] {
+  if (!ctx.me.roles.cache.has(role.id)) return [];
+  const rest = ctx.me.roles.cache.filter((r) => r.id !== role.id).reduce((sum, r) => sum | r.permissions.bitfield, 0n);
+  const after = new PermissionsBitField(rest | next);
+  return grantsDanger(role.permissions.bitfield).filter((key) => !after.has(key));
 }
 
 const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; before: string; after: string }> = {
@@ -366,14 +374,21 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
     const diff = await permissionsDiff(ctx, role, after);
     const everyone = role.id === ctx.guild.id;
     // several holders is a steady yes or no: the card is for the role, not for the number of people in it today
-    const several = !everyone && removed.length > 0 && Math.max(diff.membersLosing, role.members.size) > 1;
+    const losing = everyone || !removed.length ? 0 : Math.max(diff.membersLosing, role.members.size);
+    const several = losing > 1;
+    // taking a power from the people in a role is what taking the role from them is
+    const strips = losing > 0 && grantsDanger(removed).length > 0;
+    if (strips && !isServerOwner(ctx) && isProtectedRole(ctx, role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is a protected role, so only the server owner can take powers from it.`);
+    const rank = strips ? mappedRank(ctx, role.id) : null;
     const parts = [...(added.length ? [`add ${permissionList(added)}`] : []), ...(removed.length ? [`remove ${permissionList(removed)}`] : [])];
     return {
       input: { role: role.id, before: before.toString(), after: after.toString() },
       summary: `permissions of ${roleRef(ctx, role.id)}: ${parts.join("; ")}`,
       risk: added.length ? "confirm" : "low",
       targets: everyone ? [] : [targetOf(role)],
+      ...(rank ? { warnings: [`<@&${role.id}> is mapped to ZARU rank ${rank}; its members lose these powers in Discord.`] } : {}),
       effect: stepEffect({
+        punishes: strips,
         grants: diff.grants || grantsDanger(added).length > 0,
         lowers: diff.lowers || added.length > 0,
         raises: everyone && !added.length,
@@ -381,7 +396,7 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
         access: diff.lines,
         gains: diff.gains,
       }),
-      ...(grantsDanger(added).length ? { velocity: [charge("grant")] } : {}),
+      velocity: [...(grantsDanger(added).length ? [charge("grant")] : []), ...(strips ? [charge("punish")] : [])],
     };
   },
   async execute({ input, summary }, ctx) {
@@ -454,7 +469,9 @@ const deleteRole: AgentTool<z.infer<typeof deleteInput>, { role: string }> = {
       if (isProtectedRole(ctx, role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is a protected role, so only the server owner can delete it.`);
     }
     const used = settingsKeysFor(ctx.settings, role.id);
+    const zaruLoses = powersFrom(ctx, role, 0n);
     const warnings = [
+      ...(zaruLoses.length ? [`ZARU itself gets ${permissionList(zaruLoses)} from it and loses that.`] : []),
       ...(rank ? [`It is mapped to ZARU rank ${rank}; its members lose that rank.`] : []),
       ...(used.length ? [`ZARU uses it for ${used.slice(0, 5).join(", ")}${used.length > 5 ? ` and ${used.length - 5} more settings` : ""}.`] : []),
     ];

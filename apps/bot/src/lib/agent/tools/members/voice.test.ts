@@ -67,6 +67,14 @@ describe("voice_action", () => {
     expect((await w.prepare("voice_action", act(w.members.member, "deafen"), w.members.admin)).prepared.risk).toBe("confirm");
   });
 
+  it("someone in a room the asker can't see counts as not in voice, for the Undo too", async () => {
+    const nobody = await w.refusal("voice_action", act(w.members.vip, "mute"), w.members.mod);
+    const ran = await w.run("voice_action", act(w.members.member, "mute"), w.members.mod);
+    w.home.setOverwrites(w.channels.voice.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
+    expect(await w.refusal("voice_action", act(w.members.member, "mute"), w.members.mod)).toBe(nobody.replace(at(w.members.vip), at(w.members.member)));
+    expect(await w.undoRefusal(ran, w.members.mod)).toContain("isn't in voice now where you can see it");
+  });
+
   it("refuses who isn't in voice, higher members, and a protected role for the punishing actions only", async () => {
     expect(await w.refusalCode("voice_action", act(w.members.vip, "mute"), w.members.mod)).toBe("invalid");
     w.voice(w.members.mod2, w.channels.voice);

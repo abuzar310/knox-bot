@@ -9,13 +9,13 @@ import { accessDataOf, accessDiff, hiddenChannels, refreshRoleCounts, rolesPermi
 import { auditReason } from "../../audit.js";
 import { fetchAllMembers, runBatch, saveProgress } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
-import { requireGrantable, requireRoleInReach } from "../../gate.js";
+import { isStaffRole, requireGrantable, requireRoleInReach } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { isFresh, resolveMember, resolveRole, targetOf } from "../../resolve.js";
 import { changedSince } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, Prepared, TargetRef, ToolContext, VelocityCharge } from "../../types.js";
-import { MODES, ROLE_REF, fingerprint, isServerOwner, mentions, plural, roleCarriesDanger, roleStillHere, rowsOf, stamp, undoData, undoneRow } from "./shared.js";
+import { MODES, ROLE_REF, fingerprint, isServerOwner, mappedRank, mentions, plural, roleCarriesDanger, roleStillHere, rowsOf, stamp, undoData, undoneRow } from "./shared.js";
 import { refuseQuarantine } from "./member-roles.js";
 
 const HOUR_MS = 3_600_000;
@@ -90,6 +90,9 @@ function memberTarget(member: GuildMember): TargetRef {
   return member.joinedTimestamp === null ? target : { ...target, label: `${target.label}, joined ${stamp(member.joinedTimestamp)}` };
 }
 
+/** taking a staff role, or one with moderator powers, counts as what it is for each of them */
+const takesPower = (ctx: ToolContext, role: Role, action: MassAction): boolean => action === "remove" && (isStaffRole(role, rowsOf(ctx)) || roleCarriesDanger(role));
+
 function membersCharge(members: readonly GuildMember[]): VelocityCharge {
   const fresh = members.filter(isFresh).length;
   return { kind: "members", established: members.length - fresh, fresh };
@@ -97,8 +100,10 @@ function membersCharge(members: readonly GuildMember[]): VelocityCharge {
 
 const someOf = (ids: readonly string[]): string => (ids.length <= 5 ? mentions(ids, "@") : plural(ids.length, "member"));
 
-function massStep(input: Bound, role: Role, members: readonly GuildMember[], access: { grants: boolean; lines: string[] }): Prepared<Bound> {
+function massStep(ctx: ToolContext, input: Bound, role: Role, members: readonly GuildMember[], access: { grants: boolean; lines: string[] }): Prepared<Bound> {
   const adding = input.action === "add";
+  const power = takesPower(ctx, role, input.action);
+  const rank = power ? mappedRank(ctx, role.id) : null;
   const left = [
     ...(input.skipped ? [`${plural(input.skipped, "member")} skipped (at or above you or ZARU, protected or quarantined)`] : []),
     ...(input.already ? [`${plural(input.already, "member")} ${adding ? "already had it" : "didn't have it"}`] : []),
@@ -109,9 +114,9 @@ function massStep(input: Bound, role: Role, members: readonly GuildMember[], acc
     risk: "confirm",
     targets: [targetOf(role), ...members.map(memberTarget)],
     count: members.length,
-    ...(left.length ? { warnings: left.map((line) => `ℹ️ ${line}`) } : {}),
+    ...(left.length || rank ? { warnings: [...(rank ? [`<@&${role.id}> is mapped to ZARU rank ${rank}; they lose that rank.`] : []), ...left.map((line) => `ℹ️ ${line}`)] } : {}),
     effect: stepEffect({ grants: access.grants, punishes: !adding, fanout: members.length, access: access.lines, ...(adding ? { gains: input.opens } : {}) }),
-    velocity: [membersCharge(members)],
+    velocity: [membersCharge(members), ...(power ? [{ ...membersCharge(members), kind: "punish" as const }] : [])],
   };
 }
 
@@ -230,6 +235,7 @@ const massRole: AgentTool<MassInput, Bound> = {
     const more = fit.length > chosen.length ? `, the first ${chosen.length} of ${fit.length}` : "";
     const access = adding ? await openedBy(ctx, role, chosen) : { grants: false, lines: [] };
     return massStep(
+      ctx,
       { role: role.id, action: input.action, ids: chosen.map((m) => m.id), bots: input.include_bots, skipped, already, notes: `${notes}${more}`, opens: roleOpens(ctx, role.id) },
       role,
       chosen,
@@ -246,7 +252,7 @@ const massRole: AgentTool<MassInput, Bound> = {
     const opens = roleOpens(ctx, role.id);
     // the card's lines came from one member on the list: they are worked out again only when the role itself changed
     const access = opens === bound.opens || !adding ? { grants: prepared.effect?.grants ?? adding, lines: prepared.effect?.access ?? [] } : await openedBy(ctx, role, members);
-    return massStep({ ...bound, ids: members.map((m) => m.id), opens }, role, members, access);
+    return massStep(ctx, { ...bound, ids: members.map((m) => m.id), opens }, role, members, access);
   },
   async execute({ input }, ctx) {
     const adding = input.action === "add";

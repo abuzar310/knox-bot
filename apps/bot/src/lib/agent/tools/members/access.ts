@@ -7,8 +7,9 @@ import { LOCK_PERMISSIONS, lockEdit, lockRecordPlan, overwriteState, unlockEdit,
 import { findChannelLock, forgetChannelLock, rememberChannelLock } from "../../../../modules/moderation/lib/lockdown.js";
 import { accessDiff, refreshRoleCounts, type AccessDiff } from "../../access-diff.js";
 import { auditReason } from "../../audit.js";
+import { isQuarantined } from "../../../role-guard.js";
 import { ToolRefusal } from "../../errors.js";
-import { commandFamily, dragAboveLine, isStaffRole, requireChannelPerms, requireHoldsPerms, requireMemberTarget, requireRoleInReach } from "../../gate.js";
+import { commandFamily, dragAboveLine, isStaffRole, requireChannelPerms, requireHoldsPerms, requireMemberTarget, requireRoleInReach, selfRolePanelRoleIds } from "../../gate.js";
 import { parsePermissionWords, permissionWord } from "../../perm-words.js";
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
@@ -452,6 +453,7 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
     if (sameEntry(entry, snapshotOverwrites(channel, [who.id])[0]!)) throw new ToolRefusal("invalid", "Those permissions are already set that way.");
     const more = given(channel, entry);
     if (isRole && (more.allowed | more.lifted) !== 0n) refuseOpeningQuarantine(ctx, who.id);
+    if (!isRole && (more.allowed | more.lifted) !== 0n && isQuarantined(ctx.guild.id, who.id)) throw new ToolRefusal("protected", `<@${who.id}> is quarantined, so nothing opens for them before their release.`);
     const entries = [entry, ...keepZaruIn(ctx, channel, [entry])];
     inSafeOrder(ctx, channel, entries);
     const diff = await overwritesDiff(ctx, channel, [entry]);
@@ -460,7 +462,9 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
     const danger = dangerComingBack(ctx, channel, [entry]).length > 0;
     const name = isRole ? (who.id === ctx.guild.id ? "@everyone" : `<@&${who.id}>`) : `<@${who.id}>`;
     const parts = [...(allow.length ? [`allow ${permissionList(allow)}`] : []), ...(deny.length ? [`deny ${permissionList(deny)}`] : []), ...(reset.length ? [`reset ${permissionList(reset)}`] : [])];
-    const warnings = followersWarning(channel);
+    // whoever approves should know when a self-role panel hands the role out
+    const handedOut = isRole && (danger || diff.grants) && selfRolePanelRoleIds(ctx).has(who.id);
+    const warnings = [...(handedOut ? [`Anyone can take ${name} from a self-role panel, so this gives it to everyone who wants it.`] : []), ...followersWarning(channel)];
     return {
       input: { channel: channel.id, entries, who: who.id, type: isRole ? "role" : "member" },
       summary: `in <#${channel.id}>, for ${name}: ${parts.join("; ")}`,

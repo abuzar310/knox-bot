@@ -29,7 +29,16 @@ export async function createdChannelUndo(tool: string, made: NonThreadGuildBased
 }
 
 /** a message somebody wrote: not ZARU, not Discord's own "X started a thread" lines */
-export const byPerson = (ctx: ToolContext) => (message: Message): boolean => message.author.id !== ctx.me.id && !message.system;
+const byPerson = (ctx: ToolContext) => (message: Message): boolean => message.author.id !== ctx.me.id && !message.system;
+
+/** the most messages Discord gives at once */
+export const LOOK_BACK = 100;
+
+/** why these newest messages show the place is in use: someone wrote one, or there are too many to know what came before */
+export function usedMessages(ctx: ToolContext, recent: { size: number; some(fn: (message: Message) => boolean): boolean }, did: "written" | "posted" = "written"): string | null {
+  if (recent.some(byPerson(ctx))) return `people have ${did} in it`;
+  return recent.size >= LOOK_BACK ? "a lot has been posted in it" : null;
+}
 
 /** threads and forum posts that went quiet are not in ZARU's own list after a restart: Discord is asked, and no answer refuses the Undo */
 async function hasArchivedThreads(ctx: ToolContext, channel: Extract<GuildBasedChannel, { threads: unknown }>): Promise<boolean> {
@@ -51,8 +60,7 @@ async function usedBy(ctx: ToolContext, channel: GuildBasedChannel): Promise<str
   if (!channel.isTextBased()) return null;
   // without it Discord answers with an empty list instead of an error, and "nobody wrote here" would be a guess
   await requireChannelPerms(ctx, channel, ["ReadMessageHistory"], "bot");
-  const recent = await channel.messages.fetch({ limit: 20 });
-  return recent.some(byPerson(ctx)) ? "people have written in it" : null;
+  return usedMessages(ctx, await channel.messages.fetch({ limit: LOOK_BACK }));
 }
 
 export async function prepareCreatedChannelUndo(data: JsonValue, ctx: ToolContext): Promise<Prepared> {
@@ -63,8 +71,8 @@ export async function prepareCreatedChannelUndo(data: JsonValue, ctx: ToolContex
   if (channel.name !== plan.name || channel.parentId !== plan.parent || !sameJson(sorted(snapshotOverwrites(channel)), plan.overwrites)) {
     throw new ToolRefusal("drift", `Changed since: <#${channel.id}> isn't the way ZARU made it any more.`);
   }
-  // ZARU's own channel, made for them: they may not see it themselves when it is private to a role they don't have
-  await requireChannelPerms(ctx, channel, ["ManageChannels"], "bot");
+  // a channel made for a role its maker doesn't have is hidden from them, and still theirs to take back
+  await requireChannelPerms(ctx, channel, ["ManageChannels"], row.requesterId === ctx.member.id ? "bot" : "both");
   const used = await usedBy(ctx, channel);
   if (used) throw new ToolRefusal("drift", `I left <#${channel.id}> alone: ${used}.`);
   await requireNoNewerAction(ctx, row, [channel.id]);

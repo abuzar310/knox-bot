@@ -144,6 +144,14 @@ describe("mass_role", () => {
     expect(step.prepared.effect).toMatchObject({ punishes: true });
   });
 
+  it("taking a staff role names its rank and counts as a punishment for each; another role doesn't", async () => {
+    const take = async (role: { id: string }) => (await w.prepare("mass_role", mass({ role: `<@&${role.id}>`, action: "remove" }), w.members.admin)).prepared;
+    const staff = await take(w.roles.mod);
+    expect(staff.warnings![0]).toContain("mapped to ZARU rank mod");
+    expect(staff.velocity).toMatchObject([{ kind: "members", established: 2 }, { kind: "punish", established: 2 }]);
+    expect((await take(w.roles.vip)).velocity).toMatchObject([{ kind: "members" }]);
+  });
+
   it("says what the role opens, and Approve refuses when it opens more by then", async () => {
     w.home.setOverwrites(w.channels.vault.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: newbie, allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
     const step = await w.prepare("mass_role", mass({ has_role: `<@&${w.roles.member.id}>` }), w.members.admin);

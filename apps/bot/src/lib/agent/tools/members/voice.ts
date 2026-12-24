@@ -4,7 +4,7 @@ import type { GuildMember, VoiceBasedChannel } from "discord.js";
 import { z } from "zod";
 import type { Action } from "../../../assistant/actions.js";
 import { ToolRefusal } from "../../errors.js";
-import { commandFamily, requireChannelPerms, requireMemberTarget } from "../../gate.js";
+import { commandFamily, memberCanView, requireChannelPerms, requireMemberTarget } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveChannel, resolveMember, targetOf } from "../../resolve.js";
@@ -101,7 +101,8 @@ const voiceAction: AgentTool<z.infer<typeof input>, Step> = {
     }
     if (action !== "move" && channel.trim()) throw new ToolRefusal("invalid", "Only a move needs a channel; leave it empty.");
     const room = member.voice.channel;
-    if (!room) throw new ToolRefusal("invalid", `<@${member.id}> isn't in a voice channel.`);
+    // a room the asker can't see counts as none
+    if (!room || !(await memberCanView(ctx.member, room))) throw new ToolRefusal("invalid", `<@${member.id}> isn't in a voice channel you can see.`);
     let to: VoiceBasedChannel | null = null;
     if (action === "move") {
       if (!channel.trim()) throw new ToolRefusal("invalid", "Say which voice channel to move them to.");
@@ -131,7 +132,7 @@ const voiceAction: AgentTool<z.infer<typeof input>, Step> = {
     const row = await undoneRow(ctx);
     const member = await memberStillHere(ctx, step.member);
     const room = member.voice.channel;
-    if (!room) throw new ToolRefusal("drift", `<@${member.id}> isn't in voice now, so Discord can't change that.`);
+    if (!room || !(await memberCanView(ctx.member, room))) throw new ToolRefusal("drift", `<@${member.id}> isn't in voice now where you can see it, so I can't change that.`);
     let to: VoiceBasedChannel | null = null;
     if (step.action === "move") {
       if (room.id !== step.from) throw new ToolRefusal("drift", `<@${member.id}> has moved to another voice channel since.`);

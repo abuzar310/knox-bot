@@ -63,6 +63,16 @@ describe("create_channel", () => {
     expect(await w.undoRefusal(other, w.members.admin)).toContain("Changed since");
   });
 
+  it("the Undo leaves a channel where ZARU posted a lot after someone wrote, or posted too much to tell", async () => {
+    const ran = await w.run("create_channel", create(), w.members.admin);
+    const post = (n: number) => Array.from({ length: n }, () => w.message(named("plans").id, { authorId: w.me.id, content: "level up" }));
+    w.message(named("plans").id, { authorId: w.members.member.id, content: "hi" });
+    post(30);
+    expect(await w.undoRefusal(ran, w.members.admin)).toContain("people have written in it");
+    post(70);
+    expect(await w.undoRefusal(ran, w.members.admin)).toContain("a lot has been posted in it");
+  });
+
   it("the Undo says it can't tell when ZARU can't read the history, instead of taking the channel for unused", async () => {
     w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((perm) => perm !== "ReadMessageHistory"));
     w.home.setPerms(w.guild.id, ["ViewChannel", "SendMessages"]);
@@ -111,6 +121,11 @@ describe("create_channel", () => {
     expect(named("plans")).toBeUndefined();
     // the owner sees everything
     expect((await w.run("create_channel", create({ private_to_role: "VIP" }), w.members.owner)).line).not.toContain("can't see it");
+    // someone of higher rank who can't see it leaves it alone
+    const again = await w.run("create_channel", create({ name: "plans-2", private_to_role: "VIP" }), person);
+    const chief = w.home.addRole({ name: "Chief", position: 8, perms: ["ManageChannels", "ManageRoles"] });
+    w.home.mapRank(chief.id, "owner");
+    expect(await w.undoRefusal(again, w.home.addMember({ username: "chief", roles: [chief.id] }))).toMatch(/can both open|Manage Channels|View Channel/);
   });
 
   it("goes into a category an earlier step made, also one private to a role the asker doesn't have", async () => {
@@ -533,6 +548,14 @@ describe("create_thread", () => {
   it("the Undo leaves a thread people posted in", async () => {
     const ran = await w.run("create_thread", thread(), w.members.mod);
     w.message(ran.outcome!.created![0]!.id, { authorId: w.members.member.id, content: "me first" });
+    expect(await w.undoRefusal(ran, w.members.mod)).toContain("people have posted");
+  });
+
+  it("the Undo leaves a thread where ZARU posted a lot after someone did", async () => {
+    const ran = await w.run("create_thread", thread(), w.members.mod);
+    const id = ran.outcome!.created![0]!.id;
+    w.message(id, { authorId: w.members.member.id, content: "me first" });
+    for (let i = 0; i < 60; i++) w.message(id, { authorId: w.me.id, content: "update" });
     expect(await w.undoRefusal(ran, w.members.mod)).toContain("people have posted");
   });
 
