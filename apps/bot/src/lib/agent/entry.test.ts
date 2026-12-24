@@ -42,6 +42,7 @@ import {
   stopRunningTurns,
   type AgentTurnInput,
 } from "./entry.js";
+import { guildAiPolicy } from "./flags.js";
 import { createRegistry } from "./registry.js";
 import { resetRestGuardForTests } from "./rest-guard.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "./runtime.js";
@@ -349,6 +350,13 @@ describe("members and staff", () => {
     expect(buttons(last())[0]).toMatch(/^knox:ai:ok:/);
   });
 
+  it("calls no other server home while one of them hasn't loaded yet", () => {
+    expect(guildAiPolicy(w.away.guild)).toMatchObject({ home: true, agent: true });
+    const id = nextId();
+    w.client.guilds.cache.set(id, { id, available: false, roles: { cache: new Map() } } as never);
+    expect(guildAiPolicy(w.away.guild)).toMatchObject({ home: false, agent: false, dailyUsd: 0.25 });
+  });
+
   it("gives staff of another server answers only", async () => {
     vi.stubEnv("AI_HOME_GUILDS", w.guild.id);
     const boss = w.away.guild.members.cache.get(w.away.guild.ownerId)!;
@@ -432,6 +440,19 @@ describe("orders that wait for a tap", () => {
     expect(locked()).toBe(false);
     expect(buttons(last())[0]).toMatch(/^knox:ai:ok:/);
     expect(script.requests[0]!.system.at(-1)!.text).toMatch(/while you were offline/);
+  });
+
+  it("asks first when an order reaches the bot minutes late as an ordinary message", async () => {
+    const at = (minutes: number) => ({ at: Date.now() - minutes * 60_000 });
+    answers(lockIt(), says("Tap Approve."));
+    await deliver(await write(w.members.mod, "zaru pls lock this channel", w.channels.general, at(10)));
+    expect(locked()).toBe(false);
+    expect(buttons(last())[0]).toMatch(/^knox:ai:ok:/);
+    expect(script.requests[0]!.system.at(-1)!.text).toMatch(/while you were offline/);
+
+    answers(lockIt(), says("Locked."));
+    await deliver(await write(w.members.mod, "zaru pls lock this channel", w.channels.general, at(1)));
+    expect(locked()).toBe(true);
   });
 
   it("answers what was missed once, also when Discord delivers it after all", async () => {

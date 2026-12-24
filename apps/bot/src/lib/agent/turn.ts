@@ -371,10 +371,11 @@ async function answer(turn: Turn): Promise<void> {
     });
     const flags = currentApiFlags(mode);
     const web = { search: caps.webSearch, fetch: caps.webSearch };
+    const late = entry === "catch_up" || (source.kind === "message" && Date.now() - built.askedAt > LATE_MS);
     result = await runTurn({
       base,
       entry,
-      system: [systemFor(mode), entry === "catch_up" ? { ...built.context, text: `${built.context.text}\n${sentAt(built.askedAt)}` } : built.context],
+      system: [systemFor(mode), late ? { ...built.context, text: `${built.context.text}\n${sentAt(built.askedAt)}` } : built.context],
       content: built.content,
       tainted: built.tainted,
       taintSources: built.taintSources,
@@ -386,7 +387,7 @@ async function answer(turn: Turn): Promise<void> {
       ui: streamer,
       signal: controller.signal,
       store,
-      forceCard: entry === "catch_up" || (source.kind === "message" && (entry === "mention" || entry === "reply") && mentionedOnTheWay(source.message)),
+      forceCard: late || (source.kind === "message" && (entry === "mention" || entry === "reply") && mentionedOnTheWay(source.message)),
       publicReply,
     });
     if (await gone()) {
@@ -411,6 +412,9 @@ function mentionedOnTheWay({ client, content }: Message): boolean {
   const mention = `<@!?${client.user?.id}>`;
   return new RegExp(mention).test(content) && !new RegExp(`^\\s*${mention}`).test(content);
 }
+
+/** after a dropped connection Discord delivers what was missed as ordinary messages; an order this old waits for a tap */
+const LATE_MS = 2 * 60_000;
 
 /** a message answered late: "in 10 minutes" is meant from when it was written */
 const sentAt = (at: number): string => `The asker wrote this at ${new Date(at).toISOString().slice(0, 19)}Z, while you were offline: times such as "in 10 minutes" count from then, and how long a punishment, role or pause lasts counts from when it runs.`;

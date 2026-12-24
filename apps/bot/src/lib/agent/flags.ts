@@ -91,8 +91,9 @@ let warnedNoHome = false;
 
 /**
  * ZARU's home server(s) get everything. Home is AI_HOME_GUILDS when set, else the server that holds the Owner role
- * (isHomeGuild). When no server ZARU is in passes isHomeGuild (the role was recreated, or ZARU runs elsewhere), every
- * server counts as home and a warning is logged once, so the owner is never locked out of their own AI.
+ * (isHomeGuild). When every server ZARU is in has loaded and none of them passes isHomeGuild (the role was recreated,
+ * or ZARU runs elsewhere), every server counts as home and a warning is logged once, so the owner is never locked out
+ * of their own AI.
  */
 export function guildAiPolicy(guild: Guild, env: Env = process.env): GuildAiPolicy {
   const listed = envIds(env, "AI_HOME_GUILDS");
@@ -103,9 +104,9 @@ export function guildAiPolicy(guild: Guild, env: Env = process.env): GuildAiPoli
     home = true;
   } else {
     const guilds = guild.client?.guilds?.cache;
-    const anyHome = guilds ? [...guilds.values()].some((g) => isHomeGuild(g)) : false;
-    home = !anyHome;
-    if (!anyHome && !warnedNoHome) {
+    // a server Discord hasn't sent yet may be the home one
+    home = ![...(guilds?.values() ?? [])].some((g) => isHomeGuild(g) || g.available === false);
+    if (home && !warnedNoHome) {
       warnedNoHome = true;
       logger.warn("no server ZARU is in holds the Owner role and AI_HOME_GUILDS is unset: every server counts as ZARU's home for the AI");
     }
