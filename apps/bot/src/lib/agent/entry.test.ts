@@ -52,7 +52,7 @@ import { AGENT_TOOLS } from "./tools/index.js";
 import { resetTurnsForTests } from "./turn.js";
 import type { AnyAgentTool, TurnEntry } from "./types.js";
 import { HELD_NOTICE, resetLeakGuardForTests } from "./ui/leak-guard.js";
-import { resetRunningForTests } from "./ui/running.js";
+import { registerRunningPlan, resetRunningForTests } from "./ui/running.js";
 import { resetSchedulerForTests } from "./ui/scheduler.js";
 
 const registry = createRegistry(AGENT_TOOLS as readonly AnyAgentTool[], { env: {} });
@@ -613,6 +613,17 @@ describe("one turn at a time", () => {
     expect(last().content).toBe("Still answering your last one…");
     expect(script.requests).toHaveLength(1);
     await done(over);
+  });
+
+  it("stops the card its writer approved, on the same word", async () => {
+    const controller = new AbortController();
+    const done = registerRunningPlan("p1", { guildId: w.guild.id, requesterId: w.members.mod.id, controller });
+    await start(w.members.mod2, "ruk ja");
+    expect(controller.signal.aborted).toBe(false);
+    await tell(w.members.mod, "zaru stop");
+    expect(controller.signal.aborted).toBe(true);
+    expect(last().content).toBe("Stopping after the current step. What's done stays done.");
+    done();
   });
 
   it("stops on a word", async () => {

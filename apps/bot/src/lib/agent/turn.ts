@@ -29,7 +29,7 @@ import type { AgentMode, AgentRuntime, Asker, PlanRecord, TurnEntry, TurnFinish,
 import { NO_PINGS, isPersonal } from "./ui/cards.js";
 import { HELD_NOTICE } from "./ui/leak-guard.js";
 import { resetPlansForTests, stopAllPlans, stopReason } from "./ui/plan-runner.js";
-import { registerRunningTurn } from "./ui/running.js";
+import { registerRunningTurn, runningPlansOf } from "./ui/running.js";
 import { createStreamer, type StreamTarget, type TurnStreamer } from "./ui/streamer.js";
 import { checkPlanVelocity } from "./velocity.js";
 
@@ -99,7 +99,7 @@ const keyOf = (guildId: string, userId: string): string => `${guildId}:${userId}
 let closing = false;
 
 export function hasRunningTurn(guildId: string, userId: string): boolean {
-  return running.has(keyOf(guildId, userId));
+  return running.has(keyOf(guildId, userId)) || runningPlansOf(guildId, userId).length > 0;
 }
 
 const GOING_DOWN = "the bot is going down";
@@ -221,6 +221,14 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "
     last.controller.abort(stopReason(userId));
     if (slash) await say("Stopping. What I already did stays done.");
     return "handled";
+  }
+  if (isStop(input.text)) {
+    const plans = runningPlansOf(guild.id, userId);
+    for (const plan of plans) plan.controller.abort(stopReason(userId));
+    if (plans.length) {
+      await say("Stopping after the current step. What's done stays done.");
+      return "handled";
+    }
   }
   if (who.heldBack) {
     if (slash) await refuse(who.heldBack);

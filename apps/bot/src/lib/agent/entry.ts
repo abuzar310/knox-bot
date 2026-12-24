@@ -37,7 +37,7 @@ export function whoAsks(client: KnoxClient, member: GuildMember, channelId: stri
   return turnModule?.whoAsks(client, member, channelId, entry) ?? null;
 }
 
-/** this member's own turn is still running in this server */
+/** this member's own turn, or a card they approved, is still running in this server */
 export function hasRunningTurn(guildId: string, userId: string): boolean {
   return turnModule?.hasRunningTurn(guildId, userId) ?? false;
 }
