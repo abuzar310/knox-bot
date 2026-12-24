@@ -11,6 +11,7 @@ import {
 import { getDb } from "@/lib/db";
 import { getUserGuilds } from "@/app/dashboard/_lib/discord";
 import { ActionForm } from "@/components/action-form";
+import { SavedSelect } from "@/components/saved-select";
 
 export default async function ModerationSettingsPage({
   params,
@@ -107,10 +108,10 @@ export default async function ModerationSettingsPage({
 
         <label>
           Join gate action
-          <select name="joinGateAction" defaultValue={mod.joinGateAction}>
+          <SavedSelect name="joinGateAction" defaultValue={mod.joinGateAction}>
             <option value="kick">Kick</option>
             <option value="ban">Ban</option>
-          </select>
+          </SavedSelect>
         </label>
 
         <label>
@@ -127,11 +128,11 @@ export default async function ModerationSettingsPage({
         </label>
         <label>
           Anti-nuke action
-          <select name="antiNukeAction" defaultValue={mod.antiNukeAction}>
+          <SavedSelect name="antiNukeAction" defaultValue={mod.antiNukeAction}>
             <option value="strip">Take their roles</option>
             <option value="kick">Kick</option>
             <option value="ban">Ban</option>
-          </select>
+          </SavedSelect>
         </label>
         {mod.raidMode ? <p className="muted">Raid mode is ON right now (ends {mod.raidModeUntil ?? "when switched off"}). Use /raidmode off in Discord to end it.</p> : null}
 
