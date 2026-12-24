@@ -14,12 +14,15 @@ export function CommandsBrowser({
   rows,
   modules,
   defaultPrefix,
+  initialQuery = "",
 }: {
   rows: CatalogRow[];
   modules: Array<{ id: string; name: string; description: string }>;
   defaultPrefix: string;
+  /** what a link like /commands?q=ticket searches for */
+  initialQuery?: string;
 }) {
-  const [q, setQ] = useState("");
+  const [q, setQ] = useState(initialQuery);
   const [mod, setMod] = useState("all");
 
   const filtered = useMemo(() => {
@@ -63,7 +66,7 @@ export function CommandsBrowser({
         <code>{defaultPrefix}</code> — your server may use a different one from <code>/prefix</code>.
       </p>
 
-      <div className="panel" style={{ marginTop: "1rem", padding: 0, overflow: "hidden" }}>
+      <div className="panel table-scroll" style={{ marginTop: "1rem", padding: 0 }}>
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.95rem" }}>
           <thead>
             <tr style={{ borderBottom: "1px solid var(--knox-border)", textAlign: "left" }}>
