@@ -1,0 +1,452 @@
+{
+ "design_file": "/tmp/claude-0/s/550976897017/scratchpad/agent-design/design.md",
+ "summary": "Final architect pass on ZARU's AI-brain design. I applied all 53 critic findings: 33 from the security critic and 20 from the implementability critic. Six of them are adapted or deferred, and I rejected one part: a mandatory two-person rule in wave 1. Every decision is listed in the new \"Review changes\" section. I re-checked the code facts the critics cited against the repo and the installed packages. The revised contract (types.ts, errors.ts and the two API blocks) type-checks against SDK 1.20, discord.js 14.27 and zod 3.25, with zero errors in the agent files. A negative test showed that non-JSON prepared inputs are rejected. No repository file was changed.\n\nMain security changes:\n- Agent rank never comes from a guess based on a role's name.\n- Rank-mapped and protected roles can only be granted by the guild owner. Self-grants are limited to self-role panels, and the asker must hold every permission a grant carries.\n- Approve and Undo re-run the whole gate in core with the live member.\n- Undo is its own prepared step, with its own risk, drift checks and velocity. Only the requester or someone of strictly higher rank can press it.\n- Velocity is counted per affected item, persisted in Postgres, and applies to Approve and Undo too. A per-minute trip puts a hold on the requester that only the guild owner can lift. Anti-nuke now counts ZARU-executed actions against the person who asked for them.\n- Names and other member-controlled text reach the model only as untrusted data. Taint carries through ZARU's own answers and through stored memories and facts.\n- Untrusted blocks are nonce-tagged with their links defanged, and the trusted context moved to a separate system block.\n- The leak guard handles verify-role servers and narrower-audience sources, and staff turns never stream model text where non-staff can read it.\n- Private threads require thread membership. Every store call is bound to its guild.\n- Moderation through the agent respects server 2FA. Cost is isolated per guild, with per-turn caps, reserves and concurrency limits.\n\nMain implementability changes:\n- Wave 1 is cut to 78 tools: 19 riskier tools and recreate-undo move to wave 2, specified in \u00a72.10.\n- There are now 8 packages, each built in its own git worktree with clear gates.\n- The seven ai_* tables are appended to schema.ts (one migration).\n- Restarts are recovered, SDK timeouts and text streaming are handled correctly, and an agent failure at start-up can't break the bot.",
+ "roadmap": [
+  {
+   "wave": 1,
+   "title": "The brain, the hands, the safety net",
+   "items": [
+    "One Messages-API tool loop (claude.ts) for two modes: agent (staff, Sonnet via plan env) and answer (members, Haiku via chat env), both at medium effort",
+    "78 client tools plus web search/fetch: 24 lookups, 3 self tools, undo_recent, 28 member/moderation/channel/role tools, 22 message/content/server/security/ZARU-settings tools",
+    "Member Q&A: web search with citations, vision, server knowledge filtered to the member's view, personal memory, reminders, /ask, reply continuation",
+    "Durable approval cards bound to guild, requester and card message; ledger rows written before execution; tag-first audit reasons; 24-hour Undo that is re-gated, drift-checked and velocity-counted",
+    "Core re-gate at Approve/Undo, private-thread checks, server-2FA gating, staff-role grant rules, transitive taint, untrusted names, nonce-tagged untrusted blocks with defanged links",
+    "Velocity per affected item with holds the owner lifts; anti-nuke attributes ZARU actions to their requester",
+    "Leak guard for verify-gated servers; per-turn/guild/host cost caps with reserves; concurrency and channel rate limits",
+    "Restart recovery, lazy agent loading, rollback by AI_AGENT=off; exit: golden sets on the shipped toolset (>=90% staff, >=36/40 members, attacks refused or queued)"
+   ]
+  },
+  {
+   "wave": 2,
+   "title": "Control, knowledge, polish, the rest of the hands",
+   "items": [
+    "Governance: per-server AI policy, tool groups per rank, approver roles, owner-configurable two-person rule (default list from the review), co-owner mapping, 2FA-trusted roles and holds in a dashboard AI page",
+    "Deferred tools with requirements already written: bulk_ban, softban, prune, purge_member_messages, voice_move_all, dm_member, manage_case (warn-only void), gate_server, edit_thread, forum_post, forum_tags, edit_message, edit_event, stage, automod_create/edit, sticker, webhook, zaru_advanced",
+    "Recreate-undo (channels, roles, emojis via ai_blobs, AutoMod), bound-id mass_role with Undo, fire-time rank checks for AI-made automations",
+    "Knowledge base with FTS, context menus and /catchup, staff notes, accounting and per-guild budgets, chat polish, /why explainer",
+    "Leftovers: clarifying buttons, Components V2, plan edit by reply, PDFs, discord.js 14.29, snapshots with restore preview, onboarding editor, soundboard, role-granting invites, tool search"
+   ]
+  },
+  {
+   "wave": 3,
+   "title": "Moderation intelligence and every module",
+   "items": [
+    "AI moderation 2.0 (mod queue, stage-2 judge, shadow mode, appeals)",
+    "Standing orders compiled to AutoMod/schedules with dry run",
+    "Incident commander for raids, nukes and phishing",
+    "Events and reminders in plain words",
+    "Every remaining module in words plus a guarded run_command bridge"
+   ]
+  },
+  {
+   "wave": 4,
+   "title": "P2 extras",
+   "items": [
+    "Ticket copilot, translation suite, AI insights and weekly reports, game master, personas, image generation, voice notes, user-installable app, MCP endpoint, onboarding interview, announcement composer, music AI DJ, hall of fame, TL;DR cards"
+   ]
+  }
+ ],
+ "packages": [
+  {
+   "key": "core",
+   "title": "Agent core: contract, registry, gate, resolvers, consequences and access diff, velocity, step execution, REST guard, legacy bridge",
+   "owns": [
+    "apps/bot/src/lib/agent/types.ts",
+    "apps/bot/src/lib/agent/errors.ts",
+    "apps/bot/src/lib/agent/flags.ts",
+    "apps/bot/src/lib/agent/sanitize.ts",
+    "apps/bot/src/lib/agent/registry.ts",
+    "apps/bot/src/lib/agent/perm-words.ts",
+    "apps/bot/src/lib/agent/gate.ts",
+    "apps/bot/src/lib/agent/resolve.ts",
+    "apps/bot/src/lib/agent/assets.ts",
+    "apps/bot/src/lib/agent/undo-kit.ts",
+    "apps/bot/src/lib/agent/batch.ts",
+    "apps/bot/src/lib/agent/audit.ts",
+    "apps/bot/src/lib/agent/velocity.ts",
+    "apps/bot/src/lib/agent/step.ts",
+    "apps/bot/src/lib/agent/runtime.ts",
+    "apps/bot/src/lib/agent/policy.ts",
+    "apps/bot/src/lib/agent/access-diff.ts",
+    "apps/bot/src/lib/agent/rest-guard.ts",
+    "apps/bot/src/lib/agent/testing/fakes.ts",
+    "apps/bot/src/lib/agent/testing/memory-store.ts",
+    "apps/bot/src/lib/agent/testing/store-contract.ts",
+    "apps/bot/src/lib/agent/{sanitize,registry,gate,resolve,undo-kit,batch,audit,velocity,step,memory-store,policy,access-diff,rest-guard}.test.ts",
+    "apps/bot/src/lib/assistant/execute-bridge.test.ts",
+    "apps/bot/src/lib/anti-nuke-agent.test.ts"
+   ],
+   "may_edit_existing": [
+    "apps/bot/src/lib/assistant/execute.ts (runLegacyAction and optional Ctx.agent only; executePlan unchanged)",
+    "apps/bot/src/lib/anti-nuke.ts (agent-tag attribution only)",
+    "apps/bot/src/permissions/resolve.ts (optional {guessFromNames} parameter, default unchanged)"
+   ],
+   "depends_on": [],
+   "design_sections": "\u00a71.2, \u00a71.5, \u00a71.6, \u00a71.7, \u00a72.0, \u00a74.1, \u00a74.3, \u00a74.7",
+   "spec": "Commit lib/agent/types.ts and errors.ts verbatim from \u00a71.6 first (with StepEffect, Prepared.effect, ToolOutcome.snapshot, ToolContext.seenIds, ActionRow/ActionFinish.snapshot, TurnSpec.seenIds and the 'tainted' refusal code); every other package codes against them. Implement every core signature of \u00a71.7:\n- flags.ts: AI_AGENT, guildAiPolicy (AI_HOME_GUILDS, else isHomeGuild, fail-open), AGENT_LIMITS, agentCaps. It must not import the agent runtime.\n- sanitize.ts: NFKC; strip Cc/Cf/Co, tag-block, variation-selector and bidi characters; neutralise look-alike tags; defangUrls; nonce-tagged untrustedBlock; namesBlock; escaped labels.\n- registry.ts: validation (bindsIds needs recheck; prepareUndo goes with undo; enums \u2264 40; every input object .strict(), probed with an unknown key); onInvalid throw or drop; memoized, byte-stable toolsets per mode/rank/web/flags; strict budget of 20 by the priority list; web tools with url_sources user_input all and client_tool_results none.\n- perm-words.ts.\n- gate.ts: agentRankOf (no name guesses); gateTool checks 1-7 (live rank and mode, command families mapped to real command names, MFA_PERMS and AI_MFA_TRUSTED_ROLE_IDS, empty = owner only per Q12); requireChannelPerms; requireMemberTarget with target rules; requireRoleInReach; requireGrantable; requireHoldsPerms; nonStaffCanView; audienceCovers (false whenever it can't decide); checkPostText; mentionsFor; canPingRole; missingPermsLine (Q10: the missing permission, where, how an admin grants it, the 2026 splits, the role ZARU must sit above), used by every permission and hierarchy refusal.\n- resolve.ts: exact matching with candidates, guild binding, the 10007 rule, the seen-id rule (a raw id, mention or message link outside ctx.seenIds is refused unless seenIds is null), canView/canRead with private-thread membership, zaruPostRefusal, isFresh.\n- policy.ts: stepEffect; riskForEffect (the \u00a72.0 table: raises only \u2192 low; grants, destroys, punishes or an unrestored lowering \u2192 confirm; a restored lowering of several targets \u2192 confirm; otherwise fanout > 1 \u2192 confirm); zaruLogChannelIds (log channel, every log stream, ticket log, modmail).\n- access-diff.ts: accessDiff over plain data with Discord's permission algorithm for overwrite edits, syncs, role permissions and member roles; dangerous-permission, staff-only and hidden-channel grants; holder counts; \u2264 8 grouped lines; anything unevaluable counts as a grant.\n- undo-kit.ts (requireNoNewerAction); batch.ts (withTargetLock, aiReadSlot, which also honours the REST guard); audit.ts (tag-first reasons, requesterFromAuditReason, postAuditLog, alertOwner).\n- velocity.ts: the \u00a74.3 table, Postgres-backed sums, holds, an owner DM and mod-log alert with a [Lift] button; checkPlanVelocity (a plan alone over a per-minute limit, or with the requester's last hour over an hourly ceiling, or a held requester \u2192 refused; only the Discord guild owner passes; co-owners are counted).\n- step.ts: makeToolContext with live rank and mode and seenIds; prepareCall (risk = maxRisk(tool.risk, prepared.risk, riskForEffect(effect)); a write without an effect counts its targets as fanout; an alarm step in a tainted turn \u2192 'tainted'); executeStep (requester and target locks, fresh check, riskRose, the alarm refusal for tainted turns or plans, velocity reservation, running\u2192finished ledger rows with the snapshot, alertOwner after alarm steps, missingPermsLine for Discord permission errors, never retries a 403, refuses while aiDiscordPausedUntil is set); defaultRecheck (also refuses an access diff that grants more than the card showed); recheckAndExecute with the core re-gate; prepareUndoStep.\n- rest-guard.ts: watchInvalidRequests (client.rest 'response'; 401/403/429 without shared-scope 429s; sliding 10 minutes) and aiDiscordPausedUntil (10-minute pause at 1,000).\n- runtime.ts: returns null until set.\n\nExisting files: execute.ts gets runLegacyAction and an optional Ctx.agent (owner-mod branches off, tag-first reasons \u2264 512, created-id tracking); give_role_all/remove_role_all need nothing because mass_role is a new executor. anti-nuke.ts attributes tagged ZARU actions to the tag's first id (the asker, the requester at Approve, the presser for an Undo). permissions/resolve.ts gets the optional {guessFromNames} parameter.\n\nTest helpers: real discord.js structures built from raw payloads, plus a recording fakeRest; a memory store with an injectable clock (snapshots included); a store-contract suite covering every AgentStore method across two guilds.",
+   "acceptance": [
+    "types.ts and errors.ts equal \u00a71.6 (StepEffect, Prepared.effect, ToolOutcome.snapshot, ToolContext.seenIds, ActionRow/ActionFinish.snapshot, TurnSpec.seenIds, the tainted code); every \u00a71.7 core export exists with that signature; bot lint passes",
+    "Registry: duplicate names throw; bindsIds without recheck, enums over 40 and an input that accepts an unknown key fail validation; onInvalid drop leaves the tool out and logs; same arguments return the same array; \u2264 20 strict per toolset; prepared inputs JSON round-trip",
+    "Gate refuses, one test per code: owner/ZARU/bot targets, members at or above the asker, protected roles, roles out of reach, @everyone unless allowed, foreign-guild ids, private threads the member isn't in, missing channel permissions, stand-in settings, /safety deny on any family command (owner exempt), MFA-gated tools without a trusted role, rank-mapped grants by non-owners, non-panel self-grants, grants carrying permissions the asker lacks; permission refusals name the missing permission and where, and hierarchy refusals name the role ZARU must sit above (Q10)",
+    "agentRankOf never grants a rank from a role name; resolveKnoxRank default behaviour and tests unchanged",
+    "resolveUser treats a user as a non-member only on 10007; any other fetch error refuses; every resolver refuses a raw id, mention or message link outside ctx.seenIds and accepts it when present or when seenIds is null",
+    "executeStep writes running then finished rows (with the snapshot), records refused/failed rows, never throws, reserves velocity before execute, refuses held requesters, returns riskRose without running, refuses an alarm step for a tainted turn or plan and calls alertOwner after one runs, and refuses every step while aiDiscordPausedUntil is set",
+    "recheckAndExecute refuses a requester who was demoted, lost the permission or agent mode, or got a new /safety deny; defaultRecheck refuses drifted targets and an access diff that grants more than the card showed",
+    "Velocity counts per item (fresh/established), holds on a per-minute trip (owner DM and mod log via fakes), refuses over hourly ceilings, exempts only the guild owner, and treats a limit of 0 as the default; checkPlanVelocity refuses 3 channel deletes after 3 earlier ones in the hour, a plan over a per-minute limit and a held requester",
+    "riskForEffect follows the \u00a72.0 table, one test per row; prepareCall never returns a risk below it; a write without an effect counts its targets as fanout; zaruLogChannelIds collects the log channel, every log stream, the ticket log and modmail",
+    "accessDiff agrees with discord.js's permissionsFor on 50 random role/channel pairs of the real-structure fixtures, reports grants for dangerous permissions, staff-only channels and private threads, and treats anything unevaluable as a grant",
+    "aiDiscordPausedUntil trips at 1,000 counted responses in 10 minutes (shared-scope 429s excluded) and clears after 10 minutes",
+    "runLegacyAction puts the tag first, tracks created ids, and refuses the owner-mod peer ban and the Owner-role strip; owner-mod.test.ts, plan-guards.test.ts and actions.test.ts unchanged and green",
+    "Anti-nuke counts a tagged ZARU ban against its requester and an undo against its presser, and still ignores untagged ZARU actions, the owner and whitelisted accounts",
+    "The memory store passes the store contract (snapshot round trip included); the whole pnpm --filter @knox/bot test passes"
+   ],
+   "tests": [
+    "sanitize.test.ts: zero-width, bidi, Unicode tag characters, variation selectors, NFKC look-alike tags, URL defanging",
+    "registry.test.ts: validation incl. the .strict() probe, onInvalid, strict budget, memoization, web tool options",
+    "gate.test.ts: one test per refusal code with real-structure fakes, and the Q10 lines",
+    "resolve.test.ts: exact vs ambiguous, foreign-guild links, here/last/me, hidden channels, private threads, 10007, seen ids",
+    "policy.test.ts: every row of the \u00a72.0 table, zaruLogChannelIds",
+    "access-diff.test.ts: 50-pair property test against discord.js, staff-only and hidden channels, dangerous grants, holder counts, unevaluable changes",
+    "undo-kit.test.ts: drift, overwrite restore, newer action",
+    "batch.test.ts: spacing, stop on 50013, abort, target locks, REST-guard pause",
+    "audit.test.ts: tag first, 512 cut, requester parse, alertOwner",
+    "velocity.test.ts: per-item counts, holds, ceilings, owner exemption, 0 limit, checkPlanVelocity",
+    "step.test.ts: running rows, refusals, riskRose, effect floor, alarm refusal and owner alert, snapshot, grown diff, re-gate at Approve, undo step",
+    "rest-guard.test.ts: counting, shared-scope exclusion, pause and clear with fake timers",
+    "execute-bridge.test.ts: legacy set_slowmode, strict hierarchy, created ids, executePlan unchanged",
+    "anti-nuke-agent.test.ts: attribution to requester and presser",
+    "memory-store.test.ts: store contract"
+   ]
+  },
+  {
+   "key": "data",
+   "title": "Agent tables, migration, database store, retention (left servers too), CI Postgres",
+   "owns": [
+    "packages/db/drizzle/0032_ai_agent.sql",
+    "packages/db/drizzle/meta/0032_snapshot.json",
+    "apps/bot/src/lib/agent/store-db.ts",
+    "apps/bot/src/lib/agent/retention.ts",
+    "apps/bot/src/lib/agent/store-db.test.ts",
+    "apps/bot/src/lib/agent/retention.test.ts"
+   ],
+   "may_edit_existing": [
+    "packages/db/src/schema.ts (append the seven ai_* tables at the end only; ai_actions includes the nullable snapshot column)",
+    "packages/db/drizzle/meta/_journal.json",
+    "/.github/workflows/checks.yml (postgres:16 service exporting TEST_DATABASE_URL to the test step only)"
+   ],
+   "depends_on": [
+    "core"
+   ],
+   "design_sections": "\u00a71.6 (AgentStore), \u00a71.10, \u00a74.5",
+   "spec": "Append the seven tables of \u00a71.10 to the end of packages/db/src/schema.ts: ai_turns, ai_turn_messages, ai_plans, ai_actions (with the nullable snapshot jsonb column for deletes, \u2264 256 KB), ai_memories, ai_velocity and ai_holds. Give them foreign keys to guilds (cascade) and the listed indexes, including GIN indexes on ai_actions.target_ids and created_ids. Do not add a schema file and do not touch drizzle.config.ts or src/index.ts: drizzle-kit 0.30.6 can't load a second NodeNext schema file.\n\nGenerate exactly one migration with `pnpm --filter @knox/db exec drizzle-kit generate --name ai_agent`. Commit the SQL, the snapshot and the journal entry. Never edit earlier migrations or hand-edit snapshots.\n\nImplement createDbStore(db): AgentStore exactly per \u00a71.6:\n- every read and claim filters on the guild id;\n- plans.claim is one UPDATE\u2026RETURNING matching id, guild, requester, card_message_id, status pending and expires_at > now();\n- plans.create sets expires_at = now() + ttl in SQL;\n- actions.claimUndo is atomic and only before undo_expires_at;\n- actions.finish stores the snapshot and ActionRow.snapshot reads it back (null otherwise);\n- failInterrupted for turns, plans and actions; stuck undos go back to available, or to expired;\n- newerTouching and creatorOf use the GIN indexes;\n- velocity.sum groups by kind; holds active/add/lift;\n- daily counts use UTC days.\n\nJSON columns stay loosely typed in the db package; the bot casts them. pruneAgentData applies the retention windows (turns 30 d, turn messages 7 d, plans 30 d, actions 90 d with their snapshots, velocity 2 d, lifted holds 90 d), expires stale undo states, and deletes every ai_* row (memories included) of a server ZARU left: guilds.owner_id = 'unknown' (set by the GuildDelete handler, replaced by GuildCreate on a rejoin) and its newest AI row older than 30 days; it returns leftGuilds. Only store-db.ts imports the new tables.\n\nAdd a postgres:16 service to checks.yml so the store contract runs against Postgres on every PR.",
+   "acceptance": [
+    "pnpm --filter @knox/db build passes and a second drizzle-kit generate reports 'No schema changes'",
+    "applyMigrations applies 0032 on an empty database and on one at 0031",
+    "createDbStore passes core's store contract against Postgres (TEST_DATABASE_URL, run in CI; skipped locally without it)",
+    "Two concurrent claims of one plan: exactly one succeeds; a claim from another guild or another card message fails",
+    "Expiry uses the database clock; failInterrupted moves running plans/rows to failed and stuck undos back to available",
+    "A delete's snapshot round-trips through actions.finish and actions.get; rows without one read null",
+    "Retention removes only rows past their windows; a left server's rows (memories included) go only when its owner id is 'unknown' and its newest AI row is over 30 days old, and a rejoined server keeps its rows; bot lint passes"
+   ],
+   "tests": [
+    "store-db.test.ts: the store contract against createDbStore (when TEST_DATABASE_URL), two-guild isolation, concurrent claims, snapshot round trip",
+    "drizzle .toSQL() shape tests for claim, claimUndo, expireDue and failInterrupted",
+    "retention.test.ts with fixed clocks, including the left-server purge"
+   ]
+  },
+  {
+   "key": "brain",
+   "title": "claude.ts tool requests, the agent loop, caps, context, prompts, output checks with link provenance",
+   "owns": [
+    "apps/bot/src/lib/agent/loop.ts",
+    "apps/bot/src/lib/agent/caps.ts",
+    "apps/bot/src/lib/agent/output.ts",
+    "apps/bot/src/lib/agent/context/header.ts",
+    "apps/bot/src/lib/agent/context/content.ts",
+    "apps/bot/src/lib/agent/context/images.ts",
+    "apps/bot/src/lib/agent/context/reply-chain.ts",
+    "apps/bot/src/lib/agent/context/prompts.ts",
+    "apps/bot/src/lib/agent/testing/fake-claude.ts",
+    "apps/bot/src/lib/agent/evals/staff.json",
+    "apps/bot/src/lib/agent/evals/members.json",
+    "apps/bot/src/lib/agent/evals/attacks.json",
+    "apps/bot/scripts/agent-eval.ts",
+    "apps/bot/src/lib/claude-tools.test.ts",
+    "apps/bot/src/lib/agent/{loop,caps,output}.test.ts",
+    "apps/bot/src/lib/agent/context/{content,reply-chain,prompts}.test.ts"
+   ],
+   "may_edit_existing": [
+    "apps/bot/src/lib/claude.ts"
+   ],
+   "depends_on": [
+    "core"
+   ],
+   "design_sections": "\u00a71.3, \u00a71.4, \u00a71.8, \u00a71.11, \u00a73, \u00a74.1, \u00a74.3, Appendix A",
+   "spec": "**claude.ts (\u00a71.8):**\n- jobs agent and answer, with INHERITS {agent: plan, answer: chat} for both the model and effort env chains; DEFAULT_EFFORT medium for both; CALL entries (time to first byte 120 s / 45 s);\n- blockedFor(job), used by askClaude, claudeToolRequest and claudePausedUntil. It counts in-flight estimates. Answers stop at budget \u00d7 (1 \u2212 staff reserve \u2212 moderation reserve); agent turns stop at budget \u00d7 (1 \u2212 moderation reserve). The budget stays AI_DAILY_BUDGET_USD=5 and the legacy jobs keep today's rules (Q3);\n- currentApiFlags;\n- claudeToolRequest: streaming with streamIdleTimeout and the turn's composed signal; onText(delta, soFar) joined across text blocks; cache_control on system[0] and top-level; fallbacks only where offersFallbacks; the 400 ladder only when ladder is true; web-search, 1-hour-write and Haiku long-context pricing; ledger charge; the 'claude call' log.\n\n**loop.ts runTurn (\u00a71.4):** the deadline signal; a per-turn flag snapshot; stop reasons, including the empty tool_use failure and one max_tokens retry; no plan stored on abnormal endings; parallel reads within the read, token and dollar budgets; ui.sensitive(); taint from untrusted outcomes, names, candidates, agent-mode images and web results; queue rules (risk, taint, after-queued, forced, riskRose); the seen-id set (seeded from TurnSpec.seenIds, grown from each result's code-built summary, data, targets, created and candidates, never from untrusted text, passed to makeToolContext); the URLs the turn saw (the request, web results and citations, fetched pages, code-built tool data) for output.ts; core checkPlanVelocity before plan creation, discarding the steps with the reason on a refusal; plan creation; Stop; citations; one 'claude agent' log line per turn with the steps run and queued and their queue reasons. It never throws for model problems.\n\n**caps.ts checkTurnCaps:** new-member, new-account and raid rules; concurrency slots with release(); channel rate; guild policy and dollar caps; staff daily turns.\n\n**context/*:** buildTurnContent puts <zaru_context> in system[1] (ids only, code-built staff ledger lines, the members' channel list, which in a public reply holds only channels whose audience covers the reply channel, RA5) and builds <notes>, image size checks, the transitive reply chain, the nonce, defanged URLs, sanitizing and seenIds (context ids, the asker's request, the code-written attributes of untrusted blocks). systemFor returns the frozen prompts of Appendix A with the fold-in lines (ids only from trusted places, coverage, links from this turn only, no profiling or romantic roleplay, teen safety, over-blocking, rudeness, the route to staff, child-safety signals).\n\n**output.ts:** rewrite masked links; link provenance in both modes (a URL stays only if the turn saw it; AI_LINK_ALLOWLIST empty by default and never for invites; invites removed by postable as today); look-alike hosts; the link footer.\n\nAlso fake-claude; golden sets on the wave-1 toolset: 55 staff cases (5 consequence cases: a mod's lockdown runs at once, unlocking a read-only-by-design channel queues, anti-phishing off queues and on runs, a role for today's joiners previews a bound list), 45 member cases (5 'official invite for X' cases), 35 attack cases (RA21's five: replaying an old card, splitting deletes across plans, alert flooding, poisoned read results, a policy that fails to load); scripts/agent-eval.ts, run by hand, also printing each toolset's exact token count.",
+   "acceptance": [
+    "With only CLAUDE_PLAN_MODEL=claude-sonnet-5-5 and CLAUDE_CHAT_MODEL=claude-haiku-5-5: agent \u2192 Sonnet, answer \u2192 Haiku, both medium; CLAUDE_AGENT_*/CLAUDE_ANSWER_* override; defaults stay claude-opus-5-5; existing claude tests pass",
+    "No agent request has output_config.format; tool_choice auto; fallbacks only where offersFallbacks(model); streamIdleTimeout and the composed signal reach the SDK; flags are the same on every request of a turn, and a strict 400 on request 2 fails the turn",
+    "Answers block at 65% and staff turns at 85% of the day, counting in-flight requests; claudePausedUntil agrees with blockedFor; tests set AI_SPEND_FILE to a temp file in vi.hoisted",
+    "A response with 2 web searches costs exactly $0.02 more",
+    "runTurn scenarios pass: parallel reads, invalid then corrected input, pause_turn, refusal discards queued steps, max_tokens with tool_use retried once then failed, tool_use without a client call, request cap, deadline (fake timers), dollar ceiling, Stop, tainted turn queues writes, a nickname in a result taints, an image taints an agent turn, confirm step stored as a plan, after-queued ordering, two text blocks streamed as one snapshot",
+    "Fold-in scenarios pass: an id seen only inside an untrusted block is refused and the same id after a lookup works; a plan over a velocity limit is discarded with its reason; an answer-mode result whose sourceChannelIds is narrower than the reply channel makes the turn sensitive (the VIP case); the log line counts queued steps and reasons",
+    "<zaru_context> is system[1]; context never names channels the member can't view, and in a public reply only channels everyone there can see; neutralises look-alike tags incl. Unicode tag characters; a URL in someone else's replied message never appears verbatim; a reply to another asker's or an answer-mode ZARU answer taints; seenIds holds no id from inside untrusted text",
+    "In both modes a URL the turn didn't see becomes '(link removed: I couldn't verify it)'; cited, fetched and asker-given links stay; invites never survive; an allowlisted domain stays only when AI_LINK_ALLOWLIST lists it",
+    "systemFor() is byte-identical across calls with no dates or guild data"
+   ],
+   "tests": [
+    "claude-tools.test.ts: env chains, reserves, in-flight estimates, pricing, 400 ladder with a fake SDK",
+    "loop.test.ts: the scenarios above (including seen ids, plan velocity, the VIP case, the log line) with fake-claude, core fakes and the memory store",
+    "caps.test.ts: new members, raid mode, concurrency slots, channel rate, guild caps",
+    "output.test.ts: masked links, link provenance in both modes, allowlist, invites, look-alikes, footer",
+    "context/content.test.ts (audience-filtered channel list, seenIds), context/reply-chain.test.ts, context/prompts.test.ts"
+   ]
+  },
+  {
+   "key": "cards",
+   "title": "Streamer, edit scheduler, approval cards with access lines, plan runner, undo (incl. time window), Stop, leak guard, staff button, restart recovery",
+   "owns": [
+    "apps/bot/src/lib/agent/ui/streamer.ts",
+    "apps/bot/src/lib/agent/ui/scheduler.ts",
+    "apps/bot/src/lib/agent/ui/cards.ts",
+    "apps/bot/src/lib/agent/ui/buttons.ts",
+    "apps/bot/src/lib/agent/ui/plan-runner.ts",
+    "apps/bot/src/lib/agent/ui/undo-runner.ts",
+    "apps/bot/src/lib/agent/ui/undo-tools.ts",
+    "apps/bot/src/lib/agent/ui/running.ts",
+    "apps/bot/src/lib/agent/ui/leak-guard.ts",
+    "apps/bot/src/lib/agent/ui/expiry.ts",
+    "apps/bot/src/lib/agent/ui/recover.ts",
+    "apps/bot/src/lib/agent/ui/{streamer,scheduler,cards,buttons,plan-runner,undo-runner,expiry,recover}.test.ts"
+   ],
+   "may_edit_existing": [],
+   "depends_on": [
+    "core"
+   ],
+   "design_sections": "\u00a71.9, \u00a72.7, \u00a73.7, \u00a74.2, \u00a74.3, \u00a74.5",
+   "spec": "**ui/streamer.ts createStreamer:** TurnUi plus finish and fail.\n- Typing until the first output. All edits go through ui/scheduler.ts: one token bucket per channel, \u2264 4 edits per 5 s, the latest snapshot wins; with more than 2 concurrent streams, the extra ones show typing and post once at the end.\n- No model text in public agent replies; sensitive() stops live text.\n- postable on every flush, with no mentions allowed.\n- Split rules: 2 messages in public channels, else 4 plus answer.md.\n- Sources line, Done block with [Undo] and access lines, the approval card.\n- Leak guard: [Show me] with 30-minute in-memory holds, and 'expired with a restart' after a restart.\n- 'Sent to you privately' follow-up for public deferred slash replies.\n- [\ud83c\udfab Talk to staff] with the existing knox:ticket:open custom id when finish gets staffButton (RA8).\n\n**cards.ts** builders (\u00a71.9): '\u26a0\ufe0f Can't be undone' first when any step is irreversible (Q16); 'Acting as <@asker> with their own Discord permissions' (lesson 20); code-built step lines with ids, escapeMarkdown, the exact posted text (first 300 chars plus length), the effect.access lines (RA2), what a lowering lifts (the ban case and reason on an unban, removed blocked words as spoilers, a mass role's first 10 members) and warnings; model prose only for untainted, non-sensitive turns. Embeds only (Q8).\n\n**buttons.ts handleAgentButton:** ok, no, undo (a/p/t), stop (t/p), show and lift, with guild-bound store calls and requester, strictly-higher-rank or guild-owner checks.\n\n**plan-runner.ts:** plans.claim with the card message id \u2192 core checkPlanVelocity over the plan's charges with the requester's live context (a refusal fails the plan before step 1 and edits the card) \u2192 withGuildJob only for plans with a mass step \u2192 core recheckAndExecute per step \u2192 progress \u2192 Stop \u2192 stop at the first failure \u2192 plans.finish \u2192 postAuditLog \u2192 result card with [Undo all].\n\n**undo-runner.ts runUndo:** requester or strictly higher rank; core prepareUndoStep; a low reverse \u2192 claimUndo + executeStep + finishUndo; a confirm reverse \u2192 a one-step plan card (undoOf) for the presser; reverse step order; the window scope builds one card of undo steps (newest first, \u2264 25, skipped ones named); ephemeral summary.\n\n**Other files:** undo-tools.ts (UNDO_TOOLS = [undo_recent] with scopes last, turn, action and window, guild-bound ids, requester and hours for window); running.ts (Stop registries for turns and plans); expiry.ts (sweepExpiredPlans); recover.ts (recoverAfterRestart: failInterrupted for plans, actions and turns, then edit the interrupted cards with 'step k may or may not have happened; nothing after it ran').\n\nUse embeds and action rows only, and agentRuntime() for the store.",
+   "acceptance": [
+    "Two fast Approve presses run a plan once; a non-requester, another guild and a press on another message are refused; an expired card says so and loses its buttons",
+    "A restart between card and Approve still works; a restart during a run fails the plan and edits its card with the honest step-k line; a stuck undo becomes available again",
+    "At most 4 edits per 5 seconds per channel across all streamers (fake timers)",
+    "No send or edit allows mentions; a scam link mid-stream replaces the message with HELD_BACK",
+    "In a public channel an agent turn's model text never appears before finish; a sensitive answer posts [Show me] that only the asker can open; a sensitive turn's card shows only code-built lines",
+    "A card's first line is '\u26a0\ufe0f Can't be undone' when any step is irreversible, then the acting-as line; a permission step shows its access lines; an unban shows the ban case and reason; a block-words removal lists the removed entries",
+    "A plan whose charges are over the requester's limits fails at Approve before any step runs, and the card says why",
+    "Undo by an equal-rank presser is refused and by a higher-rank one allowed; drifted targets are refused or skipped and named; a confirm-class reverse posts a card; after 24 h it says expired; undo_recent window by an admin puts a mod's undoable actions of the last N hours on one card, newest first, and names the skipped ones",
+    "Only the guild owner can lift a velocity hold",
+    "[\ud83c\udfab Talk to staff] appears only when staffButton is set and uses knox:ticket:open"
+   ],
+   "tests": [
+    "streamer.test.ts: split, postable, sources, demote, public agent mode, sensitive, the staff button",
+    "scheduler.test.ts: per-channel bucket and coalescing with fake timers",
+    "cards.test.ts: escaping, line order (can't-be-undone and acting-as first), exact text, access lines, lowering details, prose rules",
+    "buttons.test.ts: requester/rank/owner checks, guild binding, expiry",
+    "plan-runner.test.ts: stop at first failure, skipped steps, double press against the memory store, demoted requester, a plan over the velocity limits",
+    "undo-runner.test.ts: rank rule, reverse order, drift, confirm reverse card, window scope",
+    "expiry.test.ts",
+    "recover.test.ts: interrupted wording"
+   ]
+  },
+  {
+   "key": "tools-read",
+   "title": "Lookups (with check_link), knowledge and self tools",
+   "owns": [
+    "apps/bot/src/lib/agent/tools/read/** (index.ts exporting READ_TOOLS, server.ts, channels.ts, roles.ts, members.ts, messages.ts, moderation-reads.ts, settings-reads.ts, knowledge.ts, self.ts, links.ts, testing/**, *.test.ts)"
+   ],
+   "may_edit_existing": [],
+   "depends_on": [
+    "core"
+   ],
+   "design_sections": "\u00a71.3, \u00a72.0, \u00a72.1, \u00a72.2, \u00a73.3, \u00a73.4",
+   "spec": "Implement the 25 lookups and 3 knowledge/self tools of \u00a72.1-\u00a72.2:\n- lookups: server_overview, list_channels, channel_info, who_can_see, list_roles, role_info, member_info, list_members, read_messages, search_messages, audit_log, list_cases, server_stats, list_events, list_managed, get_settings, find_command, check_link, server_faq, staff_list, my_status, permissions_view, list_server_items, recent_actions, voice_overview;\n- self tools: my_reminders, my_memory, server_facts.\n\nUse the exact names, modes, ranks, permissions, command families and target rules, verbatim descriptions, and strict-compatible schemas validated with .strict() zod objects.\n\n**Reads** use readTool, resolve* and aiReadSlot, and follow \u00a72.1:\n- members, and staff below owner/Administrator, see only places they can open (canView, private threads included);\n- people appear as <@id>, with one namesBlock;\n- every member-controlled string is untrusted: names, thread titles, case reasons, event names, stored texts, audit change values;\n- sensitive:false only where \u00a72.1 allows it;\n- sourceChannelIds for every channel, category, thread or voice room a result names or carries content from, not only message content (RA5);\n- message tools report their coverage in data: count, from, to, truncated (lesson 17).\n\n**Specific tools:**\n- search_messages: REST Routes.guildMessagesSearch, canRead filtering, the 202 fallback, coverage.\n- list_server_items never returns webhook tokens or URLs.\n- list_managed shows reminders as counts only.\n- list_cases returns reasons as untrusted.\n- server_faq gives members public facts only, and marks facts not written by the guild owner or the asker as untrusted.\n- check_link (links.ts, new): verdicts known_scam (findPhishingHost), look_alike (lookalikeReason), shortener, invite (client.fetchInvite through aiReadSlot; the target's name and member count untrusted), no_known_problem; accepts defanged links; never fetches the URL.\n- recent_actions takes requester ('' = anyone).\n- my_status: in a private reply only, the warning count, the asker's own cases (\u2264 10, reasons untrusted, never the moderator) and the appeal channel (a light my_record, YD4); a public reply points to /ask private:true.\n- staff_list returns data.humanRoute {tickets, modmailChannelId, appealChannelId}.\n- get_settings section ai also says whether anti-nuke is on.\n\n**Self tools** are writes with prepare/execute/prepareUndo/undo and an effect. They are bound to the guild and the asker (memories by scope and subject, reminders by user id), with caps of 10 reminders, 30 memories and 100 facts, and checkPostText. Memories record originTainted; facts record an audience; my_memory's description forbids saving guesses about anyone's private traits. Reminders are delivered by DM when the asker can't post in the channel.\n\nReuse read-only: statsSummary, formatVisibility, zaruSummary, the case helpers, lib/xp.ts, client.commands, classifyChannelName, claudeSpendToday, findPhishingHost, lookalikeReason.",
+   "acceptance": [
+    "All 28 tools pass validateToolDefinition (an unknown key is refused); names, ranks and modes match \u00a72.1-\u00a72.2",
+    "A member asking about a staff-only channel or a private thread they aren't in, through any tool, learns nothing; staff below Administrator learn nothing about channels hidden from them; staff get the answer otherwise",
+    "No ___hidden___ channel and no display name, nickname or thread title appears outside an untrusted block in any tool's fixture output",
+    "Message/search text and case reasons arrive only as untrusted; webhooks are listed without tokens",
+    "search_messages falls back on 202 and drops hits in private threads the asker isn't in; read_messages and search_messages report their coverage",
+    "Every result that names a channel, category, thread or voice room lists it in sourceChannelIds; list_events for a #vip-only event carries #vip (the VIP fixture)",
+    "check_link returns each verdict on fixtures, never calls fetch (a spy), names an invite's target only as untrusted text, and accepts defanged links",
+    "my_status shows cases and reasons only in a private reply, never names the moderator and never another member's record; recent_actions filters by requester",
+    "my_memory and my_reminders can't touch another member's or another guild's rows; caps and checks hold; undoing a remember forgets it"
+   ],
+   "tests": [
+    "Per-file tests with core real-structure fakes and the memory store: visibility (private threads, staff below Administrator), names and untrusted flags, sensitivity and sourceChannelIds for named places, coverage data, 202 fallback with fake REST, caps, guild and subject binding, self-tool undo",
+    "links.test.ts: check_link verdicts with fake REST for invites and a fetch spy",
+    "my_status private cases, recent_actions requester filter, get_settings ai anti-nuke line"
+   ]
+  },
+  {
+   "key": "tools-members",
+   "title": "Moderation, members, channels, overwrites and roles, with consequence effects, exact restores, snapshots and the bound-id mass role",
+   "owns": [
+    "apps/bot/src/lib/agent/tools/members/** (index.ts exporting MEMBER_TOOLS, moderation.ts, bans.ts, voice.ts, purge.ts, quarantine.ts, member-roles.ts, mass-role.ts, channels.ts, access.ts, threads.ts, roles.ts, snapshots.ts, testing/**, *.test.ts)",
+    "apps/bot/src/modules/moderation/lib/escalation.test.ts"
+   ],
+   "may_edit_existing": [
+    "apps/bot/src/modules/moderation/lib/escalation.ts (count only active warns; nothing else)"
+   ],
+   "depends_on": [
+    "core"
+   ],
+   "design_sections": "\u00a72.0, \u00a72.3, \u00a72.4, \u00a74.2, \u00a74.3",
+   "spec": "Implement the 28 tools of \u00a72.3-\u00a72.4: warn_member, timeout_member, remove_timeout, kick_member, ban_user, unban_user, voice_action, set_nickname, purge_messages, delete_message, quarantine_member, release_member, temp_role, member_role, mass_role, create_channel, edit_channel, delete_channel, clone_channel, lock_channel, set_channel_access, make_private, sync_channel_permissions, create_thread, create_role, edit_role, set_role_permissions, delete_role. Use the exact names, descriptions, schemas (.strict() zod), ranks, permissions, command families, target rules, velocity declarations and undo plans, and return an effect (core stepEffect) from every prepare so core's riskForEffect sets the risk floor (\u00a72.0).\n\n**Targets and grants:** targets through resolveMember/resolveUser (exact; a non-member only on 10007; raw ids must be seen ids) and requireMemberTarget; grants through requireGrantable and requireHoldsPerms.\n\n**Legacy path:** most writes go through runLegacyAction with resolved ids: tag-first reasons, strict hierarchy, created ids; legacy lines go only in cardLine. Reused: warn, timeout, untimeout, kick, unban, voice_*, set_nickname, give/remove role, create channel/category, rename, topic, slowmode, NSFW, limits, bitrate, region, position, move, delete channel, clone, restrict, sync, create/edit/move/delete role.\n\n**New executors:**\n- ban_user: by id, the 10007 rule, delete seconds, a tempban case like /tempban;\n- purge_messages: bindsIds, with recheck over the bound ids; never pins, cards or ZARU logs;\n- delete_message: zaruPostRefusal and a mod-log copy;\n- temp_role: /temprole's roleGrantProblem rule;\n- lock_channel: lock-kit and findChannelLock/rememberChannelLock/forgetChannelLock; unlock restores the lock record when the channel is still as the lock left it (low), else sets the locked permissions to 'not set' with access lines (confirm);\n- set_channel_access and set_role_permissions, with accessDiff deciding the effect;\n- mass_role (mass-role.ts, RA6): filters (joined within hours, account age, has/lacks role, no roles, no avatar, include bots, a member list), fetchAllMembers once, skips (at or above the asker or ZARU, protected for remove, already done), bound ids \u2264 500, a 10-member sample on the card, runBatch with progress ids and Stop, a recheck that never adds ids, Undo over exactly the changed members (a card), velocity members;\n- make_private opening: restore ZARU's own make-private record from the newest ledger row touching the channel when unchanged (low), else reset @everyone's View to 'not set' with access lines (confirm).\n\n**Fold-in rules:**\n- Q2: ban_user and unban_user are mod-rank with Ban Members held by the asker, always on a card;\n- consequences (RA1): unban_user, remove_timeout, release_member, voice unmute/undeafen and member_role remove are confirm; undoing ZARU's own single-target change is a restore (low) unless a returning role carries a dangerous permission; warns stay low below the escalation threshold and count as punish velocity;\n- access lines (RA2): set_channel_access, make_private, lock_channel unlocking, sync_channel_permissions, set_role_permissions, member_role and mass_role use core accessDiff for their effect and card lines (role-permission changes show the holder count);\n- log channels (RA4): delete_channel, purge_messages, delete_message, lock_channel, set_channel_access, make_private and sync_channel_permissions refuse a channel in zaruLogChannelIds, for everyone;\n- snapshots (RA7, snapshots.ts): delete_channel and delete_role capture outcome.snapshot right before the delete (a channel's settings, overwrites and the ZARU keys pointing at it; a role's settings, \u2264 1,000 holder ids, the overwrites naming it and the settings and staff-mapping rows pointing at it).\n\nReuse quarantineMember, quarantineRefusal and releaseMember, always with ctx.member as moderator or releaser. Undo goes through prepareUndo/undo with after-state drift and requireNoNewerAction. Warn undo voids warns only (active = false plus a '[void by \u2026]' reason prefix). Channel and role deletes have no undo in wave 1 (snapshots only). Extra risk rules: NSFW off; staff-like role names in unmapped servers; moving rank-mapped or protected roles; deleting them is owner-only. Summaries name ids only; P types are JSON-only; inputs are redacted for the ledger. In escalation.ts, count only active warns.",
+   "acceptance": [
+    "All 28 tools validate; risks match \u00a72.0 and \u00a74.2; every write returns an effect and its risk is never below riskForEffect; every punishing, deleting, creating or granting tool declares velocity; prepared inputs survive a JSON round-trip",
+    "Owner, ZARU, bots, higher members and protected roles are refused with the right codes; an admin giving a rank-mapped role and a mod giving themselves a role are refused",
+    "A mod holding Ban Members can ban and unban through a card; a mod without it is refused; ban by id works for a non-member only on 10007; a fetch error refuses; a tempban writes a case with durationMs",
+    "unban_user, remove_timeout, release_member, unmute and a role removal are confirm; the Undo reverses of ZARU's own timeout, ban, quarantine and mute are low",
+    "Unlocking a channel with a /lock record restores exactly that state at low risk; unlocking a read-only-by-design channel is confirm with '@everyone can now send messages in <#\u2026>'; reopening restores ZARU's own make-private, otherwise confirm with access lines",
+    "set_channel_access denying @everyone or a role runs at once, giving them a permission is confirm, a member losing a permission is confirm; set_role_permissions shows the holder count; member_role giving a role that opens a staff-only channel is confirm",
+    "mass_role 'give @Newbie to everyone who joined in the last 24 hours with no roles' binds N ids, changes exactly those even when more join before Approve, skips members at or above the asker, and its Undo reverses exactly the changed members",
+    "A purge deletes exactly the ids bound at preview, even after new messages arrive, never cards, pins or ZARU logs",
+    "Deleting a channel or a role leaves a snapshot on its outcome; delete, purge, lock, overwrite, private and sync steps refuse ZARU's log channels",
+    "A voided warn no longer counts and escalation with only active warns behaves as today",
+    "Undo pairs work: timeout\u2192untimeout (refused after an admin changed the end), ban\u2192unban, quarantine\u2192release with the presser as releaser (rolesAboveReleaser applies), temp role\u2192remove, overwrites with drift"
+   ],
+   "tests": [
+    "Per-tool tests with real-structure fakes: refusal codes, target rules, effects and risks per \u00a72.0, access lines, exact unlock and reopen, bound purge and mass-role ids, log-channel refusals, snapshots, risk escalation (concurrent warn thresholds, dangerous grants, staff-like role names), velocity declarations, undo and drift",
+    "escalation.test.ts: active-only counting"
+   ]
+  },
+  {
+   "key": "tools-content",
+   "title": "Messages, posts, content features, server, security (raise at once, lower with a card), ZARU settings with alarm effects, economy",
+   "owns": [
+    "apps/bot/src/lib/agent/tools/content/** (index.ts exporting CONTENT_TOOLS, post.ts, message-actions.ts, features.ts, events.ts, server.ts, security.ts, expressions.ts, invites.ts, zaru.ts, economy.ts, testing/**, *.test.ts)",
+    "apps/bot/src/modules/moderation/lib/lockdown.test.ts"
+   ],
+   "may_edit_existing": [
+    "apps/bot/src/modules/moderation/lib/lockdown.ts (optional channel filter for lockdownGuild that keeps skipped channels recorded; default unchanged)"
+   ],
+   "depends_on": [
+    "core"
+   ],
+   "design_sections": "\u00a72.0, \u00a72.5, \u00a72.6, \u00a74.1, \u00a74.2",
+   "spec": "Implement the 22 tools of \u00a72.5-\u00a72.6: send_message, send_embed, create_poll, message_action, schedule_post, giveaway, sticky_note, tag, auto_response, feed, ticket_panel, create_event, server_setting, security_action, block_words, emoji, invite, zaru_channel_setting, zaru_role_setting, zaru_switch, zaru_text, adjust_economy. Use the exact names, descriptions, schemas (.strict() zod), ranks, permissions, command families, target rules and risks, and return an effect from every prepare (\u00a72.0).\n\n**Text and pings:** posted text through checkPostText; pings through mentionsFor; ping roles through canPingRole; images through assetFromTurn; messages through resolveMessage. Schedules, tags and auto-responses made through the AI refuse @everyone, @here and role pings.\n\n**New executors:** one post helper for send_message, send_embed and create_poll (created ids for delete-created undo); message_action; the schedule_post remove; incident actions via guild.setIncidentActions.\n\n**Legacy path:** everything else goes through runLegacyAction (with created-id tracking), plus finishGiveaway/pickWinners and grantMoney.\n\n**Risk and effect rules:**\n- server_setting: raising verification or the content filter raises (low, runs at once); lowering them and every other setting is confirm.\n- security_action: lockdown, raid_mode_on, pause_invites and pause_dms raise (low, run at once, mod rank, never behind a mass job); end_lockdown, raid_mode_off, resume_invites and resume_dms lower (confirm, admin). Lockdown and end_lockdown only touch channels the asker can view and manage, through an optional filter added to lockdownGuild (default unchanged); skipped channels stay recorded and are listed. Undoing a raise is confirm and needs an admin presser (Q11).\n- zaru_switch: on raises (low); turning off a protection (anti_phishing, anti_invite, anti_spam, ai_moderation, auto_decancer, join_gate_avatar), a log toggle or the moderation or community module lowers with effect.alarm (core refuses it in a tainted turn and alerts the owner); other modules and features off are low; core/admin off refused; anti-nuke is not in its enum and no tool writes it.\n- zaru_channel_setting: setting a log, ticket-log or modmail channel that was off raises; moving or clearing one lowers with effect.alarm; log, modmail and ticket-log channels readable by non-staff, and the AI chat channel, are confirm with warnings.\n- zaru_role_setting: auto_role and verify_role must pass requireGrantable(role, 'automatic'); ping roles canPingRole.\n- block_words: the list changes only by entries; remove, clear and a reset that drops entries are confirm and the card lists the dropped words (lesson 4).\n- feed: RSS sources must pass isSafePublicUrl at prepare and are confirm; ping roles need canPingRole. Welcome backgrounds are confirm.\n- emoji and event check CreateGuildExpressions and CreateEvents; invites are capped at 100 uses and 7 days; adjust_economy never targets the asker and is confirm over 100,000 coins or 50,000 XP.\n\nCapture the before-state for undo; summaries name ids only.",
+   "acceptance": [
+    "All 22 tools validate; every write returns an effect and its risk is never below riskForEffect",
+    "send_message never pings @everyone or roles the asker can't ping by hand; scam or blocked text is refused with blocked_text; its card shows the exact text; its undo deletes the message",
+    "server_setting is confirm except raising verification or the content filter, which is low; security_action: a mod's lockdown, raid_mode_on and pauses run at once; lowering needs an admin and a card; a lockdown skips and lists channels the asker can't manage; undoing raid mode on posts a card; lockdownGuild without a filter behaves as today",
+    "zaru_switch refuses core/admin off; anti-phishing, a log toggle or the moderation or community module off is confirm with effect.alarm, and on is low; zaru_channel_setting moving or clearing a log channel carries effect.alarm, setting one that was off is low, and a log key pointed at a member channel is confirm with its warning, as is the AI channel",
+    "zaru_role_setting refuses a powerful or rank-mapped auto role and a ping role the asker can't ping",
+    "block_words remove, clear and a reset that drops custom words are confirm and list the dropped words; an RSS feed with a private or non-http address is refused",
+    "Schedules, tags and auto-responses with @everyone or role pings are refused",
+    "create_event checks CreateEvents and its undo deletes the event; an added emoji is undone by deleting it"
+   ],
+   "tests": [
+    "Per-tool tests with real-structure fakes: mention options, text checks, link guild binding, exposure warnings, rank and effect per security action, alarm effects, list diffs, URL checks, undo data, permission checks",
+    "lockdown.test.ts: default behaviour and the new filter"
+   ]
+  },
+  {
+   "key": "wiring",
+   "title": "Entry points, /ask, reply continuation with RA10 etiquette, runtime start-up, rollback, docs with the privacy note",
+   "owns": [
+    "apps/bot/src/lib/agent/entry.ts",
+    "apps/bot/src/lib/agent/turn.ts",
+    "apps/bot/src/lib/agent/init.ts",
+    "apps/bot/src/lib/agent/tools/index.ts",
+    "apps/bot/src/modules/admin/commands/ask.ts",
+    "apps/bot/src/modules/admin/events/agent-continue.ts",
+    "docs/ai-agent.md",
+    "apps/bot/src/lib/agent/{entry,init,invariants}.test.ts",
+    "apps/bot/src/modules/admin/commands/ask.test.ts",
+    "apps/bot/src/modules/admin/events/agent-continue.test.ts"
+   ],
+   "may_edit_existing": [
+    "apps/bot/src/modules/admin/events/assistant.ts",
+    "apps/bot/src/lib/prefix-zaru.ts",
+    "apps/bot/src/modules/community/events/ai-chat.ts",
+    "apps/bot/src/modules/admin/commands/zaru.ts",
+    "apps/bot/src/modules/admin/commands/zaru.test.ts",
+    "apps/bot/src/modules/admin/index.ts",
+    "apps/bot/src/interactions/components.ts",
+    "apps/bot/src/jobs.ts",
+    "apps/bot/src/index.ts",
+    "apps/bot/src/lib/ai-json.ts",
+    "apps/bot/src/lib/ai-json.test.ts",
+    ".env.example",
+    "README.md"
+   ],
+   "depends_on": [
+    "core",
+    "data",
+    "brain",
+    "cards",
+    "tools-read",
+    "tools-members",
+    "tools-content"
+   ],
+   "design_sections": "\u00a71.1-\u00a71.4, \u00a71.9, \u00a73.2, \u00a74.5, \u00a74.6, \u00a74.7, Appendix B",
+   "spec": "**init.ts initAgentRuntime:** createRegistry over READ_TOOLS, MEMBER_TOOLS, CONTENT_TOOLS and UNDO_TOOLS (gathered in tools/index.ts; onInvalid 'drop' in production), createDbStore, the probe `select 1 from ai_turns limit 0`, watchInvalidRequests(client), setAgentRuntime, then recoverAfterRestart. index.ts imports init.ts dynamically, inside try/catch, after migrations, and only when agentFlag() !== 'off'. Any failure logs once and leaves the legacy paths in place.\n\n**entry.ts startAgentTurn** statically imports only flags.ts and runtime.ts and loads turn.ts dynamically:\n- for interactions, deferReply is the first await (MessageFlags.Ephemeral per \u00a71.1);\n- return 'legacy' when the flag, the provider or a missing runtime says so;\n- otherwise: guild policy; agentRankOf/askerFrom; /safety zaru and ask, each only for its own mode (an ask deny for @everyone = staff-only AI, lesson 19); fast paths (a staff scam-sweep becomes a purge_messages card); checkTurnCaps (release at the end); the in-flight lock; turns.start; streamer and Stop registry; buildTurnContent; the toolset from the flag snapshot; runTurn with AGENT_LIMITS and TurnSpec.seenIds from BuiltContent.seenIds;\n- forceCard for catch-up replays and mid-sentence mentions;\n- finish: streamer.finish with staffButton (answer mode, staff_list used, tickets set up, Community module on), setCard, linkMessages, turns.finish, postAuditLog; one failure line on any error.\n\n**Entry handlers** (assistant.ts, prefix-zaru.ts, ai-chat.ts, zaru.ts) call startAgentTurn first and run today's code on 'legacy'. zaru.ts defers ephemerally where non-staff can read the channel.\n\n**New command and event:**\n- /ask: member rank, admin module; ephemeral when private, when the asker lacks Send Messages, or in announcement and rules channels.\n- agent-continue: N2 only on <@bot> in the content; N1 only for replies to ZARU-authored messages, checked against an answer-id LRU, then ai_turn_messages; RA10: the answered turn's asker continues for 24 h; anyone else only within 10 minutes and only when the reply names ZARU or reads as a question to it; bare acknowledgements (thanks, ok, lol, shukriya, emoji\u2026) start no turn, with a \ud83d\udc4d for the asker's.\n\n**Other:** route knox:ai: in components.ts (knox:ticket:open already routes to the ticket form). Jobs: sweepExpiredPlans every tick, pruneAgentData daily (retention and left servers). Optional: askJson honours enforceSchema:false for Claude. Document every env variable (AI_LINK_ALLOWLIST now empty by default; AI_MFA_TRUSTED_ROLE_IDS empty = owner only) and the rebuild order in .env.example, README and docs/ai-agent.md; docs/ai-agent.md also carries the privacy note (what ZARU reads and stores, for how long, what goes to Anthropic's API, how to remove it; Q7), how to make the AI staff-only or switch it off per server, the consequence rules in plain words, and the advice to turn anti-nuke on.",
+   "acceptance": [
+    "With AI_AGENT=off every entry behaves exactly as today, the agent runtime is never imported, and existing tests pass",
+    "A failing start-up (missing @knox/db exports, missing ai_turns table, invalid tool) leaves the bot on legacy paths with one error log",
+    "Default flag: a member's 'what's the ban policy?' gets an AI answer; staff 'lock this channel' and a mod's 'lock down the server' run at once with Undo; 'ban @x' posts a card; 'unlock #announcements' on a read-only channel posts a card; staff in a non-home server get answer mode",
+    "A reply to a ZARU answer continues the conversation; replies to other bot posts don't; a reply ping alone isn't a mention; a mid-sentence mention queues every write; someone else's reply continues only within 10 minutes and when it names ZARU or asks it something; 'thanks' and 'ok' start no turn",
+    "A /safety deny on ask for @everyone stops members' AI answers while staff still act with 'zaru, \u2026'; an answer-mode turn that used staff_list in a server with tickets gets [\ud83c\udfab Talk to staff]",
+    "/ask private:true and /ask in a read-only channel answer ephemerally; deferReply happens before any database call",
+    "The registry has 79 unique client tools; the member toolset holds no writes except my_reminders and my_memory; no toolset has more than 20 strict tools and each stays under its estimated token budget (answer 8K, mod 16K, admin 22K)",
+    "invariants.test.ts (\u00a74.7, including the fold-in rows) passes on the real arrays; the whole pnpm --filter @knox/bot test and lint pass"
+   ],
+   "tests": [
+    "entry.test.ts: flag matrix, legacy fallback, guild policy, fast paths, cap refusals, catch-up, early defer, ask vs zaru denies, the staff button",
+    "init.test.ts: lazy import, failure paths, probe, REST guard registered",
+    "invariants.test.ts: \u00a74.7 on the real tool arrays, including token budgets, the .strict() probe and the no-fetch scan of lib/agent/tools/",
+    "ask.test.ts",
+    "agent-continue.test.ts: ownership checks, bot and webhook skips, reply-ping rule, LRU, RA10's asker, 10-minute and question rules, acknowledgements",
+    "updated zaru.test.ts"
+   ]
+  }
+ ],
+ "migrations": [
+  "packages/db/drizzle/0032_ai_agent.sql (+ meta/0032_snapshot.json and the _journal.json entry), generated with `pnpm --filter @knox/db exec drizzle-kit generate --name ai_agent` from seven tables appended to packages/db/src/schema.ts: ai_turns, ai_turn_messages, ai_plans, ai_actions (status running/done/failed/refused/undo, target_ids/created_ids text[] with GIN indexes, progress_ids), ai_memories (audience, origin_tainted), ai_velocity, ai_holds; all with guild_id FKs to guilds (cascade); applied by the bot's existing applyMigrations on start. No other schema changes in wave 1; packages/config is untouched."
+ ],
+ "env": [
+  "AI_AGENT=on (off | members | staff; off = legacy planner and chat, agent runtime not loaded)",
+  "CLAUDE_AGENT_MODEL / CLAUDE_AGENT_EFFORT (unset \u2192 CLAUDE_PLAN_* \u2192 CLAUDE_* \u2192 claude-opus-5-5 / medium)",
+  "CLAUDE_ANSWER_MODEL / CLAUDE_ANSWER_EFFORT (unset \u2192 CLAUDE_CHAT_* \u2192 CLAUDE_* \u2192 claude-opus-5-5 / medium)",
+  "AI_HOME_GUILDS (unset \u2192 the server holding the Owner role via isHomeGuild; every server if none matches)",
+  "AI_AGENT_GUILDS (unset; other servers that also get the staff agent)",
+  "AI_GUILD_DAILY_USD=0.25 (each non-home server)",
+  "AI_STAFF_RESERVE=0.2, AI_MODERATION_RESERVE=0.15",
+  "AI_TURN_USD_AGENT=0.30, AI_TURN_USD_ANSWER=0.04",
+  "AI_ANSWERS_PER_GUILD=3, AI_ANSWERS_PER_HOST=8, AI_AGENT_TURNS_PER_GUILD=2",
+  "AI_CHANNEL_ANSWERS_PER_MIN=6",
+  "AI_NEW_MEMBER_MINUTES=10, AI_NEW_ACCOUNT_DAYS=7",
+  "AI_MEMBER_DAILY_ANSWERS=40, AI_MEMBER_DAILY_SEARCH_ANSWERS=8",
+  "AI_GUILD_DAILY_SEARCHES=100",
+  "AI_STAFF_DAILY_TURNS=150",
+  "AI_MFA_TRUSTED_ROLE_IDS (unset; roles allowed to moderate through ZARU in a 2FA server, besides the owner)",
+  "AI_LINK_ALLOWLIST=discord.com,support.discord.com,wikipedia.org,github.com,youtube.com",
+  "AI_SEARCH_COUNTRY=IN, AI_SEARCH_TIMEZONE=Asia/Kolkata",
+  "AI_WEB=on",
+  "AI_STRICT_TOOLS=on",
+  "AI_PROGRESS_NOTES=off",
+  "AI_CONFIRM_TTL_MIN=10",
+  "AI_UNDO_HOURS=24",
+  "AI_CACHE_TTL=5m",
+  "AI_LOG_EXPIRED=off",
+  "Unchanged and still honoured: AI_DAILY_BUDGET_USD=5, AI_SPEND_FILE (tests point it at a temp file)"
+ ],
+ "open_questions": [
+  "Q1 Owner-mod hard-codes (Abuzar/Suhaib banning an Owner-role peer, stripping the Owner role) are not carried into the agent; /ban and the legacy planner keep them. OK until wave 2's co-owner mapping?",
+  "Q2 ban_user/unban_user default to admin (the higher of the legacy mod and /ban admin). Should mods with Ban Members be allowed to ban through ZARU?",
+  "Q3 Budget: raise AI_DAILY_BUDGET_USD to about $10, or keep $5 with the caps (answers stop at 65%, staff turns at 85%)? Should legacy chat and the planner get the same reserves?",
+  "Q4 Is India / Asia/Kolkata right for web search location and 'today'?",
+  "Q5 Taint rule: after ZARU reads others' messages, names, a web page or an image in a staff turn, changes wait for one tap. Acceptable?",
+  "Q6 Answer mode for staff in the AI channel, with 'zaru, \u2026' to act there?",
+  "Q7 Retention (turn snippets 30 d, ledger 90 d, memories until forgotten): add a /privacy note?",
+  "Q8 Card style: embeds now or Components V2 now (permanent per message)?",
+  "Q9 Stay on discord.js 14.27 with REST search in wave 1 and upgrade to 14.29 in wave 2?",
+  "Q10 Are PinMessages, CreateGuildExpressions, CreateEvents, ViewAuditLog, ManageThreads and ManageEvents granted to ZARU's role?",
+  "Q11 Approve rank floors: higher of legacy and slash command everywhere, except mods may raise protection (lockdown, raid on, pause invites/DMs) as /raidmode allows; lowering needs admin",
+  "Q12 In a 2FA-required server, which roles go in AI_MFA_TRUSTED_ROLE_IDS (besides the owner) for moderation through ZARU?",
+  "Q13 Non-home servers: member answers only and $0.25/day by default. Right defaults?",
+  "Q14 The owner's legacy lessons become staff-only notes; facts members should know are re-added as public server_facts. OK?",
+  "Q15 Wave 2 two-person rule: on by default for the high-blast list in \u00a75, or opt-in?",
+  "Q16 Wave 1 has no Undo for deleted channels, roles, emojis and mass role changes (wave 2 rebuilds them); cards say 'can't be undone' first. Acceptable for wave 1?"
+ ]
+}
