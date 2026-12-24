@@ -22,6 +22,15 @@ describe("list_roles", () => {
     expect(mod.sensitive).toBe(true);
   });
 
+  it("gives staff a list without powers in it as openly as members", async () => {
+    const [mod, member] = [await callAs(world, world.members.mod, "list_roles", { query: "vip" }), await callAs(world, world.members.member, "list_roles", { query: "vip" })];
+    expect(rolesOf(mod.data)).toMatchObject([{ id: world.roles.vip.id, name: "VIP" }]);
+    expect(mod.data).toEqual(member.data);
+    expect(mod.sensitive).toBe(false);
+    expect((await callAs(world, world.members.mod, "list_roles", { query: "nothing like it" })).sensitive).toBe(false);
+    expect((await callAs(world, world.members.mod, "list_roles", { query: "mod" })).sensitive).toBe(true);
+  });
+
   it("filters by a part of the name and asks Discord for the counts once a minute", async () => {
     const outcome = await callAs(world, world.members.member, "list_roles", { query: "@mod" });
     expect(rolesOf(outcome.data)).toMatchObject([{ id: world.roles.mod.id, members: 2 }]);

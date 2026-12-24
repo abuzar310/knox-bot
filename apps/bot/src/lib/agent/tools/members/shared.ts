@@ -27,7 +27,9 @@ const REASON_MAX = 400;
 export const MEMBER_REF = "A mention like <@123>, a user id, or the exact username or display name";
 export const ROLE_REF = "A mention like <@&123>, a role id, or the exact role name";
 export const CHANNEL_REF = 'A mention like <#123>, a channel id, the exact name, or "here"';
-export const REASON_REF = "Short reason for the audit log; empty string if none was given";
+/** a reason parameter; `where`: the places that will show it */
+export const reasonRef = (where = ""): string => `The asker's own reason${where ? ` for ${where}` : ""}, short; empty string if they gave none, never your guess`;
+export const REASON_REF = reasonRef("the audit log");
 
 export const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 export const stamp = (at: number | Date, style: "f" | "R" = "f"): string => `<t:${Math.floor(new Date(at).getTime() / 1000)}:${style}>`;

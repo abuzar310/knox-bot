@@ -57,6 +57,14 @@ describe("list_events", () => {
     expect(audienceCovers(world.places.vipOnly, world.channels.general)).toBe(false);
     expect(untrustedText(outcome)).toContain(SAID.vipEvent);
     expect(trustedText(outcome)).not.toContain(SAID.vipEvent);
+    expect(outcome.summary).not.toContain("server_faq");
+  });
+
+  it("points to the server's own knowledge when Discord has no event", async () => {
+    world.rest.on("GET", /scheduled-events$/, () => []);
+    const outcome = await callAs(world, world.members.member, "list_events", { include_past: false });
+    expect(outcome.data).toMatchObject({ events: [] });
+    expect(outcome.summary).toMatch(/^0 events coming up or happening, .*Regular events may be written down only in server_faq\./);
   });
 
   it("tells a member nothing about it, nor about posts and giveaways elsewhere", async () => {

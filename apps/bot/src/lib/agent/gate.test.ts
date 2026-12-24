@@ -234,6 +234,14 @@ describe("requireChannelPerms", () => {
     expect(new Set(reasons).size).toBe(1);
   });
 
+  it("tells members only that it can't find the channel, and staff also where it looked", async () => {
+    const member = await contextFor(w, w.members.member);
+    for (const place of [w.channels.vault, w.foreign.channel]) {
+      expect((await refusalOf(requireChannelPerms(member, place, []))).reason).toBe("I can't find that channel.");
+      expect((await refusalOf(requireChannelPerms(mod, place, []))).reason).toBe("I can't find that among the channels we can both open.");
+    }
+  });
+
   it("keeps a private thread to its members and thread managers", async () => {
     const member = await contextFor(w, w.members.member);
     const secret = w.threads.secret;
@@ -323,6 +331,13 @@ describe("requireMemberTarget", () => {
     const r = refusal(() => requireMemberTarget(owner, w.members.boss, { ...punish, botNeeds: "ban" }));
     expectCode(r, "hierarchy", `Drag ZARU's role above <@&${w.roles.boss.id}>`);
     expectCode(refusal(() => requireMemberTarget(owner, w.members.admin, { ...punish, botNeeds: "moderate" })), "hierarchy", /Administrator/);
+  });
+
+  it("says that nobody can time out an administrator, whoever asks", () => {
+    for (const ctx of [mod, owner]) expectCode(refusal(() => requireMemberTarget(ctx, w.members.admin, { ...punish, botNeeds: "moderate" })), "hierarchy", /has Administrator, and Discord doesn't let anyone time out an administrator/);
+    // for anything else the ranks come first
+    expectCode(refusal(() => requireMemberTarget(mod, w.members.admin, { ...punish, botNeeds: "kick" })), "hierarchy", /at or above yours/);
+    expectCode(refusal(() => requireMemberTarget(mod, w.members.mod2, { ...punish, botNeeds: "moderate" })), "hierarchy", /at or above yours/);
   });
 
   it("allows self only where the tool does", () => {

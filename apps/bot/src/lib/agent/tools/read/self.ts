@@ -190,7 +190,7 @@ const myReminders: AgentTool<RemindersInput, RemindersStep> = {
       const id = await addReminder(ctx, { text: input.text, fireAt, channelId: input.channelId });
       return {
         ok: true,
-        summary: `Reminder #${id} is set: <@${me}> gets it ${stamp(fireAt)} ${placeOf(input.channelId)}.`,
+        summary: `Reminder #${id} is set for ${stamp(fireAt)}, ${placeOf(input.channelId)}.`,
         data: { id, at: iso(fireAt)!, byDirectMessage: input.channelId === REMINDER_DM_CHANNEL },
         undo: { tool: "my_reminders", data: { op: "drop", userId: me, id }, summary: `cancel reminder #${id}`, fidelity: "full" },
       };
@@ -293,6 +293,9 @@ function notesFrom(data: Record<string, JsonValue>): NoteBack[] {
 
 // ───────────────────────────────────────────────────────────── my_memory
 
+/** goes with every "no notes", which isn't "nothing is saved" */
+const ONLY_NOTES = " Notes are only what someone asked me to remember. Levels, coins, cases and recent questions are stored too, separately: asked what is stored about them, say that first, never that nothing is.";
+
 type MemoryInput = { action: "remember" | "forget" | "forget_all" | "list"; text: string; id: number };
 type MemoryStep = { action: "list" } | { action: "remember"; text: string } | { action: "forget"; id: number } | { action: "forget_all"; ids: number[] };
 
@@ -357,7 +360,7 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
     }
     if (input.action === "forget_all") {
       const ids = (await ownMemories(ctx)).map((row) => row.id);
-      if (!ids.length) throw new ToolRefusal("not_found", "I have no notes about you.");
+      if (!ids.length) throw new ToolRefusal("not_found", `I have no notes about you.${ONLY_NOTES}`);
       // one place it touches, however many notes: they are all the asker's own
       return { input: { action: "forget_all", ids }, summary: `forget ${count(ids.length, "note")} about <@${me}>`, risk: "low", targets: [memoryList(ctx)], effect: ONE };
     }
@@ -398,7 +401,7 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
       if (!gone.length) throw left ? new Error("no note could be removed") : new ToolRefusal("not_found", "Those notes are already gone.");
       return {
         ok: true,
-        summary: `${count(gone.length, "note")} about <@${me}> forgotten${left ? `; ${left} could not be removed, so ask again` : ""}.`,
+        summary: `${count(gone.length, "note")} about <@${me}> forgotten${left ? `; ${left} could not be removed, so ask again` : ""}.${ONLY_NOTES}`,
         data: { forgotten: gone.length },
         undo: { tool: "my_memory", data: { op: "remember_all", userId: me, notes: gone.reverse().map(noteData) }, summary: `remember ${count(gone.length, "note")} again`, fidelity: "full" },
       };
@@ -408,7 +411,7 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
     const others = rows.filter((row) => !plain.includes(row));
     return {
       ...found({
-        summary: rows.length ? `${count(rows.length, "note")} about <@${me}>, newest first (at most ${MAX_MEMORIES}).` : `There are no notes about <@${me}>.`,
+        summary: rows.length ? `${count(rows.length, "note")} about <@${me}>, newest first (at most ${MAX_MEMORIES}).` : `There are no notes about <@${me}>.${ONLY_NOTES}`,
         data: { notes: plain.map((row) => lean({ id: row.id, text: flat(row.text, MEMORY_TEXT), saved: iso(row.createdAt) })), ...(others.length ? { inTheUntrustedText: others.map((row) => row.id) } : {}) },
         untrusted: blocksOf("memory", others.map((row) => `note ${row.id}: ${flat(row.text, MEMORY_TEXT)}`)),
       }),

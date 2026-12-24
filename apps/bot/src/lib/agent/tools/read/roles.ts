@@ -92,13 +92,15 @@ const listRoles = readTool<{ query: string }>({
       });
     });
     const more = all.length - shown.length;
+    // without powers in it, the list is what members get too
+    const withPowers = rows.some((row) => row.keyPermissions !== undefined);
     return found({
       summary: all.length
         ? `${count(all.length, "role")}${want ? " with that in the name" : ""}, highest first${more > 0 ? `; the first ${shown.length} are listed` : ""}.`
         : "No role has that in its name.",
       data: { roles: rows, more, ...(counts.exact ? {} : { countsMayBeLow: true }) },
-      open: !staff,
-      staffOnly: staff,
+      open: !withPowers,
+      staffOnly: withPowers,
     });
   },
 });

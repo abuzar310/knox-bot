@@ -295,7 +295,7 @@ const listEvents = readTool<{ include_past: boolean }>({
     ];
     const unread = [...(scheduled ? [] : ["Discord's events"]), ...(gifts ? [] : ["the giveaways"]), ...(lottery ? [] : ["the lottery"]), ...(posts ? [] : ["the scheduled posts"])];
     return found({
-      summary: `${unread.length ? `I couldn't read ${unread.join(", ")} right now, so there may be some. ` : ""}${known.length ? `${known.join(", ")}. ` : ""}Copy the timestamps as they are.`,
+      summary: `${unread.length ? `I couldn't read ${unread.join(", ")} right now, so there may be some. ` : ""}${known.length ? `${known.join(", ")}. ` : ""}${events.length ? "" : "Regular events may be written down only in server_faq. "}Copy the timestamps as they are.`,
       data: {
         events,
         giveaways: gifted,

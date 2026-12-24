@@ -5,7 +5,7 @@ import { ChannelType, MessageReferenceType, MessageType, PermissionFlagsBits, Ro
 import { z } from "zod";
 import { ToolRefusal } from "../../errors.js";
 import { AGENT_EXTRA_LIMITS } from "../../flags.js";
-import { NO_SUCH_CHANNEL, commandFamily, missingPermsLine } from "../../gate.js";
+import { commandFamily, missingPermsLine, noSuchChannel } from "../../gate.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import { cut, defangUrls } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, PermissionKey, ToolContext, UntrustedText } from "../../types.js";
@@ -33,6 +33,7 @@ import {
   resolvePerson,
   resolvePlace,
   seesEverything,
+  shortStamp,
   snowflakeAt,
   staffTurn,
   peopleBlock,
@@ -154,7 +155,7 @@ function rendered(lines: readonly Line[], where: (line: Line) => string = () => 
     const said = line.text ? defangUrls(flat(line.text, TEXT_MAX)) : "";
     const notes = cut(defangUrls(line.notes.slice(0, 6).join(" ")), Math.max(Math.floor(room / 2), room - said.length));
     const text = cut(said, room - notes.length);
-    return `[${i + 1}] ${where(line)}<@${line.authorId}> ${iso(madeAt(line.id))?.slice(0, 16).replace("T", " ")}: ${[text, notes].filter(Boolean).join(" ") || "(nothing to read)"}`;
+    return `[${i + 1}] ${where(line)}<@${line.authorId}> ${shortStamp(madeAt(line.id))}: ${[text, notes].filter(Boolean).join(" ") || "(nothing to read)"}`;
   });
 }
 
@@ -222,7 +223,7 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
     // what was written in an age-restricted channel stays in such channels, for members
     if (!staffTurn(ctx) && isNsfw(channel) && !isNsfw(ctx.channel as GuildBasedChannel)) throw new ToolRefusal("asker_permission", `<#${channel.id}> is age-restricted, so I only talk about what was written there in an age-restricted channel.`);
     requireHistory(ctx, channel);
-    if (!channel.isTextBased() || !(await mayRead(ctx, channel))) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
+    if (!channel.isTextBased() || !(await mayRead(ctx, channel))) throw new ToolRefusal("not_found", noSuchChannel(ctx));
 
     const limit = Math.min(input.limit, AGENT_EXTRA_LIMITS[staffTurn(ctx) ? "agent" : "answer"].readMessagesLimit);
     const author = await resolvePerson(ctx, input.author);
@@ -241,7 +242,7 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
     return found({
       summary: `${
         lines.length
-          ? `${count(lines.length, "message")} in <#${channel.id}>${author ? ` by <@${author}>, out of the last ${fetched.length} there` : ""}, from ${covered.from} to ${covered.to}, oldest first.${truncated ? " There are older ones that were not read." : " That is everything there."}`
+          ? `${count(lines.length, "message")} in <#${channel.id}>${author ? ` by <@${author}>, out of the last ${fetched.length} there` : ""}, from ${shortStamp(madeAt(lines[0]!.id))} to ${shortStamp(madeAt(lines[lines.length - 1]!.id))}, oldest first.${truncated ? " There are older ones that were not read." : " That is everything there."}`
           : author
             ? `<@${author}> wrote nothing among the last ${count(fetched.length, "message")} in <#${channel.id}>${truncated ? "; older ones were not read" : ""}.`
             : `There are no messages to read in <#${channel.id}>${before ? " before that one" : ""}.`

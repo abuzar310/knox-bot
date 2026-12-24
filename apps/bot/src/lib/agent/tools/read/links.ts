@@ -179,7 +179,9 @@ const checkLink = readTool<{ url: string }>({
     }
     if (hit) {
       const why = lookalikeReason(hit.host) ?? "looks like a well-known site";
-      return verdict("look_alike", `Don't open it: ${defangUrls(hit.host)} ${why === "fake Nitro offer" ? "reads like a fake Nitro offer" : why}, but it isn't the real site.`, { reason: why });
+      // this one imitates an offer, not a site
+      if (why === "fake Nitro offer") return verdict("fake_offer", `Don't open it: ${defangUrls(hit.host)} pretends to give away Nitro, which is a scam.`, { reason: why });
+      return verdict("look_alike", `Don't open it: ${defangUrls(hit.host)} ${why}, but it isn't the real site.`, { reason: why });
     }
     if (foreign?.reads) return verdict("look_alike", "Don't open it: the name is written with letters of another alphabet so that it looks like a well-known site.", { reason: "look-alike letters" });
 

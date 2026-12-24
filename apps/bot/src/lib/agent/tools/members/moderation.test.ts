@@ -25,6 +25,7 @@ describe("who can be punished", () => {
     expect(await code(mod)).toBe("self");
     expect(await code(mod2)).toBe("hierarchy");
     expect(await code(admin)).toBe("hierarchy");
+    expect(await w.refusal("timeout_member", timeout(admin), mod)).toContain("doesn't let anyone time out an administrator");
     // above ZARU: the asker outranks them, Discord won't let ZARU touch them
     expect(await code(boss, w.members.owner)).toBe("hierarchy");
   });

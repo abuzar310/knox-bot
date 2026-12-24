@@ -198,6 +198,34 @@ describe("purge_messages: what it counts", () => {
     expect((await w.prepare("purge_messages", purge({ channel: `<#${w.channels.staff.id}>`, contains: "needle" }), w.members.mod)).prepared.warnings).toBeUndefined();
   });
 
+  it("says why there is nothing to delete, with how many messages it really looked at", async () => {
+    const refusal = (over: Record<string, unknown> = {}) => w.refusal("purge_messages", purge(over), w.members.mod);
+    const excluded = "(pinned messages, ZARU's cards and logs, and anything over 14 days old don't count)";
+    expect(await refusal({ count: 20 })).toBe("There are no messages there to delete.");
+    expect(await refusal({ channel: "everywhere", filter: "scam_images" })).toBe("There are no messages to delete in the channels you and ZARU can clear.");
+    say("ancient", { at: Date.now() - 15 * DAY });
+    expect(await refusal()).toBe("I found no messages like that to delete in the last 14 days.");
+    say("pinned", { pinned: true });
+    expect(await refusal()).toBe(`I found no messages like that to delete in the last 14 days ${excluded}.`);
+    const quiet = `<#${w.channels.staff.id}>`;
+    for (const content of ["a", "b", "c"]) say(content, {}, w.channels.staff.id);
+    expect(await refusal({ channel: quiet, contains: "needle" })).toBe(`I found no messages like that to delete among the 3 messages there ${excluded}.`);
+  });
+
+  it("the step says that fewer than asked for are all there are, but not when it stopped looking for another reason", async () => {
+    const author = `<@${w.members.vip.id}>`;
+    for (const minutes of [5, 4]) say("a", { at: ago(minutes), authorId: w.members.vip.id });
+    const summary = async (over: Record<string, unknown>) => (await w.prepare("purge_messages", purge(over), w.members.mod)).prepared.summary;
+    const two = `delete 2 messages by ${author} in <#${general}>`;
+    expect(await summary({ count: 5, author })).toBe(`${two} (all there are to delete; up to 5 were asked for)`);
+    expect(await summary({ count: 2, author })).toBe(two);
+    const ran = await w.approve(await w.prepare("purge_messages", purge({ count: 5, author }), w.members.mod));
+    expect(ran.line).toBe(`✅ deleted 2 messages in <#${general}>`);
+    for (const minutes of [5, 4]) say("a", { at: ago(minutes), authorId: w.members.vip.id });
+    say("ancient", { at: Date.now() - 15 * DAY });
+    expect(await summary({ count: 5, author })).toBe(two);
+  });
+
   it("Stop between two channels of a sweep says how many went, and the rest stay", async () => {
     for (const at of [ago(5), ago(4)]) say("@everyone", { ...SCAM, at });
     const kept = [ago(5), ago(4)].map((at) => say("@everyone", { ...SCAM, at }, w.channels.staff.id));

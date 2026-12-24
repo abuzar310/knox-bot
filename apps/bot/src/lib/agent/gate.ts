@@ -324,8 +324,8 @@ export async function memberCanView(member: GuildMember, channel: GuildBasedChan
   );
 }
 
-/** the one answer for a channel that doesn't exist, is on another server or can't be seen, so it never says which */
-export const NO_SUCH_CHANNEL = "I can't find that among the channels we can both open.";
+/** the one answer for a channel that doesn't exist, is on another server or can't be seen, so it never says which; staff are reminded that ZARU has to see it too */
+export const noSuchChannel = (ctx: ToolContext): string => (ctx.asker.mode === "answer" ? "I can't find that channel." : "I can't find that among the channels we can both open.");
 
 function missingIn(member: GuildMember, channel: GuildBasedChannel, perms: readonly PermissionKey[]): PermissionKey[] {
   const held = channel.permissionsFor(member);
@@ -338,10 +338,10 @@ function missingIn(member: GuildMember, channel: GuildBasedChannel, perms: reado
 
 /** the asker and/or ZARU hold these in the channel; a place the asker can't see reads as not found */
 export async function requireChannelPerms(ctx: ToolContext, channel: GuildBasedChannel, perms: readonly PermissionKey[], who: "both" | "asker" | "bot" = "both"): Promise<void> {
-  if (channel.guild.id !== ctx.guild.id) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
+  if (channel.guild.id !== ctx.guild.id) throw new ToolRefusal("not_found", noSuchChannel(ctx));
   const needs = [...new Set(perms)];
   if (who !== "bot") {
-    if (!(await memberCanView(ctx.member, channel))) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
+    if (!(await memberCanView(ctx.member, channel))) throw new ToolRefusal("not_found", noSuchChannel(ctx));
     const missing = missingIn(ctx.member, channel, needs);
     if (missing.length) throw new ToolRefusal("asker_permission", missingPermsLine("asker", missing, channel));
   }
@@ -361,9 +361,6 @@ function requireBotCanAct(ctx: ToolContext, target: GuildMember, needs: "kick" |
   if (needs !== "manage") {
     const perm = BOT_NEEDS[needs];
     if (!ctx.me.permissions.has(P[perm])) throw new ToolRefusal("bot_permission", missingPermsLine("bot", [perm], "server"));
-  }
-  if (needs === "moderate" && target.permissions.has(P.Administrator)) {
-    throw new ToolRefusal("hierarchy", `<@${target.id}> has Administrator, and Discord doesn't let anyone time out an administrator.`);
   }
   if (ctx.me.roles.highest.comparePositionTo(target.roles.highest) <= 0) {
     throw new ToolRefusal("hierarchy", `<@${target.id}>'s top role (<@&${target.roles.highest.id}>) is at or above ZARU's, so ZARU can't do that. ${dragAboveLine(target.roles.highest)}`.trim());
@@ -392,6 +389,10 @@ export function requireMemberTarget(
   if (self) {
     if (opts.rule === "punish" || !opts.allowSelf) throw new ToolRefusal("self", "You can't do that to yourself through ZARU.");
   } else {
+    // before the ranks: this one holds for everyone who asks
+    if (opts.botNeeds === "moderate" && target.permissions.has(P.Administrator)) {
+      throw new ToolRefusal("hierarchy", `<@${target.id}> has Administrator, and Discord doesn't let anyone time out an administrator.`);
+    }
     if (ctx.member.id !== ctx.guild.ownerId && ctx.member.roles.highest.comparePositionTo(target.roles.highest) <= 0) {
       throw new ToolRefusal("hierarchy", `<@${target.id}>'s top role is at or above yours, so you can't do that to them.`);
     }

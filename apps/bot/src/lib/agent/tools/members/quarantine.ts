@@ -16,7 +16,7 @@ import { p, toolSchema } from "../../registry.js";
 import { resolveMember, resolveUser, targetOf } from "../../resolve.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, Prepared, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { MEMBER_REF, MODES, caseLine, caseNote, caseReason, charge, cleanReason, fingerprint, freshMember, isServerOwner, mappedRank, memberStillHere, mentions, roleCarriesDanger, stamp, undoData, undoneRow, withReason } from "./shared.js";
+import { MEMBER_REF, MODES, caseLine, caseNote, caseReason, charge, cleanReason, fingerprint, freshMember, isServerOwner, mappedRank, memberStillHere, mentions, reasonRef, roleCarriesDanger, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
 const NOT_SET_UP = "Quarantine isn't set up here yet: an admin runs /quarantine setup first.";
@@ -101,7 +101,7 @@ const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, QuarantineStep>
   group: "moderation",
   description:
     "Quarantine a member: ZARU stores and removes their roles and hides the server except the appeal channel. hours 0 means until released. Goes on the approval card.",
-  inputSchema: toolSchema({ member: p.str(MEMBER_REF), reason: p.str("Short reason for the case and the DM; empty string if none was given"), hours: p.int("0 to 8760; 0 = until released. ZARU ends a timed quarantine after 28 days at the latest") }),
+  inputSchema: toolSchema({ member: p.str(MEMBER_REF), reason: p.str(reasonRef("the case and the DM")), hours: p.int("0 to 8760; 0 = until released. ZARU ends a timed quarantine after 28 days at the latest") }),
   input: quarantineInput,
   modes: MODES,
   minRank: "mod",
@@ -185,7 +185,7 @@ const releaseTool: AgentTool<z.infer<typeof releaseInput>, { member: string; rea
   name: "release_member",
   group: "moderation",
   description: "Lift a quarantine; the member gets their roles back. It lifts a punishment, so it goes on the approval card, which lists the roles that come back.",
-  inputSchema: toolSchema({ member: p.str(MEMBER_REF), reason: p.str("Short reason for the case; empty string if none was given") }),
+  inputSchema: toolSchema({ member: p.str(MEMBER_REF), reason: p.str(reasonRef("the case")) }),
   input: releaseInput,
   modes: MODES,
   minRank: "mod",

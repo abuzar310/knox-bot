@@ -15,7 +15,7 @@ import { resolveMember, targetOf } from "../../resolve.js";
 import { quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, type FieldUndoData } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, Prepared, ToolContext } from "../../types.js";
-import { MEMBER_REF, MODES, caseLine, caseNote, caseNumberIn, caseReason, charge, cleanReason, freshMember, isServerOwner, legacy, memberStillHere, plural, stamp, undoData, undoneRow, withReason } from "./shared.js";
+import { MEMBER_REF, MODES, caseLine, caseNote, caseNumberIn, caseReason, charge, cleanReason, freshMember, isServerOwner, legacy, memberStillHere, plural, reasonRef, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const DAY_MS = 86_400_000;
 const NICK_MAX = 32;
@@ -24,7 +24,7 @@ const MINUTES_MAX = 40_320;
 const SAME_END_MS = 2_000;
 
 const memberAndReason = z.object({ member: z.string(), reason: z.string() }).strict();
-const CASE_REASON_REF = "Short reason for the case and the audit log; empty string if none was given";
+const CASE_REASON_REF = reasonRef("the case and the audit log");
 
 // ───────────────────────────────────────────────────────────── warn_member
 
@@ -78,7 +78,7 @@ const warnMember: AgentTool<z.infer<typeof memberAndReason>, WarnStep> = {
   group: "moderation",
   description:
     "Give a member a logged warning with a case number and a DM. The server's warn escalation may then time out, kick or ban them automatically; when this warn would reach such a threshold the step goes on the approval card and says so.",
-  inputSchema: toolSchema({ member: p.str(MEMBER_REF), reason: p.str("Short reason for the case and the DM; empty string if none was given") }),
+  inputSchema: toolSchema({ member: p.str(MEMBER_REF), reason: p.str(reasonRef("the case and the DM")) }),
   input: memberAndReason,
   strict: true,
   modes: MODES,

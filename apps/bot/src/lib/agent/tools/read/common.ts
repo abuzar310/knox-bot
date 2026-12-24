@@ -6,7 +6,7 @@ import { tempVoiceChannels, tickets } from "@knox/db";
 import { isObfuscated } from "../../access-diff.js";
 import { aiReadSlot } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
-import { NO_SUCH_CHANNEL, contextConfig, memberCanView, nonStaffCanView } from "../../gate.js";
+import { contextConfig, memberCanView, noSuchChannel, nonStaffCanView } from "../../gate.js";
 import { canRead, canView, channelKind, discordCode, resolveChannel, resolveMember, resolveRole, resolveUser, type ChannelKind } from "../../resolve.js";
 import { cleanText, cut, namesBlock, oneLine, stripTrustedTags } from "../../sanitize.js";
 import type { AgentMode, JsonObject, JsonValue, ToolContext, ToolOutcome, UntrustedText } from "../../types.js";
@@ -103,11 +103,11 @@ export async function resolvePlace(ctx: ToolContext, ref: string, opts: { kinds?
   } catch (err) {
     if (!(err instanceof ToolRefusal) || err.code !== "not_found" || !err.reason.startsWith("I can't find")) throw err;
     const other = opts.kinds ? await placeOfAnyKind(ctx, ref) : null;
-    if (!other) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
+    if (!other) throw new ToolRefusal("not_found", noSuchChannel(ctx));
     const kind = kindOf(other);
     throw new ToolRefusal("invalid", `<#${other.id}> is a ${kind} channel; this needs ${opts.kinds!.join(" or ")}.${kind === "forum" || kind === "media" ? " Name one of its posts; list_channels shows the open ones." : ""}`);
   }
-  if (isObfuscated(channel)) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
+  if (isObfuscated(channel)) throw new ToolRefusal("not_found", noSuchChannel(ctx));
   return channel;
 }
 
@@ -332,6 +332,11 @@ export function iso(at: number | Date | string | null | undefined): string | und
 export function stamp(at: number | Date): string {
   const seconds = Math.floor((at instanceof Date ? at.getTime() : at) / 1000);
   return `<t:${seconds}:F> (<t:${seconds}:R>)`;
+}
+
+/** the same on one short code, for lists */
+export function shortStamp(at: number): string {
+  return `<t:${Math.floor(at / 1000)}:f>`;
 }
 
 /** the first message id of the millisecond `ms` */

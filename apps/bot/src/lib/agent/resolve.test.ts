@@ -221,6 +221,8 @@ describe("resolveChannel", () => {
     const reasons = new Set<string>();
     for (const id of [w.channels.vault.id, w.foreign.channel.id, snowflake(4242)]) reasons.add((await refused(() => resolveChannel(ctx, id), "not_found")).reason);
     expect(reasons.size).toBe(1);
+    const member = await contextFor(w, w.members.member);
+    for (const id of [w.channels.vault.id, w.foreign.channel.id, snowflake(4242)]) expect((await refused(() => resolveChannel(member, id), "not_found")).reason).toBe("I can't find that channel.");
   });
 
   it("asks which one when a channel only looks like another, and needs a real name", async () => {

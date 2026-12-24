@@ -47,6 +47,15 @@ describe("the member tools", () => {
     expect(where((n) => toolNamed(n).mfa === true)).toEqual(["delete_message", "edit_channel", "lock_channel", "make_private", "purge_messages", "set_channel_access"]);
   });
 
+  it("ask for the asker's own reason, or none", () => {
+    const reasons = MEMBER_TOOLS.flatMap((tool) => {
+      const { reason } = (tool.inputSchema as { properties: Record<string, { description?: string }> }).properties;
+      return reason ? [[tool.name, reason.description] as const] : [];
+    });
+    expect(reasons.map(([name]) => name).sort()).toEqual("ban_user delete_message kick_member lock_channel member_role quarantine_member release_member remove_timeout temp_role timeout_member unban_user warn_member".split(" "));
+    for (const [name, text] of reasons) expect(text, name).toMatch(/^The asker's own reason( for the [^;]+)?, short; empty string if they gave none, never your guess$/);
+  });
+
   it("have no Undo only where Discord or this version can't put it back", () => {
     expect(where((n) => !toolNamed(n).prepareUndo)).toEqual(["delete_channel", "delete_message", "delete_role", "kick_member", "purge_messages"]);
     for (const tool of MEMBER_TOOLS) expect(Boolean(tool.undo), tool.name).toBe(Boolean(tool.prepareUndo));

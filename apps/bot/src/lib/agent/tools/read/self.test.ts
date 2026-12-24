@@ -53,6 +53,8 @@ describe("my_reminders", () => {
     expect(rows).toEqual([{ id: expect.any(Number), guildId: world.guild.id, userId: world.members.member.id, channelId: world.channels.general.id, text: "feed the cat", fireAt: new Date(askedAt + 30 * 60_000) }]);
     expect(outcome).toMatchObject({ ok: true, data: { id: rows[0]!.id, byDirectMessage: false } });
     expect(outcome.undo).toMatchObject({ tool: "my_reminders", fidelity: "full" });
+    const at = Math.floor((askedAt + 30 * 60_000) / 1000);
+    expect(outcome.summary).toBe(`Reminder #${rows[0]!.id} is set for <t:${at}:F> (<t:${at}:R>), in <#${world.channels.general.id}>.`);
     const when = new Date(Date.now() + 5 * HOUR);
     await callAs(world, world.members.member, "my_reminders", { ...base, minutes: 0, when: when.toISOString() });
     expect(rows[1]!.fireAt).toEqual(when);
@@ -217,6 +219,16 @@ describe("my_memory", () => {
     expect((await callAs(world, world.members.mod, "my_memory", { ...base, action: "list" })).sensitive).toBe(false);
   });
 
+  it("says that notes are only one part of what is kept, when there are none and when all are forgotten", async () => {
+    const { member } = world.members;
+    const kept = /Levels, coins, cases and recent questions are stored too, separately: .*never that nothing is\.$/;
+    expect((await callAs(world, member, "my_memory", { ...base, action: "list" })).summary).toMatch(kept);
+    expect(await refusalAs(world, member, "my_memory", { ...base, action: "forget_all" })).toMatch(kept);
+    await add();
+    expect((await callAs(world, member, "my_memory", { ...base, action: "list" })).summary).not.toMatch(kept);
+    expect((await callAs(world, member, "my_memory", { ...base, action: "forget_all" })).summary).toMatch(kept);
+  });
+
   it("forgets by id or by words, and only the asker's own", async () => {
     const { member } = world.members;
     const mine = await add();
@@ -242,7 +254,7 @@ describe("my_memory", () => {
     const step = await prepared(member, "my_memory", { ...base, action: "forget_all", text: "" });
     expect(step).toMatchObject({ risk: "low", summary: `forget 3 notes about <@${member.id}>`, effect: { fanout: 1 } });
     const gone = await callAs(world, member, "my_memory", { ...base, action: "forget_all", text: "" });
-    expect(gone.summary).toBe(`3 notes about <@${member.id}> forgotten.`);
+    expect(gone.summary).toMatch(new RegExp(`^3 notes about <@${member.id}> forgotten\\. `));
     expect(await all()).toEqual([]);
     expect(await all(vip.id)).toHaveLength(1);
     expect(await world.store.memories.count(world.away.guild.id, "self", member.id)).toBe(1);

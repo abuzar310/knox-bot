@@ -313,9 +313,12 @@ function count(text: string, pattern: RegExp): number {
   return [...text.matchAll(pattern)].length;
 }
 
-/** whether the text still holds a web address someone could open */
+/** a message or a channel on Discord, as ZARU links its own posts and polls */
+const INSIDE_DISCORD = /^https:\/\/(?:(?:ptb|canary)\.)?discord\.com\/channels\//i;
+
+/** whether the text still holds a web address that leads out of Discord */
 function hasLink(text: string): boolean {
-  if (collectUrls(text).some((url) => !isLocal(hostOf(url)))) return true;
+  if (collectUrls(text).some((url) => !isLocal(hostOf(url)) && !INSIDE_DISCORD.test(url))) return true;
   return count(text, BARE_LINK) > 0;
 }
 

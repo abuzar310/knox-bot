@@ -107,6 +107,10 @@ describe("createRegistry", () => {
     const fetch = api.find((t) => t.name === "web_fetch");
     expect(search).toMatchObject({ type: "web_search_20260318", user_location: { type: "approximate", country: "IN", timezone: "Asia/Kolkata" } });
     expect(search.max_uses).toBeGreaterThan(0);
+    // called by Claude itself, never from code it writes, in both modes
+    const answer = createRegistry([], { env }).toolset("answer", "member", WEB, FLAGS).api as any[];
+    for (const tool of [...api, ...answer]) expect(tool.allowed_callers, tool.name).toEqual(["direct"]);
+    expect(answer).toHaveLength(2);
     expect(fetch).toMatchObject({ type: "web_fetch_20260318", url_sources: { user_input: { type: "all" }, client_tool_results: { type: "none" }, server_tool_results: { type: "all" } } });
     expect(api.at(-1)!.name).toBe("web_fetch");
   });

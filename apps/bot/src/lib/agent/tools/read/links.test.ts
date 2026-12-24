@@ -44,6 +44,13 @@ describe("check_link", () => {
     expect(world.rest.calls).toEqual([]);
   });
 
+  it("calls a site that pretends to give away Nitro a scam, not an imitation of another site", async () => {
+    const outcome = await check("https://free-nitro-gift.example/claim");
+    expect(outcome.data).toMatchObject({ verdict: "fake_offer", host: "free-nitro-gift[.]example" });
+    expect(outcome.summary).toBe("Don't open it: free-nitro-gift[.]example pretends to give away Nitro, which is a scam.");
+    expect((await check("https://dlscord-nitro.gift/free")).summary).toBe("Don't open it: dlscord-nitro[.]gift looks like Discord, but it isn't the real site.");
+  });
+
   it("accepts defanged links and links in a sentence, and never writes a live link back", async () => {
     for (const url of ["hxxps://bad-walnut[.]example/x", "bad-walnut(dot)example", "https[:]//bad-walnut[.]example", "is this ok? <https://bad-walnut.example>, someone sent it"]) expect(await verdict(url), url).toBe("known_scam");
     expect(everything(await check("https://bad-walnut.example/x"))).not.toContain("bad-walnut.example");

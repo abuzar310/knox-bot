@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { memberDailyMessages, modCases } from "@knox/db";
 import { resetBatchStateForTests } from "../../batch.js";
+import { snowflake } from "../../testing/fakes.js";
 import { SAID, callAs, createReadWorld, everything, refusalAs, today, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
@@ -120,6 +121,29 @@ describe("list_members", () => {
     expect(trustedText(outcome)).not.toContain("crowd");
   });
 
+  it("gives times as codes that show in each reader's own time zone, with the ISO time beside them", async () => {
+    const [joinedAt, made] = [Date.now() - 2 * 3_600_000, Date.now() - 40 * 86_400_000];
+    const fresh = world.home.addMember({ id: snowflake(1, made), username: "justcame", joinedAt });
+    const until = Date.now() + 3_600_000;
+    fresh.communicationDisabledUntilTimestamp = until;
+    const [seconds, end] = [joinedAt, until].map((ms) => Math.floor(ms / 1000));
+    const isoOf = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}Z`;
+    const joined = { who: `<@${fresh.id}>`, joined: `<t:${seconds}:f>`, joinedIso: isoOf(joinedAt), accountDays: 40 };
+    expect((await list("joined_within_days", "1")).members).toEqual([joined]);
+    expect((await list("timed_out")).members).toEqual([{ ...joined, timedOutUntil: `<t:${end}:f>`, timedOutUntilIso: isoOf(until) }]);
+  });
+
+  it("gives the age of an account in days up to a year, then in years", async () => {
+    const day = 86_400_000;
+    const ages = [364, 365, 800].map((days, i) => world.home.addMember({ id: snowflake(i, Date.now() - days * day - 60_000), username: `aged${i}` }).id);
+    const rows = (await list("name_contains", "aged")).members as Array<{ who: string; accountDays?: number; accountYears?: number }>;
+    const age = (id: string) => {
+      const { accountDays, accountYears } = rows.find((row) => row.who === `<@${id}>`)!;
+      return { accountDays, accountYears };
+    };
+    expect(ages.map(age)).toEqual([{ accountDays: 364 }, { accountYears: 1 }, { accountYears: 2 }]);
+  });
+
   it("refuses a value that doesn't fit, and members altogether", async () => {
     expect(await refusalAs(world, world.members.mod, "list_members", { filter: "joined_within_days", value: "soon", limit: 5 })).toMatch(/number of days/);
     expect(await refusalAs(world, world.members.mod, "list_members", { filter: "name_contains", value: "a", limit: 5 })).toMatch(/two characters/);
@@ -135,10 +159,21 @@ describe("my_status", () => {
     const outcome = await callAs(world, world.members.member, "my_status", {}, { replyVisibility: "public" });
     expect(outcome.data).toMatchObject({ level: 3, xp: 900, xpToNextLevel: 700, rep: 2, birthday: "9 April", reminders: 1, afk: false, money: { wallet: 120, bank: 40 } });
     expect(outcome.data).not.toHaveProperty("record");
-    expect(outcome.summary).toContain("/ask private:true");
+    expect(outcome.summary).toContain("the asker sees theirs with /ask private:True");
+    expect(outcome.data).toMatchObject({ timedOut: "no" });
     expect(outcome.sensitive).toBe(false);
     expect(outcome.untrusted).toBeUndefined();
     expect(everything(outcome)).not.toMatch(/walnut|"cases"|warnings":/);
+  });
+
+  it("says until when the asker is timed out, and names /ask only where the server has it", async () => {
+    const { member } = world.members;
+    const until = Date.now() + 3_600_000;
+    member.communicationDisabledUntilTimestamp = until;
+    world.settings.moduleFlags.admin = false;
+    const outcome = await callAs(world, member, "my_status", {}, { replyVisibility: "public" });
+    expect(outcome.data).toMatchObject({ timedOut: expect.stringMatching(new RegExp(`^until <t:${Math.floor(until / 1000)}:F>`)) });
+    expect(outcome.summary).toMatch(/only shown in private\.$/);
   });
 
   it("shows the asker's own cases in a private reply, reasons untrusted, never the moderator", async () => {

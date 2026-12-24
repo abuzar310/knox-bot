@@ -15,7 +15,7 @@ import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { discordCode, isCaseOrLogEmbed, isZaruCard, resolveChannel, resolveMessage, resolveUser, targetOf, zaruPostRefusal } from "../../resolve.js";
 import { cut, label, quoted } from "../../sanitize.js";
 import type { AgentTool, JsonValue, PermissionKey, Prepared, TargetRef, ToolContext } from "../../types.js";
-import { CHANNEL_REF, MODES, cleanReason, mentions, plural, refuseLogChannel, withReason } from "./shared.js";
+import { CHANNEL_REF, MODES, cleanReason, mentions, plural, reasonRef, refuseLogChannel, withReason } from "./shared.js";
 
 const DAY_MS = 86_400_000;
 /** Discord's bulk delete takes messages up to 14 days old; an hour is left for the card to wait */
@@ -85,8 +85,8 @@ async function* pages(ctx: ToolContext, channel: GuildTextBasedChannel, before: 
   }
 }
 
-/** `stoppedBy`: why it looked no further back though it found fewer than asked for; null when it found them all or the channel ended */
-type Found = { doomed: Message[]; stoppedBy: "age" | "scan" | null };
+/** `stoppedBy`: why it looked no further back though it found fewer than asked for; null when it found them all or the channel ended. `seen`: how many messages it looked at */
+type Found = { doomed: Message[]; stoppedBy: "age" | "scan" | null; seen: number };
 
 /** the newest matching messages written before the request, after leaving the newest `keep` messages alone */
 async function findDoomed(ctx: ToolContext, channel: GuildTextBasedChannel, want: Match, opts: { count: number; keep: number; scan: number }): Promise<Found> {
@@ -96,7 +96,7 @@ async function findDoomed(ctx: ToolContext, channel: GuildTextBasedChannel, want
   // never the request itself, what people wrote while ZARU worked, or the card
   for await (const page of pages(ctx, channel, snowflakeAfter(ctx.askedAt - 1), opts.scan)) {
     for (const message of page) {
-      if (message.createdTimestamp <= Date.now() - MAX_AGE_MS) return { doomed, stoppedBy: "age" };
+      if (message.createdTimestamp <= Date.now() - MAX_AGE_MS) return { doomed, stoppedBy: "age", seen };
       seen++;
       if (!matches(ctx, message, want)) continue;
       if (kept < opts.keep) {
@@ -104,10 +104,10 @@ async function findDoomed(ctx: ToolContext, channel: GuildTextBasedChannel, want
         continue;
       }
       doomed.push(message);
-      if (doomed.length >= opts.count) return { doomed, stoppedBy: null };
+      if (doomed.length >= opts.count) return { doomed, stoppedBy: null, seen };
     }
   }
-  return { doomed, stoppedBy: seen >= opts.scan ? "scan" : null };
+  return { doomed, stoppedBy: seen >= opts.scan ? "scan" : null, seen };
 }
 
 const newest = (scan: number, each: boolean): string => `the newest ${scan.toLocaleString("en-US")} messages${each ? " of each channel" : ""}`;
@@ -116,6 +116,14 @@ const newest = (scan: number, each: boolean): string => `the newest ${scan.toLoc
 function stoppedLine(stops: ReadonlySet<Found["stoppedBy"]>, scan: number, each: boolean): string[] {
   const why = [...(stops.has("scan") ? [`I looked through ${newest(scan, each)}`] : []), ...(stops.has("age") ? ["Discord lets bots clear only the last 14 days, so older messages stay"] : [])];
   return why.length ? [`ℹ️ ${why.join("; ")}`] : [];
+}
+
+/** why there is nothing to delete, with how far it really looked */
+function nothingFound(stops: ReadonlySet<Found["stoppedBy"]>, scan: number, seen: number, each: boolean): string {
+  const places = "in the channels you and ZARU can clear";
+  if (!seen && !stops.has("age")) return each ? `There are no messages to delete ${places}.` : "There are no messages there to delete.";
+  const looked = stops.has("scan") ? `in ${newest(scan, each)}` : stops.has("age") ? "in the last 14 days" : `among the ${plural(seen, "message")} ${each ? places : "there"}`;
+  return `I found no messages like that to delete ${looked}${seen ? " (pinned messages, ZARU's cards and logs, and anything over 14 days old don't count)" : ""}.`;
 }
 
 type Area = { channel: string; ids: string[] };
@@ -237,6 +245,7 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
     const warnings: string[] = [];
     const stops = new Set<Found["stoppedBy"]>();
     let scan = PAGE;
+    let looked = 0;
     if (everywhere) {
       let left = input.count;
       let skipped = 0;
@@ -249,8 +258,9 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
           skipped++;
           continue;
         }
-        const { doomed, stoppedBy } = await findDoomed(ctx, channel, match, { count: left, keep: input.keep_newest, scan });
+        const { doomed, stoppedBy, seen } = await findDoomed(ctx, channel, match, { count: left, keep: input.keep_newest, scan });
         stops.add(stoppedBy);
+        looked += seen;
         if (doomed.length) areas.push({ channel: channel.id, ids: doomed.map((m) => m.id) });
         left -= doomed.length;
       }
@@ -259,13 +269,17 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
       const channel = await purgeable(ctx, await resolveChannel(ctx, input.channel, { kinds: TEXT_KINDS, exact: true }));
       const filtered = match.filter !== "any" || match.contains !== "" || author !== null;
       scan = filtered ? SCAN_MAX : Math.min(SCAN_MAX, input.count + input.keep_newest + PAGE);
-      const { doomed, stoppedBy } = await findDoomed(ctx, channel, match, { count: input.count, keep: input.keep_newest, scan });
+      const { doomed, stoppedBy, seen } = await findDoomed(ctx, channel, match, { count: input.count, keep: input.keep_newest, scan });
       stops.add(stoppedBy);
+      looked = seen;
       if (doomed.length) areas.push({ channel: channel.id, ids: doomed.map((m) => m.id) });
     }
-    if (!areas.length) throw new ToolRefusal("not_found", `I found no messages like that to delete in ${newest(scan, everywhere)} (pinned messages, ZARU's cards and logs, and anything over 14 days old don't count).`);
-    if (areas.reduce((n, area) => n + area.ids.length, 0) < input.count) warnings.push(...stoppedLine(stops, scan, everywhere));
-    return purgeStep({ areas, match, keep: input.keep_newest, lost: 0 }, warnings);
+    if (!areas.length) throw new ToolRefusal("not_found", nothingFound(stops, scan, looked, everywhere));
+    const fewer = areas.reduce((n, area) => n + area.ids.length, 0) < input.count;
+    if (fewer) warnings.push(...stoppedLine(stops, scan, everywhere));
+    const step = purgeStep({ areas, match, keep: input.keep_newest, lost: 0 }, warnings);
+    // one channel, read to its end: the smaller number needs no other reason
+    return fewer && !everywhere && stops.has(null) ? { ...step, summary: `${step.summary} (all there are to delete; up to ${input.count} were asked for)` } : step;
   },
   async recheck(prepared, ctx) {
     const { areas, match, keep } = prepared.input;
@@ -357,7 +371,7 @@ const deleteMessage: AgentTool<z.infer<typeof deleteInput>, DeleteStep> = {
   group: "messages",
   description:
     "Delete one message (anyone's) by link or id. A short copy goes to the mod log. Goes on the approval card. ZARU's own system posts (cards, panels, logs, cases, welcome posts) can't be deleted this way.",
-  inputSchema: toolSchema({ message: p.str('A message link, a message id in this channel, or "last" for the newest message by a person here'), reason: p.str("Short reason; empty string if none was given") }),
+  inputSchema: toolSchema({ message: p.str('A message link, a message id in this channel, or "last" for the newest message by a person here'), reason: p.str(reasonRef()) }),
   input: deleteInput,
   modes: MODES,
   minRank: "mod",

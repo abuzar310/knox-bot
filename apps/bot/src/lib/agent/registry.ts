@@ -331,6 +331,7 @@ function clientToolParam(tool: AnyAgentTool, strict: boolean): Anthropic.Beta.Be
   return strict ? { name: tool.name, description: tool.description, input_schema: schema, strict: true } : { name: tool.name, description: tool.description, input_schema: schema };
 }
 
+/** "direct": Claude calls the web itself, not from code it writes, so it reads the results as they came and each call counts towards max_uses */
 function webTools(mode: AgentMode, web: WebToolOptions, env: Env): Anthropic.Beta.BetaToolUnion[] {
   const caps = agentCaps(env);
   const limits = AGENT_EXTRA_LIMITS[mode];
@@ -339,6 +340,7 @@ function webTools(mode: AgentMode, web: WebToolOptions, env: Env): Anthropic.Bet
     tools.push({
       type: "web_search_20260318",
       name: "web_search",
+      allowed_callers: ["direct"],
       max_uses: limits.webSearchMaxUses,
       user_location: { type: "approximate", country: caps.searchCountry, timezone: caps.searchTimezone },
     });
@@ -347,6 +349,7 @@ function webTools(mode: AgentMode, web: WebToolOptions, env: Env): Anthropic.Bet
     tools.push({
       type: "web_fetch_20260318",
       name: "web_fetch",
+      allowed_callers: ["direct"],
       max_uses: limits.webFetchMaxUses,
       max_content_tokens: 6_000,
       citations: { enabled: true },

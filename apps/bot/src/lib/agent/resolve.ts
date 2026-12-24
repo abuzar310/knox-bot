@@ -17,7 +17,7 @@ import type { KnoxClient } from "../../client.js";
 import { AGENT_PREFIX } from "../assistant/actions.js";
 import { aiReadSlot } from "./batch.js";
 import { ToolRefusal, type Candidate } from "./errors.js";
-import { NO_SUCH_CHANNEL, agentRankOf, contextConfig, memberCanView } from "./gate.js";
+import { agentRankOf, contextConfig, memberCanView, noSuchChannel } from "./gate.js";
 import { zaruLogChannelIds } from "./policy.js";
 import { cleanText, label, skeleton } from "./sanitize.js";
 import type { CreatedKind, TargetKind, TargetRef, ToolContext } from "./types.js";
@@ -330,7 +330,7 @@ export async function resolveChannel(ctx: ToolContext, ref: string, opts: { kind
     if (id) {
       // fetched through this guild only: discord.js refuses a channel of another guild (GuildChannelUnowned)
       channel = ctx.guild.channels.cache.get(id) ?? (await ctx.guild.channels.fetch(id).catch(() => null));
-      if (!channel) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
+      if (!channel) throw new ToolRefusal("not_found", noSuchChannel(ctx));
     } else {
       const want = nameKey(raw);
       if (!want) throw new ToolRefusal("invalid", "Say which channel: a mention, an id, its name, or here.");
@@ -351,7 +351,7 @@ export async function resolveChannel(ctx: ToolContext, ref: string, opts: { kind
       if (!channel) throw new ToolRefusal("not_found", "I can't find a channel with that name.");
     }
   }
-  if (channel.guild.id !== ctx.guild.id || !(await canView(ctx.member, channel))) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
+  if (channel.guild.id !== ctx.guild.id || !(await canView(ctx.member, channel))) throw new ToolRefusal("not_found", noSuchChannel(ctx));
   if (opts.kinds && !opts.kinds.includes(channelKind(channel) as ChannelKind)) {
     throw new ToolRefusal("invalid", `<#${channel.id}> is a ${channelKind(channel)} channel; this needs ${opts.kinds.join(" or ")}.`);
   }

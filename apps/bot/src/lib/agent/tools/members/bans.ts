@@ -15,7 +15,7 @@ import { discordCode, requireSeen, resolveUser, targetOf } from "../../resolve.j
 import { label } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { MODES, caseLine, caseNote, caseReason, charge, cleanReason, freshMember, plural, stamp, undoData, undoneRow, withReason } from "./shared.js";
+import { MODES, caseLine, caseNote, caseReason, charge, cleanReason, freshMember, plural, reasonRef, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
 const DAY_S = 86_400;
@@ -100,7 +100,7 @@ const banUser: AgentTool<z.infer<typeof banInput>, BanStep> = {
     "Ban someone. Works for a member, and for a user id of someone who already left or never joined. duration_hours above 0 makes it a temporary ban that ZARU lifts automatically; delete_message_days removes their last 0-7 days of messages everywhere in the server. Always goes on the approval card.",
   inputSchema: toolSchema({
     user: p.str("A mention like <@123>, a user id (also of someone who isn't on the server), or a member's exact username or display name"),
-    reason: p.str("Short reason for the case, the DM and the audit log; empty string if none was given"),
+    reason: p.str(reasonRef("the case, the DM and the audit log")),
     delete_message_days: p.int("0 to 7: how many days of their messages to delete. 0 unless the asker wants them gone"),
     duration_hours: p.int("0 to 8760 (a year). 0 = permanent"),
   }),
@@ -231,7 +231,7 @@ const unbanUser: AgentTool<z.infer<typeof unbanInput>, { user: string; reason: s
   group: "moderation",
   description:
     "Lift a ban. Accepts a user id, or a username or tag from the ban list. Unbanning lowers a protection, so it always goes on the approval card, which shows the ban's case and reason.",
-  inputSchema: toolSchema({ user: p.str("A user id or mention, or the exact username from the ban list"), reason: p.str("Short reason for the case and the audit log; empty string if none was given") }),
+  inputSchema: toolSchema({ user: p.str("A user id or mention, or the exact username from the ban list"), reason: p.str(reasonRef("the case and the audit log")) }),
   input: unbanInput,
   modes: MODES,
   minRank: "mod",

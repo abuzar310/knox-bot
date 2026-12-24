@@ -141,6 +141,15 @@ describe("links an answer may hold", () => {
     expect(check("No links here.").text).toBe("No links here.");
     expect(check("They won.", { sources: [{ url: "https://a.example", title: "A" }] }).text).toBe(`They won.\n${LINK_FOOTER}`);
   });
+
+  it("adds no footer for a message or a channel on Discord itself", () => {
+    const post = "https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333";
+    const canary = post.replace("discord.com", "canary.discord.com");
+    const elsewhere = ["https://a.example/ok", "https://discord.com.a.example/channels/1/2/3", "https://discord.com/login"];
+    const seenUrls = seen(post, canary, ...elsewhere);
+    for (const url of [post, canary]) expect(check(`The poll is up: ${url}`, { seenUrls }).text).toBe(`The poll is up: ${url}`);
+    for (const url of elsewhere) expect(check(`${post} and ${url}`, { seenUrls }).text, url).toBe(`${post} and ${url}\n${LINK_FOOTER}`);
+  });
 });
 
 describe("long unbroken text", () => {

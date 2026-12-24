@@ -39,6 +39,7 @@ import {
   peopleBlock,
   placeFinder,
   placeNames,
+  shortStamp,
   staffTurn,
   stamp,
   tryDiscordRead,
@@ -305,14 +306,18 @@ const listMembers = readTool<{ filter: Filter; value: string; limit: number }>({
     const rows = shown.map((member) => {
       const room = input.filter === "in_voice" ? member.voice.channel : null;
       if (room) places.add(room);
-      const until = member.communicationDisabledUntilTimestamp ?? 0;
+      const until = input.filter === "timed_out" ? member.communicationDisabledUntilTimestamp : null;
+      const accountDays = daysSince(madeAt(member.id));
+      // each time as a code for the answer, and as ISO to count calendar days with
       return lean({
         who: `<@${member.id}>`,
-        joined: iso(member.joinedTimestamp),
-        accountDays: daysSince(madeAt(member.id)),
+        joined: member.joinedTimestamp ? shortStamp(member.joinedTimestamp) : undefined,
+        joinedIso: iso(member.joinedTimestamp),
+        ...(accountDays < 365 ? { accountDays } : { accountYears: Math.floor(accountDays / 365) }),
         bot: member.user.bot || undefined,
         in: room ? `<#${room.id}>` : undefined,
-        timedOutUntil: input.filter === "timed_out" ? iso(until) : undefined,
+        timedOutUntil: until ? shortStamp(until) : undefined,
+        timedOutUntilIso: iso(until),
       });
     });
     const bots = hits.filter((member) => member.user.bot).length;
@@ -403,10 +408,12 @@ const myStatus = readTool<Record<string, never>>({
       birthday: birthdayOf(profile),
       reminders: ofGuild(ctx, waiting).filter((row) => row.userId === me).length,
       afk: ctx.client.afk.get(guildId)?.has(me) || (profile?.afkReason ?? null) !== null,
-      timedOutUntil: until && until > Date.now() ? stamp(until) : undefined,
+      timedOut: until && until > Date.now() ? `until ${stamp(until)}` : "no",
     });
     if (ctx.replyVisibility !== "private") {
-      return found({ summary: "Your numbers. Warnings and cases are only shown in private: ask me privately (/ask private:true) to see your record.", data, open: true });
+      // the admin module has /ask
+      const how = ctx.settings.moduleFlags.admin ? ": the asker sees theirs with /ask private:True" : "";
+      return found({ summary: `Your numbers. Warnings, mutes and other cases with their reasons are only shown in private${how}.`, data, open: true });
     }
 
     const [history, configs] = await Promise.all([
