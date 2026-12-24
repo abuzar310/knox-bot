@@ -4,7 +4,7 @@
 import type { Guild, GuildMember } from "discord.js";
 import type { KnoxClient } from "../../client.js";
 import { AI_LIMITS, makeAiBudget } from "../ai-reply-guard.js";
-import { blockedFor, claudePausedUntil } from "../claude.js";
+import { blockedFor, claudeOnlyBusy, claudePausedUntil } from "../claude.js";
 import { agentCaps, guildAiPolicy, webEnabled, type AgentCaps } from "./flags.js";
 import type { AgentMode, AgentStore, Asker } from "./types.js";
 
@@ -190,7 +190,7 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
     const rests = pausedUntil.get(who);
     if (ahead(rests, at)) return no("paused", rests!);
   }
-  if (blockedFor(mode)) return no("budget", claudePausedUntil(mode));
+  if (blockedFor(mode)) return no(claudeOnlyBusy(mode) ? "busy" : "budget", claudePausedUntil(mode));
 
   // taken before the first question to the database, so a burst can't slip past while the answers are on their way
   const release = takeSlot(guild.id, mode, caps);

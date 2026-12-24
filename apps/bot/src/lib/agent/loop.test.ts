@@ -434,9 +434,17 @@ describe("endings", () => {
   });
 
   it("says when AI is back when the day's budget is used up", async () => {
+    vi.stubEnv("AI_DAILY_BUDGET_USD", "0");
     const { result } = await turn([new ClaudeError("budget", "daily budget reached")]);
+    vi.unstubAllEnvs();
     expect(result.status).toBe("budget");
     expect(result.text).toMatch(/AI rests until <t:\d+:t>/);
+  });
+
+  it("says it is busy when only calls still running fill the budget", async () => {
+    const { result } = await turn([new ClaudeError("budget", "the rest of the daily budget is kept back")]);
+    expect(result.status).toBe("failed");
+    expect(result.text).toBe("I'm busy with other questions right now. Ask me again in a minute.");
   });
 
   it("fails the turn on a 400 of its second request instead of changing its tools", async () => {

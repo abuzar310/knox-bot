@@ -38,6 +38,7 @@ import {
   askClaude,
   blockedFor,
   budgetShares,
+  claudeOnlyBusy,
   claudePausedUntil,
   claudeSpendToday,
   claudeToolRequest,
@@ -350,6 +351,7 @@ describe("the day's budget", () => {
     const midnight = Date.UTC(2099, 0, day + 1);
     for (const job of ["answer", "agent", "chat", "plan", "moderation"] as const) expect(claudePausedUntil(job) !== null).toBe(blockedFor(job) !== null);
     expect(claudePausedUntil("answer")).toBe(midnight);
+    expect(claudeOnlyBusy("answer")).toBe(false);
     expect(claudePausedUntil("agent")).toBeNull();
     await expect(claudeToolRequest(request({ job: "answer" }))).rejects.toMatchObject({ reason: "budget" });
     expect(sdk.calls).toHaveLength(0);
@@ -365,6 +367,7 @@ describe("the day's budget", () => {
     expect(blockedFor("answer")).toBe("reserve");
     // it opens again once the call settles, not at midnight
     expect(claudePausedUntil("answer")).toBe(Date.now() + 60_000);
+    expect(claudeOnlyBusy("answer")).toBe(true);
     await expect(claudeToolRequest(request({ job: "answer" }))).rejects.toMatchObject({ reason: "budget" });
     // the older jobs keep their rule: only what is settled counts
     expect(blockedFor("chat")).toBeNull();

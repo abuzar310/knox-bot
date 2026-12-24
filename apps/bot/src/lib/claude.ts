@@ -326,6 +326,11 @@ export function claudePausedUntil(job: ClaudeJob): number | null {
   return stopFor(job, 0) ? nextUtcMidnight() : Date.now() + 60_000;
 }
 
+/** true when the budget itself has room for this job: only calls that are still running hold it back, for a moment */
+export function claudeOnlyBusy(job: ClaudeJob): boolean {
+  return stopFor(job, 0) === null;
+}
+
 /** what Claude has cost today (UTC), for logs and staff commands */
 export function claudeSpendToday() {
   const day = ledger.current();
