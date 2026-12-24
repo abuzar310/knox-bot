@@ -75,6 +75,31 @@ describe("checkVelocity", () => {
     await checkVelocity(mod, charge("channel_delete"));
   });
 
+  it.each(["channel", "role"] as const)("lets someone who only makes %ss wait, and holds them once deletes are mixed in", async (kind) => {
+    const made = charge(kind);
+    const deleted = [...charge(kind), ...charge(`${kind}_delete`)];
+    for (let i = 0; i < 3; i++) await checkVelocity(mod, made);
+    await expect(checkVelocity(mod, made)).rejects.toMatchObject({ code: "limit", reason: expect.stringContaining("ask again in a minute") });
+    expect(await w.store.holds.active(w.guild.id, mod.member.id)).toBeNull();
+    await checkVelocity(mod, charge("ban"));
+    // waiting helps up to the hour's ceiling, and what was refused doesn't count towards it
+    for (let i = 3; i < 10; i++) {
+      if (i % 3 === 0) wait(61_000);
+      await checkVelocity(mod, made);
+    }
+    wait(61_000);
+    await expect(checkVelocity(mod, made)).rejects.toMatchObject({ code: "limit", reason: expect.stringContaining("hourly limit") });
+    expect(await w.store.holds.active(w.guild.id, mod.member.id)).toBeNull();
+    // a delete in this step, or one earlier in the minute
+    const other = await contextFor(w, w.members.mod2);
+    for (let i = 0; i < 3; i++) await checkVelocity(other, made);
+    await expect(checkVelocity(other, deleted)).rejects.toMatchObject({ code: "held" });
+    const third = await contextFor(w, w.members.admin);
+    await checkVelocity(third, deleted);
+    for (let i = 0; i < 2; i++) await checkVelocity(third, made);
+    await expect(checkVelocity(third, made)).rejects.toMatchObject({ code: "held" });
+  });
+
   it("refuses one step that is too big, without a hold", async () => {
     await expect(checkVelocity(mod, charge("ban", 10))).rejects.toMatchObject({ code: "limit" });
     expect(await w.store.holds.active(w.guild.id, mod.member.id)).toBeNull();
