@@ -16,12 +16,16 @@ Risky actions go on a one-tap confirm card first. Every action is logged, and ge
 - **`plan.json`**: the 8 work packages (`core`, then `data`, `brain`, `cards`, `tools-read`, `tools-members` and `tools-content` in parallel, then `wiring`). Each entry gives the files the package owns, the existing files it may edit, its acceptance criteria and its tests.
 - **`build-workflow.js`**: the workflow that builds the packages. Each package is built, reviewed and fixed up, then the whole repo is integrated, then reviewed for security and fixed.
 - **`claude-api.md`** and **`agent-loop-recipe.ts`**: the Claude API rules for the tool loop on `@anthropic-ai/sdk` 1.20.0. The recipe type-checks against the installed SDK.
-- **`features.md`** and **`discord-surface.md`**: the research behind the design. The first covers the features, the second everything a Discord bot can control.
+- **`research/`**: the research behind the design. `features.md` ranks the features, `discord-surface.md` lists everything a Discord bot can control, `map-features.md` maps every ZARU command and setting, and `reach-github.md`, `reach-youtube.md` and `reach-community.md` hold the Agent Reach sweeps of GitHub, YouTube and Reddit/X.
+- **`workflows/`**: the research and design workflow scripts that produced all this, so any step can be re-run.
 
 ## State on 2026-12-24
 
 - **Branch:** `claude/sleepy-hypatia-isr1bj`. It holds the Claude client (`apps/bot/src/lib/claude.ts`), about 170 bug fixes and the deploy fixes. It is not merged into `main`; that needs the owner's OK.
-- **The brain is not built yet.** A build had started in the first session. Any of its code that was not pushed is lost, so start the build from scratch: run `build-workflow.js` with the fold-in step skipped, because `design.md` already includes it.
+- **The brain is not built yet. The `core` package is about two thirds done** and saved on the branch: 17 files in `apps/bot/src/lib/agent/`, plus the optional `guessFromNames` parameter in `apps/bot/src/permissions/resolve.ts`. They type-check with zero errors, and nothing in the bot imports them yet, so the bot runs exactly as before.
+  - **Written:** `types`, `errors`, `flags`, `sanitize`, `perm-words`, `runtime`, `policy`, `audit`, `registry`, `gate`, `resolve`, `access-diff`, `assets`, `undo-kit`, `batch`, `rest-guard`, `velocity`.
+  - **Still to do in `core`:** `step.ts`; the edits to `apps/bot/src/lib/assistant/execute.ts` (`runLegacyAction`) and `apps/bot/src/lib/anti-nuke.ts` (agent-tag attribution); the testing helpers (`testing/fakes.ts`, `testing/memory-store.ts`, `testing/store-contract.ts`); and every `core` test.
+  - **Then the other 7 packages.** Run `build-workflow.js` with the fold-in step skipped, because `design.md` already includes it. Tell the `core` builder to finish the existing files rather than start over.
 - **The bot runs on the owner's Windows PC (Node 24):**
   - Checkout: `D:\zaru verce\knox-bot\knox-bot`.
   - Settings: `D:\zaru verce\project-envs\knox-bot.env`. It holds `ANTHROPIC_API_KEY`, `AI_DAILY_BUDGET_USD=5`, and the owner's models: `CLAUDE_PLAN_MODEL` / `CLAUDE_SCAN_MODEL` = `claude-sonnet-5-5`, `CLAUDE_CHAT_MODEL` / `CLAUDE_MODERATION_MODEL` = `claude-haiku-5-5`.
