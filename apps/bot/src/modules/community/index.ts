@@ -54,6 +54,7 @@ import { eventCreatedEvent, statsMessageEvent } from "./events/stats.js";
 import { memberUpdateLog } from "./events/member-log.js";
 import { autoResponseEvent, autoResponseSweepEvent } from "./events/auto-response.js";
 import { aiChatEvent } from "./events/ai-chat.js";
+import { helpBulkDeleteEvent, helpDeleteEvent, helpMessageEvent, helpPlaceEvents, helpUpdateEvent } from "./events/help-desk.js";
 import { guildJoinPromptEvent, introduceExistingEvent } from "./events/guild-join.js";
 import { emojiRoleEvent, emojiRoleRemoveEvent, suggestionVoteEvent, suggestionVoteRemoveEvent } from "./events/emoji-roles.js";
 
@@ -102,6 +103,11 @@ const module: KnoxModule = {
   ],
   events: [
     aiChatEvent,
+    helpMessageEvent,
+    helpUpdateEvent,
+    helpDeleteEvent,
+    helpBulkDeleteEvent,
+    ...helpPlaceEvents,
     readyInvitesEvent,
     inviteCreateEvent,
     guildCreateInvitesEvent,

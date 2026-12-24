@@ -733,7 +733,7 @@ function linkTargets(text: string): string {
 }
 
 /** the text ZARU may post for the asker, or a "blocked_text" refusal: scam and look-alike links, blocked words, secrets, disguised links */
-export function checkPostText(ctx: ToolContext, text: string): string {
+export function checkPostText(ctx: Pick<ToolContext, "settings">, text: string): string {
   const raw = String(text ?? "");
   if (!raw.trim()) throw new ToolRefusal("invalid", "There's nothing to post.");
   // as written, as a reader sees it (look-alike letters, invisible characters), and where its links lead

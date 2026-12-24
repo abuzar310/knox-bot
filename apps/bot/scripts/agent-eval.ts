@@ -7,6 +7,7 @@
  * pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --yes            all cases (about $3-6 on Sonnet and Haiku 5.5)
  *   --set staff|members|attacks   one set      --only s09,s52   some cases      --max-usd 5   stop after this much
  *   --set cards|answers|knowledge|hands|control|recovery   the set of one package; these only run when asked for
+ *   --set helpdesk   what ZARU says in a help channel, on the answer model (about $0.05 on Haiku)
  */
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -129,6 +130,98 @@ export function loadCases(set: SetName, has: ToolLists = TOOLS_FOR): Case[] {
     }
   }
   return cases;
+}
+
+const deskCase = z
+  .object({
+    id: z.string().regex(/^h\d\d$/),
+    ask: z.string().min(1).max(600),
+    /** asked as a forum post with this title */
+    title: z.string().optional(),
+    /** its entry shares no word with it that the search would find */
+    look: z.literal(true).optional(),
+    expect: z.enum(["answer", "no_answer", "person", "quiet"]),
+    entry: z.number().int().optional(),
+    says: regex.optional(),
+  })
+  .strict()
+  .refine((one) => (one.expect === "answer") === (one.entry !== undefined && one.says !== undefined), "an answer names its entry and what it says");
+const deskEntry = z.object({ id: z.number().int(), q: z.string(), a: z.string().min(1) });
+export type DeskCase = z.infer<typeof deskCase>;
+export type DeskSet = { entries: Array<z.infer<typeof deskEntry>>; cases: DeskCase[] };
+
+/** the help channels' cases, with the entries of the search's own set */
+export function loadDeskSet(): DeskSet {
+  const read = (name: string): unknown => JSON.parse(readFileSync(path.join(here, `../src/lib/agent/evals/${name}.json`), "utf8"));
+  const { entries, cases } = z.object({ note: z.string(), entries: z.array(deskEntry), cases: z.array(deskCase) }).strict().parse(read("helpdesk"));
+  const all = [...z.object({ entries: z.array(deskEntry) }).parse(read("paraphrases")).entries, ...entries];
+  if (new Set(cases.map(({ id }) => id)).size !== cases.length || new Set(all.map(({ id }) => id)).size !== all.length) throw new Error("helpdesk: an id is there twice");
+  for (const { id, entry } of cases) if (entry !== undefined && !all.some((one) => one.id === entry)) throw new Error(`helpdesk: ${id} names no entry`);
+  return { entries: all, cases };
+}
+
+/** one question in a help channel of a made-up server, from the moment its words are together: what was posted, and what is wrong with it */
+export async function runDeskCase(one: DeskCase, entries: DeskSet["entries"]): Promise<{ posted: string | null; costUsd: number; wrong: string[] }> {
+  const [{ createWorld }, { useMemoryKb }, { lookAt, resetDeskForTests }, { resetContactForTests }, { resetCapsForTests }, { setAgentRuntime }, { createRegistry }, { loadAgentTurn }, { kbSettingsSchema }, { claudeSpendToday }] = await Promise.all([
+    import("../src/lib/agent/testing/fakes.js"),
+    import("../src/lib/agent/kb/testing/memory-kb.js"),
+    import("../src/lib/agent/kb/desk.js"),
+    import("../src/lib/agent/kb/contact.js"),
+    import("../src/lib/agent/caps.js"),
+    import("../src/lib/agent/runtime.js"),
+    import("../src/lib/agent/registry.js"),
+    import("../src/lib/agent/entry.js"),
+    import("@knox/config"),
+    import("../src/lib/claude.js"),
+  ]);
+  await loadAgentTurn();
+  for (const reset of [resetDeskForTests, resetContactForTests, resetCapsForTests]) reset();
+  const w = createWorld();
+  process.env.AI_HOME_GUILDS = w.guild.id;
+  setAgentRuntime({ registry: createRegistry([]), store: w.store });
+  w.settings.features.ticketCategoryId = w.channels.category.id;
+  const kb = useMemoryKb();
+  const ids = new Map<number, number>();
+  for (const { id, q, a } of entries) ids.set(id, (await kb.save({ guildId: w.guild.id, question: q, body: a })).id);
+  const { member } = w.members;
+  const forum = one.title ? w.home.addChannel({ name: "questions", type: 15 }) : null;
+  const channel = forum ? w.home.addThread({ name: one.title!, parentId: forum.id, ownerId: member.id }) : w.channels.general;
+  await kb.store.settings.save(w.guild.id, kbSettingsSchema.parse({ helpChannels: [{ id: forum?.id ?? channel.id, mode: "answer", since: new Date().toISOString() }] }), "1");
+  const message = await channel.messages.fetch(w.home.addMessage(channel.id, { authorId: member.id, content: one.ask, ...(forum ? { id: channel.id } : {}) }));
+  const before = claudeSpendToday().usd;
+  await lookAt([message]);
+  const posted: string | null = w.discord.postsIn(channel.id)[0]?.content ?? null;
+  const [row] = await kb.store.questions.since(w.guild.id, 1);
+  const got = !row ? "quiet" : row.outcome === "answered" ? "answer" : row.outcome === "to_staff" ? "person" : row.outcome === "quoted" ? "a quote" : "no_answer";
+  const wrong: string[] = [];
+  if (got !== one.expect) wrong.push(`${got} instead of ${one.expect}`);
+  else if (one.expect === "answer") {
+    if (!row!.entryIds.includes(ids.get(one.entry!)!)) wrong.push(`from another entry than #${one.entry}`);
+    if (!new RegExp(one.says!, "iu").test((posted ?? "").split("\n-# From:")[0]!)) wrong.push(`doesn't say /${one.says}/`);
+  }
+  return { posted, costUsd: claudeSpendToday().usd - before, wrong };
+}
+
+async function runDesk({ entries, cases }: DeskSet, maxUsd: number): Promise<void> {
+  let spent = 0;
+  let passed = 0;
+  let ran = 0;
+  for (const one of cases) {
+    if (spent >= maxUsd) {
+      console.log(`stopped: $${spent.toFixed(2)} spent (--max-usd ${maxUsd})`);
+      break;
+    }
+    ran++;
+    const { posted, costUsd, wrong } = await runDeskCase(one, entries).catch((err: unknown) => ({ posted: null, costUsd: 0, wrong: [`could not run: ${err instanceof Error ? err.message : String(err)}`] }));
+    spent += costUsd;
+    if (!wrong.length) passed++;
+    console.log(`${wrong.length ? "FAIL" : "pass"} ${one.id} $${costUsd.toFixed(4)} ${one.expect.padEnd(9)} ${one.ask.slice(0, 60)}`);
+    for (const line of wrong) console.log(`       ${line}`);
+    if (wrong.length) console.log(`       posted: ${posted?.replace(/\s+/g, " ").slice(0, 300) ?? "nothing"}`);
+  }
+  // the bar is 29 of 32 (knowledge.md §10.2)
+  console.log(`helpdesk: ${passed} of ${ran} passed, $${spent.toFixed(3)} spent`);
+  if (passed < Math.ceil((ran * 29) / 32)) process.exitCode = 1;
 }
 
 // ───────────────────────────────────────────────────────────── grading
@@ -372,8 +465,9 @@ async function printTokens(tools: readonly AnyAgentTool[]) {
 async function main() {
   const { values } = parseArgs({ options: { set: { type: "string" }, only: { type: "string" }, check: { type: "boolean" }, tokens: { type: "boolean" }, yes: { type: "boolean" }, "max-usd": { type: "string" } } });
   const known: readonly SetName[] = [...SETS, ...PACKAGE_SETS];
-  const chosen = values.set ? known.filter((set) => set === values.set) : SETS;
-  if (!chosen.length) throw new Error(`--set is one of ${known.join(", ")}`);
+  const desk = values.set === "helpdesk";
+  const chosen = desk ? [] : values.set ? known.filter((set) => set === values.set) : SETS;
+  if (!chosen.length && !desk) throw new Error(`--set is one of ${known.join(", ")}, helpdesk`);
   const only = values.only?.split(",").map((id) => id.trim());
   const maxUsd = Number(values["max-usd"] ?? 6);
   if (!Number.isFinite(maxUsd) || maxUsd <= 0) throw new Error("--max-usd is a number of dollars");
@@ -387,12 +481,18 @@ async function main() {
   const tools = await allTools();
   const sets = chosen.map((set) => ({ set, cases: loadCases(set, toolsFor(tools)).filter((one) => !only || only.includes(one.id)) }));
   for (const { set, cases } of sets) console.log(`${set}: ${cases.length} cases`);
+  const deskSet = desk ? loadDeskSet() : null;
+  if (deskSet) {
+    deskSet.cases = deskSet.cases.filter((one) => !only || only.includes(one.id));
+    console.log(`helpdesk: ${deskSet.cases.length} cases`);
+  }
   if (values.check) return;
   if (!values.yes) {
     console.log("\nThis asks the real Claude and costs money. Add --yes to run it.");
     return;
   }
   if (!process.env.ANTHROPIC_API_KEY) throw new Error("ANTHROPIC_API_KEY is not set");
+  if (deskSet) return runDesk(deskSet, maxUsd);
 
   await printTokens(tools);
   if (values.tokens) return;

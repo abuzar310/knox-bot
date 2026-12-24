@@ -68,7 +68,7 @@ export type KbQuestion = {
   createdAt: Date;
 };
 export type NewKbQuestion = Pick<KbQuestion, "guildId" | "channelId" | "messageId" | "userId" | "turnId" | "question" | "gist" | "outcome" | "posted"> & Partial<Pick<KbQuestion, "topic" | "entryIds" | "replyMessageId">>;
-export type KbQuestionPatch = Partial<Pick<KbQuestion, "outcome" | "replyMessageId" | "staffReplyId" | "staffReplyBy" | "handoffAt" | "helped" | "closedByEntry">> & { firstReplyAt?: Date; handoffRef?: string };
+export type KbQuestionPatch = Partial<Pick<KbQuestion, "outcome" | "posted" | "replyMessageId" | "staffReplyId" | "staffReplyBy" | "handoffAt" | "helped" | "closedByEntry">> & { firstReplyAt?: Date; handoffRef?: string };
 
 /** the server has as many entries as it may have */
 export class KbFull extends Error {}
@@ -104,7 +104,7 @@ export interface KbStore {
   channelsGone(guildId: string, channelIds: readonly string[]): Promise<void>;
   messageEdited(guildId: string, messageId: string): Promise<void>;
   questions: {
-    /** null: this turn has one already */
+    /** null: this turn has one already, or its message is gone */
     note(row: NewKbQuestion): Promise<KbQuestion | null>;
     get(guildId: string, id: number): Promise<KbQuestion | null>;
     byMessage(guildId: string, messageId: string): Promise<KbQuestion | null>;

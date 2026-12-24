@@ -159,9 +159,60 @@ describe("words that began as somebody else's", () => {
   });
 });
 
+describe("the buttons under a help channel's answer", () => {
+  let entry: Awaited<ReturnType<typeof kb.save>>;
+  let id = 0;
+  beforeEach(async () => {
+    w.settings.features.ticketCategoryId = w.channels.category.id;
+    entry = await kb.save({ guildId: w.guild.id, question: "How do I get verified?", body: "Press the button" });
+    id = (await kb.store.questions.note({ guildId: w.guild.id, channelId: w.channels.general.id, messageId: "1".repeat(18), userId: w.members.member.id, turnId: null, question: "verify nahi ho raha", gist: "", outcome: "answered", posted: true, entryIds: [entry.id] }))!.id;
+  });
+  const under = async (customId: string, who: GuildMember) => {
+    const posted = w.home.addMessage(w.channels.general.id, { authorId: w.client.user!.id, content: "Press the button\n-# From: x · AI answer", components: [{ type: 1, components: [{ type: 2, style: 3, label: "Solved", custom_id: `knox:ai:kb:ok:${id}` }] }] });
+    const button = w.discord.pressButton({ member: who, message: await w.channels.general.messages.fetch(posted), customId: `knox:ai:kb:${customId}` });
+    await handleAgentPress(button.interaction, w.client);
+    return { ...button, message: await w.channels.general.messages.fetch({ message: posted, force: true }) };
+  };
+  const counts = async () => {
+    const { helped, notHelped } = (await kb.store.get(w.guild.id, entry.id))!;
+    return [helped, notHelped];
+  };
+
+  it("[Solved] works for the asker and staff, and counts once", async () => {
+    const { message } = await under(`ok:${id}`, w.members.member);
+    expect(message.content).toBe("Press the button\n-# From: x · AI answer · Solved");
+    expect(message.components).toEqual([]);
+    await Promise.all([under(`ok:${id}`, w.members.mod), under(`ok:${id}`, w.members.member)]);
+    expect(await counts()).toEqual([1, 0]);
+  });
+
+  it("[Still need help] opens the asker's form with their own words", async () => {
+    const { form } = await under(`no:${id}`, w.members.member);
+    expect(JSON.stringify(form())).toContain("verify nahi ho raha");
+    await under(`no:${id}`, w.members.member);
+    expect(await counts()).toEqual([0, 1]);
+  });
+
+  it("do nothing for anybody else", async () => {
+    for (const [press, who] of [[`ok:${id}`, w.members.vip], [`no:${id}`, w.members.vip], [`no:${id}`, w.members.mod]] as const) {
+      const { seen, form, message } = await under(press, who);
+      expect(seen()).toMatchObject([{ alone: true, content: expect.stringContaining(`Only <@${w.members.member.id}>`) }]);
+      expect(form()).toBeNull();
+      expect(message.components).toHaveLength(1);
+    }
+    expect((await under("ok:999", w.members.member)).seen()).toMatchObject([{ content: "This is gone." }]);
+    expect(await counts()).toEqual([0, 0]);
+  });
+});
+
+it("[Show me] shows the report to admins only", async () => {
+  expect((await press("show", w.members.mod)).seen()).toMatchObject([{ content: "Only admins with **Manage Server** can do this.", alone: true }]);
+  expect((await answerOf((await press("show")) as never)).embed).toContain("Help desk, last 7 days");
+});
+
 describe("presses that lead nowhere", () => {
   it("say so, privately", async () => {
-    for (const id of ["", "fill:q999", "fill:x", "what:1", "sure:nothing"]) {
+    for (const id of ["", "fill:q999", "fill:x", "what:1", "sure:nothing", "keep:1:7", "keep:x:30", "end:", "ok:x", "start:123"]) {
       const button = await press(id);
       expect(button.form(), id).toBeNull();
       expect(button.seen().every((one) => one.alone), id).toBe(true);

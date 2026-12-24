@@ -60,7 +60,13 @@ export async function titlesHere(store: KbStore, guildId: string, place: KbPlace
 const TITLES_MS = 5 * 60_000;
 const SETTINGS_MS = 60_000;
 
-/** a store that keeps each server's titles for five minutes and its settings for one, and drops them on every write */
+/** the ids of so many deleted messages are kept, for a question whose message goes while it is still being looked at */
+const GONE_MAX = 500;
+
+/**
+ * The store as the bot uses it: each server's titles are kept for five minutes and its settings for one, until a write;
+ * and it knows which messages it holds something about, because a server deletes and edits many that mean nothing here
+ */
 export function withMemory(store: KbStore): KbStore {
   type Kept<T> = Map<string, { at: number; value: Promise<T> }>;
   const titles: Kept<KbTitle[]> = new Map();
@@ -83,10 +89,59 @@ export function withMemory(store: KbStore): KbStore {
     value.catch(() => kept.get(guildId) === entry && kept.delete(guildId));
     return value;
   };
+  const behind = new Map<string, Promise<Set<string>>>();
+  const gone = new Set<string>();
+  const messagesOf = (guildId: string): Promise<Set<string>> => {
+    const known = behind.get(guildId) ?? store.messageIds(guildId).then((ids) => new Set(ids));
+    behind.set(guildId, known);
+    known.catch(() => behind.delete(guildId));
+    return known;
+  };
+  const hold = async (guildId: string, messageId: string | null | undefined): Promise<void> => {
+    if (messageId) (await messagesOf(guildId).catch(() => null))?.add(messageId);
+  };
+  /** which of these it holds something about; all of them while nobody can say */
+  const ours = async (guildId: string, ids: readonly string[]): Promise<string[]> => {
+    const known = await messagesOf(guildId).catch(() => null);
+    return ids.filter((id) => !known || known.has(id));
+  };
   return {
     ...store,
-    add: (row) => after(titles, row.guildId, store.add(row)),
-    edit: (guildId, ...rest) => after(titles, guildId, store.edit(guildId, ...rest)),
+    async add(row) {
+      await hold(row.guildId, row.sourceMessageId);
+      return after(titles, row.guildId, store.add(row));
+    },
+    async edit(guildId, id, patch, expect) {
+      await hold(guildId, patch.sourceMessageId);
+      return after(titles, guildId, store.edit(guildId, id, patch, expect));
+    },
+    async messagesGone(guildId, ids) {
+      for (const id of ids) gone.add(id);
+      for (const oldest of gone) {
+        if (gone.size <= GONE_MAX) break;
+        gone.delete(oldest);
+      }
+      const held = await ours(guildId, ids);
+      if (held.length) await store.messagesGone(guildId, held);
+    },
+    async messageEdited(guildId, messageId) {
+      if ((await ours(guildId, [messageId])).length) await store.messageEdited(guildId, messageId);
+    },
+    questions: {
+      ...store.questions,
+      async note(row) {
+        if (row.messageId && gone.has(row.messageId)) return null;
+        await hold(row.guildId, row.messageId);
+        const made = await store.questions.note(row);
+        // it was deleted while its row was being written
+        if (!made?.messageId || !gone.has(made.messageId)) return made;
+        await store.messagesGone(row.guildId, [made.messageId]);
+        return null;
+      },
+      async byMessage(guildId, messageId) {
+        return (await ours(guildId, [messageId])).length ? store.questions.byMessage(guildId, messageId) : null;
+      },
+    },
     remove: (guildId, ...rest) => after(titles, guildId, store.remove(guildId, ...rest)),
     titles: (guildId) => recall(titles, guildId, TITLES_MS, () => store.titles(guildId)),
     settings: {

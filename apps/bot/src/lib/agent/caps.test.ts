@@ -7,7 +7,7 @@ vi.hoisted(() => {
 
 import * as claude from "../claude.js";
 import { askerFrom } from "./gate.js";
-import { capLine, checkTurnCaps, noteRefusedAnswer, resetCapsForTests, type CapDecision } from "./caps.js";
+import { capLine, checkTurnCaps, noteRefusedAnswer, raidOn, resetCapsForTests, takeAnswerPlace, type CapDecision } from "./caps.js";
 import { createWorld, nextId, type World } from "./testing/fakes.js";
 import { createMemoryStore } from "./testing/memory-store.js";
 import type { AgentMode, AgentStore } from "./types.js";
@@ -289,5 +289,43 @@ describe("capLine", () => {
       expect(capLine(reason, null).length).toBeGreaterThan(10);
       expect(capLine(reason, NOW)).not.toMatch(/undefined|null|NaN/);
     }
+  });
+});
+
+describe("a help channel", () => {
+  const look = (member = w.members.member, channelId = "1") => checkTurnCaps({ store, guild: w.guild, member, asker: { ...askerFrom(member, "member", channelId), mode: "answer" }, mode: "answer", channelId, now: new Date(at), countAnswer: false });
+
+  it("looks at the places without taking them, and tells nobody", async () => {
+    for (let i = 0; i < 40; i++) ok(await look()).release();
+    vi.stubEnv("AI_MEMBER_DAILY_ANSWERS", "1");
+    await pastTurns(1);
+    expect(no(await look())).toMatchObject({ reason: "member_daily", message: null });
+    // the first refusal of an ordinary question still says why
+    expect(no(await ask()).message).toBeTruthy();
+  });
+
+  it("takes them when it really answers: a line only the channel's, an answer the member's hour too", async () => {
+    let lines = 0;
+    while (takeAnswerPlace(w.guild.id, "1", "1", "line", at)) lines++;
+    expect(lines).toBe(6);
+    expect(no(await look())).toMatchObject({ reason: "channel_rate" });
+    at += MINUTE;
+    ok(await look()).release();
+    let answers = 0;
+    while (takeAnswerPlace(w.guild.id, w.members.member.id, `c${answers}`, "answer", at)) answers++;
+    expect(answers).toBeGreaterThan(0);
+    expect(no(await look(w.members.member, "other"))).toMatchObject({ reason: "member_hourly" });
+    expect(takeAnswerPlace(w.guild.id, w.members.member.id, "other", "line", at)).toBe(true);
+    ok(await look(w.members.vip, "third")).release();
+  });
+
+  it("knows raid mode, until it ends", () => {
+    const { moderation } = w.settings;
+    expect(raidOn(w.guild, moderation, at)).toBeNull();
+    moderation.raidMode = true;
+    expect(raidOn(w.guild, moderation, at)).toEqual({ retryAt: null });
+    moderation.raidModeUntil = new Date(at + HOUR).toISOString();
+    expect(raidOn(w.guild, moderation, at)).toEqual({ retryAt: at + HOUR });
+    expect(raidOn(w.guild, moderation, at + HOUR)).toBeNull();
   });
 });
