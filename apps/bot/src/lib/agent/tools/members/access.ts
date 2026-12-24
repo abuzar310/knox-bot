@@ -230,7 +230,7 @@ const lockChannel: AgentTool<z.infer<typeof lockInput>, LockStep> = {
   name: "lock_channel",
   group: "channels",
   description:
-    'Lock a channel or thread so members can\'t post or react, or unlock it. Use it for "lock", "pause chat", "make read-only". Locking runs at once. Unlocking puts back exactly what the lock changed; a channel that ZARU or /lock didn\'t lock (one that is read-only by design, say) goes on the approval card, which says who will be able to post. Use security_action lockdown to lock the whole server.',
+    'Lock a channel or thread so members can\'t post or react, or unlock it. Use it for "lock", "pause chat", "make read-only". Locking runs at once. Unlocking puts back exactly what the lock changed; a channel that ZARU or /lock didn\'t lock (one that is read-only by design, say) goes on the approval card, which says who will be able to post. A lock has no end time: when the asker names one, say it stays until someone unlocks it. Use security_action lockdown to lock the whole server.',
   inputSchema: toolSchema({ channel: p.str(CHANNEL_REF), locked: p.bool("true locks it, false unlocks it"), reason: p.str(REASON_REF) }),
   input: lockInput,
   strict: true,

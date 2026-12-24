@@ -77,7 +77,7 @@ function calls(world: ReadWorld): Array<[string, JsonValue]> {
   const { members, channels, roles, places } = world;
   const items = ["invites", "webhooks", "automod_rules", "bans", "emojis", "stickers"].map((kind): [string, JsonValue] => ["list_server_items", { kind, query: "" }]);
   const managed = ["feeds", "tags", "auto_responses", "scheduled_posts", "stickies", "giveaways", "reminders", "temp_roles", "quarantines", "open_tickets", "autopublish", "auto_threads"].map((kind): [string, JsonValue] => ["list_managed", { kind }]);
-  const settings = ["summary", "moderation", "protections", "community", "features", "modules", "economy", "levels", "ai"].map((section): [string, JsonValue] => ["get_settings", { section }]);
+  const settings = ["summary", "moderation", "protections", "community", "features", "modules", "economy", "levels", "word_lists", "ai"].map((section): [string, JsonValue] => ["get_settings", { section }]);
   const targets = [channels.general, channels.voice, channels.category, places.vipOnly, places.lair, places.obfuscated, places.tempRoom, places.lairRoom, places.ticketCategory, places.ticket, places.gossip, places.whisper, places.lairThread];
   return [
     ["server_overview", {}],

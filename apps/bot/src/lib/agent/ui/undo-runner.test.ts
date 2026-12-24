@@ -630,7 +630,7 @@ describe("undo_recent", () => {
       await run(w.members.admin, { scope: "window", requester: `<@${w.members.mod.id}>`, hours: 6 }, true);
       const text: string = cardsIn()[0].embeds[0].description;
       expect(text.match(/^\d\. .*$/gm)).toEqual([`1. 🔶 set a back to 0 · undoes action #${rows[0]!.id}`]);
-      expect(text).toContain(`Left out: set the phishing filter (action #${rows[1]!.id}): it switches off or moves an alarm, and I read other people's text in this conversation; ask again in a new message`);
+      expect(text).toContain(`Left out: set the phishing filter (action #${rows[1]!.id}): it switches off or moves an alarm, and I read other people's text in this conversation; ask for it again in a new message, without using reply`);
       await approve(w.members.admin, cardsIn()[0]);
       expect(undone).toEqual(["a"]);
     });

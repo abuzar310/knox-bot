@@ -13,7 +13,7 @@ import { botPermissionLine, isDiscordPermissionError } from "../assistant/discor
 import { isGainLine } from "./access-diff.js";
 import { agentTag, alertOwner, beginAgentWrite } from "./audit.js";
 import { STOPPED, bindActionId, withRequesterLock, withTargetLock } from "./batch.js";
-import { ToolRefusal, type RefusalCode } from "./errors.js";
+import { ToolRefusal, type Candidate, type RefusalCode } from "./errors.js";
 import { guildAiPolicy } from "./flags.js";
 import { agentRankOf, askerFrom, bindContextConfig, contextConfig, dragAboveLine, gateTool, loadSelfRolePanels, missingPermsLine } from "./gate.js";
 import { riskForEffect, stepEffect } from "./policy.js";
@@ -57,7 +57,7 @@ const LEDGER_TEXT_MAX = 500;
 const UNDO_DATA_MAX = 64 * 1024;
 const SNAPSHOT_MAX = 256 * 1024;
 
-const TAINTED_ALARM = "I read other people's text in this conversation, so I won't switch off logs or protections now; ask again in a new message.";
+const TAINTED_ALARM = "I read other people's text in this conversation, so I won't switch off logs or protections now; ask for it again in a new message, without using reply.";
 const CANT_RECORD = "I can't check my safety limits right now, so I won't do that; try again in a minute.";
 const UNDO_GONE = "it was already undone, or its Undo has expired.";
 /** before each further try at a ledger row the database didn't take */
@@ -223,7 +223,7 @@ function lackingLine(tool: AnyAgentTool, prepared: Prepared | null, ctx: ToolCon
   return "Discord refused: ZARU is missing a permission there that it had when I checked.";
 }
 
-type Failure = { code: RefusalCode | null; reason: string; candidates: Array<{ id: string; label: string }> };
+type Failure = { code: RefusalCode | null; reason: string; candidates: Candidate[] };
 
 const UNREACHABLE = "I can't reach something I need right now; try again in a minute.";
 
@@ -235,7 +235,7 @@ function isSystemError(err: unknown): boolean {
 
 /** any error as a line the asker can read; a surprise is logged with its details */
 function failureOf(err: unknown, tool: AnyAgentTool, prepared: Prepared | null, ctx: ToolContext): Failure {
-  if (err instanceof ToolRefusal) return { code: err.code, reason: err.reason, candidates: err.candidates.map((c) => ({ id: c.id, label: c.label })) };
+  if (err instanceof ToolRefusal) return { code: err.code, reason: err.reason, candidates: [...err.candidates] };
   if (isDiscordPermissionError(err)) return { code: "bot_permission", reason: lackingLine(tool, prepared, ctx), candidates: [] };
   ctx.log.warn({ err, tool: tool.name }, "agent step failed");
   if (isSystemError(err)) return { code: null, reason: UNREACHABLE, candidates: [] };
@@ -322,7 +322,7 @@ export async function prepareCall(
   tool: AnyAgentTool,
   rawInput: unknown,
   ctx: ToolContext,
-): Promise<{ ok: true; prepared: Prepared; risk: RiskClass; rawInput: JsonValue } | { ok: false; error: string; candidates: Array<{ id: string; label: string }> }> {
+): Promise<{ ok: true; prepared: Prepared; risk: RiskClass; rawInput: JsonValue } | { ok: false; error: string; candidates: Candidate[] }> {
   let prepared: Prepared | null = null;
   let invalid = false;
   try {
@@ -646,7 +646,7 @@ async function runWrite(input: { tool: AnyAgentTool; ctx: ToolContext; prepared:
   let declined = false;
   bindActionId(ctx, actionId);
   // anti-nuke counts the audit entries of this write, and only this write, against ctx.member
-  const endWrite = beginAgentWrite(ctx.auditReason, prepared.targets.map((t) => t.id), { startedAt, freshOnly: freshKinds(prepared.velocity ?? []) });
+  const endWrite = beginAgentWrite(ctx.auditReason, prepared.targets.map((t) => t.id), { startedAt, freshOnly: freshKinds(prepared.velocity ?? []), ownUnused: undo && prepared.ownUnused === true });
   try {
     if (undo && !tool.undo) throw new ToolRefusal("unsupported", "That can't be undone.");
     outcome = undo ? await tool.undo!(prepared, ctx) : await tool.execute(prepared, ctx);
@@ -676,7 +676,7 @@ async function runWrite(input: { tool: AnyAgentTool; ctx: ToolContext; prepared:
   const line = ok ? `✅ ${outcome!.summary}` : `❌ ${prepared.summary}: ${error}`;
   if (prepared.effect?.alarm && !declined) {
     const title = ok ? prepared.summary : `${prepared.summary} (it reported an error, so it may or may not have happened)`;
-    await alertOwner(ctx.guild, ctx.settings, { title, askerId: ctx.member.id, lines: [], actionId }).catch((err: unknown) =>
+    await alertOwner(ctx.guild, ctx.settings, { title, askerId: ctx.member.id, lines: prepared.warnings ?? [], actionId }).catch((err: unknown) =>
       ctx.log.error({ err, tool: tool.name, actionId }, "could not alert the owner about an alarm change"),
     );
   }

@@ -5,7 +5,7 @@ import type { ButtonInteraction, Guild, GuildTextBasedChannel, Message } from "d
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import { postAuditLog } from "../audit.js";
-import { withGuildJob } from "../batch.js";
+import { guildJobBusy, withGuildJob } from "../batch.js";
 import { ToolRefusal } from "../errors.js";
 import { agentFlag } from "../flags.js";
 import { aiDiscordPausedUntil, pausedLine } from "../rest-guard.js";
@@ -222,7 +222,7 @@ export async function runPlan(input: { client: KnoxClient; guild: Guild; runtime
       }
     };
     if (isMass(plan, registry)) {
-      show(null, WAITING_FOR_JOB);
+      if (guildJobBusy(guild.id)) show(null, WAITING_FOR_JOB);
       let started = false;
       const job = withGuildJob(guild.id, () => {
         started = true;

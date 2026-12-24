@@ -162,7 +162,7 @@ describe("prepareCall", () => {
 
   it("records a refusal, with the candidates for the model", async () => {
     const t = tool({}, { prepare: async () => Promise.reject(new ToolRefusal("ambiguous", "2 members are called that", [{ id: "1", label: "@a", detail: "x" }])) });
-    expect(await prepareCall(t, { id: "a" }, ctx)).toEqual({ ok: false, error: "2 members are called that", candidates: [{ id: "1", label: "@a" }] });
+    expect(await prepareCall(t, { id: "a" }, ctx)).toEqual({ ok: false, error: "2 members are called that", candidates: [{ id: "1", label: "@a", detail: "x" }] });
     expect(await rows()).toMatchObject([{ status: "refused", error: "2 members are called that", tool: "fake_poke", requesterId: ctx.member.id }]);
   });
 
@@ -175,7 +175,7 @@ describe("prepareCall", () => {
   it("refuses an alarm change once the turn has read others' text", async () => {
     const t = tool({ effect: stepEffect({ alarm: true, lowers: true }) });
     expect((await prepareCall(t, { id: "a" }, ctx)).ok).toBe(true);
-    expect(await prepareCall(t, { id: "a" }, await contextFor(w, w.members.mod, { tainted: true }))).toMatchObject({ ok: false, error: expect.stringContaining("ask again in a new message") });
+    expect(await prepareCall(t, { id: "a" }, await contextFor(w, w.members.mod, { tainted: true }))).toMatchObject({ ok: false, error: expect.stringContaining("in a new message, without using reply") });
   });
 });
 

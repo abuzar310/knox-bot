@@ -183,6 +183,11 @@ async function withKeys<T>(keys: readonly string[], fn: () => Promise<T>, signal
   }
 }
 
+/** a mass job of this guild is running or waiting: the next one waits for it */
+export function guildJobBusy(guildId: string): boolean {
+  return chains.has(`job:${guildId}`);
+}
+
 /** mass jobs of one guild, one at a time; single-target steps never wait here */
 export function withGuildJob<T>(guildId: string, fn: () => Promise<T>): Promise<T> {
   return withKeys([`job:${guildId}`], fn);

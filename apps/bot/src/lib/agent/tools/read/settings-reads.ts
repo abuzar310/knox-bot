@@ -46,7 +46,7 @@ import {
 
 // ───────────────────────────────────────────────────────────── get_settings
 
-const SECTIONS = ["summary", "moderation", "protections", "community", "features", "modules", "economy", "levels", "ai"] as const;
+const SECTIONS = ["summary", "moderation", "protections", "community", "features", "modules", "economy", "levels", "word_lists", "ai"] as const;
 type Section = (typeof SECTIONS)[number];
 const MAX_LIST = 20;
 
@@ -108,12 +108,16 @@ function sectionOf(settings: GuildSettings, section: Section): Bag {
       return pick(settings.features, (key) => LEVEL_KEY.test(key));
     case "features":
       return { locale: settings.locale, embedColor: settings.embedColor, ...pick(settings.features, (key) => !ECONOMY_KEY.test(key) && !LEVEL_KEY.test(key)) };
+    case "word_lists":
+      return { blockedWords: settings.moderation.blockedWords, automodRules: settings.moderation.automodRules };
     case "modules":
       return { ...settings.moduleFlags };
     default:
       return {};
   }
 }
+
+const WORDS_ELSEWHERE = "set (section word_lists shows them)";
 
 /** turns stored settings into what the model may read, and collects the texts, places and people in them */
 class Presenter {
@@ -123,6 +127,8 @@ class Presenter {
   constructor(
     private readonly ctx: ToolContext,
     readonly places: Places,
+    /** only count what people typed, and give people without their names: reading a section must not taint the change it is read for */
+    private readonly counted = false,
   ) {
     this.find = placeFinder(ctx);
   }
@@ -132,7 +138,7 @@ class Presenter {
     const { guild } = this.ctx;
     if (guild.roles.cache.has(id)) return id === guild.id ? "@everyone" : `<@&${id}>`;
     if (guild.members.cache.has(id)) {
-      this.people.add(id);
+      if (!this.counted) this.people.add(id);
       return `<@${id}>`;
     }
     const channel = await this.find(id);
@@ -154,6 +160,7 @@ class Presenter {
       if (FIXED_KEYS.has(key) && /^[\w:.+#-]{1,40}$/.test(value)) return value;
       // the text ZARU ships with isn't anyone's writing
       if (sameSettingValue(value, fallback)) return flat(value, 200);
+      if (this.counted) return WORDS_ELSEWHERE;
       this.texts.push(`${path}: ${flat(value, 400)}`);
       return "set (see the untrusted text)";
     }
@@ -161,6 +168,7 @@ class Presenter {
       const shown = value.slice(0, MAX_LIST);
       const words = shown.every((item) => typeof item === "string" && !SNOWFLAKE.test(item));
       if (value.length && words) {
+        if (this.counted) return `${value.length} ${WORDS_ELSEWHERE}`;
         this.texts.push(`${path}: ${flat(shown.join(", "), 800)}${value.length > shown.length ? ` and ${value.length - shown.length} more` : ""}`);
         return `${value.length} set (see the untrusted text)`;
       }
@@ -219,7 +227,7 @@ const getSettings = readTool<{ section: Section }>({
   name: "get_settings",
   group: "lookup",
   description:
-    'Show ZARU\'s settings here by section (summary, moderation, protections, community, features, modules, economy, levels, ai). Use it before changing a setting or to answer "is X on". Section ai also shows today\'s AI spend and limits.',
+    'Show ZARU\'s settings here by section (summary, moderation, protections, community, features, modules, economy, levels, word_lists, ai). Use it to answer "is X on" or "what is X set to". Before a change it isn\'t needed: the tools that change a setting read its live state themselves. Section word_lists shows the blocked words and AutoMod rules. Section ai also shows today\'s AI spend and limits.',
   inputSchema: toolSchema({ section: p.str("Which part to show; summary = the settings most often asked about", SECTIONS) }),
   input: z.object({ section: lowerEnum(SECTIONS) }).strict(),
   modes: STAFF_ONLY,
@@ -229,7 +237,7 @@ const getSettings = readTool<{ section: Section }>({
   commands: commandFamily("zaru"),
   async run(input, ctx) {
     const places = new Places(ctx);
-    const show = new Presenter(ctx, places);
+    const show = new Presenter(ctx, places, input.section === "moderation" || input.section === "protections");
     const stale = ctx.degraded ? " ZARU couldn't load the saved settings just now, so these may be stand-ins." : "";
     let data: JsonObject;
     let summary = `ZARU's ${input.section} settings here.`;

@@ -24,7 +24,7 @@ const NEEDS_CARD = "it needs your OK on a card now; ask for it again";
 const CARD_FULL = `one card holds ${AGENT_LIMITS.agent.maxQueuedSteps} steps; undo the rest after this one`;
 const NO_CARD_NOW = "I can't keep an approval card right now; try again in a minute";
 const CARD_NOT_POSTED = "I couldn't post its card in this channel";
-const TAINTED_ALARM = "it switches off or moves an alarm, and I read other people's text in this conversation; ask again in a new message";
+const TAINTED_ALARM = "it switches off or moves an alarm, and I read other people's text in this conversation; ask for it again in a new message, without using reply";
 const INSTRUCTION_MAX = 500;
 
 export type UndoReport = {

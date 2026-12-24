@@ -365,17 +365,20 @@ function switchEffect(name: string, on: boolean, restores = false): StepEffect {
   return ALARM_SWITCHES.has(name) ? stepEffect({ lowers: true, alarm: true, restores }) : stepEffect({ restores });
 }
 
+const MODERATION_OFF = "Anti-nuke, and cases for moderation done by hand, stop with it.";
+
 function switchStep(ctx: ToolContext, name: string, on: boolean, restores: boolean): Omit<Prepared<SwitchInput>, "input"> {
   if (!on && ALWAYS_ON.has(name)) throw new ToolRefusal("protected", `The ${TOGGLES[name]!.label} can't be switched off: ZARU itself runs on it.`);
   const effect = switchEffect(name, on, restores);
-  return { summary: `turn ${TOGGLES[name]!.label} ${on ? "on" : "off"}`, risk: effect.alarm ? "confirm" : "low", targets: [zaruTarget(ctx, `switch:${name}`, TOGGLES[name]!.label)], effect };
+  const warnings = name === "moderation" && !on ? [MODERATION_OFF] : [];
+  return { summary: `turn ${TOGGLES[name]!.label} ${on ? "on" : "off"}`, risk: effect.alarm ? "confirm" : "low", targets: [zaruTarget(ctx, `switch:${name}`, TOGGLES[name]!.label)], effect, ...(warnings.length ? { warnings } : {}) };
 }
 
 export const zaruSwitch: AgentTool<SwitchInput, SwitchInput> = {
   name: "zaru_switch",
   group: "zaru",
   description:
-    "Turn one of ZARU's switches or modules on or off: anti-phishing, anti-invite, anti-spam, AI moderation, auto-decancer, join-gate avatar, welcome, goodbye, invite tracking, levels, economy, starboard, logs and the modules. Turning something on runs at once. Turning a protection, a log, or the moderation or community module off goes on the approval card, is refused right after ZARU read other people's messages, and tells the server owner. The core and admin modules can't be switched off here, and anti-nuke isn't one of these switches: it stays on /antiraid and the dashboard.",
+    "Turn one of ZARU's switches or modules on or off: anti-phishing, anti-invite, anti-spam, AI moderation, auto-decancer, join-gate avatar, welcome, goodbye, invite tracking, levels, economy, starboard, logs and the modules. Turning something on runs at once. Turning a protection, a log, or the moderation or community module off goes on the approval card, is refused right after ZARU read other people's messages, and tells the server owner. A switch has no end time: it stays until someone changes it back. The core and admin modules can't be switched off here, and anti-nuke isn't one of these switches: it stays on /antiraid and the dashboard, but it stops with the moderation module.",
   inputSchema: toolSchema({
     name: p.str("Which switch, or a module by its name (moderation, community, gaming, music, alerts)", SWITCHES),
     on: p.bool("true to turn it on, false to turn it off"),

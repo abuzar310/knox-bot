@@ -337,7 +337,7 @@ export async function resolveChannel(ctx: ToolContext, ref: string, opts: { kind
       const pool = [...ctx.guild.channels.cache.values()].filter(
         (c) => (!opts.kinds || opts.kinds.includes(channelKind(c) as ChannelKind)) && quickView(ctx.member, c) && quickView(ctx.me, c),
       );
-      const candidates = (list: GuildBasedChannel[]) => list.slice(0, MAX_CANDIDATES).map((c) => ({ id: c.id, label: label(`#${c.name}`, 60), detail: channelKind(c) }));
+      const candidates = (list: GuildBasedChannel[]) => list.slice(0, MAX_CANDIDATES).map((c) => ({ id: c.id, label: label(`#${c.name}`, 60), detail: `${channelKind(c)}${c.parent ? ` in ${c.isThread() ? "#" : ""}${label(c.parent.name, 60)}` : ""}` }));
       // the one an earlier step made counts too, under the name it was asked for with
       const made = createdId(ctx, createdKindsOf(opts.kinds), raw);
       const same = pool.filter((c) => c.id === made || nameKey(c.name) === want);

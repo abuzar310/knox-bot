@@ -21,10 +21,26 @@ describe("get_settings", () => {
     const moderation = await settings("moderation");
     expect(moderation.data).toMatchObject({ logChannelId: `<#${world.channels.log.id}>` });
     expect(moderation.sourceChannelIds).toContain(world.channels.log.id);
-    expect(untrustedText(moderation)).toContain("walnutty, peanut");
-    expect(trustedText(moderation)).not.toContain("walnutty");
+    expect(moderation.data).toMatchObject({ blockedWords: "2 set (section word_lists shows them)" });
+    expect(everything(moderation)).not.toContain("walnutty");
+    const words = await settings("word_lists");
+    expect(untrustedText(words)).toContain("walnutty, peanut");
+    expect(trustedText(words)).not.toContain("walnutty");
     expect((await settings("protections")).data).toMatchObject({ antiInvite: true });
     expect((await settings("modules")).data).toMatchObject({ moderation: true });
+  });
+
+  it("reads the sections on moderation and protections without taking in anyone's words or names", async () => {
+    const mods = world.settings.moderation;
+    mods.blockedWords = ["walnutty"];
+    mods.antiNukeWhitelist = [world.members.mod.id];
+    mods.automodRules = [{ ...mods.automodRules[0], id: "r1", name: "walnut rule", words: ["walnut", "peanut"] } as never];
+    for (const section of ["moderation", "protections"]) {
+      const outcome = await settings(section);
+      expect(outcome.untrusted ?? [], section).toEqual([]);
+      expect(everything(outcome), section).not.toContain("walnut");
+    }
+    expect((await settings("protections")).data).toMatchObject({ antiNukeWhitelist: [`<@${world.members.mod.id}>`] });
   });
 
   it("answers the summary with the names other tools use for settings", async () => {

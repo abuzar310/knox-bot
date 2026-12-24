@@ -571,7 +571,8 @@ const staffList = readTool<Record<string, never>>({
     const shown = new Map<KnoxRank, GuildMember[]>();
     for (const rank of STAFF_RANKS) shown.set(rank, (byRank.get(rank) ?? []).sort((a, b) => b.roles.highest.position - a.roles.highest.position || (a.id < b.id ? -1 : 1)).slice(0, HOLDERS_PER_RANK));
     const people = [...shown.values()].flat();
-    const active = await lastActiveDays(ctx, people.map((member) => member.id));
+    // staff see it, as in member_info: it counts messages in every channel, staff ones too
+    const active = staffTurn(ctx) ? await lastActiveDays(ctx, people.map((member) => member.id)) : new Map<string, string>();
     const staff = STAFF_RANKS.map((rank) => {
       const all = byRank.get(rank) ?? [];
       return {

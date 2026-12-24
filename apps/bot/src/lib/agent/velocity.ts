@@ -67,7 +67,7 @@ type Sums = Partial<Record<VelocityKind, Counts>>;
 const WORDS: Record<VelocityKind, [string, string]> = {
   ban: ["ban", "bans"],
   kick: ["kick", "kicks"],
-  punish: ["punishment (timeout, quarantine, voice mute or role removal)", "punishments (timeouts, quarantines, voice mutes, role removals)"],
+  punish: ["punishment (warn, timeout, quarantine, voice mute or role removal)", "punishments (warns, timeouts, quarantines, voice mutes, role removals)"],
   channel: ["channel created or deleted", "channels created or deleted"],
   channel_delete: ["channel delete", "channel deletes"],
   thread: ["thread", "threads"],

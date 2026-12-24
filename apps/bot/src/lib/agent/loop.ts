@@ -11,7 +11,7 @@ import { ClaudeError, answerText, claudeOnlyBusy, claudePausedUntil, claudeToolR
 import { logLine } from "../../modules/moderation/lib/modlog.js";
 import { aiReadSlot } from "./batch.js";
 import { noteRefusedAnswer } from "./caps.js";
-import { ToolRefusal } from "./errors.js";
+import { ToolRefusal, type Candidate } from "./errors.js";
 import { AGENT_EXTRA_LIMITS, agentCaps } from "./flags.js";
 import { audienceCovers } from "./gate.js";
 import { checkAnswer, citedSources, collectUrls, rememberUrls, type Source } from "./output.js";
@@ -610,7 +610,7 @@ class Turn {
         settle(
           call,
           elsewhere
-            ? `${elsewhere.name} is not available to you: this asker's rank can't use it. Tell them so.`
+            ? `${elsewhere.name} is not available to you: it needs a ZARU ${elsewhere.minRank}, and this asker isn't one. Tell them so.`
             : `There is no tool called "${oneLine(call.name, 64)}". The closest are: ${closestNames(call.name, this.spec.toolset.tools.map((t) => t.name)).join(", ") || "none"}.`,
           true,
         );
@@ -671,10 +671,10 @@ class Turn {
   }
 
   /** a refusal as the model reads it; what a name could have meant are other people's names */
-  private refused(tool: AnyAgentTool, reason: string, candidates: ReadonlyArray<{ id: string; label: string }>): [ResultPart[], boolean] {
+  private refused(tool: AnyAgentTool, reason: string, candidates: readonly Candidate[]): [ResultPart[], boolean] {
     const parts: ResultPart[] = [{ type: "text", text: withoutTags(reason) }];
     if (candidates.length) {
-      const names: UntrustedText = { source: "names", text: candidates.map((c) => `${c.id} = ${oneLine(c.label, 120)}`).join("\n") };
+      const names: UntrustedText = { source: "names", text: candidates.map((c) => `${c.id} = ${oneLine(c.label, 120)}${c.detail ? ` (${oneLine(c.detail, 120)})` : ""}`).join("\n") };
       parts.push({ type: "text", text: untrustedBlock(names, this.spec.nonce) });
       this.taint(taintSourceOf(names));
       for (const candidate of candidates) this.seeIds(candidate.id);
