@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Agent, setGlobalDispatcher } from "undici";
-import { ActivityType, Events, type Message } from "discord.js";
+import { ActivityType, Events, type Guild, type Message } from "discord.js";
 import { eq, notInArray } from "drizzle-orm";
 import { applyMigrations, createDb, guilds } from "@knox/db";
 import { acquireInstanceLock, type InstanceLock } from "./lib/instance-lock.js";
@@ -68,6 +68,13 @@ async function upsertGuild(
 
 const env = loadEnv();
 const client = new KnoxClient();
+/** keeps the dashboard's row of one server fresh; one in an outage has no name or owner yet, and one failure must not stop the rest */
+const refreshGuild = async (guild: Guild) => {
+  if (!guild.available) return;
+  await upsertGuild(client, { id: guild.id, name: guild.name, icon: guild.icon, ownerId: guild.ownerId }).catch((error) =>
+    logger.warn({ err: error, guildId: guild.id }, "could not refresh the server's row"),
+  );
+};
 let instanceLock: InstanceLock | null = null;
 startHealthServer(env.healthPort, () => ({
   ready: client.isReady(),
@@ -343,14 +350,7 @@ client.once(Events.ClientReady, async (readyClient) => {
       .where(notInArray(guilds.id, here))
       .catch((error) => logger.warn({ err: error }, "could not mark the servers ZARU has left"));
   }
-  for (const guild of readyClient.guilds.cache.values()) {
-    await upsertGuild(client, {
-      id: guild.id,
-      name: guild.name,
-      icon: guild.icon,
-      ownerId: guild.ownerId,
-    });
-  }
+  for (const guild of readyClient.guilds.cache.values()) await refreshGuild(guild);
   void catchUpRecentPrefix(client);
 });
 
@@ -366,13 +366,11 @@ client.on(Events.ShardReady, () => {
   void catchUpRecentPrefix(client);
 });
 
+// a server that was in an outage when ZARU started
+client.on(Events.GuildAvailable, (guild) => void refreshGuild(guild));
+
 client.on(Events.GuildCreate, async (guild) => {
-  await upsertGuild(client, {
-    id: guild.id,
-    name: guild.name,
-    icon: guild.icon,
-    ownerId: guild.ownerId,
-  });
+  await refreshGuild(guild);
   logger.info({ guildId: guild.id, name: guild.name }, "joined guild");
 });
 
