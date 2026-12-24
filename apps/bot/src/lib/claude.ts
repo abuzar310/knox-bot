@@ -3,7 +3,7 @@
 // fallback when a request is declined, caches system prompts that never change, and counts what each call costs
 // against a daily dollar ceiling (AI_DAILY_BUDGET_USD), kept on disk so a restart does not reset the day's total.
 import Anthropic from "@anthropic-ai/sdk";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logger } from "../logger.js";
@@ -193,6 +193,35 @@ export function budgetShares(env: Env = process.env): BudgetShares {
 
 type Day = { day: string; usd: number; calls: number; byJob: Partial<Record<ClaudeJob, number>> };
 
+/** how often a file that is busy is asked again, and how long to wait before each time */
+const READ_AGAIN_MS = [20, 50, 100];
+const pause = (ms: number) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** the file's text, or null when there is none yet; Windows refuses a file for a moment while something else (a virus scanner, a backup) has it open */
+function readWhenFree(file: string): string | null {
+  for (let tried = 0; ; tried++) {
+    try {
+      return readFileSync(file, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      if (tried >= READ_AGAIN_MS.length) throw err;
+      pause(READ_AGAIN_MS[tried]!);
+    }
+  }
+}
+
+/** written beside the real file, then renamed over it, so a crash mid-write can't leave half a file; where Windows refuses the rename (the file is open elsewhere), written directly */
+function replaceFile(file: string, text: string): void {
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, text);
+  try {
+    renameSync(tmp, file);
+  } catch {
+    writeFileSync(file, text);
+    rmSync(tmp, { force: true });
+  }
+}
+
 /** today's spend, total and per job, on disk when a file is given so a restart does not reset it */
 export class SpendLedger {
   private state: Day | null = null;
@@ -212,14 +241,15 @@ export class SpendLedger {
     const day = this.today();
     if (!this.state && this.file) {
       try {
-        const { others, ...last } = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Day> & { others?: Array<Partial<Day>> };
+        // no file yet: the day starts at zero
+        const { others, ...last } = JSON.parse(readWhenFree(this.file) ?? "{}") as Partial<Day> & { others?: Array<Partial<Day>> };
         this.others = [...(Array.isArray(others) ? others : []), last].flatMap((saved) =>
           typeof saved.day === "string" && typeof saved.usd === "number" && Number.isFinite(saved.usd)
             ? [{ day: saved.day, usd: saved.usd, calls: Number(saved.calls) || 0, byJob: saved.byJob && typeof saved.byJob === "object" ? saved.byJob : {} }]
             : [],
         );
-      } catch {
-        // no file yet, or an unreadable one: start the day at zero
+      } catch (err) {
+        logger.warn({ err, file: this.file }, "could not read the AI spend file: today's total starts at zero");
       }
     }
     if (this.state?.day !== day) {
@@ -237,10 +267,7 @@ export class SpendLedger {
     day.byJob[job] = (day.byJob[job] ?? 0) + usd;
     if (!this.file) return;
     try {
-      // written beside the real file, then renamed over it: a crash mid-write cannot leave half a file
-      const tmp = `${this.file}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ ...day, ...(this.others.length ? { others: this.others } : {}) }));
-      renameSync(tmp, this.file);
+      replaceFile(this.file, JSON.stringify({ ...day, ...(this.others.length ? { others: this.others } : {}) }));
     } catch (err) {
       if (!this.warnedSave) {
         this.warnedSave = true;
@@ -380,6 +407,8 @@ const fallbacksRefused = new Set<string>();
 
 export type ClaudeFailure = "no_key" | "budget" | "refusal" | "max_tokens" | "empty" | "rate_limited" | "overloaded" | "timeout" | "billing" | "auth" | "bad_request" | "network" | "error";
 
+export type Spent = { costUsd: number; webSearches: number };
+
 export class ClaudeError extends Error {
   constructor(
     readonly reason: ClaudeFailure,
@@ -389,6 +418,9 @@ export class ClaudeError extends Error {
     super(message);
     this.name = "ClaudeError";
   }
+
+  /** what a tool-loop request that didn't answer cost all the same */
+  spent?: Spent;
 
   /** Anthropic is busy or slow, not broken: worth pausing and trying again later */
   get retryLater() {
@@ -613,6 +645,39 @@ export type ClaudeToolRequest = {
   onBlockStart?: (block: { type: string; name?: string }) => void;
 };
 
+/**
+ * Joins the blocks of one answer into the text people read: cited text comes in many blocks that belong together, and
+ * what follows a search, a tool or thinking is a paragraph of its own. A fallback part-way is no break: the second
+ * model carries on in the first one's sentence.
+ */
+export function answerText() {
+  let said = "";
+  let gap = false;
+  let carriesOn = false;
+  return {
+    /** a block of this type begins */
+    block(type: string): void {
+      if (type === "fallback") carriesOn = true;
+      else if (type === "text") carriesOn = false;
+      else if (!carriesOn || !type.endsWith("thinking")) {
+        gap = true;
+        carriesOn = false;
+      }
+    },
+    /** more of the text block; returns the whole text so far */
+    add(delta: string): string {
+      if (gap && said.trim()) {
+        const start = delta.trimStart();
+        // the line breaks a paragraph opens with may come on their own
+        if (!start) return said;
+        said = `${said.trimEnd()}\n\n${start}`;
+      } else said += delta;
+      gap = false;
+      return said;
+    },
+  };
+}
+
 export type ClaudeToolResponse = { message: Anthropic.Beta.BetaMessage; model: string; costUsd: number; ms: number; webSearches: number; fellBack: boolean; flags: ApiFlags };
 
 const OFF = /^(off|false|0|no|disabled?|none)$/i;
@@ -672,7 +737,7 @@ function toolPrefix(req: ClaudeToolRequest, flags: ApiFlags): { tools: Anthropic
   return { tools, system };
 }
 
-const STRICT_400 = /schema.*(complex|compil)|strict/i;
+const STRICT_400 = /schema.*(complex|compil)|\bstrict\b/i;
 
 /** the optional part a 400 is about, when this request sent it */
 function refusedPart(err: unknown, sent: ApiFlags): keyof ApiFlags | null {
@@ -698,6 +763,22 @@ function rememberRefused(part: keyof ApiFlags, job: ClaudeJob, model: string, er
   }
 }
 
+/** Anthropic's spend and usage limits, whatever status they come with */
+const USAGE_LIMIT = /reached your (?:specified )?(?:workspace )?API usage limits/i;
+
+/** why a tool-loop request failed: an error that arrives inside a stream has no HTTP status, only its type */
+function requestFailure(err: unknown): ClaudeError {
+  if (err instanceof Anthropic.APIError) {
+    if (err.errorCode === "enforced_spend_limit_reached" || USAGE_LIMIT.test(err.message)) return new ClaudeError("billing", err.message, err);
+    if (err.status === undefined) {
+      if (err.type === "overloaded_error" || err.type === "api_error" || err.type === "timeout_error") return new ClaudeError("overloaded", err.message, err);
+      if (err.type === "rate_limit_error") return new ClaudeError("rate_limited", err.message, err);
+      if (err.type === "billing_error") return new ClaudeError("billing", err.message, err);
+    }
+  }
+  return classify(err);
+}
+
 /**
  * One streamed request of a tool loop. Resolves with the message whatever its stop_reason, a refusal included (the
  * loop decides); throws ClaudeError for everything else. What it cost is on the ledger either way.
@@ -712,7 +793,7 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
   const progressNotes = ON.test(process.env.AI_PROGRESS_NOTES?.trim() ?? "") && /^claude-(opus|sonnet)-5-5$/.test(model);
   const flags: ApiFlags = { ...req.flags, fallbacks: req.flags.fallbacks && offersFallbacks(model) };
   /** what an attempt cost that broke off or came back unreadable */
-  let lost = 0;
+  const lost: Spent = { costUsd: 0, webSearches: 0 };
 
   const attempt = async (): Promise<Anthropic.Beta.BetaMessage> => {
     const { tools, system } = toolPrefix(req, flags);
@@ -739,12 +820,12 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
       { timeout: call.timeoutMs, maxRetries: call.maxRetries, signal: req.signal, streamIdleTimeout: req.streamIdleMs },
     );
     // the SDK's own text snapshot covers one block; citations split an answer into many
-    let soFar = "";
+    const said = answerText();
     let written = 0;
     stream.on("text", (delta) => {
-      soFar += delta;
       written += delta.length;
-      req.onText?.(delta, soFar);
+      const soFar = said.add(delta);
+      if (soFar) req.onText?.(delta, soFar);
     });
     stream.on("thinking", (delta, snapshot) => {
       written += delta.length;
@@ -754,6 +835,7 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
     stream.on("streamEvent", (event) => {
       if (event.type !== "content_block_start") return;
       const block = event.content_block;
+      said.block(block.type);
       req.onBlockStart?.("name" in block && typeof block.name === "string" ? { type: block.type, name: block.name } : { type: block.type });
     });
     try {
@@ -761,13 +843,20 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
     } catch (err) {
       // Stop, the deadline or a broken stream: what Claude wrote so far is billed, so it counts here too
       const partial = stream.currentMessage;
-      if (partial?.usage) lost += costUsd(partial.model || model, { ...partial.usage, output_tokens: Math.max(partial.usage.output_tokens, Math.ceil(written / 4)) });
+      if (partial?.usage) {
+        // the count of searches comes at the end of an answer; until then their results tell
+        const searches = Math.max(partial.usage.server_tool_use?.web_search_requests ?? 0, partial.content.filter((block) => block.type === "web_search_tool_result" && Array.isArray(block.content)).length);
+        lost.webSearches += searches;
+        lost.costUsd += costUsd(partial.model || model, { ...partial.usage, output_tokens: Math.max(partial.usage.output_tokens, Math.ceil(written / 4)) }) + webSearchCostUsd(searches);
+      }
       throw err;
     }
   };
 
   const release = reserveSpend(model, promptChars(req.system, req.tools, req.messages), req.maxTokens);
   let message: Anthropic.Beta.BetaMessage | undefined;
+  /** the parts dropped so far; other turns learn of them only once a request without them was answered */
+  const dropped: Array<{ part: keyof ApiFlags; err: unknown }> = [];
   try {
     let reissued = false;
     while (!message) {
@@ -780,7 +869,7 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
           // a 400 is not billed, and before the turn's first answer nothing depends on the exact tools yet
           if (!req.ladder) throw new ClaudeError("error", (err as Error).message, err);
           flags[part] = false;
-          rememberRefused(part, req.job, model, err);
+          dropped.push({ part, err });
           continue;
         }
         // tool input that isn't JSON rejects with a plain AnthropicError: ask once more. API errors are never retried here.
@@ -793,21 +882,23 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
       }
     }
   } catch (err) {
-    if (lost) ledger.add(lost, req.job);
-    if (req.signal.aborted) {
-      logger.debug({ job: req.job, model, ms: Date.now() - started, turnId: req.turnId }, "Claude call stopped");
-      throw new ClaudeError("error", "the request was stopped", err);
-    }
-    const failure = classify(err);
-    logFailure(req.job, model, failure, started);
+    if (lost.costUsd) ledger.add(lost.costUsd, req.job);
+    const stopped = req.signal.aborted;
+    const failure = stopped ? new ClaudeError("error", "the request was stopped", err) : requestFailure(err);
+    if (lost.costUsd) failure.spent = lost;
+    if (stopped) logger.debug({ job: req.job, model, ms: Date.now() - started, turnId: req.turnId }, "Claude call stopped");
+    else logFailure(req.job, model, failure, started);
     throw failure;
   } finally {
     release();
   }
 
+  for (const { part, err } of dropped) rememberRefused(part, req.job, model, err);
+
   const ms = Date.now() - started;
-  const webSearches = message.usage.server_tool_use?.web_search_requests ?? 0;
-  const cost = lost + callCostUsd(model, message.model, message.usage as TokenUsage & { iterations?: Iteration[] | null }) + webSearchCostUsd(webSearches);
+  const answeredWith = message.usage.server_tool_use?.web_search_requests ?? 0;
+  const webSearches = lost.webSearches + answeredWith;
+  const cost = lost.costUsd + callCostUsd(model, message.model, message.usage as TokenUsage & { iterations?: Iteration[] | null }) + webSearchCostUsd(answeredWith);
   ledger.add(cost, req.job);
   const fellBack = (message.usage.iterations ?? []).some((it) => it.type === "fallback_message");
   logger.info(
