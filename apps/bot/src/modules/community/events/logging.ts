@@ -1,8 +1,20 @@
-import { Events, type Message, type PartialMessage } from "discord.js";
+import { Events, type GuildBasedChannel, type Message, type PartialMessage } from "discord.js";
 import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { streamChannelId } from "../../../lib/log-target.js";
+import { logger } from "../../../logger.js";
+import { isAdminTicket, onlyAdminsRead } from "../lib/ticket-open.js";
+
+/** what is edited or deleted in an admins-only ticket goes to no log that others can open */
+async function mayCopy(client: KnoxClient, from: Message["channel"] | PartialMessage["channel"], log: GuildBasedChannel): Promise<boolean> {
+  const { settings, permissionRows } = await client.guildConfig.get(log.guild.id);
+  const isTicket = await isAdminTicket(client, from.id).catch((err: unknown) => {
+    logger.warn({ err, channelId: from.id }, "nobody can say whether this is an admins-only ticket: one in the ticket category counts as one");
+    return "parentId" in from && from.parentId === settings.features.ticketCategoryId && from.parentId !== null;
+  });
+  return !isTicket || onlyAdminsRead(log, permissionRows);
+}
 
 async function logChannel(client: KnoxClient, guildId: string) {
   const cached = await client.guildConfig.get(guildId);
@@ -28,7 +40,7 @@ export const messageDeleteLog: KnoxBoundEvent = {
       });
     }
     const { cached, channel } = await logChannel(client, message.guild.id);
-    if (!cached.settings.features.logMessages || !channel) return;
+    if (!cached.settings.features.logMessages || !channel || !(await mayCopy(client, message.channel, channel))) return;
     await channel.send({
       embeds: [
         knoxEmbed(cached.settings.embedColor)
@@ -49,7 +61,7 @@ export const messageUpdateLog: KnoxBoundEvent = {
     if (oldMsg.content === newMsg.content) return;
     const client = newMsg.client as KnoxClient;
     const { cached, channel } = await logChannel(client, newMsg.guild.id);
-    if (!cached.settings.features.logMessages || !channel) return;
+    if (!cached.settings.features.logMessages || !channel || !(await mayCopy(client, newMsg.channel, channel))) return;
     await channel.send({
       embeds: [
         knoxEmbed(cached.settings.embedColor)

@@ -7,7 +7,7 @@ import { TICKET_CLAIM_ID, TICKET_CLOSE_ID, TICKET_OPEN_ID, TICKET_REOPEN_ID } fr
 import { GIVEAWAY_JOIN_ID } from "../modules/community/commands/giveaway.js";
 import { VERIFY_ID } from "../modules/community/commands/tools.js";
 import { closeTicket, reopenTicket } from "../modules/community/lib/ticket-close.js";
-import { openTicketModal } from "../modules/community/lib/ticket-open.js";
+import { ADMINS_ONLY_TICKET, audienceOf, mayWorkOn, openTicketModal } from "../modules/community/lib/ticket-open.js";
 import { SETUP_AUTO_ID, isTidyButton, takeShownTidy } from "../modules/community/lib/server-report.js";
 import { autoSetup } from "../modules/community/lib/auto-setup.js";
 import { applyTidy } from "../lib/server-tidy.js";
@@ -160,10 +160,8 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
       return;
     }
     const member = await interaction.guild.members.fetch(interaction.user.id);
-    const isStaff =
-      member.permissions.has(PermissionFlagsBits.ManageChannels) || hasMinRank(resolveKnoxRank(member, cached.permissionRows), "mod");
-    if (!isStaff) {
-      await interaction.reply({ content: "Only staff can reopen a ticket.", ephemeral: true });
+    if (!mayWorkOn(row, member, cached.permissionRows)) {
+      await interaction.reply({ content: audienceOf(row) === "admins" ? ADMINS_ONLY_TICKET : "Only staff can reopen a ticket.", ephemeral: true });
       return;
     }
     await reopenTicket(client, interaction, row);
@@ -184,14 +182,13 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
       await interaction.reply({ content: "This ticket is already closed.", ephemeral: true });
       return;
     }
-    // staff = Manage Channels on Discord or ZARU mod rank; the opener may close their own ticket
+    // staff = Manage Channels on Discord or ZARU mod rank (admins only: ZARU admin rank); the opener may close their own ticket
     const member = await interaction.guild.members.fetch(interaction.user.id);
-    const isStaff =
-      member.permissions.has(PermissionFlagsBits.ManageChannels) || hasMinRank(resolveKnoxRank(member, cached.permissionRows), "mod");
+    const isStaff = mayWorkOn(row, member, cached.permissionRows);
     const isOpener = row.openerId === interaction.user.id;
     if (id === TICKET_CLAIM_ID) {
       if (!isStaff) {
-        await interaction.reply({ content: "Only staff can claim a ticket.", ephemeral: true });
+        await interaction.reply({ content: audienceOf(row) === "admins" ? ADMINS_ONLY_TICKET : "Only staff can claim a ticket.", ephemeral: true });
         return;
       }
       await client.db.update(tickets).set({ claimedBy: interaction.user.id }).where(eq(tickets.id, row.id));

@@ -113,6 +113,8 @@ describe("systemFor", () => {
   it("keeps members' answers safe and never speaks for staff", () => {
     expect(text("answer")).toContain("never for the staff");
     expect(text("answer")).toContain("staff_list");
+    expect(text("answer")).toContain("call contact_staff: it puts a Talk to staff button under your answer");
+    expect(text("answer")).toContain("nothing reaches them until the asker sends that form");
     expect(text("answer")).toMatch(/minors/);
     expect(text("answer")).toContain("crisis");
     expect(text("answer")).toContain("emergency help");

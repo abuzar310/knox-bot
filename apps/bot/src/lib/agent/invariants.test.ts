@@ -88,7 +88,8 @@ describe("a staff turn", () => {
     const [mod, admin, owner] = (["mod", "admin", "owner"] as const).map((rank) => new Set(names(toolset("agent", rank).tools)));
     expect((["mod", "admin", "owner"] as const).map((rank) => core(toolset("agent", rank).tools).length)).toEqual([52, 78, 78]);
     expect([...mod!].filter((name) => !admin!.has(name))).toEqual([]);
-    for (const name of names(toolset("answer", "member").tools)) expect(admin!.has(name)).toBe(true);
+    // what members have, staff have too, but for the button that takes a member to staff
+    expect(names(toolset("answer", "member").tools).filter((name) => !admin!.has(name))).toEqual(["contact_staff"]);
   });
 
   it("can be blocked with /safety wherever a slash command does the same", () => {

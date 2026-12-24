@@ -1,7 +1,7 @@
 import type { Guild, GuildBasedChannel } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
 import { createWorld } from "../testing/fakes.js";
-import { plainPlaces, searchKb, sourceLine, sourceLink, strongHit, titleOf, titlesHere, visibleHere, withTitles } from "./search.js";
+import { plainPlaces, searchKb, sourceLine, sourceLink, strongHit, titleOf, titlesHere, visibleHere, withMemory } from "./search.js";
 import { createMemoryKb } from "./testing/memory-kb.js";
 import type { NewKbEntry } from "./types.js";
 
@@ -17,7 +17,7 @@ describe("who sees an entry", () => {
   });
 
   it("is asked again of titles from memory, which a write drops", async () => {
-    const store = withTitles(createMemoryKb());
+    const store = withMemory(createMemoryKb());
     const read = vi.spyOn(store, "titles");
     const kept = await store.add(entry({ question: "Verify?" }));
     await store.add(entry({ question: "Soon over?", validUntil: new Date(Date.now() + 40) }));
@@ -32,13 +32,13 @@ describe("who sees an entry", () => {
 
   it("doesn't keep titles that were read while an entry changed", async () => {
     const raw = createMemoryKb();
-    const store = withTitles(raw);
+    const store = withMemory(raw);
     const kept = await store.add(entry({ question: "Secret?" }));
     let go: () => void = () => undefined;
     const slow = new Promise<void>((resolve) => (go = resolve));
     const real = raw.edit;
     raw.edit = async (...args) => (await slow, real(...args));
-    const again = withTitles(raw);
+    const again = withMemory(raw);
     const change = again.edit(w.guild.id, kept.id, { audience: "staff" }, kept.updatedAt);
     expect(await titlesHere(again, w.guild.id, { staff: false }, 5)).toHaveLength(1);
     go();

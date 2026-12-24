@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { autoResponses, customTags } from "@knox/db";
+import { autoResponses, customTags, tickets } from "@knox/db";
 import { SAID, callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
@@ -110,6 +110,16 @@ describe("list_managed", () => {
     expect(untrustedText(outcome)).toContain(text);
     expect(trustedText(outcome)).not.toContain(text);
     expect(outcome.sensitive).toBeUndefined();
+  });
+
+  it("gives a mod nothing about an admins-only ticket, also when its channel is gone", async () => {
+    const ticket = world.db.rows.get(tickets)![0] as { audience: string; channelId: string };
+    Object.assign(ticket, { audience: "admins", channelId: "9".repeat(18) });
+    const outcome = await callAs(world, world.members.mod, "list_managed", { kind: "open_tickets" });
+    expect(items(outcome.data)).toMatchObject([{ id: 4, channel: { gone: true } }]);
+    expect(everything(outcome)).not.toContain(world.members.member.id);
+    expect(everything(outcome)).not.toContain(SAID.ticketReason);
+    expect(untrustedText(await callAs(world, world.members.admin, "list_managed", { kind: "open_tickets" }))).toContain(SAID.ticketReason);
   });
 
   it("marks where a typed name or trigger ends", async () => {

@@ -15,7 +15,7 @@ import { tickets } from "@knox/db";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { logger } from "../../../logger.js";
-import { TICKET_REOPEN_ID } from "./ticket-open.js";
+import { TICKET_REOPEN_ID, audienceOf, onlyAdminsRead, ticketStaffRoles } from "./ticket-open.js";
 
 type TicketRow = typeof tickets.$inferSelect;
 
@@ -153,7 +153,8 @@ async function sendTranscriptBundle(
   transcript: { text: string; count: number; files?: TranscriptFile[] },
   summary: string,
   interactionUserTag: string,
-) {
+  closedById: string,
+): Promise<{ inLog: boolean }> {
   const fileName = `${name}-${new Date().toISOString().slice(0, 10)}.txt`;
   const htmlName = `${name}-${new Date().toISOString().slice(0, 10)}.html`;
   const txt = new AttachmentBuilder(Buffer.from(transcript.text, "utf8"), { name: fileName });
@@ -162,7 +163,10 @@ async function sendTranscriptBundle(
   const logId = logChannelId(cached);
   const found = logId ? await guild.channels.fetch(logId).catch(() => null) : null;
   const log = found && found.isTextBased() && !found.isDMBased() ? found : null;
-  await log?.send({ content: summary, files: [html, txt], allowedMentions: { parse: [] } }).catch(() => undefined);
+  // an admins-only ticket is no news for the mods who read the log: not who opened it, not what it says
+  const whole = audienceOf(row) === "staff" || (log !== null && onlyAdminsRead(log, cached.permissionRows));
+  if (!whole) await log?.send({ content: `Ticket #${row.id} (admins only) closed by <@${closedById}>`, allowedMentions: { parse: [] } }).catch(() => undefined);
+  else await log?.send({ content: summary, files: [html, txt], allowedMentions: { parse: [] } }).catch(() => undefined);
 
   const opener = await client.users.fetch(row.openerId).catch(() => null);
   await opener
@@ -176,7 +180,8 @@ async function sendTranscriptBundle(
   // last, so the opener's DM never waits on the copy (up to 30 s of downloads, then an upload of up to 8 MB); still
   // before the channel is deleted, while its files can be fetched. A message of its own, so files too big to send
   // never cost the transcript
-  if (log && transcript.files?.length) await keepFiles(log, name, transcript.files);
+  if (log && whole && transcript.files?.length) await keepFiles(log, name, transcript.files);
+  return { inLog: whole };
 }
 
 export async function reopenTicket(
@@ -198,7 +203,8 @@ export async function reopenTicket(
     return;
   }
   const cached = await client.guildConfig.get(guild.id);
-  const staffRoleIds = [...new Set(cached.permissionRows.filter((r) => r.rank === "admin" || r.rank === "mod").map((r) => r.roleId))].filter((id) => guild.roles.cache.has(id));
+  const adminsOnly = audienceOf(row) === "admins";
+  const staffRoleIds = ticketStaffRoles(audienceOf(row), cached.permissionRows, guild);
   if (channel.isTextBased() && !channel.isDMBased() && !channel.isThread() && "permissionOverwrites" in channel) {
     // the type is given because discord.js can't tell a user from a role by a bare id it hasn't cached
     await channel.permissionOverwrites
@@ -217,7 +223,7 @@ export async function reopenTicket(
   const base = row.topic ? row.topic.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 20) : "ticket";
   const opener = await client.users.fetch(row.openerId).catch(() => null);
   const uname = opener?.username ?? "member";
-  await renameChannel(channel, `${base}-${uname}`.slice(0, 90).replace(/^closed-/, ""), "Ticket reopened");
+  await renameChannel(channel, adminsOnly ? "admin-ticket" : `${base}-${uname}`.slice(0, 90).replace(/^closed-/, ""), "Ticket reopened");
   await interaction.reply({
     content: `Ticket reopened for ${opener ? `<@${row.openerId}>` : "the opener"}.${staffRoleIds.length ? ` ${staffRoleIds.map((id) => `<@&${id}>`).join(" ")}` : ""}`,
     allowedMentions: { users: [row.openerId], roles: staffRoleIds },
@@ -234,7 +240,7 @@ export async function closeTicket(
   const channel = interaction.channel;
   if (!guild) return;
   const cached = await client.guildConfig.get(guild.id);
-  const soft = cached.settings.features.ticketSoftClose ?? false;
+  let soft = cached.settings.features.ticketSoftClose ?? false;
   // only one Close does the work: a double click once sent the transcript and the DM twice
   const claimed = await client.db
     .update(tickets)
@@ -250,7 +256,7 @@ export async function closeTicket(
   // the transcript and its files can take well over Discord's 3 s. Deferred here, the answer below is ZARU's own
   // message: left to the router's silent ack of the Close button, it would overwrite the ticket's opening message.
   // A failed defer must not stop the close itself
-  if (interaction.isRepliable() && !interaction.replied) await interaction.deferReply({ ephemeral: soft }).catch(() => undefined);
+  if (interaction.isRepliable() && !interaction.replied) await interaction.deferReply({ ephemeral: soft || audienceOf(row) === "admins" }).catch(() => undefined);
 
   const name = channel && "name" in channel && channel.name ? channel.name : "ticket";
   const transcript =
@@ -258,8 +264,14 @@ export async function closeTicket(
   const why = reason.trim() ? ` · reason: ${reason.trim().slice(0, 300)}` : "";
   const summary = `Ticket **${name}**${row.topic ? ` (${row.topic})` : ""} closed by ${interaction.user.tag} · opened by <@${row.openerId}>${row.claimedBy ? ` · claimed by <@${row.claimedBy}>` : ""} · ${transcript?.count ?? 0} messages${why}`;
 
+  let saved = "Transcript saved.";
   if (transcript) {
-    await sendTranscriptBundle(guild, client, cached, row, name, transcript, summary, interaction.user.tag);
+    const { inLog } = await sendTranscriptBundle(guild, client, cached, row, name, transcript, summary, interaction.user.tag, interaction.user.id);
+    if (!inLog) {
+      // the channel is the only place its text is kept, so it is locked and never deleted
+      soft = true;
+      saved = "The transcript isn't in the log, because only admins may read it.";
+    }
   }
 
   if (soft && channel && channel.isTextBased() && !channel.isDMBased() && !channel.isThread() && "permissionOverwrites" in channel) {
@@ -283,8 +295,8 @@ export async function closeTicket(
       })
       .catch(() => undefined);
     if (interaction.isRepliable()) {
-      if (interaction.deferred || interaction.replied) await interaction.editReply({ content: "Ticket closed and locked. Transcript saved." });
-      else await interaction.reply({ content: "Ticket closed and locked. Transcript saved.", ephemeral: true });
+      if (interaction.deferred || interaction.replied) await interaction.editReply({ content: `Ticket closed and locked. ${saved}` });
+      else await interaction.reply({ content: `Ticket closed and locked. ${saved}`, ephemeral: true });
     }
     return;
   }
