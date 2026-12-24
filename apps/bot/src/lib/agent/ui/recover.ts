@@ -49,24 +49,31 @@ async function editInterrupted(client: KnoxClient, store: AgentStore, plan: Plan
   await editMessage(message, (now) => withPlanCard(now, plan.id, card));
 }
 
+/** the database may come up after the bot does: before each further try */
+const RETRY_MS = [2_000, 10_000, 30_000, 60_000];
+
 /** fails what a restart interrupted and edits the cards; how many plans, actions and undos there were */
-export async function recoverAfterRestart(client: KnoxClient, startedAt: Date): Promise<{ plans: number; actions: number; undos: number }> {
+export async function recoverAfterRestart(client: KnoxClient, startedAt: Date, waits: readonly number[] = RETRY_MS): Promise<{ plans: number; actions: number; undos: number }> {
   const runtime = agentRuntime();
   if (!runtime) return { plans: 0, actions: 0, undos: 0 };
   const { store } = runtime;
   // each on its own: one that fails must not leave the others hanging
-  const attempt = async <T>(what: string, run: () => Promise<T>, otherwise: T): Promise<T> => {
-    try {
-      return await run();
-    } catch (err) {
-      logger.error({ err, what }, "could not recover after a restart");
-      return otherwise;
+  const attempt = async <T>(what: string, run: () => Promise<T>, otherwise: T, again: readonly number[] = waits): Promise<T> => {
+    for (let tried = 0; ; tried++) {
+      try {
+        return await run();
+      } catch (err) {
+        const wait = again[tried];
+        logger.error({ err, what, tryAgainInMs: wait }, "could not recover after a restart");
+        if (wait === undefined) return otherwise;
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
     }
   };
   const actions = await attempt("actions", () => store.actions.failInterrupted(startedAt), { actions: 0, undos: 0 });
   const plans = await attempt("plans", () => store.plans.failInterrupted(startedAt), [] as PlanRecord[]);
   await attempt("turns", () => store.turns.failInterrupted(startedAt), 0);
-  for (const plan of plans) await attempt("a card", () => editInterrupted(client, store, plan), undefined);
+  for (const plan of plans) await attempt("a card", () => editInterrupted(client, store, plan), undefined, []);
   if (plans.length || actions.actions || actions.undos) logger.warn({ plans: plans.length, ...actions }, "a restart interrupted the AI: cards and ledger say so");
   return { plans: plans.length, ...actions };
 }
