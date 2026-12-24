@@ -33,6 +33,8 @@ type Waiting = {
 const waiting = new Map<string, Waiting>();
 const keyOf = (message: Message): string => `${message.guildId}:${message.channelId}:${message.author.id}`;
 
+const joined = (messages: readonly Message[]): string => messages.map(({ content }) => content.trim()).filter(Boolean).join("\n");
+
 function end(key: string, one: Waiting, result: Result, last?: Message): void {
   if (one.timer) clearTimeout(one.timer);
   if (waiting.get(key) === one) waiting.delete(key);
@@ -88,7 +90,9 @@ async function look(key: string, one: Waiting): Promise<void> {
     const newest = one.messages.slice(-MAX_MESSAGES);
     const there = await Promise.all(newest.map(stillThere));
     const kept = newest.filter((_, i) => there[i]);
-    const text = kept.map(({ content }) => content.trim()).filter(Boolean).join("\n");
+    // Claude reads the first 4,000 characters of a request: with more, the oldest messages go, never the end of the question
+    while (kept.length > 1 && joined(kept).length > MAX_CHARACTERS) kept.shift();
+    const text = joined(kept);
     if (text) {
       answered = kept.at(-1)!;
       result = await startAgentTurn({ client: last.client as KnoxClient, source: { kind: "message", message: answered }, text, entry: "ai_channel", private: false, burst: kept.slice(0, -1) });

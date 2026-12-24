@@ -92,6 +92,13 @@ describe("messages one after the other", () => {
     expect(await w.store.turns.countToday(w.guild.id, w.members.member.id, "answer")).toMatchObject({ turns: 1 });
   });
 
+  it("keep their end when they are too long together: the oldest goes", async () => {
+    const [a, b, c] = ["a", "b", "c"].map((letter) => `${letter.repeat(1_890)} end`);
+    for (const text of [a!, b!, c!]) await write(w.members.member, text);
+    await pass(3_000);
+    expect(asked()).toEqual([`${b}\n${c}`]);
+  });
+
   it("of two people stay two questions", async () => {
     await write(w.members.member, "what is a black hole");
     await write(w.members.vip, "what is a white dwarf");

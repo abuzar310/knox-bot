@@ -504,7 +504,11 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
       }
     } catch (err) {
       logger.warn({ err, turnId: opts.turnId, channelId }, "the thread of a long AI answer could not be filled: the answer goes in the channel");
-      await thread.delete("ZARU AI · the answer is in the channel").catch(() => undefined);
+      // without Manage Threads ZARU can still take back its own messages and close the thread
+      await thread.delete("ZARU AI · the answer is in the channel").catch(async () => {
+        await Promise.allSettled(messageIds.map((id) => thread.messages.delete(id)));
+        await thread.setArchived(true).catch(() => undefined);
+      });
       return null;
     }
     return { messageIds: [message.id], thread: { id: thread.id, messageIds } };

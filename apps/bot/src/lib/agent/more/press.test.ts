@@ -128,9 +128,10 @@ async function asked(member = w.members.member, over: { content?: string; channe
 }
 type Press = FakePress<Parameters<typeof handleAgentButton>[0]>;
 /** the press as the router handles it; slow: the watchdog had to answer first */
-async function press(member: GuildMember, message: Message, customId: string, opts: { channel?: GuildTextBasedChannel } = {}): Promise<Press> {
-  const made = w.discord.pressButton({ member, message, customId, ...opts }) as unknown as Press;
-  guardAcks(made.interaction as never);
+async function press(member: GuildMember, message: Message, customId: string, opts: { slow?: boolean } = {}): Promise<Press> {
+  const made = w.discord.pressButton({ member, message, customId }) as unknown as Press;
+  const guard = guardAcks(made.interaction as never);
+  if (opts.slow) guard!.autoAck();
   await done(handleAgentButton(made.interaction, w.client));
   return made;
 }
@@ -262,6 +263,13 @@ describe("[Try again]", () => {
 });
 
 describe("the words of a question", () => {
+  it("lose no word of a sentence that begins with ask", async () => {
+    const { answer } = await asked(w.members.member, { content: "ask me a riddle", entry: "reply" });
+    answers(says(NEW));
+    await press(w.members.member, answer, button(answer, "again"));
+    expect(request()).toContain(">ask me a riddle</request>");
+  });
+
   it.each([
     [`zaru, ${Q}`, "zaru_word"],
     [`ZARU ${Q}`, "zaru_word"],
@@ -306,6 +314,33 @@ describe("somebody else", () => {
 });
 
 describe("where the new answer goes", () => {
+  it("is the same when the watchdog had to answer Discord first", async () => {
+    const { answer } = await asked();
+    answers(says(NEW));
+    const open = await press(w.members.member, answer, button(answer, "again"), { slow: true });
+    expect([open.steps[0], open.seen()]).toEqual(["deferUpdate", []]);
+    const [old, fresh] = await mine();
+    expect([old!.content, fresh!.content]).toEqual([LONG, NEW]);
+    await pause();
+    w.home.setOverwrites(general().id, [{ id: w.members.member.id, type: "member", deny: ["SendMessages"] }]);
+    answers(says("Third. ".repeat(40).trim()));
+    const alone = await press(w.members.member, fresh!, button(fresh, "again"), { slow: true });
+    expect(alone.seen()).toEqual([expect.objectContaining({ content: expect.stringContaining("Third."), alone: true })]);
+    expect((await mine()).map((m) => m.content)).toEqual([LONG, NEW]);
+    // a public /ask gets a public answer, and its refusal stays private
+    w.home.setOverwrites(general().id, []);
+    await slash(w.members.vip, false);
+    const asked2 = (await mine()).at(-1)!;
+    answers(says(NEW));
+    const again = await press(w.members.vip, asked2, button(asked2, "again"), { slow: true });
+    expect(again.seen()).toEqual([expect.objectContaining({ content: NEW, alone: false })]);
+    await pause();
+    resetAskedForTests();
+    const last = (await mine()).at(-1)!;
+    const gone = await press(w.members.vip, last, button(last, "again"), { slow: true });
+    expect(gone.seen()).toEqual([expect.objectContaining({ content: expect.stringContaining("I don't have that question"), alone: true })]);
+  });
+
   it("to the presser alone when they may no longer write there, and it stays with them", async () => {
     const { question, answer } = await asked();
     w.home.setOverwrites(general().id, [{ id: w.members.member.id, type: "member", deny: ["SendMessages"] }]);
@@ -385,8 +420,11 @@ describe("where the new answer goes", () => {
     const elsewhere = w.discord.pressButton({ member: w.members.member, channel: w.threads.open, customId: button(last, "again") }) as unknown as Press;
     await done(handleAgentButton(elsewhere.interaction, w.client));
     expect(elsewhere.seen()).toMatchObject([{ content: "That answer is too old for this. Ask me again.", alone: true }]);
+    // it closed itself meanwhile
+    await (thread as unknown as { setArchived(on: boolean): Promise<unknown> }).setArchived(true);
     answers(says(NEW));
     await press(w.members.member, last, button(last, "again"));
+    expect((thread as unknown as { archived: boolean }).archived).toBe(false);
     expect((await mine()).map((m) => m.content).at(-1)).toBe(NEW);
     expect(ids((await mine(thread)).at(-1))).toEqual([]);
     expect(ids((await mine()).at(-1))).toContainEqual(expect.stringMatching(new RegExp(`:again:\\w+:${question.id}$`)));

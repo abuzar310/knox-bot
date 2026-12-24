@@ -181,8 +181,8 @@ export function wordsOf(message: Message, entry: TurnRow["entry"], prefix: strin
   const botId = message.client.user?.id;
   let text = matchPrefix(content, prefix, botId ? [botId] : [])?.rest ?? content;
   text = zaruInvocation(text)?.rest ?? text;
-  // "?ask why …" is the command
-  text = text.replace(/^ask\b\s*(?:question\s*[:=]\s*)?/i, "");
+  // "?ask why …" and "zaru ask why …" are the command; "ask me a riddle" is not
+  if (text !== content) text = text.replace(/^ask\b\s*(?:question\s*[:=]\s*)?/i, "");
   return (botId ? text.replace(new RegExp(`<@!?${botId}>`, "g"), "ZARU") : text).trim();
 }
 
@@ -257,7 +257,11 @@ async function takeButtons(messages: readonly Message[]): Promise<void> {
   const mine = (message: Message): string[] => message.components.flatMap((row) => ("components" in row ? [...row.components] : [])).flatMap((part) => ("customId" in part && part.customId && isMoreButton(part.customId) ? [part.customId] : []));
   for (const message of messages) {
     const ids = mine(message);
-    if (ids.length) await editMessage(message, (now) => withoutButtons(now, ids));
+    if (!ids.length) continue;
+    const { channel } = message;
+    // a thread closes itself after an hour, and nothing in a closed one can be edited
+    if (channel.isThread() && channel.archived) await quietly(channel.setArchived(false));
+    await editMessage(message, (now) => withoutButtons(now, ids));
   }
 }
 

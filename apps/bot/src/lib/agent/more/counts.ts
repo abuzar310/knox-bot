@@ -24,12 +24,14 @@ export async function pressesOn(db: Db, guildId: string, userId: string, root: s
 }
 
 /** answers of the stronger model today (UTC): this person's, and the whole server's */
-export async function deepToday(db: Db, guildId: string, userId: string): Promise<{ mine: number; server: number }> {
-  const [row] = await db
-    .select({ server: count(), mine: sql<number>`count(*) filter (where ${aiTurns.userId} = ${userId})`.mapWith(Number) })
+export async function deepToday(db: Db, guildId: string, userId: string): Promise<{ mine: number; server: number; byUser: ReadonlyMap<string, number> }> {
+  const rows = await db
+    .select({ userId: aiTurns.userId, n: count() })
     .from(aiTurns)
-    .where(and(eq(aiTurns.guildId, guildId), gte(aiTurns.createdAt, today), sql`starts_with(${aiTurns.question}, '[deep] ')`, counts));
-  return { mine: row?.mine ?? 0, server: row?.server ?? 0 };
+    .where(and(eq(aiTurns.guildId, guildId), gte(aiTurns.createdAt, today), sql`starts_with(${aiTurns.question}, '[deep] ')`, counts))
+    .groupBy(aiTurns.userId);
+  const byUser = new Map(rows.map((row) => [row.userId, row.n]));
+  return { mine: byUser.get(userId) ?? 0, server: rows.reduce((sum, { n }) => sum + n, 0), byUser };
 }
 
 /** the messages an answer stands in, oldest first */

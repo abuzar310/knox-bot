@@ -22,22 +22,38 @@ export function deepOffered(guild: Guild): boolean {
   return deepHelps() && answerSettings().deepDailyUsd > 0 && guildAiPolicy(guild).agent;
 }
 
+/** turns that were allowed and may not be stored yet, by server and person; `had`: that person's stored ones by then */
+const begun = new Map<string, { guildId: string; userId: string; had: number; at: number }>();
+/** a turn is stored long before this */
+const BEGUN_MS = 60_000;
+
+function othersBegun(guildId: string, userId: string, stored: ReadonlyMap<string, number>, now: number): number {
+  for (const [key, { at }] of begun) if (now - at >= BEGUN_MS || at > now) begun.delete(key);
+  return [...begun.values()].filter((one) => one.guildId === guildId && one.userId !== userId && (stored.get(one.userId) ?? 0) <= one.had).length;
+}
+
+export function resetDeepForTests(): void {
+  begun.clear();
+}
+
 /** null: go on. Otherwise why not, for the person who asked */
-async function whyNot(client: KnoxClient, guild: Guild, userId: string, now: number): Promise<string | null> {
+async function whyNot(client: KnoxClient, guild: Guild, userId: string, now: number, begins: boolean): Promise<string | null> {
   if (!deepOffered(guild)) return NOT_HERE;
   if (blockedFor("deep")) return `Think harder is resting until <t:${Math.ceil((claudePausedUntil("deep") ?? now + 60_000) / 1000)}:t>. Try again still works.`;
   const back = `It's back <t:${((Math.floor(now / DAY) + 1) * DAY) / 1000}:R>.`;
-  const { mine, server } = await deepToday(client.db, guild.id, userId);
+  const { mine, server, byUser } = await deepToday(client.db, guild.id, userId);
   if (mine >= DEEP_PER_MEMBER) return `You've used Think harder ${DEEP_PER_MEMBER} times today. ${back}`;
-  if (server >= DEEP_PER_GUILD) return `Think harder is used up here for today. ${back}`;
+  if (server + othersBegun(guild.id, userId, byUser, now) >= DEEP_PER_GUILD) return `Think harder is used up here for today. ${back}`;
   // of the whole bot, and what bounds the day: with a search one use costs a few times as much as without
   if ((claudeSpendToday().byJob.deep ?? 0) >= answerSettings().deepDailyUsd) return `Think harder is used up for today. ${back}`;
+  // no await since the count: two people at once can't both take the last place
+  if (begins) begun.set(`${guild.id}:${userId}`, { guildId: guild.id, userId, had: mine, at: now });
   return null;
 }
 
 /** otherwise: "refuse" for the button, which promised exactly this; "plain" for /ask, which is answered in any case */
-export async function deepAllowed(client: KnoxClient, guild: Guild, userId: string, otherwise: "refuse" | "plain", now = Date.now()): Promise<Verdict> {
-  const line = await whyNot(client, guild, userId, now).catch((err: unknown) => {
+export async function deepAllowed(client: KnoxClient, guild: Guild, userId: string, otherwise: "refuse" | "plain", { now = Date.now(), begins = false }: { now?: number; /** the turn starts now if it may */ begins?: boolean } = {}): Promise<Verdict> {
+  const line = await whyNot(client, guild, userId, now, begins).catch((err: unknown) => {
     logger.warn({ err, guildId: guild.id }, "the limits of Think harder could not be read: it doesn't run");
     return UNKNOWN;
   });
@@ -48,5 +64,5 @@ export async function deepAllowed(client: KnoxClient, guild: Guild, userId: stri
 export const deepProfile = (client: KnoxClient, guild: Guild, userId: string, otherwise: "refuse" | "plain"): TurnProfile => ({
   job: "deep",
   limits: DEEP_LIMITS,
-  allowed: () => deepAllowed(client, guild, userId, otherwise),
+  allowed: () => deepAllowed(client, guild, userId, otherwise, { begins: true }),
 });

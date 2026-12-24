@@ -4,12 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const day = vi.hoisted(() => {
   process.env.LOG_LEVEL = "silent";
   delete process.env.AI_AGENT;
-  return { mine: 0, server: 0, down: false, blocked: null as string | null, byJob: {} as Record<string, number> };
+  return { mine: 0, server: 0, down: false, blocked: null as string | null, byJob: {} as Record<string, number>, byUser: new Map<string, number>() };
 });
 vi.mock("./counts.js", () => ({
   deepToday: async () => {
     if (day.down) throw new Error("database down");
-    return { mine: day.mine, server: day.server };
+    return { mine: day.mine, server: day.server, byUser: day.byUser };
   },
 }));
 vi.mock("../../claude.js", async (original) => ({
@@ -21,14 +21,15 @@ vi.mock("../../claude.js", async (original) => ({
 
 import { AGENT_LIMITS, DEEP_LIMITS } from "../flags.js";
 import { createWorld, type World } from "../testing/fakes.js";
-import { PLAIN_LINE, deepAllowed, deepOffered, deepProfile } from "./deep.js";
+import { PLAIN_LINE, deepAllowed, deepOffered, deepProfile, resetDeepForTests } from "./deep.js";
 
 const NOW = Date.UTC(2026, 11, 24, 15, 0);
 const MIDNIGHT = Date.UTC(2026, 11, 25) / 1000;
 let w: World;
 beforeEach(() => {
   w = createWorld();
-  Object.assign(day, { mine: 0, server: 0, down: false, blocked: null, byJob: {} });
+  Object.assign(day, { mine: 0, server: 0, down: false, blocked: null, byJob: {}, byUser: new Map() });
+  resetDeepForTests();
   vi.stubEnv("AI_HOME_GUILDS", w.guild.id);
   vi.stubEnv("AI_AGENT_GUILDS", "");
   vi.stubEnv("CLAUDE_PLAN_MODEL", "claude-sonnet-5-5");
@@ -36,8 +37,8 @@ beforeEach(() => {
   for (const name of ["CLAUDE_MODEL", "CLAUDE_DEEP_MODEL", "CLAUDE_AGENT_MODEL", "CLAUDE_ANSWER_MODEL", "AI_DEEP_DAILY_USD"]) vi.stubEnv(name, "");
 });
 afterEach(() => vi.unstubAllEnvs());
-const button = (guild = w.guild) => deepAllowed(w.client, guild, w.members.member.id, "refuse", NOW);
-const ask = (guild = w.guild) => deepAllowed(w.client, guild, w.members.member.id, "plain", NOW);
+const button = (guild = w.guild) => deepAllowed(w.client, guild, w.members.member.id, "refuse", { now: NOW });
+const ask = (guild = w.guild) => deepAllowed(w.client, guild, w.members.member.id, "plain", { now: NOW });
 
 describe("Think harder", () => {
   it("goes on while every limit has room", async () => {
@@ -84,5 +85,14 @@ describe("Think harder", () => {
     expect(profile).toMatchObject({ job: "deep", limits: { maxRequests: 6, wallClockMs: 120_000, maxTokens: 8_000, maxReads: 5, maxUsd: 0.2, maxQueuedSteps: 0 } });
     expect(DEEP_LIMITS.maxImmediateWrites).toBe(AGENT_LIMITS.answer.maxImmediateWrites);
     expect(await profile.allowed()).toEqual({ go: "deep" });
+  });
+
+  it("gives the last place of a server to one person only, also before that turn is stored", async () => {
+    day.server = 9;
+    const [first, second] = [w.members.member, w.members.vip].map(({ id }) => deepProfile(w.client, w.guild, id, "refuse"));
+    expect(await Promise.all([first!.allowed(), second!.allowed()])).toEqual([{ go: "deep" }, { refuse: expect.stringContaining("used up here") }]);
+    // once it is stored it is counted there, and not twice
+    Object.assign(day, { server: 9, byUser: new Map([[w.members.member.id, 1]]) });
+    expect(await second!.allowed()).toEqual({ go: "deep" });
   });
 });
