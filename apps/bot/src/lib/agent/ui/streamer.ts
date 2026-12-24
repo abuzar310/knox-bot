@@ -2,19 +2,21 @@
 // then the finished answer with its sources, what was done ([Undo]) and what needs a tap (the approval card).
 // Every text is checked right before it is posted, no send or edit pings anyone, and what other members must not read
 // never appears on the way: it goes behind [Show me], or privately to the asker.
-import { ActionRowBuilder, AttachmentBuilder, MessageFlags, type ButtonBuilder, type EmbedBuilder, type Message, type SendableChannels } from "discord.js";
+import { ActionRowBuilder, AttachmentBuilder, MessageFlags, type ButtonBuilder, type EmbedBuilder, type GuildTextBasedChannel, type Message, type SendableChannels } from "discord.js";
+import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import { postable } from "../../ai-reply-guard.js";
 import { HELD_BACK } from "../../assistant/chat.js";
 import { findPhishingHost } from "../../safety/phish-list.js";
 import type { TurnInteraction } from "../context/content.js";
+import { nonStaffCanView } from "../gate.js";
 import { forThread } from "../more/kinds.js";
 import { discordCode } from "../resolve.js";
 import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
-import type { AgentMode, PlanRecord, TurnResult, TurnUi } from "../types.js";
+import type { AgentMode, ExecutedStep, PlanRecord, TurnResult, TurnUi } from "../types.js";
 import { MAX_THREAD_PAGES, REST_BELOW, giveBackThread, openThread, takeThread } from "./answer-thread.js";
-import { NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, ownTexts, rowsOf, showButton, stopButton, wasPersonal } from "./cards.js";
+import { DM_TOOL, NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, inOpenThread, ownTexts, rowsOf, showButton, stopButton, wasPersonal } from "./cards.js";
 import { HELD_NOTICE, SENT_PRIVATELY, holdAnswer } from "./leak-guard.js";
 import { dropLiveEdit, openStream, scheduleEdit } from "./scheduler.js";
 import { rememberDone } from "./undo-runner.js";
@@ -65,6 +67,9 @@ const OWN_WORDS_HINT = "-# I read what others wrote for this, so my own words wa
 const NO_CARD = "I couldn't post the approval card in that channel, so nothing was queued.";
 const CARD_LOST = "I couldn't save the approval card, so nothing was queued. Ask me again in a minute.";
 const TEXT_NOT_SHOWN = "I couldn't show the asker the text on this card in private, so nothing was queued. Ask me again.";
+const DM_ON_CARD = "That DM needs your OK on a card, and everyone here would read it, so nothing was queued. Ask me in a staff channel.";
+/** all that a channel with members in it learns of a DM the staff asked for in private */
+const SENT_STAFF_MESSAGE = "✅ sent a staff message";
 const NO_ANSWER = "I couldn't come up with an answer. Ask me another way.";
 const NOTHING_QUEUED = "-# Nothing was queued: this ended before I was done.";
 const ON_THE_CARD = "The steps are on the card below.";
@@ -567,12 +572,13 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
     const behind = answer !== "" && !mayShow;
     if (behind) hold(sensitive ? answer : `${OWN_WORDS}\n${answer}`);
     const { pages, file } = mayShow ? answerPages(answer) : { pages: [], file: null };
-    const card = approvalCard(plan, { color, prose: pages.length === 1 ? pages[0] : null });
+    const card = approvalCard(plan, { color, prose: pages.length === 1 ? pages[0] : null, sendsFile: true });
     const message = await put({
       content: !behind ? "" : sensitive ? HELD_NOTICE : OWN_WORDS_HINT,
       embeds: [card.embed, ...(done ? [done.embed] : [])],
       buttons: [...card.buttons, ...(behind ? [showButton(opts.turnId)] : []), ...(done?.buttons ?? [])],
       rows,
+      file: card.file,
     });
     if (!message) await dropPlan(plan);
     const why = message ? await whyNotKept(plan, message, beforeBind) : NO_CARD;
@@ -584,23 +590,41 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
     return { messageIds: [message.id, ...more], cardChannelId: message.channelId, cardMessageId: message.id };
   }
 
+  /** members can read this channel. What nobody can tell counts as yes */
+  function membersReadIt(): boolean {
+    const where = channel as GuildTextBasedChannel | null;
+    const { client } = target.kind === "interaction" ? target.interaction : target.message;
+    return !where || nonStaffCanView(where, (client as unknown as KnoxClient).guildConfig.peek(guildId ?? "")?.permissionRows ?? []);
+  }
+
   /**
    * /zaru and /ask: the answer in the reply; the card, and what a private turn did, in the channel for all to see. The
-   * asker's own notes and reminders are nobody else's business: what a private turn did with them stays in the reply
+   * asker's own notes and reminders are nobody else's business: what a private turn did with them stays in the reply. A
+   * DM asked for in private is one line there that says neither who got it nor whether it arrived
    */
   async function finishSlash(result: TurnResult, x: Ending): Promise<FinishedTurn> {
     const { sensitive, rows, color, beforeBind } = x;
-    const { plan } = result;
+    let { plan } = result;
     let { answer, done } = x;
+    const isDm = (step: { tool: string }): boolean => step.tool === DM_TOOL;
+    const hidesDms = isPrivate && [...result.executed, ...(plan?.steps ?? [])].some(isDm) && membersReadIt();
+    const isHiddenDm = (step: { tool: string }): boolean => hidesDms && isDm(step);
+    // the card would stand in the channel, with the whole text and who gets it
+    if (plan?.steps.some(isHiddenDm)) {
+      await dropPlan(plan);
+      plan = null;
+      answer = DM_ON_CARD;
+    }
     let card: Message | null = null;
     /** why the card that was posted doesn't count */
     let lost: string | null = null;
     const numbered = result.executed.length > 1;
     const doneOf = (steps: TurnResult["executed"]) => doneBlock(steps, { turnId: opts.turnId, color, numbered });
-    const forAll = isPrivate ? result.executed.filter((step) => !wasPersonal(step)) : [];
-    const visible = doneOf(forAll);
+    const forAsker = (step: ExecutedStep): boolean => wasPersonal(step) || isHiddenDm(step);
+    const forAll = isPrivate ? result.executed.filter((step) => !wasPersonal(step) || isHiddenDm(step)) : [];
+    const visible = doneOf(forAll.map((step) => (isHiddenDm(step) ? { ...step, ok: true, line: SENT_STAFF_MESSAGE, undoable: false } : step)));
     if (plan || visible) {
-      const own = plan ? approvalCard(plan, { color }) : null;
+      const own = plan ? approvalCard(plan, { color, sendsFile: true }) : null;
       // a public answer that read others' text doesn't sit above its card either
       const behind = plan !== null && !isPrivate && !sensitive && (plan.tainted || result.tainted) && answer !== "";
       if (behind) hold(`${OWN_WORDS}\n${answer}`);
@@ -608,11 +632,12 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
         content: behind ? OWN_WORDS_HINT : "",
         embeds: [...(own ? [own.embed] : []), ...(visible ? [visible.embed] : [])],
         buttons: [...(own?.buttons ?? []), ...(behind ? [showButton(opts.turnId)] : []), ...(visible?.buttons ?? [])],
+        file: own?.file,
       });
       if (card && visible) {
-        done = doneOf(result.executed.filter(wasPersonal));
+        done = doneOf(result.executed.filter(forAsker));
         // the [Undo] in the reply undoes these too
-        if (done) rememberDone(card, forAll.flatMap((step) => step.actionId ?? []));
+        if (done) rememberDone(card, forAll.filter((step) => !forAsker(step)).flatMap((step) => step.actionId ?? []));
       }
       if (plan && !card) await dropPlan(plan);
       if (plan && card) {
@@ -719,11 +744,12 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
         color,
         beforeBind,
       };
-      return target.kind === "interaction" ? finishSlash(result, ending) : finishReply(result, ending);
+      // the turn may have archived the thread it was asked in
+      return inOpenThread(channel, () => (target.kind === "interaction" ? finishSlash(result, ending) : finishReply(result, ending)));
     },
     async fail(said) {
       close();
-      const message = await put({ content: checked(said) || NO_ANSWER });
+      const message = await inOpenThread(channel, () => put({ content: checked(said) || NO_ANSWER }));
       return message ? [message.id] : [];
     },
     async leave(words = false) {

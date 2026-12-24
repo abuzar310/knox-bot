@@ -44,7 +44,7 @@ import { createCase, deactivateActiveBans, deactivateActiveMutes } from "../../m
 import { applyWarnEscalation } from "../../modules/moderation/lib/escalation.js";
 import { lockdownGuild } from "../../modules/moderation/lib/lockdown.js";
 import { deleteMessages, isScamImagePing, pickKeepIds } from "../../modules/moderation/lib/purge-messages.js";
-import { logLine, notifyTarget, protectedBlock, sendModLog } from "../../modules/moderation/lib/modlog.js";
+import { DM_NOT_DELIVERED, logLine, notifyTarget, protectedBlock, sendModLog } from "../../modules/moderation/lib/modlog.js";
 import { syncBlockedWordsRule } from "../../modules/moderation/lib/native-automod.js";
 import { disableRaidMode, enableRaidMode } from "../../modules/moderation/lib/raid.js";
 import { aiProvider } from "../ai-moderation.js";
@@ -170,8 +170,8 @@ export async function executePlan(client: KnoxClient, guild: Guild, invoker: Gui
 
 type Ctx = { client: KnoxClient; guild: Guild; invoker: GuildMember; origin: GuildTextBasedChannel; me: GuildMember; created: Created; why: string; settings: GuildSettings; attachments: string[]; askedAt: number; agent?: AgentRun };
 
-/** set only by runLegacyAction: the AI agent's call, with strict hierarchy, tag-first audit reasons and a record of what it touched */
-type AgentRun = { strictHierarchy: true; tag: string; created: Array<{ kind: CreatedKind; id: string }>; touched: Set<string>; signal?: AbortSignal };
+/** set only by runLegacyAction: the AI agent's call, with strict hierarchy, tag-first audit reasons and a record of what it touched. `told`: whether the member got their DM */
+type AgentRun = { strictHierarchy: true; tag: string; created: Array<{ kind: CreatedKind; id: string }>; touched: Set<string>; signal?: AbortSignal; told?: boolean };
 
 /** Discord's own limit on an audit-log reason */
 const MAX_REASON = 512;
@@ -195,7 +195,7 @@ export async function runLegacyAction(
   origin: GuildTextBasedChannel,
   action: Action,
   opts: { tag: string; reason?: string; askedAt: number; attachments?: string[]; created?: Created; signal?: AbortSignal },
-): Promise<{ line: string; created: Array<{ kind: CreatedKind; id: string }>; touchedIds: string[] }> {
+): Promise<{ line: string; created: Array<{ kind: CreatedKind; id: string }>; touchedIds: string[]; told?: boolean }> {
   const me = guild.members.me ?? (await guild.members.fetchMe());
   const cached = await client.guildConfig.get(guild.id);
   if (cached.degraded) fail(SETTINGS_LOADING_REASON);
@@ -213,7 +213,7 @@ export async function runLegacyAction(
     askedAt: opts.askedAt,
     agent,
   });
-  return { line, created: agent.created, touchedIds: [...agent.touched] };
+  return { line, created: agent.created, touchedIds: [...agent.touched], told: agent.told };
 }
 
 /** Discord's answer when ZARU lacks a permission for what it asked */
@@ -404,6 +404,7 @@ async function caseNote(
     reason: string;
     durationMs?: number;
     active: boolean;
+    note?: string;
   },
 ): Promise<string> {
   try {
@@ -424,6 +425,7 @@ async function caseNote(
       moderator: input.moderator,
       reason: input.reason,
       durationMs: input.durationMs ?? null,
+      note: input.note,
     }).catch(() => undefined);
     return ` · case #${modCase.caseNumber}`;
   } catch {
@@ -735,10 +737,20 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const member = await subject();
       const reason = g.reason ?? `asked by ${invoker.user.tag}`;
       const modCase = await createCase(client.db, { guildId: guild.id, type: "warn", targetId: member.id, moderatorId: invoker.id, reason });
-      await sendModLog(guild, ctx.settings, { title: "Member warned", caseNumber: modCase.caseNumber, action: "warn", target: member.user, moderator: invoker.user, reason, color: 0xf0c24b });
-      await member.user
-        .send({ embeds: [knoxEmbed(ctx.settings.embedColor).setTitle(`Warned in ${guild.name}`).setDescription(reason).setFooter({ text: `Case #${modCase.caseNumber}` })] })
-        .catch(() => undefined);
+      const log = (note?: string) => sendModLog(guild, ctx.settings, { title: "Member warned", caseNumber: modCase.caseNumber, action: "warn", target: member.user, moderator: invoker.user, reason, color: 0xf0c24b, note });
+      const tell = () =>
+        member.user.send({ embeds: [knoxEmbed(ctx.settings.embedColor).setTitle(`Warned in ${guild.name}`).setDescription(reason).setFooter({ text: `Case #${modCase.caseNumber}` })] }).then(
+          () => true,
+          () => false,
+        );
+      if (agent) {
+        // the DM goes first, so the post can say how it went
+        agent.told = await tell();
+        await log(agent.told ? undefined : DM_NOT_DELIVERED);
+      } else {
+        await log();
+        await tell();
+      }
       const escalation = await applyWarnEscalation(client, guild, member, ctx.settings, agent?.tag);
       return `warned <@${member.id}> · case #${modCase.caseNumber}${escalation ? ` ${escalation}` : ""}`;
     }
@@ -772,7 +784,8 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         return `<@${member.id}> can talk again${note}`;
       }
       const minutes = g.minutes || 10;
-      await notifyTarget(member.user, guild, "timed out", reason, minutes * 60_000);
+      const told = await notifyTarget(member.user, guild, "timed out", reason, minutes * 60_000);
+      if (agent) agent.told = told;
       await member.timeout(minutes * 60_000, because(reason));
       const note = await caseNote(client, guild, ctx.settings, {
         type: "mute",
@@ -782,6 +795,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         reason,
         durationMs: minutes * 60_000,
         active: true,
+        note: agent && !told ? DM_NOT_DELIVERED : undefined,
       });
       return `<@${member.id}> timed out for ${minutes} min${note}`;
     }

@@ -8,7 +8,7 @@ import { ActivityType, Events, type Guild, type Message } from "discord.js";
 import { eq, notInArray } from "drizzle-orm";
 import { applyMigrations, createDb, guilds } from "@knox/db";
 import { acquireInstanceLock, type InstanceLock } from "./lib/instance-lock.js";
-import { KnoxClient } from "./client.js";
+import { KnoxClient, trackMembersSince } from "./client.js";
 import { loadEnv } from "./env.js";
 import { logger } from "./logger.js";
 import { loadModules } from "./load/modules.js";
@@ -383,6 +383,8 @@ client.on(Events.ShardReady, () => {
   void client.music.rejoinAfterGateway();
   void catchUpRecentPrefix(client);
 });
+
+trackMembersSince(client);
 
 // a server that was in an outage when ZARU started
 client.on(Events.GuildAvailable, (guild) => {

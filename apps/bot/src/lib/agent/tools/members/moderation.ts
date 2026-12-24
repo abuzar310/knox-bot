@@ -4,8 +4,11 @@ import type { GuildMember } from "discord.js";
 import { and, eq, gt, gte } from "drizzle-orm";
 import { z } from "zod";
 import { modCases } from "@knox/db";
-import { getCase } from "../../../../modules/moderation/lib/cases.js";
+import { getCase, voidWarn } from "../../../../modules/moderation/lib/cases.js";
 import { formatDuration } from "../../../../modules/moderation/lib/duration.js";
+import { softbanMember } from "../../../../modules/moderation/lib/softban.js";
+import type { Action } from "../../../assistant/actions.js";
+import { runLegacyAction } from "../../../assistant/execute.js";
 import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, commandFamily, requireMemberTarget } from "../../gate.js";
@@ -14,7 +17,9 @@ import { p, toolSchema } from "../../registry.js";
 import { resolveMember, targetOf } from "../../resolve.js";
 import { quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, type FieldUndoData } from "../../undo-kit.js";
-import type { AgentTool, JsonValue, Prepared, ToolContext } from "../../types.js";
+import type { AgentTool, JsonValue, Prepared, ToolContext, ToolOutcome } from "../../types.js";
+import { messagesCharge, personOf, requireAction, timeoutEnd } from "./bulk-kit.js";
+import { DMS_CLOSED } from "./dm.js";
 import { MEMBER_REF, MODES, caseLine, caseNote, caseNumberIn, caseReason, charge, cleanReason, freshMember, isServerOwner, legacy, memberStillHere, plural, reasonRef, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const DAY_MS = 86_400_000;
@@ -25,6 +30,12 @@ const SAME_END_MS = 2_000;
 
 const memberAndReason = z.object({ member: z.string(), reason: z.string() }).strict();
 const CASE_REASON_REF = reasonRef("the case and the audit log");
+
+/** a warn or timeout by today's executor, and what to add when the member's DMs are closed */
+async function legacyTelling(ctx: ToolContext, action: Action): Promise<{ line: string; untold: string }> {
+  const { line, told } = await runLegacyAction(ctx.client, ctx.guild, ctx.member, ctx.channel, action, { tag: ctx.auditReason, askedAt: ctx.askedAt, signal: ctx.signal });
+  return { line, untold: told === false ? `; ${DMS_CLOSED}` : "" };
+}
 
 // ───────────────────────────────────────────────────────────── warn_member
 
@@ -100,7 +111,7 @@ const warnMember: AgentTool<z.infer<typeof memberAndReason>, WarnStep> = {
     return fresh;
   },
   async execute({ input }, ctx) {
-    const { line } = await legacy(ctx, { type: "warn", args: { member: input.member, reason: caseReason(ctx, input.reason) } });
+    const { line, untold } = await legacyTelling(ctx, { type: "warn", args: { member: input.member, reason: caseReason(ctx, input.reason) } });
     const caseNumber = caseNumberIn(line);
     // code-built: "· auto-muted for 10 min (3 warns)" or why it couldn't
     const after = (line.split(/case #\d+/)[1] ?? "").replace(/^[\s·]+/, "");
@@ -110,7 +121,7 @@ const warnMember: AgentTool<z.infer<typeof memberAndReason>, WarnStep> = {
     const follows = unsure ? `I couldn't confirm the automatic ${AUTOMATIC[input.escalates!]}, so check them` : after;
     return {
       ok: true,
-      summary: `warned <@${input.member}>${caseNote(caseNumber)}${follows ? `; ${follows}` : ""}`,
+      summary: `warned <@${input.member}>${caseNote(caseNumber)}${follows ? `; ${follows}` : ""}${untold}`,
       data: { case: caseNumber, escalated: acted },
       cardLine: line,
       // once an automatic punishment followed, taking back the warn alone would only hide why it happened
@@ -144,26 +155,12 @@ const warnMember: AgentTool<z.infer<typeof memberAndReason>, WarnStep> = {
   },
   async undo(prepared, ctx) {
     const { member, case: caseNumber } = undoData(warnUndo, prepared.input);
-    const warn = await getCase(ctx.client.db, ctx.guild.id, caseNumber);
-    const mark = `[void by ${ctx.member.id} ${new Date().toISOString().slice(0, 10)}]`;
-    // only a warn is ever voided like this: a ban or mute case's `active` means "in force"
-    const voided = await ctx.client.db
-      .update(modCases)
-      .set({ active: false, reason: `${mark} ${warn?.reason ?? ""}`.trim().slice(0, 1000) })
-      .where(and(eq(modCases.guildId, ctx.guild.id), eq(modCases.caseNumber, caseNumber), eq(modCases.type, "warn"), eq(modCases.active, true)))
-      .returning({ id: modCases.id });
-    if (!voided.length) return { ok: false, summary: `case #${caseNumber} was changed in the meantime` };
+    if (!(await voidWarn(ctx.client.db, ctx.guild.id, caseNumber, ctx.member.id))) return { ok: false, summary: `case #${caseNumber} was changed in the meantime` };
     return { ok: true, summary: `voided the warn of <@${member}> (case #${caseNumber}); it no longer counts` };
   },
 };
 
 // ───────────────────────────────────────────────────────────── timeouts
-
-/** when the member's running timeout ends, or null */
-function timeoutEnd(member: { communicationDisabledUntilTimestamp: number | null }): number | null {
-  const end = member.communicationDisabledUntilTimestamp;
-  return end !== null && end > Date.now() ? end : null;
-}
 
 const sameEnd = (a: string, b: string | null): boolean => b !== null && Math.abs(Date.parse(a) - Date.parse(b)) <= SAME_END_MS;
 
@@ -211,13 +208,13 @@ const timeoutMember: AgentTool<z.infer<typeof timeoutInput>, { member: string; m
   },
   async execute({ input }, ctx) {
     const started = Date.now();
-    const { line } = await legacy(ctx, { type: "timeout", args: { member: input.member, minutes: input.minutes, reason: caseReason(ctx, input.reason) } });
+    const { line, untold } = await legacyTelling(ctx, { type: "timeout", args: { member: input.member, minutes: input.minutes, reason: caseReason(ctx, input.reason) } });
     const caseNumber = caseNumberIn(line);
     const live = await freshMember(ctx, input.member).catch(() => null);
     const until = new Date((live && timeoutEnd(live)) ?? started + input.minutes * 60_000);
     return {
       ok: true,
-      summary: `timed out <@${input.member}> until ${stamp(until)}${caseNote(caseNumber)}`,
+      summary: `timed out <@${input.member}> until ${stamp(until)}${caseNote(caseNumber)}${untold}`,
       data: { case: caseNumber, until: until.toISOString() },
       cardLine: line,
       undo: {
@@ -353,12 +350,22 @@ const removeTimeout: AgentTool<z.infer<typeof memberAndReason>, { member: string
 
 // ───────────────────────────────────────────────────────────── kick_member
 
-const kickMember: AgentTool<z.infer<typeof memberAndReason>, { member: string; reason: string }> = {
+// a card from before this version has no days
+const kickInput = memberAndReason.extend({ delete_message_days: z.number().int().min(0).max(7).default(0) });
+
+/** the ban behind a softban asks for more than the kick does */
+function requireSoftban(ctx: ToolContext, member: GuildMember): void {
+  requireAction(ctx, "ban");
+  requireMemberTarget(ctx, member, { rule: "punish", protectedApplies: true, botNeeds: "ban" });
+}
+
+const kickMember: AgentTool<z.infer<typeof kickInput>, { member: string; reason: string; days: number }> = {
   name: "kick_member",
   group: "moderation",
-  description: "Kick a member from the server; they can come back with an invite. Use it only when staff ask to kick or remove someone. Always goes on the approval card.",
-  inputSchema: toolSchema({ member: p.str(MEMBER_REF), reason: p.str(CASE_REASON_REF) }),
-  input: memberAndReason,
+  description:
+    "Kick a member from the server; they can come back with an invite. Use it only when staff ask to kick or remove someone. Always goes on the approval card. Asked to softban, use delete_message_days 1 unless they say more.",
+  inputSchema: toolSchema({ member: p.str(MEMBER_REF), reason: p.str(CASE_REASON_REF), delete_message_days: p.int("0 to 7: also delete their last days of messages (a softban). 0 for a plain kick") }),
+  input: kickInput,
   strict: true,
   modes: MODES,
   minRank: "mod",
@@ -371,20 +378,36 @@ const kickMember: AgentTool<z.infer<typeof memberAndReason>, { member: string; r
     const member = await resolveMember(ctx, input.member, { exact: true });
     requireMemberTarget(ctx, member, { rule: "punish", protectedApplies: true, botNeeds: "kick" });
     const reason = cleanReason(input.reason);
+    const days = input.delete_message_days;
+    if (days) requireSoftban(ctx, member);
     return {
-      input: { member: member.id, reason },
-      summary: withReason(`kick <@${member.id}>`, reason),
+      input: { member: member.id, reason, days },
+      summary: withReason(days ? `remove <@${member.id}> and delete their last ${days === 1 ? "day" : `${days} days`} of messages; they may rejoin` : `kick <@${member.id}>`, reason),
       risk: "confirm",
       targets: [targetOf(member)],
-      irreversible: "they can rejoin with an invite",
+      irreversible: days ? "the deleted messages stay deleted, and they need an invite to come back" : "they can rejoin with an invite",
       effect: stepEffect({ punishes: true }),
-      velocity: [charge("kick", member)],
+      velocity: days ? [charge("ban", member), ...(await messagesCharge(ctx, [personOf(member)], days))] : [charge("kick", member)],
     };
   },
-  async execute({ input }, ctx) {
-    const { line } = await legacy(ctx, { type: "kick", args: { member: input.member, reason: caseReason(ctx, input.reason) } });
-    const caseNumber = caseNumberIn(line);
-    return { ok: true, summary: `kicked <@${input.member}>${caseNote(caseNumber)}`, data: { case: caseNumber }, cardLine: line };
+  async execute({ input }, ctx): Promise<ToolOutcome> {
+    const reason = caseReason(ctx, input.reason);
+    if (!input.days) {
+      const { line } = await legacy(ctx, { type: "kick", args: { member: input.member, reason } });
+      const caseNumber = caseNumberIn(line);
+      return { ok: true, summary: `kicked <@${input.member}>${caseNote(caseNumber)}`, data: { case: caseNumber }, cardLine: line };
+    }
+    const member = await memberStillHere(ctx, input.member);
+    requireSoftban(ctx, member);
+    const { caseNumber, lifted } = await softbanMember(ctx.client.db, member, {
+      moderator: ctx.member.user,
+      reason,
+      deleteDays: input.days,
+      settings: ctx.settings,
+      auditReason: auditReason(ctx.auditReason, reason),
+    });
+    const still = lifted ? "" : ". They are still banned: I couldn't lift the ban yet and keep trying every 10 minutes";
+    return { ok: true, summary: `removed <@${input.member}> and deleted their last ${plural(input.days, "day")} of messages${caseNote(caseNumber)}${still}`, data: { case: caseNumber, lifted } };
   },
 };
 

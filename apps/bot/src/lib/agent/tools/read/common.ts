@@ -3,6 +3,7 @@
 import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type PrivateThreadChannel, type Role, type User } from "discord.js";
 import { and, eq } from "drizzle-orm";
 import { tempVoiceChannels, tickets } from "@knox/db";
+import { VOID_MARK } from "../../../../modules/moderation/lib/cases.js";
 import { isObfuscated } from "../../access-diff.js";
 import { aiReadSlot } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
@@ -411,7 +412,7 @@ export function ofGuild<T extends { guildId: string }>(ctx: ToolContext, rows: r
 export function warnState(row: { type: string; active: boolean; reason: string }): "counts" | "voided" | "noted" | null {
   if (row.type !== "warn") return null;
   if (row.active) return "counts";
-  return /^\s*\[void by\b/i.test(row.reason) ? "voided" : "noted";
+  return VOID_MARK.test(row.reason) ? "voided" : "noted";
 }
 
 // ───────────────────────────────────────────────────────────── a member, a role or everyone

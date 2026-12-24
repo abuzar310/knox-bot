@@ -48,6 +48,28 @@ describe("what a quarantine says in Discord's audit log", () => {
   });
 });
 
+describe("the DM about a quarantine", () => {
+  const order = async (dmFirst: boolean) => {
+    const { member, mod } = w.members;
+    const { told } = await quarantineMember(w.client, w.guild, member, { moderator: mod.user, reason: "raid", ms: null, settings: w.settings, dmFirst });
+    const posts = w.rest.writes(/^\/channels\/\d+\/messages$/).map((call) => (call.route.includes(w.channels.log.id) ? "log" : "dm"));
+    return { told, posts, note: JSON.stringify(w.discord.postsIn(w.channels.log.id)).includes("DM not delivered") };
+  };
+
+  it("goes after the mod log's post, as /quarantine has it", async () => {
+    expect(await order(false)).toEqual({ told: true, posts: ["log", "dm"], note: false });
+  });
+
+  it("goes before it for the AI, so the post says when it didn't arrive", async () => {
+    expect(await order(true)).toEqual({ told: true, posts: ["dm", "log"], note: false });
+  });
+
+  it.each([[true, true], [false, false]])("closed DMs: asked for first %s, noted %s", async (dmFirst, note) => {
+    w.rest.fail("POST", /^\/users\/@me\/channels$/, 50007);
+    expect(await order(dmFirst)).toEqual({ told: false, posts: ["log"], note });
+  });
+});
+
 describe("who may end a quarantine", () => {
   const release = (who: { user: any }) => releaseMember(w.client, w.guild, w.members.member.id, { moderator: who.user, reason: "x", settings: w.settings });
   const unanswered = (code: number) => {
