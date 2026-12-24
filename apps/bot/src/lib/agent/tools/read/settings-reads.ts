@@ -20,8 +20,9 @@ import { hasMinRank } from "@knox/shared";
 import { zaruSummary } from "../../../assistant/settings-map.js";
 import { claudeSpendToday } from "../../../claude.js";
 import { describeRule, type ScheduleRule } from "../../../schedule.js";
-import { agentCaps, agentFlag, guildAiPolicy } from "../../flags.js";
-import { commandFamily } from "../../gate.js";
+import { agentCaps, agentFlag, guildAiPolicy, showsHostSpend } from "../../flags.js";
+import { commandFamily, contextConfig } from "../../gate.js";
+import { policyFor } from "../../governance/policy-cache.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import { quoted } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, JsonValue, ToolContext, UntrustedText } from "../../types.js";
@@ -184,12 +185,40 @@ class Presenter {
   }
 }
 
-/** today's AI spend and limits, this server's AI policy, holds, and whether anti-nuke is on */
-async function aiSection(ctx: ToolContext): Promise<{ data: JsonObject; line: string }> {
-  const spend = claudeSpendToday();
+const dollars = (value: number): number => Math.round(value * 10_000) / 10_000;
+const byJobOf = (jobs: object): JsonObject => Object.fromEntries(Object.entries(jobs).map(([job, value]) => [job, dollars(Number(value))]));
+
+/** what the AI cost here, as in /ai usage. Dollars stand in no channel, so only an answer the asker reads alone has them; the whole bot's bill is only the host's own server's business */
+async function aiCost(ctx: ToolContext): Promise<{ data: JsonObject; line: string }> {
+  if (ctx.replyVisibility !== "private") return { data: { cost: "not shown in a channel: /ai usage shows it to an admin alone" }, line: "" };
+  const spend = showsHostSpend(ctx.guild) ? claudeSpendToday() : null;
+  const today = await optional(ctx, "today's AI use", ctx.store.turns.guildToday(ctx.guild.id), null);
+  const used = await optional(ctx, "the AI use of this month", import("../../../../modules/admin/lib/ai-money-panel.js").then(({ usageOf }) => usageOf(ctx.client, ctx.guild.id)), null);
+  return {
+    data: {
+      dailyLimitUsd: guildAiPolicy(ctx.guild).dailyUsd,
+      thisServerUsage: used && { todayUsd: dollars(used.today.usd), days7Usd: dollars(used.days7.usd), days30Usd: dollars(used.days30.usd), days30ByJob: byJobOf(used.byJob) },
+      thisServerToday: today && { usd: dollars(today.costUsd), webSearches: today.webSearches },
+      spendToday: spend && { day: spend.day, usd: dollars(spend.usd), calls: spend.calls, budgetUsd: spend.budgetUsd, byJob: byJobOf(spend.byJob) },
+    },
+    line: spend ? `AI cost today (UTC): $${spend.usd.toFixed(2)}${spend.budgetUsd === null ? ", with no daily budget set" : ` of $${spend.budgetUsd}`} for the whole bot. ` : "",
+  };
+}
+
+/** what a server set with /ai, as it counts now; null while nobody can read it */
+async function aiRules(ctx: ToolContext, mention: (id: string) => Promise<string>): Promise<JsonObject | null> {
+  const governance = contextConfig(ctx)?.governance;
+  if (!governance) return null;
+  const { mode, aiFreeChannelIds, noFollowUpChannelIds, coOwnerIds, mfaTrustedRoleIds } = policyFor(ctx.guild, governance);
+  const each = (ids: readonly string[]): Promise<string[]> => Promise.all(ids.map(mention));
+  return { mode, aiFreeChannels: await each(aiFreeChannelIds), noAnswersToReplies: await each(noFollowUpChannelIds), coOwners: coOwnerIds.map((id) => `<@${id}>`), twoFactorTrustedRoles: await each(mfaTrustedRoleIds ?? []) };
+}
+
+/** what the server set for the AI, what it cost, its limits, holds, and whether anti-nuke is on */
+async function aiSection(ctx: ToolContext, mention: (id: string) => Promise<string>): Promise<{ data: JsonObject; line: string }> {
   const caps = agentCaps();
   const policy = guildAiPolicy(ctx.guild);
-  const today = await optional(ctx, "today's AI use", ctx.store.turns.guildToday(ctx.guild.id), null);
+  const cost = await aiCost(ctx);
   // holds are kept per person: look at everyone who asked ZARU for something this week, and the asker
   const askers = new Set([ctx.member.id, ...(await optional(ctx, "recent actions", ctx.store.actions.recent(ctx.guild.id, { sinceHours: 168, limit: 200 }), [])).map((row) => row.requesterId)]);
   const held: JsonObject[] = [];
@@ -198,15 +227,13 @@ async function aiSection(ctx: ToolContext): Promise<{ data: JsonObject; line: st
     if (hold) held.push(lean({ id: hold.id, who: `<@${id}>`, since: timeOf(hold.createdAt) }));
   }
   const { antiNuke, aiModeration } = ctx.settings.moderation;
-  const usd = (value: number) => Math.round(value * 10_000) / 10_000;
   return {
-    // the whole bot's bill is only the home server's business
-    line: `${policy.home ? `AI cost today (UTC): $${spend.usd.toFixed(2)}${spend.budgetUsd === null ? ", with no daily budget set" : ` of $${spend.budgetUsd}`} for the whole bot. ` : ""}Anti-nuke is ${antiNuke ? "on" : "off"}. ${held.length ? `${count(held.length, "person is", "people are")} on hold.` : "Nobody who used ZARU's AI this week is on hold."}`,
+    line: `${cost.line}Anti-nuke is ${antiNuke ? "on" : "off"}. ${held.length ? `${count(held.length, "person is", "people are")} on hold.` : "Nobody who used ZARU's AI this week is on hold."}`,
     data: {
       agent: agentFlag(),
-      thisServer: { home: policy.home, staffAgent: policy.agent, dailyLimitUsd: policy.dailyUsd },
-      spendToday: !policy.home ? null : { day: spend.day, usd: usd(spend.usd), calls: spend.calls, budgetUsd: spend.budgetUsd, byJob: Object.fromEntries(Object.entries(spend.byJob).map(([job, value]) => [job, usd(Number(value))])) },
-      thisServerToday: today ? { usd: usd(today.costUsd), webSearches: today.webSearches } : null,
+      thisServer: { home: policy.home, staffAgent: policy.agent },
+      serverSettings: await aiRules(ctx, mention),
+      ...cost.data,
       limits: {
         memberDailyAnswers: caps.memberDailyAnswers,
         memberDailySearchAnswers: caps.memberDailySearchAnswers,
@@ -229,7 +256,7 @@ const getSettings = readTool<{ section: Section }>({
   name: "get_settings",
   group: "lookup",
   description:
-    'Show ZARU\'s settings here by section (summary, moderation, protections, community, features, modules, economy, levels, word_lists, ai). Use it to answer "is X on" or "what is X set to". Before a change it isn\'t needed: the tools that change a setting read its live state themselves. Section word_lists shows the blocked words and AutoMod rules. Section ai also shows today\'s AI spend and limits.',
+    'Show ZARU\'s settings here by section (summary, moderation, protections, community, features, modules, economy, levels, word_lists, ai). Use it to answer "is X on" or "what is X set to". Before a change it isn\'t needed: the tools that change a setting read its live state themselves. Section word_lists shows the blocked words and AutoMod rules. Section ai shows what the AI may do here, what it cost, and its limits; ZARU can\'t change those, admins use /ai.',
   inputSchema: toolSchema({ section: p.str("Which part to show; summary = the settings most often asked about", SECTIONS) }),
   input: z.object({ section: lowerEnum(SECTIONS) }).strict(),
   modes: STAFF_ONLY,
@@ -244,7 +271,7 @@ const getSettings = readTool<{ section: Section }>({
     let data: JsonObject;
     let summary = `ZARU's ${input.section} settings here.`;
     if (input.section === "ai") {
-      const ai = await aiSection(ctx);
+      const ai = await aiSection(ctx, (id) => show.mention(id));
       summary = ai.line;
       data = ai.data;
       const channel = ctx.settings.features.aiChatChannelId;

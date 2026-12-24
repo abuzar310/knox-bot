@@ -29,6 +29,9 @@ describe("model and effort per job", () => {
 describe("cost", () => {
   it("prices Claude Opus 5.5 at $4 in, $20 out, $5 cache write and $0.20 cache read per million", () => {
     expect(costUsd("claude-opus-5-5", { input_tokens: 1_000_000, output_tokens: 0 })).toBeCloseTo(4);
+    const each = { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_creation_input_tokens: 2_000_000, cache_read_input_tokens: 1_000_000, cache_creation: { ephemeral_1h_input_tokens: 1_000_000 } };
+    expect(costUsd("claude-opus-5-6", each)).toBeCloseTo(4 + 20 + 5 + 8 + 0.2);
+    expect(costUsd("claude-sonnet-5-6", each)).toBeCloseTo(2 + 10 + 2.5 + 4 + 0.1);
     expect(costUsd("claude-opus-5-5", { input_tokens: 0, output_tokens: 1_000_000 })).toBeCloseTo(20);
     expect(costUsd("claude-opus-5-5", { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 1_000_000, cache_read_input_tokens: 1_000_000 })).toBeCloseTo(5.2);
   });

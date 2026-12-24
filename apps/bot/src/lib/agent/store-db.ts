@@ -194,7 +194,12 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
           .select({ costUsd: sum(aiTurns.costUsd).mapWith(Number), webSearches: sum(aiTurns.webSearches).mapWith(Number) })
           .from(aiTurns)
           .where(and(eq(aiTurns.guildId, guildId), gte(aiTurns.createdAt, today)));
-        return { costUsd: row?.costUsd ?? 0, webSearches: row?.webSearches ?? 0 };
+        // every call of the server, the help desk's judge and the spam check among them; it comes up to 30 seconds late, so what the turns say counts too
+        const [all] = await db
+          .select({ costUsd: sum(aiUsage.costUsd).mapWith(Number) })
+          .from(aiUsage)
+          .where(and(eq(aiUsage.guildId, guildId), eq(aiUsage.day, sql`to_char(now() at time zone 'UTC', 'YYYY-MM-DD')`)));
+        return { costUsd: Math.max(row?.costUsd ?? 0, all?.costUsd ?? 0), webSearches: row?.webSearches ?? 0 };
       },
       async failInterrupted(before) {
         const cutOff = () => and(isNull(aiTurns.status), lt(aiTurns.createdAt, onDatabaseClock(before)));

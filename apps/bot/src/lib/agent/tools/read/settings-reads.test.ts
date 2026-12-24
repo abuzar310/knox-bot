@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { autoResponses, customTags, tickets } from "@knox/db";
+import { aiPolicies, autoResponses, customTags, tickets } from "@knox/db";
 import { SAID, callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
@@ -8,7 +8,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-const settings = async (section: string) => callAs(world, world.members.admin, "get_settings", { section });
+const settings = async (section: string, over: Parameters<typeof callAs>[4] = {}) => callAs(world, world.members.admin, "get_settings", { section }, over);
 
 describe("get_settings", () => {
   it("shows ids as mentions and texts people typed as untrusted", async () => {
@@ -51,8 +51,9 @@ describe("get_settings", () => {
   });
 
   it("section ai shows spend, limits, the policy, holds, and whether anti-nuke is on", async () => {
-    const off = await settings("ai");
-    expect(off.data).toMatchObject({ antiNuke: { on: false }, thisServerToday: { usd: 0, webSearches: 0 }, holds: [], limits: { undoHours: expect.any(Number) }, spendToday: { usd: expect.any(Number) }, thisServer: { home: expect.any(Boolean) } });
+    vi.stubEnv("AI_HOME_GUILDS", world.guild.id);
+    const off = await settings("ai", { replyVisibility: "private" });
+    expect(off.data).toMatchObject({ antiNuke: { on: false }, thisServerToday: { usd: 0, webSearches: 0 }, thisServerUsage: { days30Usd: 0 }, holds: [], limits: { undoHours: expect.any(Number) }, spendToday: { usd: expect.any(Number) }, thisServer: { home: true }, serverSettings: { mode: "on" } });
     expect(off.summary).toMatch(/Anti-nuke is off/);
     expect((off.data as { antiNuke: { note: string } }).antiNuke.note).toMatch(/off \(the default\).*limits.*apply all the same/);
     world.settings.moderation.antiNuke = true;
@@ -64,14 +65,29 @@ describe("get_settings", () => {
 
   it("section ai shows the whole bot's cost on a home server only", async () => {
     vi.stubEnv("AI_HOME_GUILDS", world.guild.id);
-    const home = await settings("ai");
+    const home = await settings("ai", { replyVisibility: "private" });
     expect(home.summary).toMatch(/for the whole bot/);
     expect(home.data).toMatchObject({ spendToday: { usd: expect.any(Number) } });
     vi.stubEnv("AI_HOME_GUILDS", "123456789012345678");
     vi.stubEnv("AI_AGENT_GUILDS", world.guild.id);
-    const other = await settings("ai");
+    const other = await settings("ai", { replyVisibility: "private" });
     expect(other.summary).toMatch(/^Anti-nuke is off/);
     expect(other.data).toMatchObject({ spendToday: null, thisServerToday: { usd: 0 } });
+  });
+
+  it("section ai has no dollar amount for an answer in a channel, and names /ai usage", async () => {
+    vi.stubEnv("AI_HOME_GUILDS", world.guild.id);
+    const outcome = await settings("ai");
+    expect(outcome.data).toMatchObject({ cost: expect.stringContaining("/ai usage") });
+    expect(everything(outcome)).not.toMatch(/\$|usd/i);
+  });
+
+  it("section ai shows what was set with /ai, without a channel the asker can't open", async () => {
+    world.home.setPerms(world.roles.admin.id, ["ManageGuild"]);
+    world.db.rows.set(aiPolicies, [{ guildId: world.guild.id, policy: { mode: "staff", aiFreeChannelIds: [world.places.lair.id, world.channels.general.id], coOwnerIds: [world.members.mod.id] }, version: 1, ownerId: world.guild.ownerId, updatedBy: "1", updatedAt: new Date() }]);
+    const outcome = await settings("ai");
+    expect(outcome.data).toMatchObject({ serverSettings: { mode: "staff", aiFreeChannels: ["set, to a channel the asker can't open", `<#${world.channels.general.id}>`], coOwners: [`<@${world.members.mod.id}>`] } });
+    expect(everything(outcome)).not.toContain(world.places.lair.id);
   });
 
   it("is for admins, and never names a channel the asker can't open", async () => {

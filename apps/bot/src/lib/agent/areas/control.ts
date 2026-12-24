@@ -5,6 +5,9 @@ import { modeAllows } from "@knox/config";
 import type { AgentArea } from "./types.js";
 
 const cache = () => import("../governance/policy-cache.js");
+const money = () => import("../../ai-money.js");
+/** the shutdown gets no client of its own */
+let flush: (() => Promise<unknown>) | null = null;
 
 export const control: AgentArea = {
   name: "control",
@@ -17,6 +20,14 @@ export const control: AgentArea = {
       hiddenAuthors: async (guild, mode) => (mode === "agent" ? new Set<string>() : aiHidden(client.db, guild.id)),
     };
   },
+  async init(client) {
+    const { flushAiMoney, startAiMoney } = await money();
+    startAiMoney();
+    flush = () => flushAiMoney(client.db);
+  },
+  async flush() {
+    await flush?.();
+  },
   presses: {
     pol: { run: async (press, rest, client) => (await import("../governance/panel.js")).pressPolicy(press, rest, client) },
   },
@@ -26,5 +37,8 @@ export const control: AgentArea = {
     if (!policy || !["mod", "admin", "owner"].includes(asker.rank) || modeAllows(policy.mode, "staffActions")) return [];
     return ["this server switched ZARU's actions off (/ai mode): asked to change something on the server, say so; questions are fine"];
   },
-  jobs: [{ name: "AI settings of the servers", every: "tick", wait: true, run: async (client) => (await import("../governance/access.js")).lookAgain(client) }],
+  jobs: [
+    { name: "AI settings of the servers", every: "tick", wait: true, run: async (client) => (await import("../governance/access.js")).lookAgain(client) },
+    { name: "AI usage", every: "tick", wait: true, run: async (client) => void (await (await money()).flushAiMoney(client.db)) },
+  ],
 };

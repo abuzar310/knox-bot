@@ -421,6 +421,8 @@ describe("answers that break", () => {
     for (const [err, reason] of cases) {
       sdk.answer = () => fakeStream(err);
       await expect(claudeToolRequest(request()), reason).rejects.toMatchObject({ reason });
+      // every other job reads the same error the same way
+      await expect(askClaude({ job: "plan", system: "s", user: "x", answerTokens: 100, guildId: null }), reason).rejects.toMatchObject({ reason });
     }
   });
 });

@@ -12,6 +12,8 @@ const CACHE_TTL_MS = 10 * 60_000;
 const MAX_CALLS_PER_MINUTE = 30;
 /** free tiers allow only a handful of requests a minute; a 429 pauses the provider for this long */
 const BACKOFF_MS = 30_000;
+/** no credit left, a spend limit or a refused key: none of these goes away by itself in a moment */
+const ACCOUNT_BACKOFF_MS = 10 * 60_000;
 const cache = new Map<string, { verdict: AiVerdict; at: number }>();
 const calls = new Map<string, number[]>();
 let pausedUntil = 0;
@@ -181,11 +183,13 @@ export async function classifyMessage(guildId: string, text: string): Promise<Ai
   } catch (err) {
     // the day's Claude budget is spent: the plain filters carry on alone (claude.ts warned once)
     if (err instanceof ClaudeError && (err.reason === "budget" || err.reason === "no_key")) return null;
-    if ((err instanceof HttpError && (err.status === 429 || err.status === 503)) || (err instanceof ClaudeError && err.retryLater)) {
-      pausedUntil = Date.now() + BACKOFF_MS;
+    const account = err instanceof ClaudeError && (err.reason === "billing" || err.reason === "auth");
+    if (account || (err instanceof HttpError && (err.status === 429 || err.status === 503)) || (err instanceof ClaudeError && err.retryLater)) {
+      const restMs = account ? ACCOUNT_BACKOFF_MS : BACKOFF_MS;
+      pausedUntil = Date.now() + restMs;
       if (Date.now() - lastPauseWarning > 10 * 60_000) {
         lastPauseWarning = Date.now();
-        logger.warn({ provider, status: err instanceof HttpError ? err.status : (err as ClaudeError).reason }, "ai moderation rate-limited by the provider; messages pass to the plain filters for 30 s at a time");
+        logger.warn({ provider, status: err instanceof HttpError ? err.status : (err as ClaudeError).reason, restSeconds: restMs / 1000 }, "ai moderation rests: the provider is busy or refuses the account; messages pass to the plain filters meanwhile");
       }
       return null;
     }

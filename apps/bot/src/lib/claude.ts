@@ -95,8 +95,10 @@ export function deepHelps(env: Env = process.env): boolean {
 type Rates = { input: number; output: number; cacheWrite: number; cacheRead: number; write1h?: number };
 type Price = Rates & { long?: Rates & { over: number } };
 const PRICES: Array<[RegExp, Price]> = [
+  [/^claude-opus-5-6/, { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2, write1h: 8 }],
   [/^claude-opus-5-5/, { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2, write1h: 8 }],
   [/^claude-opus-(5|4-[678])/, { input: 5, output: 25, cacheWrite: 6.25, cacheRead: 0.5 }],
+  [/^claude-sonnet-5-6/, { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.1, write1h: 4 }],
   [/^claude-sonnet-5-5/, { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.1, write1h: 4 }],
   [/^claude-sonnet-5/, { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.2 }],
   [/^claude-sonnet-4-6/, { input: 3, output: 15, cacheWrite: 3.75, cacheRead: 0.3 }],
@@ -690,7 +692,7 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
     }
     if (!res) throw firstError;
   } catch (err) {
-    const failure = classify(err);
+    const failure = requestFailure(err);
     logFailure(req.job, model, failure, started);
     throw failure;
   } finally {
@@ -885,7 +887,7 @@ function rememberRefused(part: keyof ApiFlags, job: ClaudeJob, model: string, er
 /** Anthropic's spend and usage limits, whatever status they come with */
 const USAGE_LIMIT = /reached your (?:specified )?(?:workspace )?API usage limits/i;
 
-/** why a tool-loop request failed: an error that arrives inside a stream has no HTTP status, only its type */
+/** why a request failed: an error that arrives inside a stream has no HTTP status, only its type */
 function requestFailure(err: unknown): ClaudeError {
   if (err instanceof Anthropic.APIError) {
     if (err.errorCode === "enforced_spend_limit_reached" || USAGE_LIMIT.test(err.message)) return new ClaudeError("billing", err.message, err);

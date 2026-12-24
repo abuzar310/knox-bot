@@ -101,6 +101,13 @@ export async function setMode(client: KnoxClient, guild: Guild, userId: string, 
   return [...lines, ...(mode === "off" ? [] : troubles(guild, editor.member, settings, saved.governance).map((line) => `⚠️ ${line}`))].join("\n");
 }
 
+/** /ai usage */
+export async function usage(client: KnoxClient, guild: Guild, userId: string): Promise<string> {
+  const editor = await editorOf(client, guild, userId);
+  if (!editor?.admin) return editor ? ADMINS_ONLY : unknownLine(client, guild.id, true);
+  return (await import("../../../modules/admin/lib/ai-money-panel.js")).usageText(client, guild);
+}
+
 // ───────────────────────────────────────────────────────────── the panels
 
 type Panel = { content: string; components: ActionRowBuilder<MessageActionRowComponentBuilder>[]; allowedMentions: { parse: [] } };

@@ -29,4 +29,28 @@ describe("a message checked by Claude", () => {
     expect(await classifyMessage("111111111111111111", "a message to look at")).toEqual({ action: "flag", category: "harassment", score: 0.6 });
     expect(askClaude).toHaveBeenCalledWith(expect.objectContaining({ job: "moderation", guildId: "111111111111111111" }));
   });
+
+  it("rests ten minutes when the account itself is refused, and half a minute when Claude is busy", async () => {
+    vi.stubEnv("ANTHROPIC_API_KEY", "k");
+    vi.stubEnv("AI_PROVIDER", "");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { ClaudeError } = await import("./claude.js");
+    let n = 0;
+    const ask = () => classifyMessage("111111111111111111", `another message to look at ${++n}`);
+    try {
+      for (const [reason, seconds] of [["billing", 600], ["auth", 600], ["rate_limited", 30]] as const) {
+        askClaude.mockReset().mockRejectedValue(new ClaudeError(reason, "x"));
+        expect(await ask()).toBeNull();
+        vi.setSystemTime(Date.now() + (seconds - 1) * 1_000);
+        expect(await ask()).toBeNull();
+        expect(askClaude).toHaveBeenCalledTimes(1);
+        vi.setSystemTime(Date.now() + 2_000);
+        await ask();
+        expect(askClaude).toHaveBeenCalledTimes(2);
+        vi.setSystemTime(Date.now() + 3_600_000);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

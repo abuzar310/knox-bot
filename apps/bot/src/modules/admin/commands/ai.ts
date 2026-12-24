@@ -28,7 +28,8 @@ export const aiCommand: KnoxCommand = {
         ),
     )
     .addSubcommand((s) => s.setName("channels").setDescription("Admins: where the AI stays out, and where it leaves plain replies alone"))
-    .addSubcommand((s) => s.setName("trust").setDescription("Server owner: who counts as owner for the AI, and which roles it trusts to use 2FA")),
+    .addSubcommand((s) => s.setName("trust").setDescription("Server owner: who counts as owner for the AI, and which roles it trusts to use 2FA"))
+    .addSubcommand((s) => s.setName("usage").setDescription("Admins: what the AI cost here")),
   async execute(interaction, { client }) {
     const { guild } = interaction;
     if (!guild) return;
@@ -44,6 +45,8 @@ export const aiCommand: KnoxCommand = {
         await say((AI_MODES as readonly string[]).includes(mode) ? await panel.setMode(client, guild, interaction.user.id, mode as AiServerMode) : `Pick one of: ${AI_MODES.join(", ")}.`);
         return;
       }
+      case "usage":
+        return void (await say(await panel.usage(client, guild, interaction.user.id)));
       case "channels":
         return void (await interaction.editReply(await panel.openChannels(client, guild, interaction.user.id)));
       case "trust":
