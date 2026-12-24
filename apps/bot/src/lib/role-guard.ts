@@ -3,14 +3,14 @@
 // until released (auto-role, sticky roles, level rewards, the shop, role menus, delayed roles, the assistant).
 // It wraps discord.js's own role methods once at start-up: a guard at each call site would miss the next one.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { GuildMemberRoleManager } from "discord.js";
+import { GuildMemberRoleManager, type GuildMember, type Role } from "discord.js";
 import { roleChangeRefusal } from "../modules/moderation/lib/quarantine-kit.js";
 
 const inside = new AsyncLocalStorage<true>();
 /** server id -> its quarantine role */
 const roleOf = new Map<string, string>();
-/** "server:member" of everyone quarantined now, also while they are away */
-const held = new Set<string>();
+/** "server:member" of everyone quarantined now, also while they are away, with the roles a release gives back */
+const held = new Map<string, readonly string[]>();
 
 /** a role change stopped by the gate; its message can be shown to a moderator */
 export class QuarantineGuardError extends Error {}
@@ -29,13 +29,20 @@ export function quarantineRoleOf(guildId: string): string | null {
   return roleOf.get(guildId) ?? null;
 }
 
-export function markQuarantined(guildId: string, userId: string, on: boolean) {
-  if (on) held.add(`${guildId}:${userId}`);
+export function markQuarantined(guildId: string, userId: string, on: boolean, keptRoleIds: readonly string[] = []) {
+  if (on) held.set(`${guildId}:${userId}`, keptRoleIds);
   else held.delete(`${guildId}:${userId}`);
 }
 
 export function isQuarantined(guildId: string, userId: string): boolean {
   return held.has(`${guildId}:${userId}`);
+}
+
+/** the highest role a quarantine keeps for this member that is at or above `than`, or null: it takes the roles, not the rank */
+export function keptRoleAbove(member: GuildMember, than: Role): Role | null {
+  const kept = (held.get(`${member.guild.id}:${member.id}`) ?? []).flatMap((id) => member.guild.roles.cache.get(id) ?? []);
+  const [top] = kept.sort((a, b) => b.comparePositionTo(a));
+  return top && top.comparePositionTo(than) >= 0 ? top : null;
 }
 
 /** the role ids in whatever discord.js accepts: an id, a role, a list, or a collection keyed by id */

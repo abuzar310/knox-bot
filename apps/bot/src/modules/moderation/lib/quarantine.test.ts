@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AuditLogEvent } from "discord.js";
 import { modCases, quarantineConfig, quarantines } from "@knox/db";
 import { createWorld, type World } from "../../../lib/agent/testing/fakes.js";
 import { tableDb, type TableDb } from "../../../lib/agent/tools/members/testing/table-db.js";
 import { markQuarantined, setQuarantineRole } from "../../../lib/role-guard.js";
-import { QuarantineError, ReleaseRefused, quarantineMember, releaseMember } from "./quarantine.js";
+import { canModerate } from "./modlog.js";
+import { QuarantineError, ReleaseRefused, dropKeptRole, loadQuarantineState, quarantineMember, quarantineRoleByHand, releaseMember } from "./quarantine.js";
 
 let w: World;
 let tables: TableDb;
@@ -70,6 +72,36 @@ describe("who may end a quarantine", () => {
   it("keeps the record when Discord doesn't say whether they are still here", async () => {
     unanswered(0);
     await expect(release(w.members.owner)).rejects.toThrow(QuarantineError);
+    expect(tables.rows(quarantines)).toHaveLength(1);
+  });
+});
+
+describe("the rank of someone in quarantine", () => {
+  const KEPT = "They are quarantined, and the roles they get back are equal to or higher than yours.";
+  beforeEach(async () => {
+    const senior = w.home.addRole({ name: "Senior", position: 6 });
+    w.home.setRoles(w.members.member.id, [senior.id]);
+    await quarantineMember(w.client, w.guild, w.members.member, { moderator: w.members.owner.user, reason: "raid", ms: null, settings: w.settings });
+  });
+
+  it("is that of the roles that come back, also after a restart, and ends with them", async () => {
+    const { member, mod, admin, owner } = w.members;
+    expect(canModerate(mod, member)).toBe(KEPT);
+    for (const above of [admin, owner]) expect(canModerate(above, member)).toBeNull();
+    markQuarantined(w.guild.id, member.id, false);
+    await loadQuarantineState(w.client);
+    expect(canModerate(mod, member)).toBe(KEPT);
+    // a role that ended meanwhile doesn't come back, so it no longer counts
+    await dropKeptRole(w.client, w.guild.id, member.id, tables.rows(quarantines)[0]!.roleIds[0]);
+    expect(canModerate(mod, member)).toBeNull();
+  });
+
+  it("doesn't take the role off when someone gives it again by hand", async () => {
+    const { member, mod } = w.members;
+    w.client.users.cache.set(mod.id, mod.user);
+    const entry = { action: AuditLogEvent.MemberRoleUpdate, targetId: member.id, executorId: mod.id, reason: null, changes: [{ key: "$add", new: [{ id: cage }] }] };
+    expect(await quarantineRoleByHand(w.client, entry as never, w.guild, w.settings)).toBe(true);
+    expect(member.roles.cache.has(cage)).toBe(true);
     expect(tables.rows(quarantines)).toHaveLength(1);
   });
 });
