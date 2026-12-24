@@ -20,7 +20,12 @@ function loadCatalog(): CatalogFile {
   }
 }
 
-export default async function CommandsPage() {
+export default async function CommandsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const { q } = await searchParams;
   const catalog = loadCatalog();
 
   return (
@@ -36,7 +41,7 @@ export default async function CommandsPage() {
           Catalog not built yet. Run <code>pnpm --filter @knox/bot catalog:export</code> after deploying the bot package.
         </p>
       ) : (
-        <CommandsBrowser rows={catalog.rows} modules={catalog.modules} defaultPrefix="?" />
+        <CommandsBrowser rows={catalog.rows} modules={catalog.modules} defaultPrefix="?" initialQuery={typeof q === "string" ? q : ""} />
       )}
       {catalog.generatedAt ? (
         <p className="muted" style={{ marginTop: "1.5rem", fontSize: "0.85rem" }}>
