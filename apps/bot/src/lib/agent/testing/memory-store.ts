@@ -220,7 +220,11 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
         const running = [...actions.values()].filter((a) => a.status === "running" && a.createdAt < before);
         for (const row of running) Object.assign(row, { status: "failed", error: INTERRUPTED });
         const undos = [...actions.values()].filter((a) => a.undoState === "running" && (a.undoneAt === null || a.undoneAt < before));
-        for (const row of undos) offerAgain(row);
+        for (const row of undos) {
+          // its reverse had finished: only this row's own end is missing
+          if ([...actions.values()].some((back) => back.guildId === row.guildId && back.undoesActionId === row.id && back.status === "undo")) row.undoState = "done";
+          else offerAgain(row);
+        }
         return { actions: running.length, undos: undos.length };
       },
     },

@@ -118,7 +118,7 @@ describe("the database store's SQL", () => {
     expect(plans).toMatch(new RegExp(String.raw`^ where \("ai_plans"\."status" = \$\d and "ai_plans"\."decided_at" < ${ago}\)$`));
     expect(actions).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."status" = \$\d and "ai_actions"\."created_at" < ${ago}\)$`));
     expect(undos).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."undo_state" = \$\d and \("ai_actions"\."undone_at" is null or "ai_actions"\."undone_at" < ${ago}\)\)$`));
-    expect(sent[3]!.sql).toContain(OFFERED_AGAIN);
+    expect(sent[3]!.sql).toMatch(/"undo_state" = case when exists \(select 1 from "ai_actions" as back where .* and back\.status = 'undo'\) then 'done' when "ai_actions"\."undo_expires_at" > now\(\) then 'available' else 'expired' end/);
   });
 
   it("offers an Undo that didn't work again, by the database's clock and only while somebody holds it", async () => {
