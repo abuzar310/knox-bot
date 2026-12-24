@@ -133,6 +133,8 @@ function newId(length: number): string {
 const STILL = "Still answering your last one…";
 const BLOCKED = "You can't ask ZARU's AI in this server.";
 const WENT_WRONG = "That went wrong on my side. Try again.";
+/** far past every turn's own time: only something that never answers (a silent database) takes this long */
+const LONGEST_MS = 240_000;
 /** a turn that never reached Claude */
 const NOTHING: TurnResult = {
   status: "failed",
@@ -159,6 +161,8 @@ type Turn = {
   say: (line: string) => Promise<void>;
   /** why there is no answer: after a slash command only the asker sees it */
   refuse: (line: string) => Promise<void>;
+  /** gives back the turn's place among the running ones, once it has one */
+  release: () => void;
 };
 
 /** "legacy" is only returned while nothing has been said and nothing counted */
@@ -246,17 +250,29 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "
   // no await since `last` was read, so two messages at once can't both get here
   const mine: Running = { controller: new AbortController(), told: false, over: Promise.resolve() };
   running.set(key, mine);
-  const turn: Turn = { input, runtime, channel, member, config, who, controller: mine.controller, say, refuse };
-  mine.over = (async () => {
+  const turn: Turn = { input, runtime, channel, member, config, who, controller: mine.controller, say, refuse, release: () => undefined };
+  const work = (async () => {
     try {
       await (who.mode === "agent" && isScamSweepOrder(allChannels(input.text)) ? sweepScams(turn) : answer(turn));
     } catch (err) {
       logger.error({ err, guildId: guild.id, channelId: channel.id, entry }, "an AI turn failed");
       await say(WENT_WRONG);
     } finally {
+      turn.release();
       if (running.get(key) === mine) running.delete(key);
     }
   })();
+  let timer: NodeJS.Timeout | undefined;
+  const tooLong = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      logger.error({ guildId: guild.id, channelId: channel.id, entry }, "an AI turn never ended: its place is free again");
+      mine.controller.abort("it never ended");
+      turn.release();
+      if (running.get(key) === mine) running.delete(key);
+      resolve(say(WENT_WRONG));
+    }, LONGEST_MS);
+  });
+  mine.over = Promise.race([work, tooLong]).finally(() => clearTimeout(timer));
   await mine.over;
   return "handled";
 }
@@ -347,6 +363,8 @@ async function answer(turn: Turn): Promise<void> {
     else if (caps.reason === "channel_rate" && source.kind === "message") await source.message.react("⏳").catch(() => undefined);
     return;
   }
+
+  turn.release = caps.release;
 
   const turnId = newId(12);
   const { streamer, publicReply, gone } = openStreamer(turn, turnId);

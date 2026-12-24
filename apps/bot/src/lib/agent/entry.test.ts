@@ -717,6 +717,26 @@ describe("limits", () => {
     expect(posts()).toEqual([]);
   });
 
+  it("gives its place back when the database never answers, or the turn breaks before it begins", async () => {
+    vi.stubEnv("AI_ANSWERS_PER_GUILD", "1");
+    const waiting = Object.assign(new Promise(() => undefined), { from: () => waiting, where: () => waiting }) as any;
+    const select = vi.spyOn(w.client.db, "select").mockImplementation(() => waiting);
+    const lost = await write(w.members.member, "zaru when?");
+    const over = startAgentTurn({ client: w.client, source: { kind: "message", message: lost }, text: "when?", entry: "zaru_word", private: false });
+    for (let i = 0; i < 260; i++) await vi.advanceTimersByTimeAsync(1_000);
+    expect(await Promise.race([over, "still running"])).toBe("handled");
+    expect(hasRunningTurn(w.guild.id, w.members.member.id)).toBe(false);
+    select.mockRestore();
+    const typing = vi.spyOn(w.channels.general, "sendTyping").mockImplementationOnce(() => {
+      throw new Error("broken");
+    });
+    await start(w.members.member, "and now?");
+    expect(typing).toHaveBeenCalled();
+    answers(says("At ten."));
+    await start(w.members.vip, "when does it open?");
+    expect(script.requests).toHaveLength(1);
+  });
+
   it("gives its place back after every turn, also one that broke", async () => {
     vi.stubEnv("AI_ANSWERS_PER_GUILD", "1");
     vi.spyOn(logger, "error").mockImplementation(() => undefined);
