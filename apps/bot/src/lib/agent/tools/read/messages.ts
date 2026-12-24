@@ -219,6 +219,8 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
     if (before && !/^\d{17,20}$/.test(before)) throw new ToolRefusal("invalid", 'Give a message id or a message link in before, or "" for the newest.');
     const channel = await resolvePlace(ctx, input.channel.trim() || (link ? `<#${link[2]}>` : ""), { kinds: TEXT_KINDS });
     if (link && link[2] !== channel.id) throw new ToolRefusal("invalid", "That message link points to another channel than the one you named.");
+    // what was written in an age-restricted channel stays in such channels, for members
+    if (!staffTurn(ctx) && isNsfw(channel) && !isNsfw(ctx.channel as GuildBasedChannel)) throw new ToolRefusal("asker_permission", `<#${channel.id}> is age-restricted, so I only talk about what was written there in an age-restricted channel.`);
     requireHistory(ctx, channel);
     if (!channel.isTextBased() || !(await mayRead(ctx, channel))) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
 

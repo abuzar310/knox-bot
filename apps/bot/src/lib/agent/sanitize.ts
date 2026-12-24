@@ -68,6 +68,28 @@ export function quoted(text: string, max = 100): string {
   return `"${cut(String(text ?? "").replace(DOUBLE_QUOTES, "'").replace(/\s+/g, " ").trim(), max)}"`;
 }
 
+/**
+ * A ledger summary without the words that were typed for the action: what was done and to what. A reason, a new name
+ * or a topic may be someone else's text, and here it would read as ZARU's own. The tools quote names with quoted(),
+ * but this doesn't count on it: everything from the first quote mark to the last one goes.
+ */
+export function withoutTyped(summary: string): string {
+  return (
+    summary
+      .replace(/[\s,;(:-]*\b(?:reason|because)\b[\s\S]*$/i, "")
+      .replace(/"[\s\S]*$/, (tail) => {
+        const cutOff = /(?:…|\.{3})$/.test(tail) || (tail.match(/"/g)?.length ?? 0) % 2 === 1;
+        return `"…"${cutOff ? "" : tail.slice(tail.lastIndexOf('"') + 1)}`;
+      })
+      // names a summary may carry without quotes: a channel an earlier step makes, a tag, an emoji
+      .replace(/(?<!<)#[\s\S]*? \(made by an earlier step\)/g, "a new channel")
+      .replace(/\bthe tag \S+/g, "a tag")
+      .replace(/(?:\bthe emoji )?<a?:\w+:(\d+)>/g, "emoji $1")
+      .replace(/\bthe emoji :\w+:/g, "an emoji")
+      .trim() || "(no summary)"
+  );
+}
+
 /** a human-facing label: cleanText, one line, escapeMarkdown, no links, ≤ max (100) */
 export function label(name: string, max = 100): string {
   // fraction slashes look the same and Discord doesn't turn them into a link

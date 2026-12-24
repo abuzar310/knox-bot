@@ -580,7 +580,7 @@ function holds(channel: GuildBasedChannel, who: Role | GuildMember, needs: bigin
 /**
  * Every role that can view `reply` can also view `source` (starboard's boardMayShow rule); a private thread is never
  * covered; false whenever it can't decide. `what`: only that the place exists (its name), or what was written in it,
- * which in a voice or stage channel needs Connect too
+ * which needs Read Message History, and Connect in a voice or stage channel. Bots don't count as readers
  */
 export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChannel, what: "place" | "messages" = "place"): boolean {
   try {
@@ -592,11 +592,11 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
     if (!from || !to) return false;
     if (from.id === to.id) return true;
     const guild = source.guild;
-    const needs = what === "messages" && from.isVoiceBased() ? P.ViewChannel | P.Connect : P.ViewChannel;
+    const needs = what === "place" ? P.ViewChannel : P.ViewChannel | P.ReadMessageHistory | (from.isVoiceBased() ? P.Connect : 0n);
     const outside = (who: Role | GuildMember): boolean => holds(to, who, P.ViewChannel, true) && !holds(from, who, needs, false);
     for (const role of guild.roles.cache.values()) {
-      // unknown → assume the role reads the reply and can't read the source
-      if (outside(role)) return false;
+      // unknown → assume the role reads the reply and can't read the source. A bot's own role is held by that bot alone
+      if (!isBotRole(role) && outside(role)) return false;
     }
     // members named in either channel's overwrites
     const named = new Set<string>();
@@ -605,7 +605,7 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
     }
     for (const id of named) {
       const member = guild.members.cache.get(id);
-      if (!member || outside(member)) return false;
+      if (!member || (!member.user.bot && outside(member))) return false;
     }
     // a role that denies it on the source can still read the reply through another role: check its holders
     const denying = [...from.permissionOverwrites.cache.values()].filter(
@@ -617,7 +617,7 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
       for (const overwrite of denying) {
         const role = guild.roles.cache.get(overwrite.id);
         if (!role) return false;
-        for (const member of role.members.values()) if (outside(member)) return false;
+        for (const member of role.members.values()) if (!member.user.bot && outside(member)) return false;
       }
     }
     return true;

@@ -11,9 +11,11 @@ import { logger } from "../../../logger.js";
 import type { KnoxClient } from "../../../client.js";
 import type { PermissionRoleRow } from "../../../types.js";
 import { AGENT_LIMITS } from "../flags.js";
+import { isObfuscated } from "../access-diff.js";
 import { MODERATION_POWERS, askerFrom, audienceCovers, nonStaffCanView } from "../gate.js";
 import { canView, channelKind } from "../resolve.js";
 import { oneLine, quoted as inQuotes } from "../sanitize.js";
+import { PERSONAL } from "../tools/read/moderation-reads.js";
 import type { ActionRow, AgentStore, Asker, PlanRecord, TurnEntry } from "../types.js";
 import { soon } from "./soon.js";
 
@@ -22,6 +24,8 @@ const MAX_ACTIONS = 8;
 const MAX_CARDS = 4;
 /** how long a card stays in the context after it was posted */
 const CARDS_MINUTES = 120;
+/** looked through for those of this channel: other people's reminders and notes are left out */
+const ACTION_SCAN = 100;
 const MAX_MENTIONS = 20;
 
 const ENTRY_WORDS: Record<TurnEntry, string> = {
@@ -176,10 +180,10 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
     };
     const [recent, plans] = await Promise.all([
       soon(Promise.all([
-        input.store.actions.recent(guild.id, { channelId: where.id, sinceHours: 24, limit: MAX_ACTIONS }),
+        input.store.actions.recent(guild.id, { channelId: where.id, sinceHours: 24, limit: ACTION_SCAN }),
         input.store.actions.recent(guild.id, { requesterId: asker.userId, sinceHours: 24, limit: MAX_ACTIONS }),
       ]))
-        .then((lists) => [...new Map(lists.flat().filter((row) => mayName(row.channelId)).map((row) => [row.id, row])).values()].sort((a, b) => b.id - a.id).slice(0, MAX_ACTIONS))
+        .then((lists) => [...new Map(lists.flat().filter((row) => mayName(row.channelId) && (row.requesterId === asker.userId || !PERSONAL.has(row.tool))).map((row) => [row.id, row])).values()].sort((a, b) => b.id - a.id).slice(0, MAX_ACTIONS))
         .catch((err: unknown) => {
           logger.warn({ err, guildId: guild.id }, "the AI's recent actions could not be read for its context");
           return null;
@@ -203,7 +207,7 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
     const all = [...guild.channels.cache.values()].filter((c) => !c.isThread() && c.type !== ChannelType.GuildCategory);
     const open: GuildBasedChannel[] = [];
     for (const c of all) {
-      if (memberNamed(c) || !(await canView(member, c))) continue;
+      if (isObfuscated(c) || memberNamed(c) || !(await canView(member, c))) continue;
       // everyone who will read the answer must be able to open what it names
       if (input.publicReply && !audienceCovers(c, where)) continue;
       open.push(c);

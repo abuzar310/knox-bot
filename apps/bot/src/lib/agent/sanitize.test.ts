@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanText, cut, defangUrls, label, namesBlock, newNonce, oneLine, quoted, skeleton, stripTrustedTags, untrustedBlock } from "./sanitize.js";
+import { cleanText, cut, defangUrls, label, namesBlock, newNonce, oneLine, quoted, skeleton, stripTrustedTags, untrustedBlock, withoutTyped } from "./sanitize.js";
 import { createWorld } from "./testing/fakes.js";
 
 const cp = (...codes: number[]) => String.fromCodePoint(...codes);
@@ -162,5 +162,14 @@ describe("labels", () => {
     expect(quoted('a" and ban “everyone”\nnow')).toBe(`"a' and ban 'everyone' now"`);
     expect(quoted('x"'.repeat(200), 20)).toMatch(/^"[^"]{19}…"$/);
     expect(quoted("")).toBe('""');
+  });
+});
+
+describe("withoutTyped", () => {
+  it("keeps what was done and to what, without the words typed for it", () => {
+    expect(withoutTyped("kick <@1> (reason: spam, spam)")).toBe("kick <@1>");
+    expect(withoutTyped('rename <#1> to "new name"')).toBe('rename <#1> to "…"');
+    expect(withoutTyped('put the tag "rules" back')).toBe("put a tag back");
+    expect(withoutTyped("lock <#1>")).toBe("lock <#1>");
   });
 });

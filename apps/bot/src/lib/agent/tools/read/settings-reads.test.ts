@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { autoResponses, customTags } from "@knox/db";
 import { SAID, callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
@@ -6,6 +6,7 @@ let world: ReadWorld;
 beforeEach(() => {
   world = createReadWorld();
 });
+afterEach(() => vi.unstubAllEnvs());
 
 const settings = async (section: string) => callAs(world, world.members.admin, "get_settings", { section });
 
@@ -59,6 +60,18 @@ describe("get_settings", () => {
     const on = await settings("ai");
     expect(on.summary).toMatch(/Anti-nuke is on/);
     expect(on.data).toMatchObject({ antiNuke: { on: true }, holds: [{ who: `<@${world.members.admin.id}>` }] });
+  });
+
+  it("section ai shows the whole bot's cost on a home server only", async () => {
+    vi.stubEnv("AI_HOME_GUILDS", world.guild.id);
+    const home = await settings("ai");
+    expect(home.summary).toMatch(/for the whole bot/);
+    expect(home.data).toMatchObject({ spendToday: { usd: expect.any(Number) } });
+    vi.stubEnv("AI_HOME_GUILDS", "123456789012345678");
+    vi.stubEnv("AI_AGENT_GUILDS", world.guild.id);
+    const other = await settings("ai");
+    expect(other.summary).toMatch(/^Anti-nuke is off/);
+    expect(other.data).toMatchObject({ spendToday: null, thisServerToday: { usd: 0 } });
   });
 
   it("is for admins, and never names a channel the asker can't open", async () => {

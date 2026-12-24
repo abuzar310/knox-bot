@@ -9,6 +9,7 @@ import { commandFamily } from "../../gate.js";
 import { permissionKeysOf, permissionWord } from "../../perm-words.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import { resolveMember, resolveRole } from "../../resolve.js";
+import { withoutTyped } from "../../sanitize.js";
 import type { ActionRow, AnyAgentTool, JsonObject, ToolContext } from "../../types.js";
 import {
   Places,
@@ -413,29 +414,7 @@ const ACTION_SCAN = 100;
 const ACTION_SCAN_MAX = 1_600;
 const CHANNEL_IDS = /<#(\d{17,20})>/g;
 /** a member's own reminders and notes change nothing here and are nobody else's business, staff included */
-const PERSONAL: ReadonlySet<string> = new Set(["my_reminders", "my_memory"]);
-
-/**
- * A ledger summary without the words that were typed for the action: what was done and to what. A reason, a new name
- * or a topic may be someone else's text, and here it would read as ZARU's own. The tools quote names with quoted(),
- * but this doesn't count on it: everything from the first quote mark to the last one goes.
- */
-function withoutTyped(summary: string): string {
-  return (
-    summary
-      .replace(/[\s,;(:-]*\b(?:reason|because)\b[\s\S]*$/i, "")
-      .replace(/"[\s\S]*$/, (tail) => {
-        const cutOff = /(?:…|\.{3})$/.test(tail) || (tail.match(/"/g)?.length ?? 0) % 2 === 1;
-        return `"…"${cutOff ? "" : tail.slice(tail.lastIndexOf('"') + 1)}`;
-      })
-      // names a summary may carry without quotes: a channel an earlier step makes, a tag, an emoji
-      .replace(/(?<!<)#[\s\S]*? \(made by an earlier step\)/g, "a new channel")
-      .replace(/\bthe tag \S+/g, "a tag")
-      .replace(/(?:\bthe emoji )?<a?:\w+:(\d+)>/g, "emoji $1")
-      .replace(/\bthe emoji :\w+:/g, "an emoji")
-      .trim() || "(no summary)"
-  );
-}
+export const PERSONAL: ReadonlySet<string> = new Set(["my_reminders", "my_memory"]);
 
 /** the newest actions that belong in the answer. Rows that don't (see `keep`) never push the ones that do out of it */
 async function newestActions(ctx: ToolContext, filter: { requesterId?: string; channelId?: string; sinceHours: number }, keep: (row: ActionRow) => boolean): Promise<{ rows: ActionRow[]; mayBeMore: boolean }> {

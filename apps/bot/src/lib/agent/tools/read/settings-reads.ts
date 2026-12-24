@@ -199,11 +199,12 @@ async function aiSection(ctx: ToolContext): Promise<{ data: JsonObject; line: st
   const { antiNuke, aiModeration } = ctx.settings.moderation;
   const usd = (value: number) => Math.round(value * 10_000) / 10_000;
   return {
-    line: `AI cost today (UTC): $${spend.usd.toFixed(2)}${spend.budgetUsd === null ? ", with no daily budget set" : ` of $${spend.budgetUsd}`} for the whole bot. Anti-nuke is ${antiNuke ? "on" : "off"}. ${held.length ? `${count(held.length, "person is", "people are")} on hold.` : "Nobody who used ZARU's AI this week is on hold."}`,
+    // the whole bot's bill is only the home server's business
+    line: `${policy.home ? `AI cost today (UTC): $${spend.usd.toFixed(2)}${spend.budgetUsd === null ? ", with no daily budget set" : ` of $${spend.budgetUsd}`} for the whole bot. ` : ""}Anti-nuke is ${antiNuke ? "on" : "off"}. ${held.length ? `${count(held.length, "person is", "people are")} on hold.` : "Nobody who used ZARU's AI this week is on hold."}`,
     data: {
       agent: agentFlag(),
       thisServer: { home: policy.home, staffAgent: policy.agent, dailyLimitUsd: policy.dailyUsd },
-      spendToday: { day: spend.day, usd: usd(spend.usd), calls: spend.calls, budgetUsd: spend.budgetUsd, byJob: Object.fromEntries(Object.entries(spend.byJob).map(([job, value]) => [job, usd(Number(value))])) },
+      spendToday: !policy.home ? null : { day: spend.day, usd: usd(spend.usd), calls: spend.calls, budgetUsd: spend.budgetUsd, byJob: Object.fromEntries(Object.entries(spend.byJob).map(([job, value]) => [job, usd(Number(value))])) },
       thisServerToday: today ? { usd: usd(today.costUsd), webSearches: today.webSearches } : null,
       limits: {
         memberDailyAnswers: caps.memberDailyAnswers,

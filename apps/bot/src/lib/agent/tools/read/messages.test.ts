@@ -138,6 +138,18 @@ describe("read_messages", () => {
     expect(await refusalAs(world, world.members.member, "read_messages", read)).toMatch(/Read Message History/);
   });
 
+  it("reads an age-restricted channel for members only from another one, threads included, and for staff anywhere", async () => {
+    const { general } = world.channels;
+    const { member, mod } = world.members;
+    const adults = world.home.addChannel({ name: "adults" });
+    const thread = world.home.addThread({ name: "late", parentId: adults.id });
+    Object.assign(adults, { nsfw: true });
+    for (const id of [adults.id, thread.id]) expect(await refusalAs(world, member, "read_messages", { ...read, channel: `<#${id}>` })).toMatch(/is age-restricted/);
+    expect(await refusalAs(world, mod, "read_messages", { ...read, channel: `<#${adults.id}>` })).toBeNull();
+    Object.assign(general, { nsfw: true });
+    expect(await refusalAs(world, member, "read_messages", { ...read, channel: `<#${adults.id}>` })).toBeNull();
+  });
+
   it("names a webhook's author as a webhook", async () => {
     world.home.addMessage(world.channels.general.id, { authorId: "700000000000000001", content: "beep", webhookId: "700000000000000001", at: Date.now() - MINUTE });
     const outcome = await callAs(world, world.members.member, "read_messages", { ...read, limit: 1 });
@@ -234,6 +246,13 @@ describe("search_messages", () => {
     const outcome = await callAs(world, world.members.mod, "search_messages", { ...search, query: "", channel: "general", has: "invite" });
     expect(outcome.data).toMatchObject({ count: 0, total: null, truncated: true });
     expect(outcome.summary).toContain("There may be older ones.");
+  });
+
+  it("says there may be more after a full page, however few of its hits it shows", async () => {
+    const { general } = world.channels;
+    answer(hit(general.id, "join https://discord.gg/abcdef", 1), ...Array.from({ length: 24 }, (_, i) => hit(general.id, "read https://discord.com/terms", i + 2)));
+    const outcome = await callAs(world, world.members.mod, "search_messages", { ...search, query: "", has: "invite" });
+    expect(outcome.data).toMatchObject({ count: 1, total: null, truncated: true });
   });
 
   it("falls back on a 202 to the last hundred messages of the named channel, or of here", async () => {

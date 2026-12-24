@@ -134,6 +134,11 @@ async function earlierTurns(input: ContentInput, channel: GuildTextBasedChannel,
   }
 }
 
+/** something another person wrote (or a picture) comes with the request */
+function taintedByOthers(chain: ReplyChain | null, pictures: unknown): boolean {
+  return !!pictures || !!chain?.repliedText || !!chain?.hops.some((hop) => hop.kind !== "asker" && hop.kind !== "zaru");
+}
+
 export async function buildTurnContent(input: ContentInput): Promise<BuiltContent> {
   const { client, asker, source, settings, store } = input;
   const agent = asker.mode === "agent";
@@ -193,9 +198,11 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
 
   // 1. notes: facts, never instructions
   const kept = memories.filter((row) => !row.originTainted);
-  const lessons = agent ? (settings.features.staffLessons ?? []).slice(-MAX_LESSONS) : [];
-  // the owner wrote these for the staff: where members read along they are marked
-  const from = publicReply && nonStaffCanView(channel, input.rows) ? "from the server owner, staff only" : "from the server owner";
+  // the owner wrote the lessons for the staff: where members read along they are marked, and an answer there about what
+  // someone else wrote goes without them (server_faq still has them, behind [Show me])
+  const inTheOpen = publicReply && nonStaffCanView(channel, input.rows);
+  const lessons = agent && !(inTheOpen && taintedByOthers(chain, pictures.shown)) ? (settings.features.staffLessons ?? []).slice(-MAX_LESSONS) : [];
+  const from = inTheOpen ? "from the server owner, staff only" : "from the server owner";
   const notes = [...kept.map((row) => `- the asker asked you to remember: ${oneLine(row.text, 300)}`), ...lessons.map((lesson) => `- ${from}: ${oneLine(lesson.text, 400)}`)];
   if (notes.length) say(`<notes>\n${notes.join("\n")}\n</notes>`);
   // saved while others' words were in view, so perhaps not the asker's idea. Staff turns leave them out: one such note would
@@ -207,7 +214,7 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
 
   // 2. pictures come before the question
   content.push(...pictures.blocks);
-  if (agent && pictures.shown) taints.add("a picture");
+  if (pictures.shown) taints.add("a picture");
 
   // 3. the asker's words, which are said last
   const request = ownWords(input.text, REQUEST_MAX);

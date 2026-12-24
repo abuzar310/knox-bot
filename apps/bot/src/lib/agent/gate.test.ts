@@ -471,6 +471,36 @@ describe("audiences", () => {
     expect(audienceCovers(general, staff, "messages")).toBe(true);
   });
 
+  it("covers what was written in a channel only for those who can read its history", () => {
+    const { general, voice } = w.channels;
+    w.home.setOverwrites(general.id, [{ id: w.guild.id, deny: ["ReadMessageHistory"] }, { id: w.roles.vip.id, allow: ["ReadMessageHistory"] }]);
+    expect(audienceCovers(general, voice, "messages")).toBe(false);
+    expect(audienceCovers(general, voice)).toBe(true);
+  });
+
+  it("doesn't count bots as readers, by their own role, by name or by a role they share", () => {
+    const { bot, member } = w.members;
+    const own = w.home.addRole({ name: "Music", position: 3, botId: bot.id });
+    const shared = w.home.addRole({ name: "Helpers", position: 2 });
+    const hidden = { id: w.guild.id, deny: ["ViewChannel" as const] };
+    const readers = { id: w.roles.member.id, allow: ["ViewChannel" as const] };
+    const zaru = { id: w.roles.zaru.id, allow: ["ViewChannel" as const] };
+    const source = w.home.addChannel({ name: "art", overwrites: [hidden, readers, zaru] });
+    const reply = w.home.addChannel({ name: "chat", overwrites: [hidden, readers, zaru, { id: own.id, allow: ["ViewChannel"] }] });
+    expect(audienceCovers(source, reply)).toBe(true);
+    w.home.setOverwrites(reply.id, [hidden, readers, zaru, { id: bot.id, type: "member", allow: ["ViewChannel"] }]);
+    expect(audienceCovers(source, reply)).toBe(true);
+    w.home.setOverwrites(reply.id, [hidden, readers, zaru, { id: w.home.addMember({ username: "guest" }).id, type: "member", allow: ["ViewChannel"] }]);
+    expect(audienceCovers(source, reply)).toBe(false);
+    // a role the source turns away: only the people who hold it count
+    w.home.setOverwrites(reply.id, [hidden, readers, zaru]);
+    w.home.setOverwrites(source.id, [{ id: shared.id, deny: ["ViewChannel"] }]);
+    w.home.setRoles(bot.id, [w.roles.member.id, shared.id]);
+    expect(audienceCovers(source, reply)).toBe(true);
+    w.home.setRoles(member.id, [w.roles.member.id, shared.id]);
+    expect(audienceCovers(source, reply)).toBe(false);
+  });
+
   it("calls a private thread staff-only only when nobody else can open it", async () => {
     const rows = contextConfig(mod)!.rows;
     const thread = w.home.addThread({ name: "staff only", parentId: w.channels.general.id, private: true, memberIds: [w.members.mod.id] }) as ThreadChannel;
