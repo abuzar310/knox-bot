@@ -13,7 +13,7 @@ import { chatOnCooldown, greetingReply, makerReply, ownershipRefusal } from "../
 import { isScamSweepOrder } from "../assistant/run.js";
 import { currentApiFlags } from "../claude.js";
 import { postAuditLog } from "./audit.js";
-import { capLine, checkTurnCaps } from "./caps.js";
+import { capLine, checkTurnCaps, heldBack } from "./caps.js";
 import { buildTurnContent, type TurnSource } from "./context/content.js";
 import { systemFor } from "./context/prompts.js";
 import { isStop, isThanks, rememberAnswer, thumbsUp, type AgentTurnInput } from "./entry.js";
@@ -58,12 +58,13 @@ function whoIs(config: Config, member: GuildMember, channelId: string, entry: Tu
   let mode: AgentMode = entry === "ai_channel" || denied ? "answer" : asker.mode;
   // nothing older answers /ask or a reply, so where staff turns are switched off they get answers like everyone
   if (mode === "agent" && (entry === "slash_ask" || entry === "reply") && !agentEnabledFor("agent")) mode = "answer";
+  const held = mode === "answer" ? heldBack(member, asker, config.settings.moderation, Date.now()) : null;
   return {
     asker: { ...asker, mode },
     mode,
     enabled: agentEnabledFor(mode),
     blocked: mode === "answer" && !asker.isGuildOwner && overrideDecision(member, "ask", config.overrides) === "deny",
-    heldBack: mode === "answer" ? heldBack(member, asker, config.settings, Date.now()) : null,
+    heldBack: held ? capLine(held.reason, held.until) : null,
   };
 }
 
@@ -77,17 +78,6 @@ export function whoAsks(client: KnoxClient, member: GuildMember, channelId: stri
 export function othersCanRead(client: KnoxClient, channel: TextBasedChannel | null): boolean {
   const config = channel && !channel.isDMBased() ? client.guildConfig.peek(channel.guild.id) : undefined;
   return !config || isConfigUnknown(config.permissionRows) || nonStaffCanView(channel as GuildBasedChannel, config.permissionRows);
-}
-
-/** too new here, or the server is under a raid: decided before anything is said, so a raider learns nothing (§3.2 step 4) */
-function heldBack(member: GuildMember, asker: Asker, { moderation }: GuildSettings, now: number): string | null {
-  if (asker.rank === "mod" || asker.rank === "admin" || asker.rank === "owner") return null;
-  const caps = agentCaps();
-  const from = Math.max((member.joinedTimestamp ?? 0) + caps.newMemberMinutes * 60_000, member.user.createdTimestamp + caps.newAccountDays * 86_400_000);
-  if (from > now) return capLine("new_member", from);
-  const raidEnds = moderation.raidModeUntil ? Date.parse(moderation.raidModeUntil) : NaN;
-  if (moderation.raidMode && !(raidEnds <= now)) return capLine("raid", Number.isFinite(raidEnds) ? raidEnds : null);
-  return moderation.lockdownChannelIds.length ? capLine("raid", null) : null;
 }
 
 // ───────────────────────────────────────────────────────────── one turn per person

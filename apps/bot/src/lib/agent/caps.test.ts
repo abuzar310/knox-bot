@@ -77,8 +77,14 @@ describe("who gets no answers", () => {
     w.settings.moderation.raidModeUntil = new Date(at - 1).toISOString();
     ok(await ask()).release();
     w.settings.moderation.raidMode = false;
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["SendMessages"] }]);
     w.settings.moderation.lockdownChannelIds = [w.channels.general.id];
     expect(no(await ask()).reason).toBe("raid");
+  });
+
+  it("answers members once the channels of an old lockdown are open again", async () => {
+    w.settings.moderation.lockdownChannelIds = [w.channels.general.id, nextId()];
+    ok(await ask()).release();
   });
 
   it("rests a member's AI for an hour after five refusals in an hour", async () => {

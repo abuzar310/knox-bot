@@ -1,7 +1,8 @@
 // Who gets an AI turn right now, and what it may still spend (design.md §3.2, §3.6): the new-member and raid rules,
 // running turns, the channel's pace, the day's caps per member, staff member and server, and the budget. The caller
 // must call release() when the turn has ended, however it ended.
-import type { Guild, GuildMember } from "discord.js";
+import { PermissionFlagsBits, type Guild, type GuildMember } from "discord.js";
+import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../client.js";
 import { AI_LIMITS, makeAiBudget } from "../ai-reply-guard.js";
 import { blockedFor, claudeOnlyBusy, claudePausedUntil } from "../claude.js";
@@ -162,6 +163,23 @@ function tellOnce(key: string, at: number): boolean {
 const nextUtcMidnight = (at: number): number => (Math.floor(at / DAY) + 1) * DAY;
 const isStaff = (asker: Asker): boolean => asker.rank === "mod" || asker.rank === "admin" || asker.rank === "owner";
 
+/** a lockdown that somebody opened by hand in Discord stays on record: it counts while one of its channels is really closed */
+function lockedDown(guild: Guild, channelIds: readonly string[]): boolean {
+  return channelIds.some((id) => guild.channels.cache.get(id)?.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.SendMessages) === false);
+}
+
+/** why a member gets no answer right now, before anything is counted or said: they are too new here, or the server is under a raid */
+export function heldBack(member: GuildMember, asker: Asker, moderation: GuildSettings["moderation"], now: number): { reason: "new_member" | "raid"; until: number | null } | null {
+  if (isStaff(asker)) return null;
+  const caps = agentCaps();
+  const from = Math.max((member.joinedTimestamp ?? 0) + caps.newMemberMinutes * MINUTE, member.user.createdTimestamp + caps.newAccountDays * DAY);
+  if (from > now) return { reason: "new_member", until: from };
+  const raidEnds = moderation.raidModeUntil ? Date.parse(moderation.raidModeUntil) : NaN;
+  // raid mode is switched off by a job: past its end it no longer counts, even before the job ran
+  if (moderation.raidMode && !(raidEnds <= now)) return { reason: "raid", until: Number.isFinite(raidEnds) ? raidEnds : null };
+  return lockedDown(member.guild, moderation.lockdownChannelIds) ? { reason: "raid", until: null } : null;
+}
+
 /** caps, concurrency slots (release() when the turn ends) and the new-member / raid rules; DB counts only after the reply is deferred */
 export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; member: GuildMember; asker: Asker; mode: AgentMode; channelId: string; now?: Date }): Promise<CapDecision> {
   const { store, guild, member, asker, mode, channelId } = input;
@@ -178,14 +196,9 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
 
   if (mode === "answer") {
     if (!isStaff(asker)) {
-      const settled = (member.joinedTimestamp ?? 0) + caps.newMemberMinutes * MINUTE;
-      const aged = member.user.createdTimestamp + caps.newAccountDays * DAY;
-      if (settled > at || aged > at) return no("new_member", Math.max(settled, aged));
       const { moderation } = (await (guild.client as KnoxClient).guildConfig.get(guild.id)).settings;
-      const raidEnds = moderation.raidModeUntil ? Date.parse(moderation.raidModeUntil) : NaN;
-      // raid mode is switched off by a job: past its end it no longer counts, even before the job ran
-      if (moderation.raidMode && !(raidEnds <= at)) return no("raid", Number.isFinite(raidEnds) ? raidEnds : null);
-      if (moderation.lockdownChannelIds.length) return no("raid", null);
+      const held = heldBack(member, asker, moderation, at);
+      if (held) return no(held.reason, held.until);
     }
     const rests = pausedUntil.get(who);
     if (ahead(rests, at)) return no("paused", rests!);
