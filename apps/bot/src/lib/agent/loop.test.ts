@@ -19,6 +19,7 @@ import { createRegistry, readTool } from "./registry.js";
 import { resolveMember, targetOf } from "./resolve.js";
 import { resetRestGuardForTests } from "./rest-guard.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "./runtime.js";
+import { withAnswerLimit } from "./store-db.js";
 import { baseFor, createWorld, fakeTool, nextId, type World } from "./testing/fakes.js";
 import {
   calls,
@@ -419,6 +420,17 @@ describe("endings", () => {
     const { result, claude } = await turn([says("x")], { signal: AbortSignal.abort() });
     expect(result.status).toBe("stopped");
     expect(claude.requests).toHaveLength(0);
+  });
+
+  it.each(["record", "finish"] as const)("ends within its time when the ledger doesn't answer (%s)", async (call) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.spyOn(w.store.actions, call).mockReturnValue(new Promise<never>(() => undefined));
+    w.store = withAnswerLimit(w.store, 15_000);
+    let ended = false;
+    const asked = turn([calls(toolUse("fake_poke", { id: "a" })), says("ok")]).finally(() => (ended = true));
+    await vi.advanceTimersByTimeAsync(AGENT_LIMITS.agent.wallClockMs);
+    expect(ended).toBe(true);
+    expect((await asked).result.status).toBe("answered");
   });
 
   it("says when AI is back when the day's budget is used up", async () => {
