@@ -95,9 +95,9 @@ const isLocal = (host: string): boolean => host === "localhost" || host === "127
 
 // ───────────────────────────────────────────────────────────── invites
 
-/** the invite rule of automod with the address in front, the test clients, and the redirect hosts that only serve invites */
+/** the invite rule of automod with the address in front, the test clients, the redirect hosts that only serve invites, and the pages of server lists that lead straight into one server */
 const INVITES = new RegExp(
-  String.raw`(?:https?:\/\/)?(?:(?<![a-z0-9-])[a-z0-9-]{1,63}\.){0,5}(?:${INVITE.source}|discord\.com\/invite\/[a-z0-9-]+|(?:dsc\.gg|invite\.gg|discord\.(?:io|li|me|link))\/[a-z0-9-]+)[^\s)>\]]*`,
+  String.raw`(?:https?:\/\/)?(?:(?<![a-z0-9-])[a-z0-9-]{1,63}\.){0,5}(?:${INVITE.source}|discord\.com\/invite\/[a-z0-9-]+|(?:dsc\.gg|invite\.gg|discord\.(?:io|li|ly|me|link)|(?:discord|discordbotlist)\.com\/servers|disboard\.org\/(?:[a-z-]{1,10}\/)?server(?:\/join)?)\/[a-z0-9-]+)[^\s)>\]]*`,
   "gi",
 );
 const INVITE_TEST = new RegExp(INVITES.source, "i");

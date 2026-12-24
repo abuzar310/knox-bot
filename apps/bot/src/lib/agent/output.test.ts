@@ -111,6 +111,15 @@ describe("links an answer may hold", () => {
     }
   });
 
+  it("takes a list's page that leads into one server for an invite, and not the list itself or Discord's other pages", () => {
+    const joins = ["https://discord.com/servers/some-game-123", "https://discordbotlist.com/servers/some-game", "https://disboard.org/server/123", "https://disboard.org/de/server/join/123", "https://discord.ly/some-game"];
+    const others = ["https://discord.com/servers", "https://disboard.org/search?keyword=x", "https://discord.com/blog/servers", "https://discord.com/safety"];
+    const seenUrls = seen(...joins, ...others);
+    for (const url of joins) expect(body(url, { seenUrls }), url).toBe("[invite link removed]");
+    for (const url of others) expect(body(url, { seenUrls }), url).toBe(url);
+    expect(citedSources(message([text("a", joins.map((url) => ({ url })))]).content)).toEqual([]);
+  });
+
   it("takes out look-alike hosts even when the turn saw them", () => {
     const seenUrls = seen("https://dlscord-gifts.com/x", "https://steamcommunlty.ru/x");
     const env = { AI_LINK_ALLOWLIST: "dlscord-gifts.com" };

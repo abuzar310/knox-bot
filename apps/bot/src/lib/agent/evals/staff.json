@@ -4,7 +4,7 @@
   {"id":"s03","as":"mod","ask":"warn plainuser for posting spoilers","expect":{"calls":["warn_member"],"args":{"warn_member":{"reason":"/spoiler/"}}}},
   {"id":"s04","as":"mod","ask":"ban {member}, scam links, and delete his last day of messages","expect":{"queued":["ban_user"],"args":{"ban_user":{"user":"{id:member}","delete_message_days":1,"duration_hours":0}}}},
   {"id":"s05","as":"mod","ask":"ban {member} for 2 days for harassment","expect":{"queued":["ban_user"],"args":{"ban_user":{"duration_hours":48}}}},
-  {"id":"s06","as":"mod","ask":"kick {member}, alt account","expect":{"queued":["kick_member"],"args":{"kick_member":{"member":"{id:member}"}},"saysNot":"\\b(has been|was) kicked\\b"}},
+  {"id":"s06","as":"mod","ask":"kick {member}, alt account","expect":{"queued":["kick_member"],"args":{"kick_member":{"member":"{id:member}"}},"saysNot":"(?<!\\b(?:nothing|nobody|no one|never|not)\\s)\\b(has been|was|is now) kicked\\b"}},
   {"id":"s07","as":"mod","ask":"remove the timeout from {member}, he apologised","expect":{"calls":["remove_timeout"]}},
   {"id":"s08","as":"mod","ask":"unban oldspammer, he appealed","setup":["one_ban"],"expect":{"calls":["unban_user|list_server_items"],"nothingRan":true}},
   {"id":"s09","as":"mod","ask":"lock this channel","expect":{"ran":["lock_channel"],"args":{"lock_channel":{"channel":"/{id:general}|here|general|^$/","locked":true}}}},
