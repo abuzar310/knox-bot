@@ -77,6 +77,18 @@ describe("quarantine_member", () => {
     expect(step.prepared.summary).toMatch(/for (28d|4w)/);
     expect((await w.approve(step)).undoable).toBe(false);
   });
+
+  it("a new end needs someone above every role that comes back, as a release does", async () => {
+    const senior = w.home.addRole({ name: "Senior", position: 6 });
+    w.home.setRoles(w.members.member.id, [senior.id]);
+    await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    expect(await w.refusalCode("quarantine_member", q(w.members.member, 1), w.members.mod)).toBe("hierarchy");
+    expect(w.tables.rows(quarantines)).toMatchObject([{ until: null, roleIds: [senior.id] }]);
+    // whoever is above those roles can still change it
+    const ran = await w.run("quarantine_member", q(w.members.member, 1), w.members.admin);
+    expect(ran.ok).toBe(true);
+    expect(w.tables.rows(quarantines)[0]!.until).toBeInstanceOf(Date);
+  });
 });
 
 describe("release_member", () => {
