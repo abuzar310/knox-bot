@@ -525,7 +525,7 @@ const staffList = readTool<Record<string, never>>({
   name: "staff_list",
   group: "lookup",
   description:
-    "Who the staff are (by ZARU rank and role) and how members can reach them: the ticket panel, modmail, the appeal channel. Use it when someone needs a human, asks who the mods are, or asks for something only staff can do.",
+    "Who the staff are (by ZARU rank and role) and how members can reach them: the ticket panel, modmail, the appeal channel. Use it when someone needs a human, asks who the mods are, or asks for something only staff can do. Name people as <@id>, not as counts.",
   inputSchema: toolSchema({}),
   input: z.object({}).strict(),
   modes: BOTH_MODES,
@@ -569,7 +569,7 @@ const staffList = readTool<Record<string, never>>({
     const hasTickets = community && !!settings.features.ticketCategoryId;
     const hasModmail = community && !!settings.features.modmailChannelId;
     const ways = [
-      ...(hasTickets ? ["open a ticket with the button on the ticket panel"] : []),
+      ...(hasTickets ? [`open a ticket with the button on the ticket panel${staffTurn(ctx) ? "" : " (this answer also carries a [Talk to staff] button that opens one)"}`] : []),
       ...(hasModmail ? ["send ZARU a DM, which reaches the staff as modmail"] : []),
       ...(appeal ? [`appeal a punishment in <#${appeal.id}>`] : []),
     ];

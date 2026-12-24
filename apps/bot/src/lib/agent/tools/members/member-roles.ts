@@ -213,6 +213,13 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     if (role === null) throw new ToolRefusal("not_found", "That role doesn't exist yet.");
     const { line } = await legacy(ctx, { type: action === "add" ? "give_role" : "remove_role", args: { member, role } }, reason);
     await untilSeen(() => ctx.guild.members.cache.get(member)?.roles.cache.has(role) !== (action === "remove"));
+    // the timer of an earlier temporary role would take away this same role if they get it for good later
+    if (action === "remove") {
+      await ctx.client.db
+        .delete(tempRoles)
+        .where(tempRow(ctx, member, role))
+        .catch((err: unknown) => ctx.log.warn({ err }, "the timer of a temporary role could not be cleared"));
+    }
     return {
       ok: true,
       summary: action === "add" ? `<@${member}> now has <@&${role}>` : `<@${member}> no longer has <@&${role}>`,
