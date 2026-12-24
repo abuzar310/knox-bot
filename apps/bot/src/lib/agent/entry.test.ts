@@ -423,10 +423,12 @@ describe("members and staff", () => {
   });
 
   it("offers the ticket form when a member needs the staff", async () => {
+    // loaded before the clock is moved: the area has only seconds to answer
+    await import("./kb/contact.js");
     w.settings.features.ticketCategoryId = w.channels.category.id;
     answers(calls(toolUse("staff_list")), says("The mods can help."));
     await start(w.members.member, "i need a human pls");
-    expect(buttons(last())).toEqual(["knox:ticket:open"]);
+    expect(buttons(last())).toEqual([expect.stringMatching(/^knox:ai:kb:staff:.+:question$/)]);
 
     await vi.advanceTimersByTimeAsync(5_000);
     w.settings.features.ticketCategoryId = null;
