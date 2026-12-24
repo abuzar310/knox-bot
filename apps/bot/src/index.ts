@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Agent, setGlobalDispatcher } from "undici";
-import { ActivityType, Events } from "discord.js";
+import { ActivityType, Events, type Message } from "discord.js";
 import { eq } from "drizzle-orm";
 import { applyMigrations, createDb, guilds } from "@knox/db";
 import { acquireInstanceLock, type InstanceLock } from "./lib/instance-lock.js";
@@ -22,6 +22,9 @@ import { publishApplicationProfile, applyBotDisplayName } from "./lib/about.js";
 import { cutGatewaySocket, dropGatewaySession, replaceGatewayShard } from "./lib/gateway-recover.js";
 import { createGatewayWatch } from "./lib/gateway-watch.js";
 import { catchUpRecentPrefix, noteLiveMessage } from "./lib/prefix-message.js";
+import { routeZaruSentence } from "./lib/prefix-zaru.js";
+import { stopRunningTurns } from "./lib/agent/entry.js";
+import { agentEnabledFor } from "./lib/agent/flags.js";
 
 dns.setDefaultResultOrder("ipv4first");
 if (process.env.RENDER) {
@@ -115,9 +118,10 @@ client.on(Events.ShardDisconnect, (event, shardId) => {
 client.on(Events.ShardResume, (shardId) => {
   logger.info({ shardId }, "shard resume");
 });
+const migrated = applyMigrations(env.DATABASE_URL);
 try {
   await Promise.race([
-    applyMigrations(env.DATABASE_URL),
+    migrated,
     new Promise((_, reject) => {
       setTimeout(() => reject(new Error("migrate timeout")), 8_000);
     }),
@@ -131,6 +135,22 @@ client.db = db;
 client.pool = pool;
 client.guildConfig = new GuildConfigCache(db);
 
+// ZARU's AI starts beside the bot and never holds it up: it waits for the migration itself, however long that takes,
+// and until it is ready (or when it can't start) every entry point answers as it did before the AI. With AI_AGENT=off
+// nothing of it is loaded.
+const aiReady: Promise<boolean> =
+  agentEnabledFor("answer") || agentEnabledFor("agent")
+    ? migrated
+        // a failed migration is logged above; the tables may still be there from an earlier start
+        .catch(() => undefined)
+        .then(() => import("./lib/agent/init.js"))
+        .then(({ initAgentRuntime }) => initAgentRuntime(client))
+        .catch((error) => {
+          logger.error({ err: error }, "ZARU's AI could not be loaded");
+          return false;
+        })
+    : Promise.resolve(false);
+
 // ---------------------------------------------------------------- process safety
 // Ctrl-C, a supervisor's stop, or a crash: leave voice and Discord cleanly, close the database, then exit.
 // An uncaught error exits non-zero so the launcher restarts a fresh process instead of limping on.
@@ -141,6 +161,8 @@ async function shutdown(code: number, why: string) {
   logger.info({ code, why }, "shutting down");
   const hardStop = setTimeout(() => process.exit(code), 8_000);
   hardStop.unref();
+  // answers still being written get a last line while Discord and the database are there to take it
+  await stopRunningTurns().catch((error) => logger.warn({ err: error }, "running AI turns could not be stopped"));
   try {
     await client.destroy();
   } catch (error) {
@@ -221,7 +243,10 @@ for (const mod of modules) {
     client.commands.set(command.data.name, command);
   }
   for (const event of mod.events ?? []) {
-    const runner = (...args: unknown[]) => event.execute(...args);
+    const run = (...args: unknown[]) => event.execute(...args);
+    // the core module's message handler is the prefix router: "zaru lock this channel, …" is a sentence for the AI,
+    // not /lock with a reason
+    const runner = mod.id === "core" && event.name === Events.MessageCreate ? (...args: unknown[]) => routeZaruSentence(args[0] as Message, client, () => run(...args)) : run;
     // discord.js event unions are too wide for dynamic module binding
     const emitter = client as unknown as {
       on: (event: string, listener: (...args: unknown[]) => void) => void;
@@ -246,6 +271,15 @@ client.on(Events.MessageCreate, (message) => noteLiveMessage(message.id));
 setInterval(() => client.sweepStale(), 10 * 60_000).unref();
 
 client.once(Events.ClientReady, async (readyClient) => {
+  // whatever the AI left "running" before this moment was cut off by the restart
+  const startedAt = new Date();
+  void aiReady.then(async (ready) => {
+    if (!ready) return;
+    const { recoverAgent } = await import("./lib/agent/init.js");
+    await recoverAgent(client, startedAt);
+  }).catch((error) => {
+    logger.error({ err: error }, "AI steps a restart cut off could not be closed");
+  });
   gatewayWasReady = true;
   logger.info({ user: readyClient.user.tag }, `${readyClient.user.username} online`);
   readyClient.user.setPresence({

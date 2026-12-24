@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Collection } from "discord.js";
 import type { KnoxClient } from "../client.js";
 
-vi.mock("./prefix-zaru.js", () => ({ handlePrefixZaruChat: vi.fn(async () => undefined), prefixGamesHint: vi.fn(() => ({})) }));
+vi.mock("./prefix-zaru.js", () => ({ handlePrefixZaruChat: vi.fn(async () => undefined), prefixGamesHint: vi.fn(() => ({})), sentenceForAi: vi.fn(async () => null) }));
 vi.mock("./assistant/run.js", () => ({ mayCommand: vi.fn(async () => false) }));
 vi.mock("./music-request.js", () => ({ runMusicAsk: vi.fn(async () => false) }));
 vi.mock("../interactions/command-dispatch.js", () => ({ executeChatCommand: vi.fn(async () => undefined) }));
@@ -12,7 +12,8 @@ vi.mock("../modules/admin/events/assistant.js", () => ({
 }));
 
 const { catchUpRecentPrefix, handlePrefixMessage, noteLiveMessage, prefixRouterTakes } = await import("./prefix-message.js");
-const { handlePrefixZaruChat } = await import("./prefix-zaru.js");
+const { handlePrefixZaruChat, sentenceForAi } = await import("./prefix-zaru.js");
+const { executeChatCommand } = await import("../interactions/command-dispatch.js");
 const chat = vi.mocked(handlePrefixZaruChat);
 
 const snowflake = (ms: number) => ((BigInt(ms) - 1420070400000n) << 22n).toString();
@@ -81,6 +82,15 @@ describe("catch-up after a reconnect", () => {
     await catchUpRecentPrefix(setup(["zaru, how are you"]).client);
     expect(chat).toHaveBeenCalledTimes(1);
     expect(chat.mock.calls[0]![2]).toBe("how are you");
+  });
+
+  it("gives the AI a missed sentence that starts with a command's name, as it does live", async () => {
+    const { client } = setup(["zaru lock this channel, they are fighting"]);
+    client.commands.set("lock", { data: { name: "lock", toJSON: () => ({}) } } as never);
+    vi.mocked(sentenceForAi).mockResolvedValueOnce({ text: "lock this channel, they are fighting", entry: "zaru_word" });
+    await catchUpRecentPrefix(client);
+    expect(chat.mock.calls.map((call) => call[2])).toEqual(["lock this channel, they are fighting"]);
+    expect(executeChatCommand).not.toHaveBeenCalled();
   });
 
   it("a message the catch-up already ran is not run again when the gateway delivers it late", async () => {
