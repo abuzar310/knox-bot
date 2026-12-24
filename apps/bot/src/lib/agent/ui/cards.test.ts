@@ -5,7 +5,7 @@ import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, fakeTool, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlannedStep, PlanRecord, Prepared } from "../types.js";
-import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, ownTexts, progressCard, resultCard, rowsOf, safeLine, showButton, ticketButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
+import { CANCELLED, CARD_TITLE, REPLACED, approvalCard, approveButtons, closeCard, closedCard, cutLine, doneBlock, markUndone, ownTexts, progressCard, resultCard, rowsOf, safeLine, showButton, ticketButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
 const ASKER = "500000000000000001";
@@ -98,6 +98,7 @@ describe("the approval card", () => {
     expect(embed.data.footer?.text).toBe("plan #k3f9a2m1qz");
     expect(buttons.map((b) => b.toJSON())).toMatchObject([
       { custom_id: "knox:ai:ok:k3f9a2m1qz", label: "Approve", style: ButtonStyle.Danger },
+      { custom_id: "knox:ai:edit:k3f9a2m1qz", label: "Change...", style: ButtonStyle.Secondary },
       { custom_id: "knox:ai:no:k3f9a2m1qz", label: "Cancel", style: ButtonStyle.Secondary },
     ]);
   });
@@ -242,6 +243,30 @@ describe("the approval card", () => {
   });
 });
 
+describe("[Change...]", () => {
+  const two = [step(1, {}), step(2, {})];
+  const labels = (buttons: ReturnType<typeof approveButtons>) => buttons.map((b) => (b.toJSON() as { label: string }).label);
+
+  it("stands on a card with two or more steps, and not on one that takes earlier actions back", () => {
+    expect(labels(approvalCard(plan([step(1, {})]), {}).buttons)).toEqual(["Approve", "Cancel"]);
+    expect(labels(approvalCard(plan(two), {}).buttons)).toEqual(["Approve", "Change...", "Cancel"]);
+    expect(labels(approvalCard(plan(two.map((s) => ({ ...s, undoOf: s.step }))), {}).buttons)).toEqual(["Approve", "Cancel"]);
+  });
+
+  it("is there only while the card waits", async () => {
+    const w = createWorld();
+    const p = plan(two);
+    const waiting = approvalCard(p, {});
+    const message = await w.channels.general.send({ embeds: [waiting.embed], components: rowsOf([...waiting.buttons, showButton("turn1")]) });
+    const after = (card: Parameters<typeof withPlanCard>[2]) => withPlanCard(message, p.id, card).components.flatMap((row) => row.toJSON().components.map((c) => (c as { label?: string }).label));
+    const results = [{ step: 1, ok: true, line: "✅ a", actionId: 1 }, { step: 2, ok: true, line: "✅ b", actionId: 2 }];
+    expect(after(waiting)).toEqual(["Approve", "Change...", "Cancel", "Show me"]);
+    expect(after(progressCard(p, { results: [], current: 1 }))).toEqual(["Stop", "Show me"]);
+    expect(after(resultCard(p, { title: "Done", results, undoable: true }))).toEqual(["Undo all", "Show me"]);
+    for (const line of [CANCELLED, REPLACED, "Expired. Ask again."]) expect(after(closedCard(p.id, line))).toEqual(["Show me"]);
+  });
+});
+
 describe("running and finished cards", () => {
   const p = plan([step(1, { effect: stepEffect({ grants: true, access: ["@everyone can now speak"] }) }), step(2, { summary: "second_thing" }), step(3, {})], { decidedBy: ASKER });
 
@@ -332,7 +357,16 @@ describe("editing a posted card", () => {
     const patch = withUndone(message, { turnId: "turn1" }, new Set([1]), THEM, true);
     expect(patch.embeds[1]!.data.description).toBe(`✅ did it · ↩️ undone by <@${THEM}>`);
     expect(patch.embeds[0]!.data.description).not.toContain("undone by");
-    expect(ids(patch)).toEqual([...approveButtons(p.id).map((b) => (b.toJSON() as { custom_id: string }).custom_id), "knox:ai:show:turn1"]);
+    expect(ids(patch)).toEqual([...approveButtons(p).map((b) => (b.toJSON() as { custom_id: string }).custom_id), "knox:ai:show:turn1"]);
+  });
+
+  it("closes a card by where its plan says it is, and leaves the rest of the message alone", async () => {
+    await closeCard(w.guild, { id: p.id, cardChannelId: message.channelId, cardMessageId: message.id }, REPLACED);
+    const now = await w.channels.general.messages.fetch({ message: message.id, force: true });
+    expect(now.embeds.map((e) => e.description)).toEqual([REPLACED, "✅ did it"]);
+    // a message that is gone, or a card that was never posted, is nothing to close
+    await closeCard(w.guild, { id: p.id, cardChannelId: message.channelId, cardMessageId: "600000000000000009" }, REPLACED);
+    await closeCard(w.guild, { id: p.id, cardChannelId: null, cardMessageId: null }, REPLACED);
   });
 
   it("leaves out the link previews Discord added", () => {

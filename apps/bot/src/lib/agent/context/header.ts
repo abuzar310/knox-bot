@@ -2,7 +2,7 @@
 // may do, where, what was replied to, and what the AI did here lately. It is a system block of its own, so the model
 // can trust every byte of it. That only holds while nothing a member can write gets in: people are ids, and the titles
 // of threads, ticket channels and join-to-create rooms are left out.
-import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type GuildTextBasedChannel } from "discord.js";
+import { ChannelType, PermissionFlagsBits, type Guild, type GuildBasedChannel, type GuildMember, type GuildTextBasedChannel } from "discord.js";
 import { and, eq } from "drizzle-orm";
 import { PERSONAL_TOOLS, type GuildSettings } from "@knox/config";
 import { tempVoiceChannels, tickets } from "@knox/db";
@@ -131,11 +131,11 @@ const ago = (at: Date, now: Date): string => {
 
 const CARD_STATE: Partial<Record<PlanRecord["status"], string>> = { pending: "WAITING for their tap, nothing ran yet", running: "running now", cancelled: "cancelled, nothing ran", expired: "expired, nothing ran" };
 
-/** the asker's cards that did nothing (yet), in ids only; what a card did is in the ledger */
+/** the asker's cards that did nothing (yet), in ids only; what a card did is in the ledger. The card's own id is what change_card takes */
 function cardLine(plan: PlanRecord, id: (value: string) => string, now: Date): string {
   const steps = plan.steps.slice(0, 5).map((step) => `${step.tool}${step.prepared.targets.length ? ` on ${step.prepared.targets.slice(0, 3).map((t) => id(t.id)).join(", ")}` : ""}`);
   const more = plan.steps.length - steps.length;
-  return `${steps.join(" + ")}${more > 0 ? ` and ${more} more` : ""} · ${ago(plan.createdAt, now)} in <#${id(plan.channelId)}> · ${CARD_STATE[plan.status]}`;
+  return `card ${plan.id}: ${steps.join(" + ")}${more > 0 ? ` and ${more} more` : ""} · ${ago(plan.createdAt, now)} in <#${id(plan.channelId)}> · ${CARD_STATE[plan.status]}`;
 }
 
 /** the ledger, in ids only: never a reason, a name or a text */
@@ -157,6 +157,15 @@ function actionLine(row: ActionRow, id: (value: string) => string, now: Date): s
 /** said next to the request, where it is kept better than among the rules of the system prompt */
 const FOLLOWS_UP =
   "follow-up: the asker replies to your own earlier answer, which is in <conversation>. Say only what it doesn't say yet: leave out every fact, price, warning, step, refusal reason, offer and introduction it already gave, also in other words. If they correct you or name another model, person or time, answer anew for that one. If they did one of the steps you gave, name the steps still open";
+
+/**
+ * What stands in this channel may be told in an answer written in `where`: it is the same place, only the asker reads the
+ * answer, or everyone who reads it can open that channel. `what`: ids of things there, or what was written there (gate.ts audienceCovers)
+ */
+export function mayName(guild: Guild, where: GuildBasedChannel, publicReply: boolean, channelId: string, what: "place" | "messages" = "place"): boolean {
+  const place = guild.channels.cache.get(channelId);
+  return channelId === where.id || (!!place && (!publicReply || audienceCovers(place, where, what)));
+}
 
 /** builds system[1] and returns the ids it names */
 export async function buildHeader(input: HeaderInput): Promise<{ text: string; ids: string[] }> {
@@ -203,16 +212,13 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
       lines.push("not for this asker: permanent roles, nicknames, role permissions, making or deleting channels and roles, server and ZARU settings. A ZARU admin can ask you for those; staff roles only the server owner can");
     }
     // what happened here, and what the asker had done elsewhere, unless this reply can be read by people who can't open that place
-    const mayName = (channelId: string): boolean => {
-      const place = guild.channels.cache.get(channelId);
-      return channelId === where.id || (!!place && (!input.publicReply || audienceCovers(place, where)));
-    };
+    const maySay = (channelId: string): boolean => mayName(guild, where, input.publicReply, channelId);
     const [recent, plans] = await Promise.all([
       soon(Promise.all([
         input.store.actions.recent(guild.id, { channelId: where.id, sinceHours: 24, limit: ACTION_SCAN }),
         input.store.actions.recent(guild.id, { requesterId: asker.userId, sinceHours: 24, limit: MAX_ACTIONS }),
       ]))
-        .then((lists) => [...new Map(lists.flat().filter((row) => mayName(row.channelId) && (row.requesterId === asker.userId || !PERSONAL_TOOLS.has(row.tool))).map((row) => [row.id, row])).values()].sort((a, b) => b.id - a.id).slice(0, MAX_ACTIONS))
+        .then((lists) => [...new Map(lists.flat().filter((row) => maySay(row.channelId) && (row.requesterId === asker.userId || !PERSONAL_TOOLS.has(row.tool))).map((row) => [row.id, row])).values()].sort((a, b) => b.id - a.id).slice(0, MAX_ACTIONS))
         .catch((err: unknown) => {
           logger.warn({ err, guildId: guild.id }, "the AI's recent actions could not be read for its context");
           return null;
@@ -222,7 +228,7 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
         return [];
       }),
     ]);
-    const cards = plans.filter((plan) => CARD_STATE[plan.status] && mayName(plan.channelId)).slice(0, MAX_CARDS);
+    const cards = plans.filter((plan) => CARD_STATE[plan.status] && maySay(plan.channelId)).slice(0, MAX_CARDS);
     if (cards.length) lines.push("the asker's recent cards that haven't run, newest first:", ...cards.map((plan) => `- ${cardLine(plan, id, now)}`));
     if (!recent) lines.push("your recent actions here or for the asker (24 h): could not be read just now");
     else if (!recent.length) lines.push("your recent actions here or for the asker (24 h): none");

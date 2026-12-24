@@ -6,6 +6,7 @@ import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { agentReady, isQuestion, isThanks, knownAnswer, startAgentTurn, thumbsUp, type KnownAnswer } from "../../../lib/agent/entry.js";
 import { agentRuntime } from "../../../lib/agent/runtime.js";
+import type { PlanRecord } from "../../../lib/agent/types.js";
 import { DEFAULT_PREFIX } from "../../../lib/prefix.js";
 import { prefixRouterTakes, replayedByCatchUp } from "../../../lib/prefix-message.js";
 import { extractInstruction } from "./assistant.js";
@@ -41,9 +42,29 @@ async function answerIn(guildId: string, messageId: string): Promise<KnownAnswer
   return row ? { turnId: row.id, guildId, userId: row.userId, at: row.createdAt.getTime() + (row.ms ?? 0) } : null;
 }
 
-/** the message still carries an [Approve] button */
-function waitsForApproval(message: Message | undefined): boolean {
-  return !!message?.components.some((row) => "components" in row && row.components.some((c) => "customId" in c && c.customId?.startsWith("knox:ai:ok:")));
+const APPROVE = "knox:ai:ok:";
+/** which card this message is, by its [Approve] button; null when it has none (any more) */
+function planOn(message: Message | null | undefined): string | null {
+  for (const row of message?.components ?? []) {
+    if (!("components" in row)) continue;
+    for (const c of row.components) if ("customId" in c && c.customId?.startsWith(APPROVE)) return c.customId.slice(APPROVE.length);
+  }
+  return null;
+}
+
+/** the plan behind a card, read by the id on its button; "over" when it can't be approved any more, null when nobody can say */
+async function waitingPlan(guildId: string, planId: string, messageId: string): Promise<PlanRecord | "over" | null> {
+  const store = agentRuntime()?.store;
+  if (!store) return null;
+  try {
+    const { cardNow } = await import("../../../lib/agent/change-card.js");
+    const plan = await cardNow(store, guildId, planId);
+    if (!plan || plan.cardMessageId !== messageId) return null;
+    return plan.status === "pending" ? plan : "over";
+  } catch (err) {
+    logger.warn({ err, guildId, planId }, "could not look up which card a reply belongs to");
+    return null;
+  }
 }
 
 const onlyGif = (text: string): boolean => /^https?:\/\/(?:(?:www\.)?tenor\.com|(?:media\.)?giphy\.com|klipy\.com)\/\S+$/i.test(text);
@@ -78,14 +99,30 @@ export const agentContinueEvent: KnoxBoundEvent = {
       await startAgentTurn({ client, source: { kind: "message", message }, text: words || "what is this?", entry, private: false });
     };
 
+    const onlyTheButton = () => message.reply({ content: ONLY_THE_BUTTON, allowedMentions: { parse: [], repliedUser: false } }).catch(() => undefined);
+
+    const replied = repliedId ? (channel.messages.cache.get(repliedId) ?? (await channel.messages.fetch(repliedId).catch(() => null))) : null;
+    const planId = planOn(replied);
+    let card = planId !== null;
+    if (planId && replied) {
+      const plan = await waitingPlan(guild.id, planId, replied.id);
+      // over, but nobody pressed its buttons since: a reply to it is like any other
+      if (plan === "over") card = false;
+      else if (plan?.requesterId === message.author.id) {
+        if (saysYes(words)) return void (await onlyTheButton());
+        if (sticker || onlyGif(words)) return void (await thumbsUp(message));
+        const { replyToCard } = await import("../../../lib/agent/ui/plan-edit.js");
+        if (await replyToCard({ client, store: agentRuntime()!.store, plan, card: replied, message: message as Message<true>, words })) return;
+      }
+    }
+
     const answer = repliedId ? await answerIn(guild.id, repliedId).catch((err: unknown) => void logger.warn({ err, guildId: guild.id }, "could not look up which answer a reply belongs to")) : null;
     if (answer) {
       const own = answer.userId === message.author.id;
       const age = message.createdTimestamp - answer.at;
       const named = mentioned || /\bzaru\b/i.test(words);
-      const card = waitsForApproval(channel.messages.cache.get(repliedId!));
       if (card && saysYes(words)) {
-        if (own) await message.reply({ content: ONLY_THE_BUTTON, allowedMentions: { parse: [], repliedUser: false } }).catch(() => undefined);
+        if (own) await onlyTheButton();
         return;
       }
       const thanks = isThanks(words) || onlyGif(words) || sticker;

@@ -13,7 +13,7 @@ vi.mock("../../../lib/agent/entry.js", async (original) => ({ ...(await original
 
 import { forgetAnswersForTests, rememberAnswer } from "../../../lib/agent/entry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../../../lib/agent/runtime.js";
-import { createWorld, nextId, type World } from "../../../lib/agent/testing/fakes.js";
+import { createWorld, nextId, plannedStep, waitingPlan, type World } from "../../../lib/agent/testing/fakes.js";
 import { logger } from "../../../logger.js";
 import { musicRequestEvent } from "../../music/events/requests.js";
 import { agentContinueEvent } from "./agent-continue.js";
@@ -217,6 +217,84 @@ describe("a card that waits for approval", () => {
     const card = zaruSaid("Done.", { answers: asker });
     await say(asker, "yes", { to: card });
     expect(posts()).toEqual([]);
+  });
+});
+
+describe("a reply to a card whose plan waits", () => {
+  const posts = () => w.discord.postsIn(w.channels.general.id).map((body) => body.content);
+  /** the card as Discord sends it along with a reply */
+  async function card(over: Parameters<typeof waitingPlan>[1] = {}) {
+    const { plan, card: message } = await waitingPlan(w, { requesterId: asker.id, ...over });
+    const [body] = w.discord.postsIn(w.channels.general.id).slice(-1);
+    const row = raw(w.discord.botId, "", { id: message.id, components: body.components, embeds: body.embeds });
+    rememberAnswer(message.id, { turnId: "another turn", guildId: w.guild.id, userId: asker.id, at: Date.now() });
+    return { plan, row };
+  }
+  const statusOf = async (id: string) => (await w.store.plans.get(w.guild.id, id))!.status;
+
+  it("cancels it with the words that say so, in English and Hinglish, without a turn", async () => {
+    for (const text of ["cancel", "stop", "never mind", "nvm", "rehne do", "mat karo", "cancel it please"]) {
+      const { plan, row } = await card();
+      await say(asker, text, { to: row });
+      expect([text, started(), await statusOf(plan.id), posts()]).toEqual([text, null, "cancelled", ["Cancelled. Nothing on the card ran."]]);
+      // said once more there is nothing left to cancel, so it is a reply like any other
+      await say(asker, text, { to: row });
+      expect([text, started()]).toEqual([text, `reply: ${text}`]);
+    }
+  });
+
+  it("says that only the button approves", async () => {
+    const { plan, row } = await card();
+    for (const text of ["yes", "ok", "approved, go ahead", "haan kar do"]) {
+      await say(asker, text, { to: row });
+      expect([text, started(), posts()]).toEqual([text, null, ["Words don't approve anything: only the **Approve** button on the card does."]]);
+    }
+    expect(await statusOf(plan.id)).toBe("pending");
+  });
+
+  it("goes on from the plan on its button for everything else", async () => {
+    const { plan, row } = await card({ steps: [plannedStep(1), plannedStep(2)] });
+    for (const text of ["make it 2 hours", "not the last one", "dusra wala hata do", "how long is that?"]) {
+      const message = await say(asker, text, { to: row });
+      expect([text, started()]).toEqual([text, `reply: ${text}`]);
+      expect(ai.start.mock.calls[0]![0].source).toMatchObject({ kind: "continuation", editsPlan: plan.id, forceCard: true, parentTurnId: plan.turnId });
+      expect(ai.start.mock.calls[0]![0].source.from).toBe(message);
+    }
+    expect(await statusOf(plan.id)).toBe("pending");
+  });
+
+  it("from somebody else changes nothing", async () => {
+    const { plan, row } = await card();
+    for (const text of ["cancel", "make it 2 hours", "yes", "zaru cancel that", "what is this?"]) {
+      await say(other, text, { to: row });
+      expect([text, started(), posts()]).toEqual([text, null, []]);
+    }
+    expect(await statusOf(plan.id)).toBe("pending");
+  });
+
+  it("to one from a private request points to the button, and still cancels", async () => {
+    const { plan, row } = await card({ replyVisibility: "private", steps: [plannedStep(1), plannedStep(2)] });
+    await say(asker, "make it 2 hours", { to: row });
+    expect([started(), posts()]).toEqual([null, ["That card came from a private request. Use [Change...] on it, or ask again with /zaru."]]);
+    await say(asker, "cancel", { to: row });
+    expect(await statusOf(plan.id)).toBe("cancelled");
+  });
+
+  it("is an ordinary reply once the plan is over, also while the button still stands", async () => {
+    const { row } = await card({ notAfter: new Date(Date.now() - 1_000) });
+    await say(asker, "make it 2 hours", { to: row });
+    expect(started()).toBe("reply: make it 2 hours");
+    expect(ai.start.mock.calls[0]![0].source.kind).toBe("message");
+  });
+
+  it("starts an ordinary reply when nobody can say which plan it is", async () => {
+    vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const { row } = await card();
+    vi.spyOn(w.store.plans, "get").mockRejectedValue(new Error("the database is down"));
+    await say(asker, "make it 2 hours", { to: row });
+    expect(ai.start.mock.calls[0]![0].source.kind).toBe("message");
+    await say(asker, "yes", { to: row });
+    expect([started(), posts().length]).toEqual([null, 1]);
   });
 });
 

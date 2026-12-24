@@ -38,12 +38,13 @@ import { AGENT_LIMITS } from "./flags.js";
 import { createRegistry } from "./registry.js";
 import { resetRestGuardForTests } from "./rest-guard.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "./runtime.js";
-import { createWorld, nextId, type FakePress, type World } from "./testing/fakes.js";
+import { createWorld, nextId, plannedStep, waitingPlan, type FakePress, type World } from "./testing/fakes.js";
 import { calls, message, says, scriptedClaude, toolUse, type ScriptedClaude, type ScriptedReply } from "./testing/fake-claude.js";
 import { AGENT_TOOLS } from "./tools/index.js";
 import { resetTurnsForTests } from "./turn.js";
 import type { AnyAgentTool } from "./types.js";
 import { HELD_NOTICE, resetLeakGuardForTests } from "./ui/leak-guard.js";
+import { replyToCard, sendEditForm } from "./ui/plan-edit.js";
 import { resetRunningForTests } from "./ui/running.js";
 import { resetSchedulerForTests } from "./ui/scheduler.js";
 
@@ -439,7 +440,7 @@ describe("a continuation", () => {
     seenIds: [],
     attachments: [],
     forceCard: true,
-    editsPlan: "oldplan123",
+    editsPlan: null,
     askedAt: Date.now() - 1_000,
     ...over,
   });
@@ -517,6 +518,233 @@ describe("a continuation", () => {
     await press.interaction.deferUpdate();
     await expect(run({ source: from({ from: press.interaction }), text: "x", acknowledged: true })).rejects.toThrow("a reply of its own");
     expect(script.requests).toHaveLength(0);
+  });
+});
+
+// ───────────────────────────────────────────────────────────── a card that waits
+
+describe("a card that waits", () => {
+  const { mod, member } = { mod: () => w.members.mod, member: () => w.members.member };
+  const timeout = (minutes: number, who = member().id) => toolUse("timeout_member", { member: who, minutes, reason: "" });
+  const change = (card: string, what = "replace") => toolUse("change_card", { card, what });
+  const plans = () => w.store.plans.recent(w.guild.id, { requesterId: mod().id, sinceMinutes: 60, limit: 20 });
+  const waiting = async () => (await plans()).filter((plan) => plan.status === "pending" && plan.cardMessageId);
+  const embedOf = async (id: string | null): Promise<string> => (await w.channels.general.messages.fetch({ message: id!, force: true })).embeds[0]!.description!;
+  /** every word anyone in the channel can read */
+  const readable = async (): Promise<string> => JSON.stringify((await w.channels.general.messages.fetch({ limit: 50, cache: false })).map((m) => [m.content, m.embeds.map((e) => e.toJSON())]));
+  /** "zaru, timeout @x for an hour", with its card */
+  async function firstCard() {
+    answers(calls(timeout(60)), says("One tap and they are out for an hour."));
+    await ask(mod(), `timeout <@${member().id}> for an hour`);
+    const [plan] = await waiting();
+    await pause();
+    return plan!;
+  }
+  /** the turn a stored plan came from read nothing that others may not see */
+  async function fromTurn(id: string) {
+    await w.store.turns.start({ id, guildId: w.guild.id, channelId: w.channels.general.id, userId: mod().id, mode: "agent", entry: "zaru_word", parentTurnId: null, question: "q" });
+    await w.store.turns.finish(id, w.guild.id, { status: "queued", answer: "", model: null, requests: 1, tools: [], webSearches: 0, costUsd: 0, tainted: false, sensitive: false, planId: null, ms: 1 });
+  }
+
+  it("gives way to the changed one, when the asker just talks on", async () => {
+    const old = await firstCard();
+    answers(calls(change(old.id)), calls(timeout(120)), says("Two hours instead."));
+    await ask(mod(), "make it 2 hours");
+    expect(system()).toContain(`card ${old.id}: timeout_member on ${member().id}`);
+    const now = await waiting();
+    expect(now).toMatchObject([{ steps: [{ rawInput: { minutes: 120 } }], instruction: `timeout <@${member().id}> for an hour / changed: make it 2 hours` }]);
+    expect(now[0]!.id).not.toBe(old.id);
+    expect(await embedOf(old.cardMessageId)).toBe("Replaced by the card below.");
+    expect(await embedOf(now[0]!.cardMessageId)).toContain("Two hours instead.");
+    expect(await readable()).not.toContain("still waits");
+  });
+
+  it("the same with a reply to it, and with the form", async () => {
+    const old = await firstCard();
+    const card = await w.channels.general.messages.fetch(old.cardMessageId!);
+    answers(calls(timeout(120)), says("Two hours instead."));
+    const message = await write(mod(), "make it 2 hours");
+    expect(await done(replyToCard({ client: w.client, store: w.store, plan: old, card, message, words: "make it 2 hours" }))).toBe(true);
+    expect(JSON.stringify(script.requests[0]!.messages)).toContain("timeout_member");
+    const [second] = await waiting();
+    expect([(await waiting()).length, await embedOf(old.cardMessageId)]).toEqual([1, "Replaced by the card below."]);
+    expect(second!.steps[0]!.rawInput).toMatchObject({ minutes: 120 });
+
+    await pause();
+    answers(calls(timeout(180)), says("Three then."));
+    const press = w.discord.sendForm({ member: mod(), message: await w.channels.general.messages.fetch({ message: second!.cardMessageId!, force: true }), customId: `knox:ai:em:${second!.id}`, fields: { words: "3 hours" } });
+    // a card with one step has no such button, so this form can only be made up
+    await done(sendEditForm(press.interaction as never, second!.id, w.client));
+    expect(press.seen()).toMatchObject([{ alone: true, content: expect.stringContaining("only one step") }]);
+    expect(script.requests).toHaveLength(0);
+  });
+
+  it("is changed from the form by words, in the open or alone as it was asked", async () => {
+    for (const visibility of ["public", "private"] as const) {
+      await fromTurn(`from${visibility}`);
+      const { plan, card } = await waitingPlan(w, { turnId: `from${visibility}`, replyVisibility: visibility, steps: [plannedStep(1), plannedStep(2)] });
+      answers(calls(timeout(120)), says("Changed as you said."));
+      const press = w.discord.sendForm({ member: mod(), message: card, customId: `knox:ai:em:${plan.id}`, fields: { steps0: { type: 22, values: ["1", "2"] }, words: `time out <@${member().id}> instead` } });
+      await done(sendEditForm(press.interaction as never, plan.id, w.client));
+      const [next] = await waiting();
+      expect([visibility, next!.replyVisibility, (await waiting()).length]).toEqual([visibility, visibility, 1]);
+      expect(press.seen()[0]).toMatchObject({ alone: visibility === "private" });
+      expect(await embedOf(plan.cardMessageId)).toBe("Replaced by the card below.");
+      await w.store.plans.cancel(next!.id, w.guild.id, mod().id);
+      await pause();
+    }
+  });
+
+  it("stays as it is when the answer makes no new card, and the answer says so", async () => {
+    const old = await firstCard();
+    answers(calls(change(old.id)), says("For everyone, or only them?"));
+    await ask(mod(), "make it longer");
+    expect((await said()).at(-1)).toBe("For everyone, or only them?\n-# The card above still waits, unchanged.");
+    expect(await waiting()).toMatchObject([{ id: old.id }]);
+    // a reply that only asks something, too
+    await pause();
+    answers(says("It lasts an hour."));
+    const card = await w.channels.general.messages.fetch({ message: old.cardMessageId!, force: true });
+    await done(replyToCard({ client: w.client, store: w.store, plan: old, card, message: await write(mod(), "how long is that?"), words: "how long is that?" }));
+    expect((await said()).at(-1)).toBe("It lasts an hour.\n-# The card above still waits, unchanged.");
+    expect(await waiting()).toMatchObject([{ id: old.id }]);
+  });
+
+  it("that line stands apart from an answer that isn't for everyone", async () => {
+    // nobody can say what the turn of this card had read
+    const { plan } = await waitingPlan(w);
+    answers(calls(change(plan.id)), says("The second warning was for spam."));
+    await ask(mod(), "what was that for?");
+    expect((await said()).slice(-2)).toEqual([HELD_NOTICE, "-# The card above still waits, unchanged."]);
+  });
+
+  it("that ran in the meantime isn't replaced: the change is dropped", async () => {
+    const old = await firstCard();
+    answers(calls(change(old.id)), calls(timeout(120)), says("Two hours instead."));
+    const send = script.request;
+    claude.request.mockImplementation(async (...asked: Parameters<ScriptedClaude["request"]>) => {
+      // the asker presses Approve while Claude still writes the last word
+      if (script.requests.length === 2) await w.store.plans.claim({ id: old.id, guildId: w.guild.id, userId: mod().id, cardMessageId: old.cardMessageId! });
+      return send(...asked);
+    });
+    await ask(mod(), "make it 2 hours");
+    expect((await said()).at(-1)).toContain("That card already ran or expired, so I dropped the change.");
+    expect(await waiting()).toEqual([]);
+    expect((await plans()).map((plan) => plan.status).sort()).toEqual(["cancelled", "running"]);
+  });
+
+  it("closes too when the new card can't be saved, so neither can be approved", async () => {
+    const old = await firstCard();
+    answers(calls(change(old.id)), calls(timeout(120)), says("Two hours instead."));
+    vi.spyOn(w.store.plans, "setCard").mockRejectedValue(new Error("down"));
+    await ask(mod(), "make it 2 hours");
+    expect(await waiting()).toEqual([]);
+    expect(await embedOf(old.cardMessageId)).toBe("Cancelled.");
+  });
+
+  it("is cancelled by words, when they were the asker's own", async () => {
+    const old = await firstCard();
+    answers(calls(change(old.id, "cancel")), says("Cancelled it."));
+    await ask(mod(), "forget it");
+    expect(await waiting()).toEqual([]);
+    expect(await embedOf(old.cardMessageId)).toBe("Cancelled.");
+    expect((await said()).at(-1)).toBe("Cancelled it.");
+  });
+
+  it("from a private request is never told or changed in the open", async () => {
+    const steps = [plannedStep(1, { summary: "poke the secret thing" }, { rawInput: { id: "secret-input" } }), plannedStep(2)];
+    const { plan, card } = await waitingPlan(w, { replyVisibility: "private", instruction: "the secret request", steps });
+    // by a reply
+    expect(await done(replyToCard({ client: w.client, store: w.store, plan, card, message: await write(mod(), "make it 2"), words: "make it 2" }))).toBe(true);
+    expect((await said()).at(-1)).toBe("That card came from a private request. Use [Change...] on it, or ask again with /zaru.");
+    // by talking on: Claude hears the same line, and none of the steps
+    answers(calls(change(plan.id)), says("Ask again with /zaru."));
+    await ask(mod(), "make it 2");
+    const heard = JSON.stringify(script.requests.map((request) => request.messages));
+    expect(heard).toContain("came from a private request");
+    expect(heard).not.toMatch(/secret-input|secret request/);
+    expect(await waiting()).toMatchObject([{ id: plan.id }]);
+    // in a private answer it may
+    await pause();
+    const press = w.discord.pressButton({ member: mod(), channel: w.channels.general, customId: "x" });
+    await press.interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    answers(calls(change(plan.id)), calls(timeout(120)), says("Changed."));
+    await done(run({ source: { kind: "interaction", interaction: press.interaction, attachment: null }, text: `time out <@${member().id}> instead`, entry: "slash_zaru", private: true, acknowledged: true }));
+    expect(await waiting()).toMatchObject([{ replyVisibility: "private", steps: [{ tool: "timeout_member" }] }]);
+    expect(await embedOf(plan.cardMessageId)).toBe("Replaced by the card below.");
+    // and cancelling tells nobody anything
+    const [next] = await waiting();
+    await pause();
+    answers(calls(change(next!.id, "cancel")), says("Cancelled."));
+    await ask(mod(), "cancel that card");
+    expect(await waiting()).toEqual([]);
+    expect((await said()).join("\n")).not.toContain("secret");
+  });
+
+  it("of a staff channel is changed there, also when a private answer elsewhere asks for it", async () => {
+    const steps = [plannedStep(1, { summary: "poke the staff thing" }, { rawInput: { id: "staff-input" } })];
+    const { plan } = await waitingPlan(w, { steps }, { channel: w.channels.staff });
+    const press = w.discord.pressButton({ member: mod(), channel: w.channels.general, customId: "x" });
+    await press.interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    answers(calls(change(plan.id)), says("Change it in that channel."));
+    await done(run({ source: { kind: "interaction", interaction: press.interaction, attachment: null }, text: "make it 2", entry: "slash_zaru", private: true, acknowledged: true }));
+    const heard = JSON.stringify(script.requests.map((request) => request.messages));
+    expect(heard).toContain("change it there");
+    expect(heard).not.toContain("staff-input");
+    expect(await waiting()).toMatchObject([{ id: plan.id }]);
+    expect(await readable()).not.toContain("staff thing");
+  });
+
+  it("in another channel hears of a newer card, and not where that one stands", async () => {
+    const old = await firstCard();
+    answers(calls(change(old.id)), calls(timeout(120)), says("Two hours instead."));
+    const { staff } = w.channels;
+    const message = (await staff.messages.fetch(w.home.addMessage(staff.id, { authorId: mod().id, content: "make it 2 hours", at: Date.now() }))) as Message<true>;
+    await done(run({ source: { kind: "message", message }, text: "make it 2 hours" }));
+    expect(await waiting()).toMatchObject([{ cardChannelId: staff.id, steps: [{ rawInput: { minutes: 120 } }] }]);
+    expect(await embedOf(old.cardMessageId)).toBe("Replaced by a newer card.");
+  });
+
+  it("is named when a second card is about the same, and not when it is about something else", async () => {
+    const old = await firstCard();
+    const link = `https://discord.com/channels/${w.guild.id}/${w.channels.general.id}/${old.cardMessageId}`;
+    // the same tool on somebody else
+    answers(calls(timeout(30, w.members.vip.id)), says("Your tap decides."));
+    await ask(mod(), `timeout <@${w.members.vip.id}> too`);
+    const [second] = await waiting();
+    const text = await embedOf(second!.cardMessageId);
+    expect(text).toContain("Your earlier card (");
+    expect(text).toContain(`<@${member().id}>`);
+    expect(text).toContain(`still waits: ${link}. Press Cancel on it if you don't want both.`);
+    expect(await waiting()).toHaveLength(2);
+    // the same person, with another tool
+    await w.store.plans.cancel(second!.id, w.guild.id, mod().id);
+    await pause();
+    answers(calls(toolUse("kick_member", { member: member().id, reason: "" })), says("Your tap decides."));
+    await ask(mod(), `or kick <@${member().id}>`);
+    expect(await embedOf((await waiting())[0]!.cardMessageId)).toContain(`still waits: ${link}`);
+    // neither
+    for (const plan of await waiting()) if (plan.id !== old.id) await w.store.plans.cancel(plan.id, w.guild.id, mod().id);
+    await pause();
+    answers(calls(toolUse("kick_member", { member: w.members.vip.id, reason: "" })), says("Your tap decides."));
+    await ask(mod(), `kick <@${w.members.vip.id}>`);
+    expect(await embedOf((await waiting())[0]!.cardMessageId)).not.toContain("earlier card");
+  });
+
+  it("is named without what it holds when it was asked for in private, and never to somebody else", async () => {
+    const steps = [plannedStep(1, { summary: "poke the secret thing", targets: [{ kind: "member", id: member().id, label: "x" }] })];
+    const { plan } = await waitingPlan(w, { replyVisibility: "private", steps });
+    answers(calls(timeout(60)), says("Your tap decides."));
+    await ask(mod(), `timeout <@${member().id}>`);
+    const [mine] = (await waiting()).filter((one) => one.id !== plan.id);
+    const text = await embedOf(mine!.cardMessageId);
+    expect(text).toContain(`An earlier card of yours still waits: https://discord.com/channels/${w.guild.id}/${w.channels.general.id}/${plan.cardMessageId}.`);
+    expect(text).not.toContain("secret");
+
+    answers(calls(timeout(60)), says("Your tap decides."));
+    await ask(w.members.mod2, `timeout <@${member().id}>`);
+    const [theirs] = await w.store.plans.recent(w.guild.id, { requesterId: w.members.mod2.id, sinceMinutes: 60, limit: 1 });
+    expect(await embedOf(theirs!.cardMessageId)).not.toContain("still waits");
   });
 });
 

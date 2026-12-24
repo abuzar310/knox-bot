@@ -12,12 +12,14 @@ import type { CommandOverrideRow, PermissionRoleRow } from "../../types.js";
 import { chatOnCooldown, greetingReply, makerReply, ownershipRefusal } from "../assistant/chat.js";
 import { isScamSweepOrder } from "../assistant/run.js";
 import { currentApiFlags } from "../claude.js";
+import { DAY_MINUTES, cardNow, newPlanId } from "./change-card.js";
 import { afterAnswer, beforeTurn, headerLines, underAnswer } from "./areas/index.js";
 import type { TurnEnd, TurnStart } from "./areas/types.js";
 import { postAuditLog } from "./audit.js";
 import { capLine, checkTurnCaps, heldBack } from "./caps.js";
 import { buildTurnContent, type TurnSource } from "./context/content.js";
 import { systemFor } from "./context/prompts.js";
+import { soon } from "./context/soon.js";
 import { entryOf, interactionOf, isStop, isThanks, labelled, messageOf, rememberAnswer, thumbsUp, type AgentTurnInput } from "./entry.js";
 import { ToolRefusal } from "./errors.js";
 import { AGENT_LIMITS, agentCaps, agentEnabledFor } from "./flags.js";
@@ -28,7 +30,7 @@ import { agentRuntime } from "./runtime.js";
 import { cut } from "./sanitize.js";
 import { contextBaseFor, createdRegistry, makeToolContext, prepareCall } from "./step.js";
 import type { AgentMode, AgentRuntime, Asker, PlanRecord, TurnEntry, TurnFinish, TurnResult, TurnSpec } from "./types.js";
-import { NO_PINGS, ticketButton, wasPersonal } from "./ui/cards.js";
+import { CANCELLED, DROPPED, NO_PINGS, REPLACED, REPLACED_ELSEWHERE, closeCard, cutLine, isUndoPlan, safeLine, ticketButton, wasPersonal } from "./ui/cards.js";
 import { HELD_NOTICE } from "./ui/leak-guard.js";
 import { resetPlansForTests, stopAllPlans, stopReason } from "./ui/plan-runner.js";
 import { registerRunningTurn, runningPlansOf } from "./ui/running.js";
@@ -624,24 +626,91 @@ async function close(turn: Turn, turnId: string, streamer: TurnStreamer, result:
   // a restart leaves no time to ask the areas, and what it cut off is no answer
   const asked = interrupted ? null : underAnswer(end);
   const under = asked && (await asked);
+  const cards = interrupted ? null : await otherCard(turn, result);
+  // behind [Show me] nobody would read it, and a card without words has no place for it
+  const apart = end.held || !result.text;
   const extras: FinishExtras = {
     rows: [...(staffButton ? [new ActionRowBuilder<ButtonBuilder>().addComponents(ticketButton())] : []), ...(under?.rows ?? [])],
-    line: [line, under?.line].filter(Boolean).join(" · ") || undefined,
+    line: [line, under?.line, apart ? null : cards].filter(Boolean).join(" · ") || undefined,
   };
-  const posted = await streamer.finish(interrupted ? { ...result, text: INTERRUPTED, sources: [], sensitive: false } : result, { color: settings.embedColor, extras });
+  // a card that this turn changes: once its plan is cancelled the new card may count, and never both
+  const old = result.editsPlan ?? null;
+  let oldIsOver = false;
+  const beforeBind = async (): Promise<string | null> => {
+    oldIsOver = await store.plans.cancel(old!, guild.id, who.asker.userId).catch(() => false);
+    return oldIsOver ? null : DROPPED;
+  };
+  const posted = await streamer.finish(interrupted ? { ...result, text: INTERRUPTED, sources: [], sensitive: false } : result, { color: settings.embedColor, extras, ...(old ? { beforeBind } : {}) });
   const { thread } = posted;
+  if (old && oldIsOver) {
+    const plan = await store.plans.get(guild.id, old).catch(() => null);
+    const replaced = plan?.cardChannelId === channel.id ? REPLACED : REPLACED_ELSEWHERE;
+    if (plan) await closeCard(guild, plan, posted.cardMessageId ? replaced : CANCELLED).catch(() => undefined);
+  }
+  const more = apart && cards ? await sayApart(turn, cards) : null;
   const at = Date.now();
-  const messageIds = [...posted.messageIds, ...(thread?.messageIds ?? [])];
+  const messageIds = [...posted.messageIds, ...(thread?.messageIds ?? []), ...(more ? [more] : [])];
   for (const id of messageIds) rememberAnswer(id, { turnId, guildId: guild.id, userId: who.asker.userId, at });
   await finishRow(turn, turnId, rowOf(result));
-  for (const [channelId, ids] of [[channel.id, posted.messageIds], [thread?.id, thread?.messageIds]] as const) {
+  for (const [channelId, ids] of [[channel.id, [...posted.messageIds, ...(more ? [more] : [])]], [thread?.id, thread?.messageIds]] as const) {
     if (!channelId || !ids?.length) continue;
-    await store.turns.linkMessages(turnId, guild.id, channelId, ids).catch((err: unknown) => logger.warn({ err, turnId }, "the messages of an AI answer could not be stored: replies continue it only until a restart"));
+    await store.turns.linkMessages(turnId, guild.id, channelId, [...ids]).catch((err: unknown) => logger.warn({ err, turnId }, "the messages of an AI answer could not be stored: replies continue it only until a restart"));
   }
   const lines = result.executed.filter((step) => !wasPersonal(step)).map((step) => step.line);
   if (lines.length) await postAuditLog(guild, settings, { title: "steps done", askerId: who.asker.userId, turnId, lines });
   if (!interrupted && messageIds.length) await afterAnswer(end, messageIds);
   return posted;
+}
+
+// ───────────────────────────────────────────────────────────── cards that still wait
+
+const EARLIER_NAME_MAX = 120;
+
+/** what the asker should know about a card of theirs that this answer leaves waiting; null when there is none, or when nobody can say */
+async function otherCard(turn: Turn, result: TurnResult): Promise<string | null> {
+  const { plan, editsPlan } = result;
+  try {
+    if (plan) return editsPlan ? null : await soon(earlierCard(turn, plan), 2_000);
+    if (!editsPlan) return null;
+    const old = await soon(cardNow(turn.runtime.store, turn.member.guild.id, editsPlan), 2_000);
+    if (old?.status !== "pending") return null;
+    return old.cardChannelId === turn.channel.id ? "The card above still waits, unchanged." : `Your card still waits, unchanged: ${linkOf(old)}`;
+  } catch (err) {
+    logger.debug({ err, guildId: turn.member.guild.id }, "the asker's other cards could not be read");
+    return null;
+  }
+}
+
+const linkOf = (plan: PlanRecord): string => `https://discord.com/channels/${plan.guildId}/${plan.cardChannelId}/${plan.cardMessageId}`;
+
+/** the newest other card of theirs in this channel that is about the same: one of its tools, or one of the things it touches. Nothing is replaced by itself */
+async function earlierCard({ runtime, channel, member }: Turn, plan: PlanRecord): Promise<string | null> {
+  const marks = (of: PlanRecord): string[] => of.steps.flatMap((step) => [`tool ${step.tool}`, ...step.prepared.targets.map((target) => `${target.kind} ${target.id}`)]);
+  const same = new Set(marks(plan));
+  const rows = await runtime.store.plans.recent(member.guild.id, { requesterId: plan.requesterId, sinceMinutes: DAY_MINUTES, limit: 20 });
+  const earlier = rows.find((row) => row.status === "pending" && row.id !== plan.id && row.cardChannelId === channel.id && row.cardMessageId && !isUndoPlan(row) && marks(row).some((mark) => same.has(mark)));
+  if (!earlier) return null;
+  // what was asked in private is said nowhere else
+  if (earlier.replyVisibility === "private") return `An earlier card of yours still waits: ${linkOf(earlier)}.`;
+  const first = cutLine(safeLine(earlier.steps[0]!.prepared.summary), EARLIER_NAME_MAX);
+  const others = earlier.steps.length - 1;
+  return `Your earlier card (${first}${others ? ` and ${others} more` : ""}) still waits: ${linkOf(earlier)}. Press Cancel on it if you don't want both.`;
+}
+
+/** a line that has no answer to stand under: a message of its own, for the asker alone when the answer was */
+async function sayApart({ input, channel }: Turn, line: string): Promise<string | null> {
+  const body = { content: `-# ${line}`, allowedMentions: NO_PINGS };
+  try {
+    const interaction = isPrivate(input.source) ? interactionOf(input.source) : null;
+    if (interaction) {
+      await interaction.followUp({ ...body, flags: MessageFlags.Ephemeral });
+      return null;
+    }
+    return (await channel.send(body)).id;
+  } catch (err) {
+    logger.debug({ err, channelId: channel.id }, "a line about a waiting card could not be posted");
+    return null;
+  }
 }
 
 // ───────────────────────────────────────────────────────────── the scam sweep (no AI)
@@ -681,7 +750,7 @@ async function sweepScams(turn: Turn): Promise<void> {
   try {
     await checkPlanVelocity(ctx, call.prepared.velocity ?? []);
     plan = await store.plans.create({
-      id: newId(10),
+      id: newPlanId(),
       guildId: guild.id,
       channelId: channel.id,
       requesterId: member.id,

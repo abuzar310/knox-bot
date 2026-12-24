@@ -11,6 +11,7 @@ import {
   InteractionResponseType,
   InteractionType,
   MessageFlags,
+  MessageType,
   ModalSubmitInteraction,
   OverwriteType,
   PermissionFlagsBits,
@@ -31,7 +32,8 @@ import type { GuildConfigCache } from "../../../config/guild-cache.js";
 import type { CommandOverrideRow, PermissionRoleRow } from "../../../types.js";
 import { stepEffect } from "../policy.js";
 import { contextBaseFor, createdRegistry, makeToolContext } from "../step.js";
-import type { AgentStore, AgentTool, AttachmentRef, CreatedRegistry, JsonValue, PermissionKey, ToolContext, ToolContextBase } from "../types.js";
+import type { AgentStore, AgentTool, AttachmentRef, CreatedRegistry, JsonValue, NewPlan, PermissionKey, PlannedStep, PlanRecord, Prepared, ToolContext, ToolContextBase } from "../types.js";
+import { approvalCard, rowsOf } from "../ui/cards.js";
 import { snowflake } from "./ids.js";
 import { createMemoryStore } from "./memory-store.js";
 
@@ -367,6 +369,7 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
       pinned: false,
       type: 0,
       flags: 0,
+      ...(body?.message_reference ? { type: MessageType.Reply, message_reference: { type: 0, ...(guildId ? { guild_id: guildId } : {}), channel_id: channelId, message_id: body.message_reference.message_id } } : {}),
       ...Object.fromEntries(Object.entries(body ?? {}).filter(([k, v]) => v !== undefined && v !== null && ["content", "embeds", "components", "flags"].includes(k))),
       ...extra,
     };
@@ -1070,6 +1073,38 @@ export function fakeTool(overrides: Partial<AgentTool<any, any>> = {}): AgentToo
     execute: async (prepared) => ({ ok: true, summary: `poked ${(prepared.input as { id: string }).id}` }),
     ...overrides,
   };
+}
+
+/** a plan of this member (default: the moderator) that waits, with its card posted and bound to it. `bound: false`: posted only */
+export async function waitingPlan(world: World, over: Partial<NewPlan> & { steps?: PlannedStep[] } = {}, opts: { channel?: GuildTextBasedChannel; store?: AgentStore; replyTo?: string; bound?: boolean } = {}): Promise<{ plan: PlanRecord; card: Message }> {
+  const store = opts.store ?? world.store;
+  const channel = opts.channel ?? world.channels.general;
+  const id = over.id ?? `plan${counter++}`;
+  const plan = await store.plans.create({
+    id,
+    guildId: world.guild.id,
+    channelId: channel.id,
+    requesterId: world.members.mod.id,
+    turnId: `turn${id}`,
+    instruction: "do the thing",
+    steps: [plannedStep(1)],
+    tainted: false,
+    taintSources: [],
+    askedAt: Date.now() - 1_000,
+    attachments: [],
+    replyVisibility: "public",
+    ttlMinutes: 10,
+    ...over,
+  });
+  const { embed, buttons } = approvalCard(plan, {});
+  const card = await channel.send({ embeds: [embed], components: rowsOf(buttons), ...(opts.replyTo ? { reply: { messageReference: opts.replyTo } } : {}) });
+  if (opts.bound !== false) await store.plans.setCard(plan.id, plan.guildId, card.channelId, card.id);
+  return { plan: (await store.plans.get(plan.guildId, plan.id))!, card };
+}
+
+/** a step of a plan: fake_poke on one thing, unless `prepared` says otherwise */
+export function plannedStep(step: number, prepared: Partial<Prepared> = {}, over: Partial<PlannedStep> = {}): PlannedStep {
+  return { step, tool: "fake_poke", rawInput: { id: `thing${step}` }, prepared: { input: { id: `thing${step}` }, summary: `poke thing${step}`, risk: "low", targets: [], effect: stepEffect({}), ...prepared }, why: "forced", ...over };
 }
 
 export type { GuildBasedChannel, Message };

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { ComponentType, MessageFlags, type TextChannel } from "discord.js";
-import { createWorld, type World } from "./fakes.js";
+import { createWorld, plannedStep, waitingPlan, type World } from "./fakes.js";
 
 let w: World;
 beforeEach(() => void (w = createWorld()));
@@ -30,6 +30,14 @@ describe("messages on the fake Discord", () => {
     general.messages.cache.clear();
     expect(await code(general.messages.fetch(id))).toBe(50013);
     expect(await send(general, { content: "hi", reply: { messageReference: id } })).toBe(160002);
+  });
+
+  it("remember what they reply to", async () => {
+    const { general } = w.channels;
+    const id = w.home.addMessage(general.id, { authorId: w.members.member.id });
+    const reply = await general.send({ content: "hi", reply: { messageReference: id } });
+    expect(reply.reference).toMatchObject({ messageId: id, channelId: general.id, guildId: w.guild.id });
+    expect((await general.send("hi")).reference).toBeNull();
   });
 
   it("keep to Discord's lengths", async () => {
@@ -150,5 +158,14 @@ describe("buttons, menus and forms on the fake Discord", () => {
     const press = w.discord.pressButton({ member: w.members.member, channel: w.channels.general, customId: "x" });
     await press.interaction.showModal({ custom_id: "form", title: "Change it", components: [] });
     expect(press.form()).toMatchObject({ custom_id: "form", title: "Change it" });
+  });
+});
+
+describe("a waiting plan", () => {
+  it("has a card that is bound to it, or one that isn't yet", async () => {
+    const { plan, card } = await waitingPlan(w);
+    expect(plan).toMatchObject({ status: "pending", requesterId: w.members.mod.id, cardChannelId: card.channelId, cardMessageId: card.id });
+    expect(JSON.stringify(card.components)).toContain(`knox:ai:ok:${plan.id}`);
+    expect((await waitingPlan(w, { steps: [plannedStep(1), plannedStep(2)] }, { bound: false })).plan.cardMessageId).toBeNull();
   });
 });

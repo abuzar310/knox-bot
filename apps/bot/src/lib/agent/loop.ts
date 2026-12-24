@@ -4,13 +4,13 @@
 // ids and links the turn really saw, and when it has gone on long enough. Never throws for anything the model or the
 // API does; a turn that ends any other way than with an answer queues nothing.
 import type Anthropic from "@anthropic-ai/sdk";
-import { randomInt } from "node:crypto";
 import type { GuildBasedChannel } from "discord.js";
 import { logger } from "../../logger.js";
 import { ClaudeError, answerText, claudeOnlyBusy, claudePausedUntil, claudeToolRequest, type ClaudeToolResponse, type Spent, type ToolJob } from "../claude.js";
 import { logLine } from "../../modules/moderation/lib/modlog.js";
 import { aiReadSlot } from "./batch.js";
 import { noteRefusedAnswer } from "./caps.js";
+import { ALREADY_CHANGING, CANCELLED_CARD, CHANGE_CARD, NEW_MESSAGE, PRESS_CANCEL, cancelCard, cardIdOf, changedInstruction, gone, newPlanId, seenOn, stepsAsCalls, waitingCard, wasSensitive, type ChangeCardInput } from "./change-card.js";
 import { SET_LANGUAGE, isEnglishSentence, otherLanguage } from "./context/language.js";
 import { ToolRefusal, type Candidate } from "./errors.js";
 import { AGENT_EXTRA_LIMITS, agentCaps } from "./flags.js";
@@ -59,6 +59,8 @@ const TOO_MANY_STEPS = "too many steps; ask for fewer at a time";
 const MAX_SOURCES = 10;
 /** the most text one tool result gives the model */
 const RESULT_TEXT_MAX = 24_000;
+/** the old steps of a card that is being changed, some with a long text */
+const OLD_STEPS_MAX = 16_000;
 /** untrusted text that people posted in a channel */
 const WRITTEN = new Set<UntrustedText["source"]>(["message", "search", "attachment", "embed", "forum_post"]);
 /** how long a stopped request may take to say what it had cost */
@@ -119,6 +121,17 @@ function textOf(content: readonly Block[]): string {
     else if (/[\p{L}\p{N})%]$/u.test(text)) text = said.add(".");
   }
   return text;
+}
+
+/** the names of ZARU's own tools as plain words: "`staff_list`" means nothing to who reads the answer. Code and links stay as they are */
+export function plainToolNames(text: string, names: readonly string[]): string {
+  const own = names.filter((name) => name.includes("_") && text.includes(name));
+  if (!own.length) return text;
+  const name = new RegExp(`(?<![\\w/.@#-])(\`?)(${own.join("|")})\\1(?![\\w/(=-])`, "g");
+  return text
+    .split(/(```[\s\S]*?(?:```|$))/)
+    .map((part) => (part.startsWith("```") ? part : part.replace(name, (_all, _tick, found: string) => found.replaceAll("_", " "))))
+    .join("");
 }
 
 function hostName(url: string): string {
@@ -209,12 +222,6 @@ function closestNames(name: string, names: readonly string[]): string[] {
   return [...names].sort((a, b) => score(a) - score(b) || (a < b ? -1 : 1)).slice(0, 3);
 }
 
-function planId(): string {
-  let id = "";
-  for (let i = 0; i < 10; i++) id += randomInt(36).toString(36);
-  return id;
-}
-
 // ───────────────────────────────────────────────────────────── the turn
 
 type Ending = {
@@ -245,7 +252,8 @@ function changesPowersOf(earlier: Prepared, later: Prepared): boolean {
 }
 
 class Turn {
-  private readonly base: TurnSpec["base"];
+  /** changing a waiting card adds what that card had to it: its request and the asker's files */
+  private base: TurnSpec["base"];
   private readonly mode: AgentMode;
   private readonly started: number;
   private readonly messages: Anthropic.Beta.BetaMessageParam[];
@@ -266,6 +274,10 @@ class Turn {
   private readonly queued: PlannedStep[] = [];
   private readonly executed: ExecutedStep[] = [];
   private readonly toolsUsed = new Set<string>();
+  /** every write goes on the card, also a harmless one: this turn changes or closes a card */
+  private forceCard: boolean;
+  /** the waiting card this turn changes; it is closed when the new one stands (turn.ts) */
+  private editsPlan: string | null;
   private immediate = 0;
   private reads = 0;
   private resultTokens = 0;
@@ -290,6 +302,8 @@ class Turn {
     this.signal = AbortSignal.any([spec.signal, this.deadline.signal]);
     this.tainted = spec.tainted;
     this.sensitive = spec.sensitive ?? false;
+    this.forceCard = spec.forceCard ?? false;
+    this.editsPlan = spec.editsPlan ?? null;
     for (const source of spec.taintSources) this.taints.add(source);
     this.seenIds = new Set(spec.seenIds);
     // the asker's own links: their words, and whatever else in the message isn't inside an untrusted block
@@ -412,8 +426,8 @@ class Turn {
       guildId: base.guild.id,
       turnId: base.turnId,
       onText: (_delta, soFar) => {
-        this.partial = soFar;
-        if (this.mayShowText()) this.ui(() => spec.ui.text(soFar));
+        this.partial = this.plain(soFar);
+        if (this.mayShowText()) this.ui(() => spec.ui.text(this.partial));
       },
       onThinking: (snapshot) => {
         const note = oneLine(snapshot, 200);
@@ -640,6 +654,7 @@ class Turn {
 
     const reads: Array<{ call: ToolUse; tool: AnyAgentTool; input: unknown }> = [];
     const writes: typeof reads = [];
+    const changes: typeof reads = [];
     for (const call of calls) {
       const tool = this.toolNamed(call.name);
       if (!tool) {
@@ -666,9 +681,14 @@ class Turn {
         );
         continue;
       }
-      (tool.risk === "read" ? reads : writes).push({ call, tool, input: parsed.data });
+      (tool.name === CHANGE_CARD ? changes : tool.risk === "read" ? reads : writes).push({ call, tool, input: parsed.data });
     }
 
+    // before everything else of this answer: whatever Claude calls next to it belongs on the changed card
+    for (const { call, tool, input } of changes) {
+      const [parts, failed] = await this.changeCard(tool, input as ChangeCardInput);
+      settle(call, parts, failed);
+    }
     // reads first and side by side; the writes then see everything those brought back
     let next = 0;
     const worker = async () => {
@@ -793,7 +813,7 @@ class Turn {
     if (prepared.risk === "confirm") return "risk";
     if (this.tainted) return "tainted";
     if (this.queued.length) return "after_queued";
-    if (this.spec.forceCard || this.immediate >= this.spec.limits.maxImmediateWrites) return "forced";
+    if (this.forceCard || this.immediate >= this.spec.limits.maxImmediateWrites) return "forced";
     return null;
   }
 
@@ -831,6 +851,59 @@ class Turn {
       if (!result.outcome) return [result.executed.line.replace(/^❌\s*/u, "Not done: "), true];
       const [parts, failed] = this.take(result.outcome, false);
       return [parts, failed || !result.executed.ok];
+    } catch (err) {
+      return this.fromError(err, tool);
+    }
+  }
+
+  /**
+   * change_card is part of the turn, not a step: every write that follows waits on one new card, and replacing takes over
+   * what the old one was made from. Nothing on a card ever runs from here.
+   */
+  private async changeCard(tool: AnyAgentTool, input: ChangeCardInput): Promise<[ResultPart[] | string, boolean]> {
+    if (this.signal.aborted) return ["Stopped before this ran.", true];
+    const { spec } = this;
+    const { store, nonce } = spec;
+    try {
+      // words of others may have asked for it: the button is the asker's own
+      if (input.what === "cancel" && this.tainted) return [PRESS_CANCEL, true];
+      if (input.what === "replace") {
+        if (this.editsPlan && this.editsPlan === cardIdOf(input)) return [ALREADY_CHANGING, false];
+        if (this.editsPlan || this.executed.length || this.queued.length) return [NEW_MESSAGE, true];
+      }
+      const plan = await this.untilStopped(waitingCard(this.base, store, input));
+      if (input.what === "cancel") {
+        if (!(await cancelCard(store, this.base.guild, plan))) throw gone();
+        if (this.editsPlan === plan.id) this.editsPlan = null;
+        // only a tap approves: what this answer does instead stands on a card too
+        this.forceCard = true;
+        return [CANCELLED_CARD, false];
+      }
+      const sensitive = await this.untilStopped(wasSensitive(store, plan));
+      this.editsPlan = plan.id;
+      this.forceCard = true;
+      if (sensitive && !this.sensitive) {
+        this.sensitive = true;
+        this.ui(() => spec.ui.sensitive());
+      }
+      const files = plan.attachments.filter((file) => file.authorId === this.base.asker.userId && !this.base.attachments.some((known) => known.url === file.url));
+      const first = this.base.attachments.length + 1;
+      this.base = { ...this.base, instruction: changedInstruction(plan.instruction, this.base.instruction), attachments: [...this.base.attachments, ...files] };
+      for (const id of seenOn(plan)) this.seenIds.add(id);
+      const parts: ResultPart[] = [
+        { type: "text", text: `Card ${plan.id} is being changed. Nothing on it runs by itself: now call the tools for every step the new card should have, the unchanged ones too. Its steps:` },
+      ];
+      const steps = stepsAsCalls(plan, OLD_STEPS_MAX);
+      if (plan.tainted) {
+        const text: UntrustedText = { source: "zaru_answer", text: steps };
+        for (const source of plan.taintSources.length ? plan.taintSources : [taintSourceOf(text)]) this.taint(source);
+        parts.push({ type: "text", text: untrustedBlock(text, nonce) });
+      } else {
+        rememberUrls(this.seenUrls, ...collectUrls(steps));
+        parts.push({ type: "text", text: withoutTags(steps) });
+      }
+      if (files.length) parts.push({ type: "text", text: `Files a step can still use: ${files.map((file, i) => `attachment ${first + i} "${oneLine(file.name, 60)}"`).join(", ")}` });
+      return [parts, false];
     } catch (err) {
       return this.fromError(err, tool);
     }
@@ -887,6 +960,12 @@ class Turn {
     }
   }
 
+  /** a name the asker wrote themselves is a word of theirs */
+  private plain(text: string): string {
+    const asked = this.base.instruction;
+    return plainToolNames(text, this.spec.toolset.api.flatMap((tool) => ("name" in tool && !asked.includes(tool.name) ? [tool.name] : [])));
+  }
+
   private async answered(message: Message): Promise<Ending> {
     let text = textOf(message.content).trim();
     const sources = citedSources(message.content, this.fetched);
@@ -894,6 +973,7 @@ class Turn {
       text = (await this.inOwnWords(message)) ?? text;
       if (this.signal.aborted) return this.stopEnding()!;
     }
+    text = this.plain(text);
     if (this.queued.length) return this.storePlan(text, sources);
     if (text) return { status: "answered", text, sources };
     if (this.executed.length) return { status: "answered", text: this.executed.every((step) => step.ok) ? "Done." : "See what happened below.", sources };
@@ -907,7 +987,7 @@ class Turn {
       const ctx = await this.context(0);
       await checkPlanVelocity(ctx, this.queued.flatMap((step) => step.prepared.velocity ?? []));
       const plan = await spec.store.plans.create({
-        id: planId(),
+        id: newPlanId(),
         guildId: base.guild.id,
         channelId: base.channel.id,
         requesterId: base.asker.userId,
@@ -994,7 +1074,7 @@ class Turn {
       text: checked.text,
       sources: checked.held ? [] : sources,
       plan,
-      ...(spec.editsPlan ? { editsPlan: spec.editsPlan } : {}),
+      ...(this.editsPlan ? { editsPlan: this.editsPlan } : {}),
       executed: this.executed,
       discarded,
       tainted: this.tainted,

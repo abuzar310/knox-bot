@@ -19,6 +19,12 @@ export const NO_PINGS = { parse: [], repliedUser: false } as const satisfies Mes
 
 export const CARD_TITLE = "Approve these steps?";
 export const CANT_UNDO = "⚠️ Can't be undone";
+export const CANCELLED = "Cancelled.";
+/** on a card whose changed version stands further down, or in another channel, which its readers may not know */
+export const REPLACED = "Replaced by the card below.";
+export const REPLACED_ELSEWHERE = "Replaced by a newer card.";
+/** in place of a new card whose old one can't give way any more */
+export const DROPPED = "That card already ran or expired, so I dropped the change.";
 const DONE_TITLES = ["Done", "Done, except for some", "Not done"] as const;
 
 const RED = 0xff3b30;
@@ -258,10 +264,22 @@ export const planButtonId = (action: "ok" | "no", planId: string): string => `${
 export const undoButtonId = (kind: "a" | "p" | "t", id: string | number): string => `${AI_BUTTON_PREFIX}undo:${kind}:${id}`;
 export const stopButtonId = (kind: "t" | "p", id: string): string => `${AI_BUTTON_PREFIX}stop:${kind}:${id}`;
 export const showButtonId = (turnId: string): string => `${AI_BUTTON_PREFIX}show:${turnId}`;
+/** [Change...] on a waiting card, and the form it opens */
+export const editButtonId = (planId: string): string => `${AI_BUTTON_PREFIX}edit:${planId}`;
+export const editFormId = (planId: string): string => `${AI_BUTTON_PREFIX}em:${planId}`;
 
 const button = (customId: string, label: string, style: ButtonStyle): ButtonBuilder => new ButtonBuilder().setCustomId(customId).setLabel(label).setStyle(style);
 
-export const approveButtons = (planId: string): ButtonBuilder[] => [button(planButtonId("ok", planId), "Approve", ButtonStyle.Danger), button(planButtonId("no", planId), "Cancel", ButtonStyle.Secondary)];
+/** a card that takes earlier actions back is made from the ledger: there is nothing to change on it, only to approve or cancel */
+export const isUndoPlan = (plan: Pick<PlanRecord, "steps">): boolean => plan.steps.some((step) => step.undoOf !== undefined);
+/** steps can be left out of this one: with a single step, [Cancel] or a reply says the same */
+export const isChangeable = (plan: Pick<PlanRecord, "steps">): boolean => plan.steps.length > 1 && !isUndoPlan(plan);
+
+export const approveButtons = (plan: Pick<PlanRecord, "id" | "steps">): ButtonBuilder[] => [
+  button(planButtonId("ok", plan.id), "Approve", ButtonStyle.Danger),
+  ...(isChangeable(plan) ? [button(editButtonId(plan.id), "Change...", ButtonStyle.Secondary)] : []),
+  button(planButtonId("no", plan.id), "Cancel", ButtonStyle.Secondary),
+];
 export const stopButton = (kind: "t" | "p", id: string): ButtonBuilder => button(stopButtonId(kind, id), "Stop", ButtonStyle.Secondary);
 export const undoButton = (kind: "a" | "p" | "t", id: string | number): ButtonBuilder => button(undoButtonId(kind, id), kind === "p" ? "Undo all" : "Undo", ButtonStyle.Secondary);
 export const showButton = (turnId: string): ButtonBuilder => button(showButtonId(turnId), "Show me", ButtonStyle.Primary);
@@ -315,7 +333,7 @@ export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: s
     .setDescription([...head, "", steps, "", why, ...(proseShown ? ["", `**ZARU:** ${prose}`] : []), "", foot].join("\n"))
     .setFooter({ text: planFooter(plan.id) });
   if (lasting) embed.setColor(RED);
-  return { embed, buttons: approveButtons(plan.id), proseShown };
+  return { embed, buttons: approveButtons(plan), proseShown };
 }
 
 // ───────────────────────────────────────────────────────────── the card while it runs, and after
@@ -368,7 +386,7 @@ export function resultCard(plan: PlanRecord, input: { title: string; note?: stri
   return { embed, buttons: input.undoable ? [undoButton("p", plan.id)] : [] };
 }
 
-/** a card that is over before it ran: "Cancelled.", "Expired. Ask again." */
+/** a card that is over before it ran: "Cancelled.", "Expired. Ask again.", REPLACED */
 export function closedCard(planId: string, text: string, color?: string): { embed: EmbedBuilder; buttons: ButtonBuilder[] } {
   return { embed: knoxEmbed(color).setDescription(text).setFooter({ text: planFooter(planId) }), buttons: [] };
 }
@@ -466,6 +484,14 @@ export async function findMessage(guild: Guild, channelId: string | null, messag
   }
 }
 
+/** the card of a plan that is over without having run, wherever it stands: this line, and its buttons go. Only looks: Approve asks the database */
+export async function closeCard(guild: Guild, plan: Pick<PlanRecord, "id" | "cardChannelId" | "cardMessageId">, line: string): Promise<void> {
+  const message = await findMessage(guild, plan.cardChannelId, plan.cardMessageId);
+  if (!message) return;
+  const color = await cardColor(guild.client as unknown as KnoxClient, guild.id);
+  await editMessage(message, (now) => withPlanCard(now, plan.id, closedCard(plan.id, line, color)));
+}
+
 /** a tool that only writes the asker's own notes or reminders: nobody else's business, so the mod log leaves its steps out */
 export function isPersonal(tool: string): boolean {
   return agentRuntime()?.registry.get(tool)?.targetRule === "self_only";
@@ -521,7 +547,7 @@ export function withPlanCard(message: Message, planId: string, card: { embed: Em
     return card.embed;
   });
   if (!placed) embeds.unshift(card.embed);
-  const own = new Set([planButtonId("ok", planId), planButtonId("no", planId), stopButtonId("p", planId), undoButtonId("p", planId)]);
+  const own = new Set([planButtonId("ok", planId), editButtonId(planId), planButtonId("no", planId), stopButtonId("p", planId), undoButtonId("p", planId)]);
   return { embeds, components: rowsOf([...card.buttons, ...buttonsOf(message).filter((b) => !own.has(customIdOf(b)))]), allowedMentions: NO_PINGS };
 }
 
