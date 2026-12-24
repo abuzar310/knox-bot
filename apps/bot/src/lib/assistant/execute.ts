@@ -308,7 +308,7 @@ const PERMISSION_NAMES: Record<string, bigint> = {
   camera: P.Stream,
   manage_messages: P.ManageMessages,
   delete_messages: P.ManageMessages,
-  pin: P.ManageMessages,
+  pin: P.PinMessages,
   mention_everyone: P.MentionEveryone,
   everyone: P.MentionEveryone,
   ping_everyone: P.MentionEveryone,
