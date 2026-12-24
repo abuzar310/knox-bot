@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TextChannel } from "discord.js";
-import { clearAgentRuntimeForTests } from "../../runtime.js";
+import type { ButtonInteraction, TextChannel } from "discord.js";
+import { rememberChannelLock } from "../../../../modules/moderation/lib/lockdown.js";
+import { resetBatchStateForTests, withGuildJob } from "../../batch.js";
+import { createRegistry } from "../../registry.js";
+import { clearAgentRuntimeForTests, setAgentRuntime } from "../../runtime.js";
+import { approvePlan } from "../../ui/plan-runner.js";
+import { CONTENT_TOOLS } from "./index.js";
 import { contentWorld, perform, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
+import { memoryTables } from "./testing/tables.js";
 
 vi.mock("../../../../config/save-settings.js", async (original) => ({ ...(await original<object>()), persistGuildSettings: (await import("./testing/settings.js")).saveInPlace }));
 
@@ -93,6 +99,113 @@ describe("a lockdown", () => {
     expect(isOpen(spare)).toBe(true);
   });
 
+  it("says through which roles people can still write, on the card and when it is done", async () => {
+    const { member, vip, mod, zaru } = w.roles;
+    const otherBot = w.home.addRole({ name: "Other bot", position: 1, botId: w.members.bot.id });
+    const closed = { id: w.guild.id, deny: ["ViewChannel"] as const };
+    const sees = { id: zaru.id, allow: ["ViewChannel"] as const };
+    const room = (name: string, ...overwrites: Array<{ id: string; allow?: readonly string[]; deny?: readonly string[] }>) => w.home.addChannel({ name, overwrites: overwrites as never }).id;
+    // open to everyone and to a role by itself; the lockdown takes away only the first
+    const chat = room("chat", { id: member.id, allow: ["SendMessages"] });
+    const lounge = room("vip-lounge", closed, sees, { id: vip.id, allow: ["ViewChannel", "SendMessages"] }, { id: mod.id, allow: ["ViewChannel"] });
+    const hidden = room("hidden", closed, sees, { id: member.id, allow: ["ViewChannel", "SendMessages"] });
+    // neither staff, nor a bot, nor a channel ZARU can't see itself
+    room("mod-room", { id: w.guild.id, deny: ["SendMessages"] }, { id: mod.id, allow: ["SendMessages"] }, { id: otherBot.id, allow: ["SendMessages"] });
+    const unseen = room("unseen", closed, { id: vip.id, allow: ["ViewChannel", "SendMessages"] });
+    const done = await perform(w, "security_action", w.members.mod, act("lockdown"));
+    const line = `<@&${member.id}>, <@&${vip.id}> can still write in <#${chat}>, <#${lounge}>, 1 more: a lockdown only covers @everyone`;
+    expect(done.prepared).toMatchObject({ risk: "low", warnings: [expect.stringContaining(`<#${news.id}>`), `${line}.`] });
+    expect(done.outcome!.summary).toContain(line);
+    expect(done.outcome!.summary).not.toContain(hidden);
+    expect(done.outcome!.summary).not.toContain(unseen);
+    expect([isOpen(chat), isOpen(w.channels.general.id)]).toEqual([true, false]);
+    // the next one has nothing of its own left to lock
+    w.home.setOverwrites(news.id, [{ id: w.guild.id, deny: ["SendMessages"] }]);
+    expect(await refusal(w, "security_action", w.members.mod, act("lockdown"))).toBe(`A lockdown is already on. ${line}.`);
+  });
+
+  it("says why there is nothing to lock on a server that is open through a role", async () => {
+    for (const { id } of [w.channels.general, news]) w.home.setOverwrites(id, [{ id: w.guild.id, deny: ["SendMessages"] }]);
+    expect(await refusal(w, "security_action", w.members.mod, act("lockdown"))).toMatch(/nothing to lock/);
+    w.home.setOverwrites(news.id, [{ id: w.guild.id, deny: ["SendMessages"] }, { id: w.roles.member.id, allow: ["SendMessages"] }]);
+    expect(await refusal(w, "security_action", w.members.mod, act("lockdown"))).toBe(`The channels here are open through <@&${w.roles.member.id}>, and a lockdown only covers @everyone, so nothing was locked.`);
+  });
+
+  it("approved on a card starts at once, also while a long job runs", async () => {
+    w.home.addChannel({ name: "chat" });
+    const prepared = await step(w, "security_action", w.members.mod, act("lockdown"));
+    // a step that names a count reads as one that works through a list
+    expect(prepared.count).toBeUndefined();
+    expect(prepared.effect!.fanout).toBe(2);
+    setAgentRuntime({ registry: createRegistry(CONTENT_TOOLS, { env: {} }), store: w.store });
+    const plan = await w.store.plans.create({
+      id: "planlock", guildId: w.guild.id, channelId: w.channels.general.id, requesterId: w.members.mod.id, turnId: "t0testturn", instruction: "lock it down",
+      steps: [{ step: 1, tool: "security_action", rawInput: act("lockdown"), prepared, why: "forced" }],
+      tainted: false, taintSources: [], askedAt: Date.now(), attachments: [], replyVisibility: "public", ttlMinutes: 10,
+    });
+    const message = await w.channels.general.send("the card");
+    await w.store.plans.setCard(plan.id, w.guild.id, message.channelId, message.id);
+    let free = (): void => undefined;
+    const job = withGuildJob(w.guild.id, () => new Promise<void>((resolve) => (free = resolve)));
+    try {
+      const pressed = { user: w.members.mod.user, member: w.members.mod, guild: w.guild, guildId: w.guild.id, channel: message.channel, channelId: message.channelId, message, client: w.client, deferUpdate: async () => undefined, followUp: async () => undefined };
+      const work = approvePlan(pressed as unknown as ButtonInteraction<"cached">, w.client, plan.id);
+      await vi.waitFor(() => expect(isOpen(w.channels.general.id)).toBe(false));
+      free();
+      await work;
+    } finally {
+      free();
+      await job;
+      resetBatchStateForTests();
+    }
+  });
+
+  it("ended leaves a channel that /lock closed too, and says so before and after", async () => {
+    memoryTables(w);
+    const [general, chat] = [w.channels.general.id, w.home.addChannel({ name: "chat" }).id];
+    await perform(w, "security_action", w.members.admin, act("lockdown"));
+    await rememberChannelLock(w.client, w.guild.id, chat, w.members.mod.id, null);
+    const done = await perform(w, "security_action", w.members.admin, act("end_lockdown"));
+    expect(done.prepared).toMatchObject({ summary: "end the lockdown: open 2 channels again", warnings: [`<#${chat}> stays closed because of /lock; unlock it on its own.`] });
+    expect(done.prepared.effect!.access.join()).not.toContain(chat);
+    expect(done.outcome!.summary).toBe(`opened 2 channels · 1 stays closed by /lock: <#${chat}>`);
+    expect(done.outcome!.undo!.data).toMatchObject({ channelIds: expect.not.arrayContaining([chat]) });
+    expect([isOpen(general), isOpen(chat)]).toEqual([true, false]);
+    expect(recorded()).toEqual([]);
+  });
+
+  it("can be ended when /lock closed all of its channels, with nothing to undo", async () => {
+    memoryTables(w);
+    await perform(w, "security_action", w.members.admin, act("lockdown"));
+    const ids = [...recorded()];
+    for (const id of ids) await rememberChannelLock(w.client, w.guild.id, id, w.members.mod.id, null);
+    const done = await perform(w, "security_action", w.members.admin, act("end_lockdown"));
+    expect(done.prepared).toMatchObject({ risk: "confirm", summary: "end the lockdown (its channels stay closed by /lock)", effect: { access: [] } });
+    expect(done.executed.ok).toBe(true);
+    expect(done.outcome!.summary).toBe(`ended the lockdown · 2 stay closed by /lock: ${ids.map((id) => `<#${id}>`).join(", ")}`);
+    expect(done.outcome!.undo).toBeUndefined();
+    expect(ids.some(isOpen)).toBe(false);
+    expect(recorded()).toEqual([]);
+  });
+
+  it("locks a hundred channels at a time and says how many stay open", async () => {
+    for (let i = 0; i < 105; i++) w.home.addChannel({ name: `room-${i}` });
+    const first = await perform(w, "security_action", w.members.admin, act("lockdown"));
+    const line = "7 more channels stay open: one lockdown locks 100; ask again for the rest";
+    expect(first.prepared).toMatchObject({ summary: "lock 100 public channels", warnings: [`${line}.`] });
+    expect(first.outcome!.summary).toContain(` · ${line}`);
+    const rest = await perform(w, "security_action", w.members.admin, act("lockdown"));
+    expect(rest.outcome!.summary).toMatch(/^locked 7 channels;/);
+    expect(rest.outcome!.summary).not.toContain("stay open:");
+    expect(recorded()).toHaveLength(107);
+    // the settings remember 200: the last ones that fit are locked, and then a lockdown says so instead of failing
+    for (let i = 0; i < 6; i++) w.home.addChannel({ name: `later-${i}` });
+    w.live().moderation.lockdownChannelIds.push(...Array.from({ length: 88 }, (_, i) => `1${String(i).padStart(17, "0")}`));
+    const last = await perform(w, "security_action", w.members.admin, act("lockdown"));
+    expect(last.outcome!.summary).toContain("1 more channel stays open: ZARU keeps at most 200 channels locked");
+    expect(await refusal(w, "security_action", w.members.admin, act("lockdown"))).toBe("A lockdown is already on. 1 more channel stays open: ZARU keeps at most 200 channels locked.");
+  });
+
   it("needs a channel both can manage, and safe words", async () => {
     w.home.setPerms(w.roles.mod.id, ["ManageGuild", "ManageMessages"]);
     expect(await refusal(w, "security_action", w.members.mod, act("lockdown"))).toMatch(/Manage Channels/);
@@ -121,6 +234,41 @@ describe("raid mode", () => {
     expect(edits()).toEqual([{ features: ["INVITES_DISABLED"], reason: expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.mod.id} · .*bots joining`)) }]);
     await takeBack(w, done.row!.id, w.members.admin);
     expect(edits().slice(1)).toEqual([{ features: [], reason: expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.admin.id} · `)) }]);
+  });
+
+  it("says so when Discord didn't pause the invites, or lets them stay off", async () => {
+    w.rest.fail("PATCH", /^\/guilds\/\d+$/, 50013);
+    const on = await perform(w, "security_action", w.members.mod, act("raid_mode_on"));
+    expect(on.outcome!.summary).toBe("raid mode is on for 30 min: new joins are turned away, but invites could not be paused");
+    w.live().moderation.raidMode = false;
+    w = contentWorld();
+    const fine = await perform(w, "security_action", w.members.admin, act("raid_mode_on"));
+    expect(fine.outcome!.summary).toBe("raid mode is on for 30 min: new joins are turned away and invites are paused");
+    w.rest.fail("PATCH", /^\/guilds\/\d+$/, 50013);
+    const off = await perform(w, "security_action", w.members.admin, act("raid_mode_off"));
+    expect(off.outcome!.summary).toBe("raid mode is off: joins work again, but invites are still off; switch them on again in Discord");
+  });
+
+  it("doesn't promise invites while a pause keeps them off", async () => {
+    const until = new Date(Math.floor(Date.now() / 1000) * 1000 + 7_200_000);
+    const stay = `joins work again; invites stay paused until <t:${until.getTime() / 1000}:f>`;
+    Object.assign(w.live().moderation, { raidMode: true, raidModeUntil: null });
+    w.incidents.invites_disabled_until = until.toISOString();
+    const off = await perform(w, "security_action", w.members.admin, act("raid_mode_off"));
+    expect([off.prepared.summary, off.outcome!.summary]).toEqual([`turn raid mode off: ${stay}`, `raid mode is off: ${stay}`]);
+    // undoing raid mode reads the same
+    const on = await perform(w, "security_action", w.members.admin, act("raid_mode_on"));
+    const back = await takeBack(w, on.row!.id, w.members.admin);
+    expect([back.prepared.summary, back.outcome!.summary]).toEqual([`turn raid mode off: ${stay}`, `raid mode is off: ${stay}`]);
+  });
+
+  it("goes off also when Discord can't say what is paused", async () => {
+    Object.assign(w.live().moderation, { raidMode: true, raidModeUntil: null });
+    w.rest.fail("GET", /^\/guilds\/\d+$/, 0);
+    const off = await perform(w, "security_action", w.members.admin, act("raid_mode_off"));
+    expect(off.executed.ok).toBe(true);
+    expect(off.outcome!.summary).toBe("raid mode is off: joins and invites work again");
+    expect(w.live().moderation.raidMode).toBe(false);
   });
 
   it("defaults to 30 minutes, and isn't undone once it was set again", async () => {
@@ -178,6 +326,31 @@ describe("Discord's incident actions", () => {
     const back = await takeBack(w, done.row!.id, w.members.admin);
     expect(back.prepared.risk).toBe("low");
     expect(hoursLeft(w.incidents.invites_disabled_until)).toBe(4);
+  });
+
+  it("doesn't lift a pause while raid mode keeps invites off", async () => {
+    const done = await perform(w, "security_action", w.members.mod, act("pause_invites", { hours: 2 }));
+    w.live().moderation.raidMode = true;
+    expect(await refusal(w, "security_action", w.members.admin, act("resume_invites"))).toMatch(/raid_mode_off ends it/);
+    expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: false, error: expect.stringContaining("raid_mode_off ends it") });
+    w.incidents.invites_disabled_until = null;
+    expect(await refusal(w, "security_action", w.members.admin, act("resume_invites"))).toMatch(/raid_mode_off ends it/);
+    // DMs have nothing to do with it
+    w.incidents.dms_disabled_until = inHours(2);
+    expect((await perform(w, "security_action", w.members.admin, act("resume_dms"))).outcome!.summary).toBe("direct messages between members work again");
+  });
+
+  it("says so when invites stay off after the pause, because someone switched them off by hand", async () => {
+    w.incidents.invites_disabled_until = inHours(2);
+    w.guildRaw.features = ["INVITES_DISABLED"];
+    const done = await perform(w, "security_action", w.members.admin, act("resume_invites"));
+    expect(done.prepared.warnings).toEqual([expect.stringContaining("so they stay off")]);
+    expect(w.incidents.invites_disabled_until).toBeNull();
+    expect(done.outcome!.summary).toMatch(/they are still off: someone switched them off in Discord/);
+    w.guildRaw.features = [];
+    w.incidents.invites_disabled_until = inHours(2);
+    const plain = await perform(w, "security_action", w.members.admin, act("resume_invites"));
+    expect([plain.prepared.warnings ?? [], plain.outcome!.summary]).toEqual([[], "invites work again"]);
   });
 
   it("undoing a longer pause goes back to the shorter one, on a card", async () => {

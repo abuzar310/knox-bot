@@ -34,6 +34,7 @@ describe("message_action", () => {
     const id = post();
     w.rest.on("GET", new RegExp(`/messages/${id}$`), () => ({ ...raw(id, w.channels.general.id), pinned }));
     const done = await perform(w, "message_action", w.members.mod, act(id, "pin"));
+    expect(done.outcome!.summary).not.toContain("undone");
     expect(done.prepared).toMatchObject({ risk: "low", targets: [{ kind: "message", id }] });
     expect(w.rest.find("PUT", /pins/)!.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.mod.id}`));
     // nobody pinned it as far as Discord says: the undo has nothing to undo
@@ -84,6 +85,7 @@ describe("message_action", () => {
     const link = (id: string) => `https://discord.com/channels/${w.guild.id}/${news.id}/${id}`;
     const done = await perform(w, "message_action", w.members.mod, act(link(post({}, news)), "publish"));
     expect(done.prepared.irreversible).toMatch(/copy/);
+    expect(done.outcome!.summary).toMatch(/that can't be undone$/);
     expect(done.outcome!.undo).toBeUndefined();
     expect(await refusal(w, "message_action", w.members.mod, act(link(post({ flags: MessageFlags.Crossposted }, news)), "publish"))).toMatch(/already published/);
   });
@@ -96,6 +98,7 @@ describe("message_action", () => {
     const done = await perform(w, "message_action", w.members.mod, act(id, "end_poll"));
     expect(done.executed.ok).toBe(true);
     expect(w.rest.find("POST", /expire$/)!.route).toContain(id);
+    expect(done.outcome!.summary).toMatch(/that can't be undone$/);
     expect(done.outcome!.undo).toBeUndefined();
   });
 });

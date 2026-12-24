@@ -158,6 +158,42 @@ describe("zaru_channel_setting", () => {
     });
   });
 
+  it("says where the count goes on when the counting channel moves", async () => {
+    const first = await perform(w, "zaru_channel_setting", w.members.admin, set("counting_channel", "general"));
+    expect([first.prepared.summary, first.outcome!.summary].join()).not.toContain("count goes on");
+    w.live().features.countingCurrent = 57;
+    const moved = await perform(w, "zaru_channel_setting", w.members.admin, set("counting_channel", "staff"));
+    const words = "; the count goes on at 58 (/counting starts again at 1)";
+    expect(moved.prepared.summary.endsWith(words)).toBe(true);
+    expect(moved.outcome!.summary).toBe(`ZARU's counting channel is now <#${w.channels.staff.id}>${words}`);
+    expect(w.live().features.countingCurrent).toBe(57);
+    // no other channel, and not when it is switched off
+    for (const call of [set("welcome_channel", "general"), set("counting_channel", "off")]) expect((await step(w, "zaru_channel_setting", w.members.admin, call)).summary).not.toContain("count goes on");
+  });
+
+  it("says when the module that uses the channel is off, without asking for a card", async () => {
+    const off = (module: string) => `The ${module} module is off here, so this does nothing until it is switched on.`;
+    Object.assign(w.live().moduleFlags, { community: false, music: false, levels: false });
+    // what ZARU uses whatever is switched on, and what belongs to another module; the rest is the community module's
+    const owner: Record<string, string | null> = { music_channel: "music", always_voice_channel: "music", level_up_channel: "levels", log_channel: null, rules_channel: null, announcements_channel: null, stats_channel: null, birthday_channel: null, free_games_channel: null };
+    w.live().logChannelId = null;
+    for (const name of CHANNEL_SETTINGS) {
+      const { kind } = SETTINGS[name]!;
+      const value = kind === "voice" ? "Lounge" : kind === "category" ? w.channels.category.id : "staff";
+      const module = name in owner ? owner[name] : "community";
+      const ready = await step(w, "zaru_channel_setting", w.members.admin, set(name, value));
+      expect((ready.warnings ?? []).filter((line) => line.includes("module is off")), name).toEqual(module ? [off(module)] : []);
+      expect(ready.risk, name).toBe(name === "ai_chat_channel" ? "confirm" : "low");
+    }
+    const done = await perform(w, "zaru_channel_setting", w.members.admin, set("welcome_channel", "general"));
+    expect(done.outcome!.summary).toBe(`ZARU's welcome channel is now <#${w.channels.general.id}>. ${off("community")}`);
+    // switching it off again needs no such note
+    const gone = await perform(w, "zaru_channel_setting", w.members.admin, set("welcome_channel", "off"));
+    expect([gone.prepared.warnings, gone.outcome!.summary]).toEqual([[], "ZARU's welcome channel is off"]);
+    w.live().moduleFlags.community = true;
+    expect((await step(w, "zaru_channel_setting", w.members.admin, set("welcome_channel", "general"))).warnings).toEqual([]);
+  });
+
   it("keeps a change someone made since", async () => {
     const done = await perform(w, "zaru_channel_setting", w.members.admin, set("counting_channel", "general"));
     w.live().features.countingChannelId = w.channels.staff.id;
@@ -216,6 +252,18 @@ describe("zaru_role_setting", () => {
     // with Mention Everyone on the whole server, anywhere
     w.home.setPerms(w.roles.admin.id, ["ViewChannel", "ManageGuild", "ManageRoles", "MentionEveryone"]);
     expect((await step(w, "zaru_role_setting", w.members.admin, set("bump_reminder_role", vip))).risk).toBe("low");
+  });
+
+  it("says when the community module, which uses all of them, is off", async () => {
+    const plain = w.home.addRole({ name: "Newcomer", position: 1 });
+    for (const name of ["auto_role", "verify_role", "bump_reminder_role"]) expect((await step(w, "zaru_role_setting", w.members.admin, set(name, plain.id))).warnings, name).toEqual([]);
+    w.live().moduleFlags.community = false;
+    const off = "The community module is off here, so this does nothing until it is switched on.";
+    for (const name of ROLE_SETTINGS) expect(await step(w, "zaru_role_setting", w.members.admin, set(name, plain.id)), name).toMatchObject({ risk: "low", warnings: [off] });
+    const done = await perform(w, "zaru_role_setting", w.members.admin, set("auto_role", plain.id));
+    expect(done.outcome!.summary).toBe(`ZARU's role given on join is now <@&${plain.id}>. ${off}`);
+    const gone = await perform(w, "zaru_role_setting", w.members.admin, set("auto_role", "off"));
+    expect([gone.prepared.warnings, gone.outcome!.summary]).toEqual([[], "ZARU's role given on join is off"]);
   });
 
   it("is undone, and not to a role that has become powerful", async () => {

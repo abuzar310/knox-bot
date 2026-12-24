@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { autoResponses, customTags, feedSubscriptions, giveaways, scheduledPosts } from "@knox/db";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { contextFor } from "../../testing/fakes.js";
+import { feed } from "./features.js";
 import { contentWorld, perform, press, refusal, say, step, takeBack, type ContentWorld } from "./testing/harness.js";
 import { memoryTables, type Tables } from "./testing/tables.js";
 
@@ -90,7 +92,8 @@ describe("schedule_post", () => {
 
 describe("giveaway", () => {
   const start = (over: object = {}) => ({ action: "start", channel: "general", prize: "Nitro", minutes: 60, winners: 2, required_role: "", ...over });
-  const act = (action: string) => ({ action, channel: "general", prize: "", minutes: 0, winners: 0, required_role: "" });
+  const act = (action: string, prize = "") => ({ action, channel: "general", prize, minutes: 0, winners: 0, required_role: "" });
+  const link = (messageId: string) => `https://discord.com/channels/${w.guild.id}/${w.channels.general.id}/${messageId}`;
   const row = (over: object = {}) => tables.add(giveaways, { guildId: w.guild.id, channelId: w.channels.general.id, messageId: "555555555555555555", prize: "Nitro", winnerCount: 1, hostId: w.members.mod.id, endsAt: new Date(), entries: [], ...over });
 
   it("starts one with a required role saved and shown", async () => {
@@ -102,6 +105,14 @@ describe("giveaway", () => {
     expect(w.rest.find("PATCH", /\/messages\//)!.body.embeds[0].description).toContain(`<@&${w.roles.vip.id}>`);
     expect(done.outcome!.created).toEqual([expect.objectContaining({ kind: "message" })]);
     expect(done.outcome!.undo).toBeUndefined();
+    expect(done.outcome!.summary).toContain("ZARU can't undo this");
+  });
+
+  it("keeps the prize as it was typed, on one line", async () => {
+    const prize = '2 "Gold" passes · 1 month <:gem:123456789012345678>';
+    const done = await perform(w, "giveaway", w.members.mod, start({ prize: ` ${prize.replace(" passes", "\n  passes")} ` }));
+    expect(done.prepared.text).toBe(prize);
+    expect(tables.rows(giveaways)[0]).toMatchObject({ prize });
   });
 
   it("checks the numbers and the prize", async () => {
@@ -118,6 +129,31 @@ describe("giveaway", () => {
     const running = row();
     const ready = await step(w, "giveaway", w.members.mod, act("end"));
     expect(ready).toMatchObject({ input: { rowId: running.id }, targets: [{ kind: "message", id: running.messageId }], irreversible: expect.any(String) });
+    // the summary says which one, without the prize someone typed
+    expect(ready.summary).toBe(`end the giveaway in <#${w.channels.general.id}> now and draw 1 winner: ${link(running.messageId)}`);
+    w.home.addMessage(w.channels.general.id, { id: running.messageId, authorId: w.me.id });
+    const done = await perform(w, "giveaway", w.members.mod, act("end"));
+    expect(running.ended).toBe(true);
+    expect(done.outcome!.summary).toBe(`ended the giveaway in <#${w.channels.general.id}> and posted the result; that can't be undone · ${link(running.messageId)}`);
+  });
+
+  it("asks which one when several run, and takes the one named by its prize or its message", async () => {
+    const steam = row({ messageId: "444444444444444444", prize: "Steam key (50€)" });
+    const nitro = row({ prize: "Nitro, 1 month" });
+    const result = await say(w, "giveaway", w.members.mod, act("end"));
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("Several giveaways are running") });
+    expect((result as { candidates: Array<{ id: string }> }).candidates.map((c) => c.id)).toEqual([nitro.messageId, steam.messageId]);
+    for (const named of ["steam key (50€)", "Steam", steam.messageId, link(steam.messageId)]) {
+      expect((await step(w, "giveaway", w.members.mod, act("end", named))).targets, named).toEqual([expect.objectContaining({ id: steam.messageId })]);
+    }
+    for (const named of ["PS5", "333333333333333333"]) expect(await refusal(w, "giveaway", w.members.mod, act("end", named)), named).toMatch(/None of the giveaways/);
+    // an id nobody trusted wrote is no way to name one
+    expect(await refusal(w, "giveaway", w.members.mod, act("end", steam.messageId), { seenIds: new Set([w.channels.general.id]) })).toMatch(/haven't seen that id/);
+    // two with the same prize: only the message tells them apart
+    steam.prize = nitro.prize;
+    expect(await refusal(w, "giveaway", w.members.mod, act("end", "Nitro, 1 month"))).toMatch(/Several giveaways/);
+    steam.ended = true;
+    expect(await refusal(w, "giveaway", w.members.mod, act("end", link(steam.messageId)))).toMatch(/None of the giveaways/);
   });
 
   it("rerolls the last one that ended here, pinging only the winner", async () => {
@@ -127,8 +163,22 @@ describe("giveaway", () => {
     const done = await perform(w, "giveaway", w.members.mod, act("reroll"));
     expect(done.prepared.input).toMatchObject({ rowId: last.id });
     expect(w.discord.postsIn(w.channels.general.id)[0]).toMatchObject({ content: expect.stringContaining(`<@${w.members.member.id}>`), allowed_mentions: { users: [w.members.member.id] } });
+    expect(done.outcome!.summary).toBe(`rerolled the giveaway in <#${w.channels.general.id}>: <@${w.members.member.id}> won; that can't be undone · ${link(last.messageId)}`);
     last.entries = [];
     expect(await refusal(w, "giveaway", w.members.mod, act("reroll"))).toMatch(/nobody left/);
+  });
+
+  it("asks which one to reroll while one that was ended early has its planned end ahead", async () => {
+    const early = row({ messageId: "444444444444444444", ended: true, endsAt: new Date(Date.now() + 86_400_000), entries: ["1"], prize: "Steam key" });
+    // alone it can only be that one
+    expect((await step(w, "giveaway", w.members.mod, act("reroll"))).input).toMatchObject({ rowId: early.id });
+    const last = row({ ended: true, entries: [w.members.member.id] });
+    const result = await say(w, "giveaway", w.members.mod, act("reroll"));
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("Several giveaways ended") });
+    expect((result as { candidates: Array<{ id: string }> }).candidates.map((c) => c.id)).toEqual([early.messageId, last.messageId]);
+    const done = await perform(w, "giveaway", w.members.mod, act("reroll", "nitro"));
+    expect(done.prepared).toMatchObject({ targets: [{ id: last.messageId }], summary: expect.stringContaining(link(last.messageId)) });
+    expect(done.outcome!.data).toEqual({ winner_id: w.members.member.id });
   });
 });
 
@@ -185,11 +235,27 @@ describe("tag", () => {
 
   it("names it in quotes, for whoever reads the step", async () => {
     const saved = await perform(w, "tag", w.members.mod, save());
-    expect([saved.prepared.summary, saved.outcome!.summary]).toEqual(['save the tag "big-rules"', 'saved the tag "big-rules", which members post with "?big-rules"']);
+    expect([saved.prepared.summary, saved.outcome!.summary]).toEqual(['save the tag "big-rules"', 'saved the tag "big-rules", which members post with "/tag get big-rules"']);
     const gone = await perform(w, "tag", w.members.mod, save({ action: "delete", text: "" }));
     expect([gone.prepared.summary, gone.outcome!.summary]).toEqual(['delete the tag "big-rules"', 'deleted the tag "big-rules"']);
     const back = await takeBack(w, gone.row!.id, w.members.mod);
     expect([back.prepared.summary, back.outcome!.summary]).toEqual(['put the tag "big-rules" back', 'put the tag "big-rules" back']);
+  });
+
+  it("finds a tag /tag stored with spaces, and changes and deletes that one", async () => {
+    tables.add(customTags, { guildId: w.guild.id, name: "big rules", content: "Old text", authorId: w.members.owner.id });
+    const stored = () => tables.rows(customTags).map((r) => [r.name, r.content, r.authorId]);
+    const old = ["big rules", "Old text", w.members.owner.id];
+    const saved = await perform(w, "tag", w.members.mod, save());
+    expect(saved.prepared).toMatchObject({ summary: 'replace the text of the tag "big rules"', warnings: [expect.stringContaining("already a tag")] });
+    expect(saved.outcome!.summary).toContain('"/tag get big rules"');
+    expect(stored()).toEqual([["big rules", "Be kind", w.members.mod.id]]);
+    await takeBack(w, saved.row!.id, w.members.mod);
+    expect(stored()).toEqual([old]);
+    const gone = await perform(w, "tag", w.members.mod, save({ action: "delete", name: "?Big Rules", text: "" }));
+    expect(stored()).toEqual([]);
+    await takeBack(w, gone.row!.id, w.members.mod);
+    expect(stored()).toEqual([old]);
   });
 
   it("never takes a text that pings everyone or a role", async () => {
@@ -269,6 +335,34 @@ describe("feed", () => {
     await takeBack(w, done.row!.id, w.members.admin);
     expect(tables.rows(feedSubscriptions).at(-1)).toMatchObject(saved);
   });
+
+  it("only learns what is there again when a feed had announced more than its undo can carry", async () => {
+    const many = Array.from({ length: 101 }, (_, i) => `item-${i}`);
+    for (const [kind, seenIds, kept] of [["rss", many, []], ["bluesky", many.slice(1), many.slice(1)], ["twitch", many, many.slice(1)]] as const) {
+      const source = kind === "rss" ? "https://news.example.com/rss" : "somebody";
+      tables.add(feedSubscriptions, { guildId: w.guild.id, channelId: w.channels.general.id, kind, source, label: "Some feed", seenIds, lastCheckedAt: new Date(), createdBy: "1" });
+      const done = await perform(w, "feed", w.members.admin, follow({ action: "remove", kind, source: "Some feed" }));
+      await takeBack(w, done.row!.id, w.members.admin);
+      // never checked and nothing seen: its first check posts nothing
+      expect(tables.rows(feedSubscriptions).at(-1), kind).toMatchObject({ kind, seenIds: kept, lastCheckedAt: null });
+    }
+  });
+
+  it("isn't undone once someone moved it, changed its text or its ping", async () => {
+    for (const change of [{ channelId: "123456789012345678" }, { pingRoleId: "123456789012345678" }, { template: "New: {title}" }]) {
+      const done = await perform(w, "feed", w.members.admin, follow());
+      const made = tables.rows(feedSubscriptions)[0]!;
+      const before = { ...made };
+      Object.assign(made, change);
+      expect(await press(w, done.row!.id, w.members.admin), Object.keys(change)[0]).toMatchObject({ ok: false, error: expect.stringContaining("someone changed that feed") });
+      Object.assign(made, before);
+      await takeBack(w, done.row!.id, w.members.admin);
+      expect(tables.rows(feedSubscriptions)).toEqual([]);
+    }
+    // an action from before this was written down is still undone
+    const { id } = tables.add(feedSubscriptions, { guildId: w.guild.id, channelId: w.channels.general.id, kind: "youtube", source: "@old", label: "Old", createdBy: "1" });
+    expect((await feed.prepareUndo!({ do: "remove", id }, await contextFor(w, w.members.admin))).input).toEqual({ do: "remove", id });
+  });
 });
 
 describe("feed, removing one of several", () => {
@@ -280,6 +374,20 @@ describe("feed, removing one of several", () => {
     const result = await say(w, "feed", w.members.admin, remove());
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining("name the channel") });
     expect((result as { candidates: unknown }).candidates).toEqual(ids.map((id) => ({ id: String(id), label: "Streamer" })));
+  });
+
+  it("finds one by any way its address is written", async () => {
+    const add = (kind: string, source: string) => tables.add(feedSubscriptions, { guildId: w.guild.id, channelId: w.channels.general.id, kind, source, label: "Its name", createdBy: "1" }).id as number;
+    const rows = { rss: add("rss", "https://news.example.com/rss/"), twitch: add("twitch", "streamer"), kick: add("kick", "kicker"), bluesky: add("bluesky", "someone.bsky.social") };
+    for (const [kind, ...typed] of [
+      ["rss", "https://news.example.com/rss", "https://News.example.com/rss/"],
+      ["twitch", "https://www.twitch.tv/Streamer", "@streamer"],
+      ["kick", "https://kick.com/kicker/", "@Kicker"],
+      ["bluesky", "https://bsky.app/profile/someone.bsky.social", "@someone.bsky.social", "someone"],
+    ] as Array<[keyof typeof rows, ...string[]]>) {
+      for (const source of typed) expect((await step(w, "feed", w.members.admin, remove({ kind, source }))).input, source).toMatchObject({ id: rows[kind] });
+    }
+    expect(await refusal(w, "feed", w.members.admin, remove({ source: "https://www.twitch.tv/other" }))).toMatch(/No Twitch feed matches/i);
   });
 
   it("knows only the feeds of channels the asker can see, or that are gone", async () => {
@@ -303,6 +411,12 @@ describe("ticket_panel", () => {
   it("needs topics, posts the panel, and is undone by deleting it", async () => {
     expect(await refusal(w, "ticket_panel", w.members.admin, { channel: "general" })).toMatch(/topics/);
     w.live().features.ticketTopics = [{ name: "Help", emoji: null, description: null }];
+    // no category, or one deleted since: no ticket could open
+    for (const id of [null, "123456789012345678"]) {
+      w.live().features.ticketCategoryId = id;
+      expect(await refusal(w, "ticket_panel", w.members.admin, { channel: "general" })).toMatch(/ticket_category setting/);
+    }
+    w.live().features.ticketCategoryId = w.channels.category.id;
     const done = await perform(w, "ticket_panel", w.members.admin, { channel: "general" });
     expect(done.prepared.risk).toBe("low");
     expect(done.executed.ok).toBe(true);

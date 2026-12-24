@@ -4,6 +4,9 @@
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { autoResponses, customTags, feedSubscriptions, giveaways, scheduledPosts, type FeedKind } from "@knox/db";
+import { blueskyActorFrom } from "../../../feeds/bluesky.js";
+import { kickSlugFrom } from "../../../feeds/kick.js";
+import { twitchLoginFrom } from "../../../feeds/twitch.js";
 import { isSafePublicUrl } from "../../../safe-url.js";
 import { REPEATS, describeRule, nextRun, type Repeat, type ScheduleRule } from "../../../schedule.js";
 import { plainName } from "../../../server-brain.js";
@@ -17,7 +20,7 @@ import { canPingRole, checkPostText, commandFamily } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveRole } from "../../resolve.js";
-import { cut, label, oneLine, quoted } from "../../sanitize.js";
+import { cut, label, quoted } from "../../sanitize.js";
 import type { AgentTool, JsonObject, JsonValue, Prepared, ToolContext, ToolOutcome } from "../../types.js";
 import {
   P,
@@ -27,6 +30,7 @@ import {
   createdIdOf,
   driftSince,
   legacy,
+  linkTo,
   moduleOffWarning,
   parseWhen,
   placeTarget,
@@ -35,6 +39,7 @@ import {
   preparePostUndo,
   readUndo,
   requireLatest,
+  requireSeenId,
   rowTarget,
   runPostUndo,
   shortHash,
@@ -232,18 +237,44 @@ const MAX_GIVEAWAY_MINUTES = 90 * 1_440;
 type GiveawayInput = { action: "start" | "end" | "reroll"; channel: string; prize: string; minutes: number; winners: number; required_role: string };
 type GiveawayPlan =
   | { action: "start"; channelId: string; prize: string; minutes: number; winners: number; roleId: string | null }
-  | { action: "end" | "reroll"; channelId: string; rowId: number };
+  | { action: "end" | "reroll"; channelId: string; rowId: number; messageId: string };
 
 type GiveawayRow = typeof giveaways.$inferSelect;
 
-/** the channel's giveaway that is still running, or the one that ended last */
-async function latestGiveaway(ctx: ToolContext, channelId: string, ended: boolean): Promise<GiveawayRow | null> {
+const NOBODY_LEFT = "There's nobody left to pick: everyone who joined has already won, or nobody joined.";
+/** a message's id, or its link */
+const MESSAGE_REF = /^<?(?:https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/\d{17,20}\/\d{17,20}\/)?(\d{17,20})\/?>?$/i;
+
+/** the channel's giveaways that are still running, or those that ended; the last one first */
+async function giveawaysIn(ctx: ToolContext, channelId: string, ended: boolean): Promise<GiveawayRow[]> {
   const rows = await ctx.client.db
     .select()
     .from(giveaways)
     .where(and(eq(giveaways.guildId, ctx.guild.id), eq(giveaways.channelId, channelId), eq(giveaways.ended, ended)));
   const here = rows.filter((r) => r.guildId === ctx.guild.id && r.channelId === channelId && r.ended === ended);
-  return here.sort((a, b) => (ended ? b.endsAt.getTime() - a.endsAt.getTime() : 0) || b.id - a.id)[0] ?? null;
+  return here.sort((a, b) => (ended ? b.endsAt.getTime() - a.endsAt.getTime() : 0) || b.id - a.id);
+}
+
+/** the giveaway the asker means: the one they name by its prize or its message, or the only one it can be */
+async function findGiveaway(ctx: ToolContext, channelId: string, action: "end" | "reroll", named: string): Promise<GiveawayRow> {
+  const all = await giveawaysIn(ctx, channelId, action === "reroll");
+  if (!all.length) throw new ToolRefusal("not_found", action === "end" ? `There's no running giveaway in <#${channelId}>.` : `No giveaway has ended in <#${channelId}> yet.`);
+  let hits = all;
+  if (named.trim()) {
+    const messageId = MESSAGE_REF.exec(named.trim())?.[1];
+    if (messageId) requireSeenId(ctx, messageId);
+    const plain = plainName(named);
+    hits = all.filter((r) => r.messageId === messageId || (!!plain && plainName(r.prize) === plain));
+    if (!hits.length && !messageId && plain) hits = all.filter((r) => plainName(r.prize).includes(plain));
+  }
+  // one ended early keeps its planned end, so until that has passed the times don't say which one ended last
+  const lastIsClear = action === "reroll" && hits.every((r) => r.endsAt.getTime() <= Date.now());
+  if (hits[0] && (hits.length === 1 || lastIsClear)) return hits[0];
+  throw new ToolRefusal(
+    "ambiguous",
+    `${hits.length ? "Several giveaways" : "None of the giveaways that"} ${action === "end" ? "are running" : "ended"} in <#${channelId}>${hits.length ? "" : " matches that"}; say which one by its prize or its message.`,
+    (hits.length ? hits : all).slice(0, 10).map((r) => ({ id: r.messageId, label: label(r.prize, 80) })),
+  );
 }
 
 async function startGiveaway(ctx: ToolContext, plan: Extract<GiveawayPlan, { action: "start" }>, warnings: readonly string[]): Promise<ToolOutcome> {
@@ -270,7 +301,7 @@ async function startGiveaway(ctx: ToolContext, plan: Extract<GiveawayPlan, { act
   }
   return {
     ok: true,
-    summary: warned(`started a giveaway in <#${plan.channelId}>: ${plural(plan.winners, "winner")}, ${plan.minutes} min · https://discord.com/channels/${ctx.guild.id}/${plan.channelId}/${messageId}`, warnings),
+    summary: warned(`started a giveaway in <#${plan.channelId}>: ${plural(plan.winners, "winner")}, ${plan.minutes} min; ZARU can't undo this · ${linkTo(ctx, plan.channelId, messageId)}`, warnings),
     data: { message_id: messageId },
     sensitive: false,
     sourceChannelIds: [plan.channelId],
@@ -278,11 +309,11 @@ async function startGiveaway(ctx: ToolContext, plan: Extract<GiveawayPlan, { act
   };
 }
 
-async function rerollGiveaway(ctx: ToolContext, plan: { channelId: string; rowId: number }): Promise<ToolOutcome> {
-  const row = await latestGiveaway(ctx, plan.channelId, true);
-  if (!row || row.id !== plan.rowId) throw new ToolRefusal("drift", "Another giveaway ended there since.");
+async function rerollGiveaway(ctx: ToolContext, plan: Extract<GiveawayPlan, { action: "end" | "reroll" }>): Promise<ToolOutcome> {
+  const row = (await giveawaysIn(ctx, plan.channelId, true)).find((r) => r.id === plan.rowId);
+  if (!row) throw new ToolRefusal("drift", "That giveaway isn't there any more.");
   const [winner] = pickWinners(row.entries, 1);
-  if (!winner) throw new ToolRefusal("not_found", "There's nobody left to pick: everyone who joined has already won, or nobody joined.");
+  if (!winner) throw new ToolRefusal("not_found", NOBODY_LEFT);
   // the winner leaves the pool only while still in it, as /giveaway reroll does, so two rerolls can't pick the same person
   const [taken] = await ctx.client.db
     .update(giveaways)
@@ -294,7 +325,7 @@ async function rerollGiveaway(ctx: ToolContext, plan: { channelId: string; rowId
   const sent = await channel.send({ content: `🎉 Reroll: <@${winner}> wins **${shownPrize(row.prize)}**!`, allowedMentions: { users: [winner] } });
   return {
     ok: true,
-    summary: `rerolled the giveaway in <#${plan.channelId}>: <@${winner}> won`,
+    summary: `rerolled the giveaway in <#${plan.channelId}>: <@${winner}> won; that can't be undone · ${linkTo(ctx, plan.channelId, row.messageId)}`,
     data: { winner_id: winner },
     sensitive: false,
     sourceChannelIds: [plan.channelId],
@@ -306,11 +337,11 @@ export const giveaway: AgentTool<GiveawayInput, GiveawayPlan> = {
   name: "giveaway",
   group: "messages",
   description:
-    "Start, end or reroll a giveaway. start needs the prize, minutes, winners (1-20) and an optional required role; end and reroll act on the latest giveaway in the channel.",
+    "Start, end or reroll a giveaway. start needs the prize, minutes, winners (1-20) and an optional required role; end takes the one running in the channel and reroll the last one that ended there, or the one named by its prize or message link.",
   inputSchema: toolSchema({
     action: p.str("start a new one, end the running one now, or reroll a new winner for the last one that ended", ["start", "end", "reroll"]),
     channel: channelProp("The giveaway's channel"),
-    prize: p.str("start: the prize, up to 200 characters. Empty otherwise"),
+    prize: p.str("start: the prize, up to 200 characters. end and reroll: which giveaway, by its prize, message id or message link; empty when the asker didn't say which"),
     minutes: p.int("start: how long it runs in minutes (at most 129600, 90 days); 60 if the asker gave no length. 0 otherwise"),
     winners: p.int("start: how many winners, 1 to 20. 0 otherwise"),
     required_role: p.str("start: only members with this role may join (a mention, id or name); empty for everyone"),
@@ -340,7 +371,7 @@ export const giveaway: AgentTool<GiveawayInput, GiveawayPlan> = {
       if (!input.prize.trim()) throw new ToolRefusal("invalid", "Say what the prize is.");
       if (input.minutes < 1) throw new ToolRefusal("invalid", "Say how many minutes it runs, at least 1.");
       if (input.winners < 1) throw new ToolRefusal("invalid", "Say how many winners, 1 to 20.");
-      const prize = checkPostText(ctx, oneLine(input.prize, MAX_PRIZE_LENGTH));
+      const prize = checkPostText(ctx, input.prize.replace(/\s+/g, " ").trim());
       const role = input.required_role.trim() ? resolveRole(ctx, input.required_role) : null;
       return {
         input: { action: "start", channelId: channel.id, prize, minutes: input.minutes, winners: input.winners, roleId: role?.id ?? null },
@@ -352,12 +383,12 @@ export const giveaway: AgentTool<GiveawayInput, GiveawayPlan> = {
         effect: stepEffect({}),
       };
     }
-    const row = await latestGiveaway(ctx, channel.id, input.action === "reroll");
-    if (!row) throw new ToolRefusal("not_found", input.action === "end" ? `There's no running giveaway in <#${channel.id}>.` : `No giveaway has ended in <#${channel.id}> yet.`);
-    if (input.action === "reroll" && !pickWinners(row.entries, 1).length) throw new ToolRefusal("not_found", "There's nobody left to pick: everyone who joined has already won, or nobody joined.");
+    const row = await findGiveaway(ctx, channel.id, input.action, input.prize);
+    if (input.action === "reroll" && !pickWinners(row.entries, 1).length) throw new ToolRefusal("not_found", NOBODY_LEFT);
+    const link = linkTo(ctx, channel.id, row.messageId);
     return {
-      input: { action: input.action, channelId: channel.id, rowId: row.id },
-      summary: input.action === "end" ? `end the giveaway in <#${channel.id}> now and draw ${plural(row.winnerCount, "winner")}` : `draw a new winner for the last giveaway in <#${channel.id}>`,
+      input: { action: input.action, channelId: channel.id, rowId: row.id, messageId: row.messageId },
+      summary: input.action === "end" ? `end the giveaway in <#${channel.id}> now and draw ${plural(row.winnerCount, "winner")}: ${link}` : `draw a new winner for the giveaway that ended in <#${channel.id}>: ${link}`,
       risk: "low",
       targets: [{ kind: "message", id: row.messageId, label: label(row.prize, 60), channelId: channel.id }],
       irreversible: "A drawn winner can't be taken back.",
@@ -372,7 +403,7 @@ export const giveaway: AgentTool<GiveawayInput, GiveawayPlan> = {
     if (outcome === "reopened") return { ok: false, summary: `I couldn't post the result in <#${input.channelId}>, so the giveaway is still open` };
     return {
       ok: true,
-      summary: `ended the giveaway in <#${input.channelId}>${outcome === "unannounced" ? ", but I couldn't post the result" : " and posted the result"}`,
+      summary: `ended the giveaway in <#${input.channelId}>${outcome === "unannounced" ? ", but I couldn't post the result" : " and posted the result"}; that can't be undone · ${linkTo(ctx, input.channelId, input.messageId)}`,
       sensitive: false,
       sourceChannelIds: [input.channelId],
     };
@@ -479,7 +510,7 @@ type TagPlan = { name: string; text: string | null; before: SavedText | null };
 const savedText = z.object({ content: z.string().max(4_000), by: z.string() }).strict();
 const tagUndo = z.object({ name: z.string().max(64), before: savedText.nullable(), after: z.string().max(4_000).nullable() }).strict();
 
-/** the name /tag gives it */
+/** the name a new tag gets */
 const tagName = (raw: string) => raw.trim().toLowerCase().replace(/^\?/, "").replace(/\s+/g, "-").slice(0, 32);
 
 async function currentTag(ctx: ToolContext, name: string): Promise<SavedText | null> {
@@ -491,13 +522,39 @@ async function currentTag(ctx: ToolContext, name: string): Promise<SavedText | n
   return row ? { content: row.content, by: row.authorId } : null;
 }
 
+/** the tag under the name it is stored with: one made with /tag keeps its spaces, so that name comes first */
+async function findTag(ctx: ToolContext, raw: string): Promise<{ name: string; before: SavedText | null }> {
+  const typed = raw.trim().toLowerCase().slice(0, 32);
+  for (const name of new Set([typed, typed.replace(/^\?\s*/, ""), tagName(raw)])) {
+    const before = await currentTag(ctx, name);
+    if (before) return { name, before };
+  }
+  return { name: tagName(raw), before: null };
+}
+
+async function writeTag(ctx: ToolContext, name: string, text: SavedText): Promise<void> {
+  const set = { content: text.content, authorId: text.by };
+  await ctx.client.db
+    .insert(customTags)
+    .values({ guildId: ctx.guild.id, name, ...set })
+    .onConflictDoUpdate({ target: [customTags.guildId, customTags.name], set });
+}
+
+async function dropTag(ctx: ToolContext, name: string): Promise<void> {
+  const gone = await ctx.client.db
+    .delete(customTags)
+    .where(and(eq(customTags.guildId, ctx.guild.id), eq(customTags.name, name)))
+    .returning({ name: customTags.name });
+  if (!gone.length) throw new ToolRefusal("drift", "That tag is already gone.");
+}
+
 export const tag: AgentTool<TagInput, TagPlan> = {
   name: "tag",
   group: "messages",
-  description: "Save or delete a custom tag that members post with ?name or /tag. Tags saved this way never ping anyone.",
+  description: "Save or delete a custom tag that members post with /tag get <name>. Tags saved this way never ping anyone.",
   inputSchema: toolSchema({
     action: p.str("save (a new tag, or a new text for an old one) or delete", ["save", "delete"]),
-    name: p.str("The tag's name, up to 32 characters; spaces become dashes"),
+    name: p.str("The tag's name, up to 32 characters; in a new one spaces become dashes"),
     text: p.str("save: the exact text, up to 1800 characters. Empty for delete"),
   }),
   input: z.object({ action: lowerEnum(["save", "delete"]), name: z.string().trim().min(1, "the tag needs a name").max(32, "at most 32 characters"), text: z.string().max(MAX_TAG, "at most 1800 characters") }).strict(),
@@ -510,9 +567,8 @@ export const tag: AgentTool<TagInput, TagPlan> = {
   targetRule: "none",
   status: () => "Working on a tag",
   async prepare(input, ctx) {
-    const name = tagName(input.name);
-    if (!/[\p{L}\p{N}]/u.test(name)) throw new ToolRefusal("invalid", "A tag's name needs letters or numbers.");
-    const before = await currentTag(ctx, name);
+    const { name, before } = await findTag(ctx, input.name);
+    if (!before && !/[\p{L}\p{N}]/u.test(name)) throw new ToolRefusal("invalid", "A tag's name needs letters or numbers.");
     const target = rowTarget(ctx, `tag:${name}`, `tag ${name}`);
     if (input.action === "delete") {
       if (!before) throw new ToolRefusal("not_found", `There's no tag called ${quoted(name, 40)}.`);
@@ -533,10 +589,12 @@ export const tag: AgentTool<TagInput, TagPlan> = {
     };
   },
   async execute({ input }, ctx) {
-    await legacy(ctx, input.text === null ? "delete_tag" : "create_tag", { name: input.name, ...(input.text === null ? {} : { text: input.text }) });
+    // not through the planner's own action: that one writes dashes into every name
+    if (input.text === null) await dropTag(ctx, input.name);
+    else await writeTag(ctx, input.name, { content: input.text, by: ctx.member.id });
     return {
       ok: true,
-      summary: input.text === null ? `deleted the tag ${quoted(input.name, 40)}` : `saved the tag ${quoted(input.name, 40)}, which members post with ${quoted(`?${input.name}`, 40)}`,
+      summary: input.text === null ? `deleted the tag ${quoted(input.name, 40)}` : `saved the tag ${quoted(input.name, 40)}, which members post with ${quoted(`/tag get ${input.name}`, 48)}`,
       sensitive: false,
       undo: { tool: "tag", data: { name: input.name, before: input.before, after: input.text }, summary: input.before ? "put the tag's earlier text back" : "delete the tag", fidelity: "full" },
     };
@@ -559,14 +617,11 @@ export const tag: AgentTool<TagInput, TagPlan> = {
   async undo(prepared, ctx): Promise<ToolOutcome> {
     const { name, before } = prepared.input as { name: string; before: SavedText | null };
     if (!before) {
-      await legacy(ctx, "delete_tag", { name });
+      await dropTag(ctx, name);
       return { ok: true, summary: `deleted the tag ${quoted(name, 40)}`, sensitive: false };
     }
     // with its first author, who /tag credits
-    await ctx.client.db
-      .insert(customTags)
-      .values({ guildId: ctx.guild.id, name, content: before.content, authorId: before.by })
-      .onConflictDoUpdate({ target: [customTags.guildId, customTags.name], set: { content: before.content, authorId: before.by } });
+    await writeTag(ctx, name, before);
     return { ok: true, summary: `put the tag ${quoted(name, 40)} back`, sensitive: false };
   },
   redact: (plan) => ({ name: plan.name, text: plan.text }),
@@ -689,8 +744,10 @@ export const autoResponse: AgentTool<AutoResponseInput, AutoResponsePlan> = {
 // ───────────────────────────────────────────────────────────── feed
 
 const FEED_KINDS = ["youtube", "rss", "twitch", "kick", "bluesky"] as const satisfies readonly FeedKind[];
-/** enough of what a feed already announced that a restored one doesn't repeat old posts */
+/** how much of what a feed already announced its undo carries */
 const KEPT_SEEN = 100;
+/** the account a typed name or link means, as /feed stores it; a YouTube one is known by its name or channel id only */
+const ACCOUNT_OF: Partial<Record<FeedKind, (typed: string) => string | null>> = { twitch: twitchLoginFrom, kick: kickSlugFrom, bluesky: blueskyActorFrom };
 
 type FeedInput = { action: "add" | "remove"; kind: FeedKind; source: string; channel: string; ping_role: string };
 type FeedRow = typeof feedSubscriptions.$inferSelect;
@@ -698,7 +755,14 @@ type SavedFeed = { channelId: string; kind: FeedKind; source: string; label: str
 type FeedPlan = { action: "add"; kind: FeedKind; source: string; channelId: string; roleId: string | null } | { action: "remove"; id: number; saved: SavedFeed };
 
 const feedUndo = z.discriminatedUnion("do", [
-  z.object({ do: z.literal("remove"), id: z.number().int() }).strict(),
+  z
+    .object({
+      do: z.literal("remove"),
+      id: z.number().int(),
+      // as it was made; an older action's undo doesn't say
+      made: z.object({ channelId: z.string(), pingRoleId: z.string().nullable(), template: z.string().nullable() }).strict().optional(),
+    })
+    .strict(),
   z
     .object({
       do: z.literal("restore"),
@@ -732,14 +796,17 @@ async function requireFeedAddress(source: string): Promise<string> {
   return url;
 }
 
+const addressOf = (source: string) => source.trim().toLowerCase().replace(/\/+$/, "");
+
 /** the feed the asker means, by its name or its address, in one channel when one is named, among those they can see */
 async function findFeed(ctx: ToolContext, input: FeedInput): Promise<FeedRow> {
-  const want = input.source.trim().toLowerCase();
+  const want = addressOf(input.source);
+  const account = ACCOUNT_OF[input.kind]?.(input.source)?.toLowerCase();
   const plain = plainName(input.source);
   if (!want) throw new ToolRefusal("invalid", "Say which feed.");
   const channel = input.channel.trim() ? await textPlace(ctx, input.channel, ["ViewChannel"], ["ViewChannel"]) : null;
   const rows = inOpenChannels(ctx, await feedsOf(ctx)).filter((r) => r.kind === input.kind && (!channel || r.channelId === channel.id));
-  const exact = rows.filter((r) => r.source.toLowerCase() === want || (!!plain && plainName(r.label) === plain));
+  const exact = rows.filter((r) => [want, account].includes(addressOf(r.source)) || (!!plain && plainName(r.label) === plain));
   const hits = exact.length ? exact : rows.filter((r) => !!plain && plainName(r.label).includes(plain));
   if (!hits.length) throw new ToolRefusal("not_found", `No ${KIND_LABEL[input.kind]} feed matches that${channel ? ` in <#${channel.id}>` : ""}.`);
   // a candidate is known by the feed's id, which says nothing about who may read its channel's name: that stays out
@@ -748,6 +815,9 @@ async function findFeed(ctx: ToolContext, input: FeedInput): Promise<FeedRow> {
 }
 
 function saveFeed(row: FeedRow): SavedFeed {
+  // a longer list doesn't fit, and what is cut off would be posted again. With none, the first check of the feed that
+  // comes back only learns what is there; a stream is announced by its live state, so there the last ones are enough
+  const relearn = row.seenIds.length > KEPT_SEEN && row.kind !== "twitch" && row.kind !== "kick";
   return {
     channelId: row.channelId,
     kind: row.kind,
@@ -755,7 +825,7 @@ function saveFeed(row: FeedRow): SavedFeed {
     label: row.label,
     pingRoleId: row.pingRoleId,
     template: row.template,
-    seenIds: row.seenIds.slice(-KEPT_SEEN).map((id) => cut(id, 300)),
+    seenIds: relearn ? [] : row.seenIds.slice(-KEPT_SEEN).map((id) => cut(id, 300)),
     live: row.live,
     paused: row.paused,
     createdBy: row.createdBy,
@@ -848,7 +918,12 @@ export const feed: AgentTool<FeedInput, FeedPlan> = {
     return {
       ok: true,
       summary: warned(`${KIND_LABEL[input.kind]} alerts now go to <#${input.channelId}>${input.roleId ? `, pinging <@&${input.roleId}>` : ""}`, (warnings ?? []).filter((w) => !w.startsWith("ZARU will fetch"))),
-      ...(made ? { data: { feed_id: made.id }, undo: { tool: "feed", data: { do: "remove", id: made.id }, summary: "stop following it", fidelity: "full" as const } } : {}),
+      ...(made
+        ? {
+            data: { feed_id: made.id },
+            undo: { tool: "feed", data: { do: "remove", id: made.id, made: { channelId: made.channelId, pingRoleId: made.pingRoleId, template: made.template } }, summary: "stop following it", fidelity: "full" as const },
+          }
+        : {}),
       sensitive: false,
       sourceChannelIds: [input.channelId],
     };
@@ -859,6 +934,8 @@ export const feed: AgentTool<FeedInput, FeedPlan> = {
     if (plan.do === "remove") {
       const row = rows.find((r) => r.id === plan.id);
       if (!row) throw new ToolRefusal("drift", "That feed is already gone.");
+      const { made } = plan;
+      if (made && (row.channelId !== made.channelId || row.pingRoleId !== made.pingRoleId || row.template !== made.template)) throw driftSince("someone changed that feed");
       const target = feedTarget(ctx, String(row.id), row.label, row.channelId);
       await requireLatest(ctx, [target.id]);
       return { input: { do: "remove", id: row.id }, summary: `stop the ${KIND_LABEL[row.kind]} alerts in <#${row.channelId}> (feed ${row.id})`, risk: "low", targets: [target], effect: RESTORES() };
@@ -905,7 +982,7 @@ type TicketPanelPlan = { channelId: string };
 export const ticketPanel: AgentTool<TicketPanelInput, TicketPanelPlan> = {
   name: "ticket_panel",
   group: "messages",
-  description: "Post the open-a-ticket panel in a channel. It needs ticket topics (made by /ticket topics or /setup auto).",
+  description: "Post the open-a-ticket panel in a channel. It needs ticket topics (made by /ticket topics or /setup auto) and a ticket category (the ticket_category setting).",
   inputSchema: toolSchema({ channel: channelProp("Where the panel goes") }),
   input: z.object({ channel: z.string().max(200) }).strict(),
   modes: ["agent"],
@@ -920,6 +997,10 @@ export const ticketPanel: AgentTool<TicketPanelInput, TicketPanelPlan> = {
     const channel = await textPlace(ctx, input.channel, ["SendMessages"], ["SendMessages", "EmbedLinks"]);
     const topics = ctx.settings.features.ticketTopics.length;
     if (!topics) throw new ToolRefusal("invalid", "There are no ticket topics yet: add one with /ticket topics add, or let /setup auto install the defaults.");
+    // without it every ticket the panel opens is refused
+    if (!ctx.guild.channels.cache.has(ctx.settings.features.ticketCategoryId ?? "")) {
+      throw new ToolRefusal("invalid", "Tickets have no category to open in yet, so the panel wouldn't work: set ZARU's ticket_category setting first, or use /ticket panel, which asks for one.");
+    }
     return {
       input: { channelId: channel.id },
       summary: `post the ticket panel in <#${channel.id}> (${plural(topics, "topic")})`,

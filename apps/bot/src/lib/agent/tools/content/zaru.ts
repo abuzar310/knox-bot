@@ -5,6 +5,7 @@
 import type { GuildBasedChannel, Role } from "discord.js";
 import { z } from "zod";
 import type { GuildSettings } from "@knox/config";
+import type { ModuleId } from "@knox/shared";
 import { SETTINGS, TEXT_SETTINGS, TOGGLES, applySetting, applyText, applyToggle, toggleState } from "../../../assistant/settings-map.js";
 import { isSafePublicUrl } from "../../../safe-url.js";
 import { ToolRefusal } from "../../errors.js";
@@ -13,7 +14,7 @@ import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveChannel, resolveRole, type ChannelKind } from "../../resolve.js";
 import type { AgentTool, JsonObject, PermissionKey, Prepared, StepEffect, ToolContext, ToolOutcome } from "../../types.js";
-import { P, TEXT_KINDS, driftSince, legacy, readUndo, requireLatest, saveSettings, settingTarget } from "./shared.js";
+import { P, TEXT_KINDS, driftSince, legacy, moduleOffWarning, readUndo, requireLatest, saveSettings, settingTarget, warned } from "./shared.js";
 
 const OFF = /^(?:off|none|disable|disabled)$/i;
 
@@ -24,6 +25,25 @@ function fieldValue(settings: GuildSettings, def: Field): string | null {
   const bag = settings as unknown as Bag;
   const value = def.section === "top" ? bag[def.key] : (bag[def.section] as Bag)[def.key];
   return typeof value === "string" && value ? value : null;
+}
+
+/** the module whose features use a setting; null for one ZARU uses whatever is switched on. Every other one belongs to the community module */
+const MODULE_OF: Readonly<Record<string, ModuleId | null>> = {
+  music_channel: "music",
+  always_voice_channel: "music",
+  level_up_channel: "levels",
+  log_channel: null,
+  rules_channel: null,
+  announcements_channel: null,
+  stats_channel: null,
+  birthday_channel: null,
+  free_games_channel: null,
+};
+
+/** a setting that is saved while its module is off does nothing yet; switching one off needs no such note */
+function idleWarning(ctx: ToolContext, name: string, value: string | null): string[] {
+  const module = name in MODULE_OF ? MODULE_OF[name] : "community";
+  return value === null || !module ? [] : moduleOffWarning(ctx, module);
 }
 
 const zaruTarget = (ctx: ToolContext, key: string, name: string) => settingTarget(ctx, `zaru:${key}`, name);
@@ -123,6 +143,12 @@ function exposure(ctx: ToolContext, name: string, channelId: string | null): str
 
 const channelText = (name: string, value: string | null) => (value === null ? `turn ZARU's ${SETTINGS[name]!.label} off` : `set ZARU's ${SETTINGS[name]!.label} to <#${value}>`);
 
+/** /counting starts the game again; this only moves it, and every number but the next one is deleted there */
+function countGoesOn(settings: GuildSettings, name: string, value: string | null): string {
+  const { countingCurrent } = settings.features;
+  return name === "counting_channel" && value !== null && countingCurrent > 0 ? `; the count goes on at ${countingCurrent + 1} (/counting starts again at 1)` : "";
+}
+
 const undoText = (name: string, before: string | null, toggled: boolean) => `${channelText(name, before)}${toggled ? ` and switch ${switchLabel(name)} off again` : ""}`;
 
 export const zaruChannelSetting: AgentTool<ChannelSettingInput, ChannelSettingPlan> = {
@@ -158,21 +184,24 @@ export const zaruChannelSetting: AgentTool<ChannelSettingInput, ChannelSettingPl
     if (value === before && !turnsOn) throw new ToolRefusal("invalid", value === null ? `ZARU's ${def.label} is already off.` : `ZARU's ${def.label} is already <#${value}>.`);
     const inUse = channelInUse(ctx.settings, input.name, before);
     const effect = channelEffect(input.name, inUse, value);
-    const warnings = exposure(ctx, input.name, value);
+    const exposed = exposure(ctx, input.name, value);
     return {
       input: { name: input.name, value, before, toggled: turnsOn },
-      summary: `${channelText(input.name, value)}${inUse && inUse !== value ? ` (now <#${inUse}>)` : ""}`,
-      risk: effect.alarm || warnings.length ? "confirm" : "low",
+      summary: `${channelText(input.name, value)}${inUse && inUse !== value ? ` (now <#${inUse}>)` : ""}${countGoesOn(ctx.settings, input.name, value)}`,
+      // a module that is off is worth saying, not worth a card
+      risk: effect.alarm || exposed.length ? "confirm" : "low",
       targets: [zaruTarget(ctx, input.name, def.label)],
-      warnings,
+      warnings: [...exposed, ...idleWarning(ctx, input.name, value)],
       effect,
     };
   },
   async execute({ input }, ctx) {
     await legacy(ctx, "configure", { name: input.name, ...(input.value === null ? { enabled: false } : { channel: `<#${input.value}>` }) });
+    const { settings } = await ctx.client.guildConfig.get(ctx.guild.id);
+    const line = input.value === null ? `ZARU's ${SETTINGS[input.name]!.label} is off` : `ZARU's ${SETTINGS[input.name]!.label} is now <#${input.value}>`;
     return {
       ok: true,
-      summary: input.value === null ? `ZARU's ${SETTINGS[input.name]!.label} is off` : `ZARU's ${SETTINGS[input.name]!.label} is now <#${input.value}>`,
+      summary: warned(`${line}${countGoesOn(settings, input.name, input.value)}`, idleWarning(ctx, input.name, input.value)),
       sensitive: false,
       undo: {
         tool: "zaru_channel_setting",
@@ -277,6 +306,7 @@ export const zaruRoleSetting: AgentTool<RoleSettingInput, RoleSettingPlan> = {
       summary: `${roleText(input.name, value)}${before ? ` (now <@&${before}>)` : ""}`,
       risk: "low",
       targets: [zaruTarget(ctx, input.name, def.label)],
+      warnings: idleWarning(ctx, input.name, value),
       effect: stepEffect({}),
     };
   },
@@ -284,7 +314,7 @@ export const zaruRoleSetting: AgentTool<RoleSettingInput, RoleSettingPlan> = {
     await legacy(ctx, "configure", { name: input.name, ...(input.value === null ? { enabled: false } : { role: `<@&${input.value}>` }) });
     return {
       ok: true,
-      summary: input.value === null ? `ZARU's ${SETTINGS[input.name]!.label} is off` : `ZARU's ${SETTINGS[input.name]!.label} is now <@&${input.value}>`,
+      summary: warned(input.value === null ? `ZARU's ${SETTINGS[input.name]!.label} is off` : `ZARU's ${SETTINGS[input.name]!.label} is now <@&${input.value}>`, idleWarning(ctx, input.name, input.value)),
       sensitive: false,
       undo: { tool: "zaru_role_setting", data: { name: input.name, before: input.before, after: input.value }, summary: roleText(input.name, input.before), fidelity: "full" },
     };

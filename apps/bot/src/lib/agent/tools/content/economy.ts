@@ -6,7 +6,7 @@ import { z } from "zod";
 import { memberProfiles } from "@knox/db";
 import { logMoney } from "../../../money-log.js";
 import { getProfile, levelFromXp } from "../../../profiles.js";
-import { grantMoney } from "../../../xp.js";
+import { addXp, grantMoney } from "../../../xp.js";
 import { ToolRefusal } from "../../errors.js";
 import { requireMemberTarget } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
@@ -39,8 +39,8 @@ async function balance(ctx: ToolContext, userId: string, kind: EconomyKind): Pro
   return (await getProfile(ctx.client.db, ctx.guild.id, userId))[kind];
 }
 
-/** moves it and returns what really changed: a cap can cut a gift short */
-async function move(ctx: ToolContext, plan: EconomyPlan): Promise<number> {
+/** moves it and returns what really changed: a cap can cut a gift short. `back` is an undo: XP that comes back is no level-up to announce or reward */
+async function move(ctx: ToolContext, plan: EconomyPlan, back = false): Promise<number> {
   const before = await balance(ctx, plan.userId, plan.kind);
   const member = `<@${plan.userId}>`;
   if (plan.kind === "bank") {
@@ -49,6 +49,7 @@ async function move(ctx: ToolContext, plan: EconomyPlan): Promise<number> {
     return after - before;
   }
   if (plan.kind === "wallet") await legacy(ctx, plan.amount > 0 ? "give_coins" : "take_coins", { member, amount: Math.abs(plan.amount) });
+  else if (back && plan.amount > 0) await addXp(ctx.client.db, ctx.guild.id, plan.userId, plan.amount, 0);
   else await legacy(ctx, "give_xp", { member, amount: plan.amount });
   const after = await balance(ctx, plan.userId, plan.kind);
   if (plan.kind === "xp" && plan.amount < 0) {
@@ -147,7 +148,7 @@ export const adjustEconomy: AgentTool<EconomyInput, EconomyPlan> = {
   },
   async undo(prepared, ctx): Promise<ToolOutcome> {
     const plan = prepared.input as EconomyPlan;
-    const changed = await move(ctx, plan);
+    const changed = await move(ctx, plan, true);
     return { ok: true, summary: `${changed < 0 ? "took back" : "gave back"} ${Math.abs(changed)} ${unit(plan.kind, Math.abs(changed))} ${changed < 0 ? "from" : "to"} <@${plan.userId}>`, sensitive: false };
   },
 };

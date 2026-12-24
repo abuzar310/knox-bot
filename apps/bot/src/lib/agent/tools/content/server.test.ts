@@ -3,6 +3,10 @@ import { HINGLISH_ABUSE } from "../../../safety/blocked-words.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { contentWorld, perform, picture, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
 
+vi.mock("../../../safe-url.js", async (original) => {
+  const real = await original<{ isSafePublicUrl(url: string): Promise<boolean> }>();
+  return { ...real, isSafePublicUrl: async (url: string) => /^https:\/\/cdn\.example\.com\//.test(url) || real.isSafePublicUrl(url) };
+});
 vi.mock("../../../../config/save-settings.js", async (original) => ({ ...(await original<object>()), persistGuildSettings: (await import("./testing/settings.js")).saveInPlace }));
 
 let w: ContentWorld;
@@ -53,6 +57,14 @@ describe("server_setting", () => {
     const icon = (contentType: string) => step(w, "server_setting", w.members.admin, change("icon", ""), { attachments: [picture(w.members.admin, { contentType })] });
     expect((await icon("image/gif")).risk).toBe("confirm");
     await expect(icon("image/webp")).rejects.toThrow(/only PNG, JPG, GIF/);
+  });
+
+  it("says on the card which picture becomes the icon", async () => {
+    const icon = async (value: string) => (await step(w, "server_setting", w.members.admin, change("icon", value), { attachments: [picture(w.members.admin)] })).summary;
+    for (const value of ["", "cat.png", picture(w.members.admin).url]) expect(await icon(value), value).toBe("change the server icon to your attached picture");
+    expect(await icon("https://cdn.example.com/logos/new.png?sig=abc")).toBe('change the server icon to the picture at "cdn.example.com/logos/new.png"');
+    // a long address is cut, still inside its quotes
+    expect(await icon(`https://cdn.example.com/${"a".repeat(500)}.png`)).toMatch(/^change the server icon to the picture at "cdn\.example\.com\/a+…"$/);
   });
 
   it("puts a name or a channel back, unless it changed since", async () => {
@@ -126,6 +138,19 @@ describe("block_words", () => {
     const back = await takeBack(w, done.row!.id, w.members.admin);
     expect(back.prepared.risk).toBe("low");
     expect(now()).toEqual(["alpha", "beta", "*gamma*"]);
+  });
+
+  it("finds a word that is saved with stars around it when it is named without them", async () => {
+    now().push("*delta", "beta*");
+    const ready = await step(w, "block_words", w.members.admin, words("remove", "gamma", "delta", "beta", "nothere"));
+    // "beta" is there by itself, so only that one goes; one word isn't on the list in any form
+    expect(ready).toMatchObject({ count: 3, input: { drop: ["*gamma*", "*delta", "beta"] } });
+    expect(ready.warnings).toEqual([expect.stringContaining("||*gamma*||"), "1 word you named isn't on the list."]);
+    // two forms of the same word both go, named twice or not, and nobody is told a word was missing
+    now().push("*delta*");
+    const both = await perform(w, "block_words", w.members.admin, words("remove", "delta", "*delta"));
+    expect(both.prepared).toMatchObject({ input: { drop: ["*delta", "*delta*"] }, warnings: [expect.any(String)] });
+    expect(now()).toEqual(["alpha", "beta", "*gamma*", "beta*"]);
   });
 
   it("resets on a card when that drops the server's own words, at once when it only adds", async () => {

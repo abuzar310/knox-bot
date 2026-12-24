@@ -11,7 +11,7 @@ import { p, toolSchema } from "../../registry.js";
 import { channelKind, pendingTarget, resolveChannel, resolveMessage } from "../../resolve.js";
 import { label, quoted } from "../../sanitize.js";
 import type { AgentTool, AttachmentRef, PermissionKey, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { P, POST_KINDS, boundTextChannel, placeTarget, plural, postUndo, preparePostUndo, runPostUndo, type TextChannelLike } from "./shared.js";
+import { P, POST_KINDS, boundTextChannel, linkTo, placeTarget, plural, postUndo, preparePostUndo, runPostUndo, type TextChannelLike } from "./shared.js";
 
 /** what a bot may upload without boosts */
 export const MAX_POST_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -97,6 +97,16 @@ function pingNotes(ctx: ToolContext, channel: GuildBasedChannel, text: string): 
   return { warnings, notes };
 }
 
+/** the same for a channel that isn't there yet: only what counts on the whole server is known, so it says what may happen */
+function pendingPings(ctx: ToolContext, text: string): string[] {
+  const everywhere = ctx.member.id === ctx.guild.ownerId || ctx.member.permissions.has(P.MentionEveryone);
+  const roles = [...new Set([...text.matchAll(/<@&(\d{17,20})>/g)].map((m) => m[1]!))].filter((id) => {
+    const role = ctx.guild.roles.cache.get(id);
+    return !!role && role.id !== ctx.guild.id && (role.mentionable || everywhere);
+  });
+  return [...(everywhere && /@(everyone|here)\b/.test(text) ? ["This may ping @everyone or @here."] : []), ...roles.map((id) => `This may ping <@&${id}>.`)];
+}
+
 type Post = { tool: string; what: string; channelId: string | null; body: Omit<MessageCreateOptions, "allowedMentions">; text: string; fidelity: "full" | "partial"; notes?: readonly string[] };
 
 /** sends one message as ZARU and returns the outcome every posting tool shares: the link, the created id and the Undo */
@@ -158,15 +168,22 @@ export const sendMessage: AgentTool<SendMessageInput, SendMessagePlan> = {
       replyTo = message.id;
       await requireChannelPerms(ctx, place.channel, ["ReadMessageHistory"]);
     }
-    const { warnings } = place.channel ? pingNotes(ctx, place.channel, text) : { warnings: [] };
-    const extras = [replyTo ? "as a reply" : "", images.length ? `with ${plural(images.length, "image")}` : "", input.silent ? "silently" : ""].filter(Boolean);
+    // who it won't ping matters as much to the person approving it as who it will
+    const { warnings, notes } = place.channel ? pingNotes(ctx, place.channel, text) : { warnings: pendingPings(ctx, text), notes: [] };
+    const extras = [
+      images.length ? `with ${plural(images.length, "image")}` : "",
+      input.silent ? "silently" : "",
+      replyTo && place.channel ? `as a reply to ${linkTo(ctx, place.channel.id, replyTo)}` : "",
+    ].filter(Boolean);
+    // which message it answers is part of what is approved, so it is in the target the check before it runs compares
+    const target = replyTo && place.target.kind === "message" ? { ...place.target, id: `${place.target.id}:reply:${replyTo}` } : place.target;
     return {
       input: { channelId: place.channel?.id ?? null, text, replyTo, silent: input.silent, images },
       summary: `post a message in ${place.where}${extras.length ? ` ${extras.join(", ")}` : ""}`,
       risk: "low",
-      targets: [place.target],
+      targets: [target],
       text,
-      warnings,
+      warnings: [...warnings, ...notes],
       effect: stepEffect({}),
     };
   },
@@ -358,7 +375,7 @@ export const createPoll: AgentTool<CreatePollInput, CreatePollPlan> = {
     const place = await postPlace(ctx, input.channel, ["SendMessages", "SendPolls"]);
     return {
       input: { channelId: place.channel?.id ?? null, question: input.question, answers: input.answers, hours: input.hours, multi: input.multi_select },
-      summary: `post a poll in ${place.where} with ${plural(input.answers.length, "answer")}, open for ${input.hours} h`,
+      summary: `post a poll in ${place.where} with ${plural(input.answers.length, "answer")}, open for ${input.hours} h${input.multi_select ? ", several choices allowed" : ""}`,
       risk: "low",
       targets: [place.target],
       text,
@@ -368,7 +385,7 @@ export const createPoll: AgentTool<CreatePollInput, CreatePollPlan> = {
   execute({ input }, ctx) {
     return sendPost(ctx, {
       tool: "create_poll",
-      what: `posted a poll (${plural(input.answers.length, "answer")}, ${input.hours} h)`,
+      what: `posted a poll (${plural(input.answers.length, "answer")}, ${input.hours} h${input.multi ? ", several choices allowed" : ""})`,
       channelId: input.channelId,
       text: "",
       fidelity: "partial",
