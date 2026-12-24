@@ -421,7 +421,7 @@ Everything else in the drafts is a constant: 2 Think harder a day per member, 10
 
 **`edit_message`:** channels-content §2.5, unchanged.
 
-**Changing a waiting card**, three ways, one result. The old card says "Replaced by the card below."
+**Changing a waiting card**, three ways, one result. The old card says "Replaced by the card below.", or "Replaced by a newer card." when the new one stands in another channel.
 
 | Way | How it works |
 |---|---|
@@ -434,10 +434,10 @@ Everything else in the drafts is a constant: 2 Think harder a day per member, 10
 - `header.ts` writes the card's id in its line: `card k3f9a2x1b0: timeout_member on 123… · 2 min ago in <#…> · WAITING`.
 - Input: `card` (that id), `what`: `replace` or `cancel`. The prompt sentence about pressing Cancel becomes: "When what they say changes a card that still waits, call change_card with its id first, then call the tools again for every step that should be on the new card. When they no longer want it, use change_card with cancel."
 - `loop.ts` runs it itself, because it changes the turn. The card must wait, belong to the asker, be no Undo card, and stand where this answer's readers may see its steps (`mayName`).
-- **`replace`** returns the old steps: tool and input, as data. If the old card was made after reading other people's words, they come as untrusted text and the turn takes over the taint. From then on every write of the turn waits for the card, also ones that would run at once. One `replace` per turn, before any write; after a write it is refused with "do that in a new message".
+- **`replace`** returns the old steps: tool and input, as data. If the old card was made after reading other people's words, they come as untrusted text and the turn takes over the taint. From then on every write of the turn waits for the card, also ones that would run at once. One `replace` per turn, before any write; after a write it is refused with "do that in a new message". The new card stands where everyone who reads the channel sees it, so everyone there must be able to read the old card's channel, also when the answer itself is private.
 - **Ids.** The loop writes this result itself, so ids in it aren't counted as seen. Only the targets of the old steps are added.
 - When the turn ends with a new plan, the order of cards-input §3.4 replaces the old card. Without a new plan the old card stays and still waits, and ZARU says so.
-- **`cancel`** closes the card at once. In a turn that has read other people's words it is refused: "press Cancel on it".
+- **`cancel`** closes the card at once, and every later write of that turn waits on a card. In a turn that has read other people's words it is refused: "press Cancel on it".
 - **Approving in words stays impossible.** `change_card` has no word for it, and a test says so.
 
 **Private cards.** The card of a private `/zaru` stands in the channel without its texts. So:

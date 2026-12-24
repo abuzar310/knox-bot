@@ -16,13 +16,15 @@ It needs `ANTHROPIC_API_KEY`. With another AI provider, or with `AI_AGENT=off`, 
 | `zaru, …` or `@ZARU …` | the usual way, for a question or an instruction |
 | a reply to one of ZARU's answers | the talk goes on, without its name in front: a day for the person who asked, ten minutes for others when they name ZARU or ask it something. "thanks" gets a 👍 |
 | `… @ZARU …` in the middle of a sentence | the same as a question. Anything that changes the server waits for a tap |
-| `/ask question: … [image:] [private:True]` | for everyone. Only you see the answer with `private:True`, and in read-only, announcement and rules channels |
+| `/ask question: … [file:] [private:True] [deep:True]` | for everyone. `file:` takes an image or a text file, `deep:True` thinks harder. Only you see the answer with `private:True`, and in read-only, announcement and rules channels |
 | `/zaru do: …` | staff. Only you see the answer where members can read along |
 | any message in the AI channel | answers only. Staff write `zaru, …` there to change something |
 
 In the music request channel every message is a song to play, replies and @mentions in the middle of a sentence too. Start with `zaru` or `@ZARU` there to ask something.
 
 A command with its values stays a command: `zaru unlock #announcements` or `zaru kick @someone` do exactly what the slash command does. Anything said as a sentence ("zaru pls unlock #announcements") goes to the AI.
+
+In the AI channel, messages you send right after each other count as one question.
 
 "stop" while ZARU is still working on your request stops it, also when it is carrying out a card you approved. What is already done stays, with its Undo button.
 
@@ -31,6 +33,20 @@ When a slash command gets no answer (a limit, a lockdown, a `/safety` deny), onl
 After a restart ZARU looks at the last 20 messages of each channel (not threads) and answers those from the last 15 minutes that start with the prefix, `?` or its name. A command (`?lock`, `zaru lock #general`) runs as that command. A sentence goes to the AI, and changes asked for that way wait for a tap, because they are late. @mentions and replies from that time stay unanswered; ask again.
 
 An answer that a restart cut off says so. The steps that had already run are listed under it with their Undo button; ask again for the rest. A card that was being carried out stops at the next step and shows how far it got.
+
+## Under an answer
+
+The person who asked can press these for a day, three times for one question:
+
+- **[Try again]** answers the same question anew.
+- **[Think harder]** uses the stronger model, the one for staff work: twice a day per member, ten times a day per server. The button is left out where one model does both.
+- **[⋯]** opens a panel only you see: make this answer shorter, more detailed or simpler, and choose the language and the length of ZARU's answers to you from now on.
+
+Telling it works too: "always answer me in Hindi", "keep your answers to me short", "go back to answering in my language". It counts for you alone.
+
+A long answer continues in a thread under the question, where ZARU may create threads and write in them (**Create Public Threads** and **Send Messages in Threads**).
+
+ZARU reads images and text files (`.txt`, `.md`, `.json`, code, logs …): two text files per question, 1 MB each, up to 48,000 characters. It says so when it couldn't read all of a file. When staff attach a file to an instruction, every change waits on a card.
 
 ## What runs at once, and what asks first
 
@@ -41,11 +57,25 @@ ZARU's code decides this from what a step would do to the server, never from wha
 - **Also on a card:** everything ZARU does after it has read what other people wrote (messages, web pages, files) in the same request.
 - **Never:** changing the anti-nuke's settings, touching the channels ZARU logs to, or acting on someone at or above the person who asks.
 
-Every step is checked against the asker's own rank, Discord permissions, role position and `/safety` denies when it is asked for, and again when it runs. Every step is written to the log channel with the asker's name, and there are hourly limits per person on bans, deletions and other heavy changes. Cards wait 10 minutes. Undo is offered for 24 hours; deleted channels, roles and emojis can't be brought back yet, and the card says so first.
+Every step is checked against the asker's own rank, Discord permissions, role position and `/safety` denies when it is asked for, and again when it runs. Every step is written to the log channel with the asker's name, and there are hourly limits per person on bans, deletions and other heavy changes. Cards wait 10 minutes.
+
+**A card that waits can be changed:** press **[Change…]** to take steps out or to write what should be different, reply to the card, or just say it in the same channel ("make it 2 hours"). A new card takes the old one's place; after steps were only taken out, it has just the time the old one had left. "cancel" as a reply closes it. After a cancel, whatever else that same request asks for waits on a card too.
+
+ZARU can also correct a post it made for staff: "fix the typo in the message you just posted". That has Undo, and the old and the new text go to the mod log. A post made for someone of equal or higher rank stays as it is, and so does newer text that someone put there after the card was made.
+
+Undo is offered for 24 hours; deleted channels, roles and emojis can't be brought back yet, and the card says so first.
 
 ZARU works best with anti-nuke on: it then counts what staff do through the AI in the same way as what they do by hand. See `/antiraid`.
 
 **Servers that require 2FA for moderation:** Discord doesn't tell ZARU who has 2FA switched on, so there only the server's owner moderates through the AI. List the roles you trust in `AI_MFA_TRUSTED_ROLE_IDS` to let them do it too.
+
+## On the dashboard
+
+The page **AI** of a server on the dashboard shows what ZARU did through the AI: each request with its steps, who asked, who approved, whether Undo is still open, the cards that wait, and whose AI actions are paused. It only shows; it changes nothing.
+
+It opens for the server's owner and for ZARU admins with **Manage Server**. The running bot decides what each of them sees: a channel you can't open stays out of it, and so do other people's reminders and notes. What someone wrote to ZARU is shown to them and to the server's owner, except when the request touched private notes. While ZARU is offline, the page shows your own steps in full and of the others only what kind of step it was.
+
+Everyone signs in once more after this update, because the page has to know which Discord account is looking. The website and the bot use the same database, and `DATABASE_URL` on the bot's side should be a direct or session-mode address: with another one the bot looks for the page's questions only every two seconds.
 
 ## Switches for a server's admins
 
@@ -85,6 +115,7 @@ With `members`, `/ask` answers staff too. Staff work that still waits on a card 
 | --- | --- | --- |
 | `CLAUDE_AGENT_MODEL`, `CLAUDE_AGENT_EFFORT` | `CLAUDE_PLAN_*`, then `CLAUDE_MODEL`, then Claude Opus 5.5 / `medium` | staff work |
 | `CLAUDE_ANSWER_MODEL`, `CLAUDE_ANSWER_EFFORT` | `CLAUDE_CHAT_*`, then `CLAUDE_MODEL`, then Claude Opus 5.5 / `medium` | answers |
+| `CLAUDE_DEEP_MODEL`, `CLAUDE_DEEP_EFFORT` | as for staff work / `medium` | [Think harder] and `/ask deep:True` |
 | `AI_WEB` | `on` | web search and reading web pages |
 | `AI_SEARCH_COUNTRY`, `AI_SEARCH_TIMEZONE` | `IN`, `Asia/Kolkata` | where searches are made from |
 | `AI_STRICT_TOOLS` | `on` | Claude's strict tool schemas |
@@ -114,6 +145,9 @@ With `members`, `/ask` answers staff too. Staff work that still waits on a card 
 | `AI_ANSWERS_PER_GUILD`, `AI_ANSWERS_PER_HOST` | `3`, `8` | answers at the same time, in one server and in all |
 | `AI_AGENT_TURNS_PER_GUILD` | `2` | staff requests at the same time in one server |
 | `AI_CHANNEL_ANSWERS_PER_MIN` | `6` | answers in one channel a minute; more get a ⏳ |
+| `AI_DEEP_DAILY_USD` | `0.60` | what [Think harder] may cost a day, all servers together; `0` turns it off |
+| `AI_ANSWER_THREADS` | `on` | long answers continue in a thread |
+| `AI_BURST_MS` | `1200` | how long ZARU waits for your next message in the AI channel, 0 to 4000; `0` answers each message at once |
 | `AI_NEW_MEMBER_MINUTES`, `AI_NEW_ACCOUNT_DAYS` | `10`, `7` | how long new members and new accounts wait |
 
 **Actions**
@@ -156,7 +190,11 @@ To go back, put `AI_AGENT=off` in `.env` and restart. Cards and Undo buttons tha
 | changes made for staff, with what is needed to undo them | 90 days |
 | counters for the hourly limits | 2 days |
 | pauses after too many heavy changes, once they are lifted | 90 days |
+| the language and length a member chose for their answers | until they go back to automatic |
+| what the dashboard's AI page asked the bot | 5 minutes, and an empty line for a day |
 | notes a member asked it to keep, and facts admins saved about the server | until someone removes them |
+
+Questions asked with `/ask` and answers only the asker saw are also kept in memory for a day, so that the buttons under them work; a restart clears them. What stands in an attached file isn't stored.
 
 **Removing it:** members ask "zaru, what do you remember about me?" and have it forget any of their notes, or all of them at once; admins can remove facts about the server the same way. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
 
@@ -168,4 +206,6 @@ To go back, put `AI_AGENT=off` in `.env` and restart. Cards and Undo buttons tha
 - `lib/agent/invariants.test.ts` checks rules that hold for the whole set of tools. A new tool belongs in one of the arrays that `tools/index.ts` joins.
 - The tests of the database code need a Postgres: `TEST_DATABASE_URL=postgres://… pnpm --filter @knox/bot test`. Without it they are skipped.
 - `pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --yes` asks the real Claude a set of requests on a made-up server and grades what it did. It costs money. `--tokens --yes` counts the tokens of each tool set, `--set` and `--only` pick cases, and `--check` is free.
+- `scripts/eval-conversations.ts` plays 40 long talks with it, 20 with members and 20 with staff, and writes them down to be graded by `evals/conversation-grading.md`. `--dry-run` is free.
+- Wave 2 lives in `lib/agent/areas`: one file per area with its tools, buttons, header lines, start-up and clean-up. The words the dashboard uses for a tool are in `packages/config/src/ai-web.ts`; a tool that is missing there stays hidden.
 - ZARU's fixed lines (refusals, cards, buttons) are in English; what Claude writes follows the asker's language.

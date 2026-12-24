@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-24T16:40:12.293Z",
+  "generatedAt": "2026-12-24T20:57:43.642Z",
   "commandCount": 297,
   "modules": [
     {
@@ -233,7 +233,7 @@
       "moduleId": "admin",
       "moduleName": "Admin",
       "slash": "/ask",
-      "description": "Ask ZARU anything: this server, a picture, the web",
+      "description": "Ask ZARU anything: this server, a picture or file, the web",
       "prefixExamples": [
         "?ask"
       ]
