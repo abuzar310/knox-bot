@@ -18,7 +18,7 @@ import type { HoldRow, ToolContext, VelocityCharge, VelocityKind } from "./types
  */
 export type VelocityLimits = { perMinute: number | null; perHour: { established: number; fresh: number } | null; perMinuteFresh?: number | null };
 
-export const VELOCITY_KINDS: readonly VelocityKind[] = ["ban", "kick", "punish", "channel", "channel_delete", "role", "role_delete", "webhook", "messages", "grant", "members", "dm"];
+export const VELOCITY_KINDS: readonly VelocityKind[] = ["ban", "kick", "punish", "channel", "channel_delete", "thread", "role", "role_delete", "webhook", "messages", "grant", "members", "dm"];
 /** kinds whose fresh targets (raid accounts) have their own, higher limits */
 const FRESH_KINDS: ReadonlySet<VelocityKind> = new Set(["ban", "kick", "punish"]);
 
@@ -48,6 +48,8 @@ export function velocityLimits(settings: GuildSettings): Record<VelocityCharge["
     punish: { perMinute: 10, perMinuteFresh: 30, perHour: { established: 40, fresh: 200 } },
     channel: { perMinute: below("channel"), perHour: flat(10) },
     channel_delete: { perMinute: null, perHour: flat(5) },
+    // apart from channels: starting threads must not use up the room for a lock or a new channel
+    thread: { perMinute: null, perHour: flat(30) },
     role: { perMinute: below("role"), perHour: flat(10) },
     role_delete: { perMinute: null, perHour: flat(5) },
     messages: { perMinute: null, perHour: flat(2_000) },
@@ -68,6 +70,7 @@ const WORDS: Record<VelocityKind, [string, string]> = {
   punish: ["punishment (timeout, quarantine, voice mute or role removal)", "punishments (timeouts, quarantines, voice mutes, role removals)"],
   channel: ["channel created or deleted", "channels created or deleted"],
   channel_delete: ["channel delete", "channel deletes"],
+  thread: ["thread", "threads"],
   role: ["role created or deleted", "roles created or deleted"],
   role_delete: ["role delete", "role deletes"],
   messages: ["deleted message", "deleted messages"],
@@ -199,10 +202,10 @@ export async function checkVelocity(ctx: ToolContext, charges: readonly Velocity
   for (const kind of kinds) {
     const over = overMinute(kind, limits[kind], add(minute[kind], sums[kind]!));
     if (!over) continue;
-    // making several channels, threads or roles is how a server is set up: that waits, unless this minute deletes some too
+    // making several channels or roles is how a server is set up: that waits, unless this minute deletes some too
     if (kind === "channel" || kind === "role") {
       const mixed = !!sums[`${kind}_delete`] || !!minute[`${kind}_delete`];
-      if (!mixed) throw new ToolRefusal("limit", `ZARU makes ${over.limit} ${kind === "channel" ? "channels or threads" : "roles"} a minute for one person; ask again in a minute for the rest.`);
+      if (!mixed) throw new ToolRefusal("limit", `ZARU makes ${over.limit} ${kind === "channel" ? "channels" : "roles"} a minute for one person; ask again in a minute for the rest.`);
     }
     const line = `ZARU paused AI actions asked by <@${requesterId}>: ${words(kind, over.count)} in a minute (the limit is ${over.limit}).`;
     try {

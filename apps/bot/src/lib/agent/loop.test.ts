@@ -792,6 +792,18 @@ describe("sensitive turns", () => {
     expect(gone.result.sensitive).toBe(true);
   });
 
+  it("goes private when a refusal says what is in a room some readers can't open", async () => {
+    const staff = w.home.addChannel({ name: "staff-draws", overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.mod.id, allow: ["ViewChannel"] }] });
+    const refusing = (name: string, id: string, candidates: Array<{ id: string; label: string }>) => poke({}, { name, prepare: async () => { throw new ToolRefusal("ambiguous", `Several giveaways are running in <#${id}>; say which one.`, candidates); } });
+    const ask = async (id: string, candidates: Array<{ id: string; label: string }>) =>
+      (await turn([calls(toolUse("fake_end", { id: "x" })), says("Which one?")], { tools: [refusing("fake_end", id, candidates)], publicReply: true })).result.sensitive;
+    const prizes = [{ id: nextId(), label: "Nitro" }, { id: nextId(), label: "a game" }];
+    expect(await ask(staff.id, prizes)).toBe(true);
+    expect(await ask(w.channels.general.id, prizes)).toBe(false);
+    // a step that couldn't be done says no more than its Done line would have
+    expect(await ask(staff.id, [])).toBe(false);
+  });
+
   it.each(["mod", "admin", "owner"] as const)("gives staff (%s) who ask in an answer turn what members get, in the open", async (who) => {
     const world = createReadWorld();
     w = world;

@@ -678,9 +678,13 @@ class Turn {
       parts.push({ type: "text", text: untrustedBlock(names, this.spec.nonce) });
       this.taint(taintSourceOf(names));
       for (const candidate of candidates) this.seeIds(candidate.id);
-      // naming a channel here tells as much as finding it would; a self-only tool offers the asker's own notes
-      const places = candidates.map((candidate) => candidate.id).filter((id) => this.base.guild.channels.cache.has(id));
-      this.judgeAudience({ sensitive: tool.targetRule === "self_only", sourceChannelIds: places }, true);
+    }
+    if (candidates.length || tool.risk === "read") {
+      // naming a channel here tells as much as finding it would, and so does what stands in one ("Several giveaways are
+      // running in <#id>"); a self-only tool offers the asker's own notes
+      const channels = this.base.guild.channels.cache;
+      const places = [...candidates.map((candidate) => candidate.id), ...[...reason.matchAll(/<#(\d{17,20})>/g)].map((match) => match[1]!)].filter((id) => channels.has(id));
+      this.judgeAudience({ sensitive: !!candidates.length && tool.targetRule === "self_only", sourceChannelIds: places }, true);
     }
     return [parts, true];
   }

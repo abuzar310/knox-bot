@@ -12,7 +12,7 @@ import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, ToolContext } from "../../types.js";
 import { channelName } from "./channels.js";
 import { byPerson } from "./created.js";
-import { CHANNEL_REF, MODES, channelStillHere, legacy, undoData, undoneRow } from "./shared.js";
+import { CHANNEL_REF, MODES, channelStillHere, charge, legacy, undoData, undoneRow } from "./shared.js";
 
 const MESSAGE_MAX = 2_000;
 const threadInput = z.object({ channel: z.string(), name: z.string(), first_message: z.string() }).strict();
@@ -49,7 +49,7 @@ const createThread: AgentTool<z.infer<typeof threadInput>, { channel: string; na
       targets: [targetOf(channel)],
       creates: [{ kind: "thread", name }],
       ...(text ? { text } : {}),
-      // no charge: a thread isn't one more channel, and starting one must not use up the room for a lock or a new channel
+      velocity: [charge("thread")],
       effect: stepEffect({}),
     };
   },

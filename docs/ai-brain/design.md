@@ -506,7 +506,7 @@ export type TargetRef = { kind: TargetKind; id: string; label: string; channelId
 export type CreatedKind = "channel" | "category" | "role" | "thread" | "message" | "emoji" | "sticker" | "invite" | "webhook" | "event" | "automod_rule";
 
 /** the requester's rolling counts (design.md §4.3); "channel" and "role" count creates and deletes, *_delete only deletes */
-export type VelocityKind = "ban" | "kick" | "punish" | "channel" | "channel_delete" | "role" | "role_delete" | "webhook" | "messages" | "grant" | "members" | "dm";
+export type VelocityKind = "ban" | "kick" | "punish" | "channel" | "channel_delete" | "thread" | "role" | "role_delete" | "webhook" | "messages" | "grant" | "members" | "dm";
 
 /** what one step adds to those counts; fresh = joined under 24 h ago with no roles, or a non-member account under 30 days old */
 export type VelocityCharge = { kind: VelocityKind; established: number; fresh: number };
@@ -2672,6 +2672,7 @@ Approval is one tap by the asker, as the fixed decisions require. A two-person r
   | `punish` | members timed out, quarantined, voice-muted/deafened/disconnected, or losing a role | 10 established, 30 fresh | 40 established, 200 fresh |
   | `channel` | channels and categories created, cloned or deleted | L−1 (L ≤ 4) | 10 |
   | `channel_delete` | channels and categories deleted | — | 5 |
+  | `thread` | threads started | — | 30 |
   | `role` | roles created or deleted | L−1 (L ≤ 4) | 10 |
   | `role_delete` | roles deleted | — | 5 |
   | `messages` | messages deleted | — | 2,000 |
@@ -2680,7 +2681,7 @@ Approval is one tap by the asker, as the fixed decisions require. A two-person r
   | `webhook`, `dm` | wave 2 | L−1 (L ≤ 3); 3 DMs per 10 min | 5; 1 DM per target per hour |
 
   - **A per-minute trip** refuses the step, puts a **hold** on the requester (`ai_holds`): every agent write they ask for, approve or undo is refused until the guild owner presses [Lift]. ZARU DMs the guild owner (as anti-nuke does) and posts to the mod log: "ZARU paused AI actions asked by <@x>: 5 bans in a minute".
-  - **Only making channels, threads or roles** never leads to a hold: over the per-minute limit the step is refused with "ask again in a minute", and the hourly ceiling still counts. A delete of that kind in the step or in the last minute makes it a hold again.
+  - **Only making channels or roles** never leads to a hold: over the per-minute limit the step is refused with "ask again in a minute", and the hourly ceiling still counts. A delete of that kind in the step or in the last minute makes it a hold again.
   - **An hourly ceiling** only refuses further steps of that kind for the rest of the hour ("that's the hourly limit for bans through ZARU; the server owner can do more").
   - **The guild owner** is exempt from velocity, ceilings and holds, as anti-nuke exempts them. Only the Discord guild owner: co-owners mapped to owner rank are counted like anyone else and are never added to anti-nuke's whitelist automatically (RA3).
   - **Who is counted.** The first id in the audit tag is the person whose authority runs the step: the asker for immediate steps, the requester at Approve, the presser for an Undo. Velocity, holds and anti-nuke count that person (and, once wave 2 adds second approvers, the approver too).

@@ -123,8 +123,8 @@ export type TargetRef = { kind: TargetKind; id: string; label: string; channelId
 
 export type CreatedKind = "channel" | "category" | "role" | "thread" | "message" | "emoji" | "sticker" | "invite" | "webhook" | "event" | "automod_rule";
 
-/** the requester's rolling counts (design.md §4.3); "channel" and "role" count creates and deletes, *_delete only deletes */
-export type VelocityKind = "ban" | "kick" | "punish" | "channel" | "channel_delete" | "role" | "role_delete" | "webhook" | "messages" | "grant" | "members" | "dm";
+/** the requester's rolling counts (design.md §4.3); "channel" and "role" count creates and deletes, *_delete only deletes, "thread" only threads started */
+export type VelocityKind = "ban" | "kick" | "punish" | "channel" | "channel_delete" | "thread" | "role" | "role_delete" | "webhook" | "messages" | "grant" | "members" | "dm";
 
 /** what one step adds to those counts; fresh = joined under 24 h ago with no roles, or a non-member account under 30 days old */
 export type VelocityCharge = { kind: VelocityKind; established: number; fresh: number };

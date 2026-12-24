@@ -454,8 +454,7 @@ describe("create_thread", () => {
 
   it("starts a thread with a first message that pings nobody; the Undo deletes it while nobody posted", async () => {
     const step = await w.prepare("create_thread", thread({ first_message: "Post bugs here" }), w.members.mod);
-    expect(step.prepared.velocity).toBeUndefined();
-    expect(step.prepared).toMatchObject({ risk: "low", text: "Post bugs here", creates: [{ kind: "thread", name: "Bug reports" }] });
+    expect(step.prepared).toMatchObject({ risk: "low", velocity: [{ kind: "thread", established: 1, fresh: 0 }], text: "Post bugs here", creates: [{ kind: "thread", name: "Bug reports" }] });
     const ran = await w.run("create_thread", thread({ first_message: "Post bugs here" }), w.members.mod);
     const id = ran.outcome!.created![0]!.id;
     expect(w.discord.postsIn(id)).toMatchObject([{ content: "Post bugs here", allowed_mentions: { parse: [] } }]);
@@ -470,6 +469,13 @@ describe("create_thread", () => {
     for (const ran of lots) expect((await w.undo(ran, w.members.admin)).ok).toBe(true);
     expect((await w.run("lock_channel", { channel: "here", locked: true, reason: "" }, w.members.admin)).ok).toBe(true);
     expect((await w.run("create_channel", create(), w.members.admin)).ok).toBe(true);
+  });
+
+  it("stops at 30 threads an hour for one person", async () => {
+    for (let i = 0; i < 30; i++) expect((await w.run("create_thread", thread({ name: `Report ${i}` }), w.members.mod)).ok).toBe(true);
+    const over = await w.run("create_thread", thread(), w.members.mod);
+    expect(over.ok).toBe(false);
+    expect(over.line).toContain("hourly limit for threads");
   });
 
   it("the Undo leaves a thread people posted in", async () => {
