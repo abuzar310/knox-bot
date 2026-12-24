@@ -17,7 +17,7 @@ export const BOXES: ReadonlyArray<{ id: BoxId; label: string; hint: string }> = 
 export const STAYS = {
   levels: { what: "Levels and coins, items, pets and message counts", why: "ask staff" },
   staff: { what: "Moderation cases, quarantines, appeals, tickets, modmail and applications", why: "staff need them when somebody comes back" },
-  ledger: { what: "What ZARU's AI did for you as staff, and its limits", why: `the safety record, ${KEEP.actions} days` },
+  ledger: { what: "What ZARU's AI did for staff, asked by you or done to you, and its limits", why: `the safety record, ${KEEP.actions} days` },
   posted: { what: "Suggestions and confessions", why: "they are posted, and staff can look up who broke a rule in one" },
   setup: { what: "What you set up or entered on the server: tags, feeds, giveaways, saved answers and the like", why: "the server works with it" },
   roles: { what: "Who invited you, and roles that come back or end by themselves", why: "the server works with it" },
@@ -97,5 +97,5 @@ export const KEPT_LINES: readonly string[] = [
   `Your questions and its answers, shortened: ${KEEP.turns} days`,
   "Reminders: until they fire",
   "Levels, coins, items, pets and message counts: ask staff",
-  `What it did for staff: ${KEEP.actions} days`,
+  `What it did for staff: ${KEEP.actions} days. Of a DM from staff that is who got it and how long it was. Cards that asked for an OK: ${KEEP.plans} days`,
 ];

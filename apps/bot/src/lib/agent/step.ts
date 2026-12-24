@@ -269,11 +269,13 @@ function ledgerInput(value: unknown): JsonValue {
 
 /** where the calls of a private tool hold the person's own words; retention.ts clears the same ones from older rows */
 const PRIVATE_KEYS = ["text", "notes", "when", "cut"];
+/** a DM from the staff is in the mod log; the ledger has who got it and its length (dm.ts) */
+const WORDLESS = new Set([...PRIVATE_TEXT_TOOLS, "dm_member"]);
 
-/** what is stored of a call. A person's own words never are, not of a refused call either */
+/** what is stored of a call. Private words never are, not of a refused call either */
 function inputFor(tool: AnyAgentTool, value: unknown): JsonValue {
   const kept = ledgerInput(value);
-  if (!PRIVATE_TEXT_TOOLS.has(tool.name)) return kept;
+  if (!WORDLESS.has(tool.name)) return kept;
   if (!kept || typeof kept !== "object" || Array.isArray(kept)) return null;
   return Object.fromEntries(Object.entries(kept).filter(([key]) => !PRIVATE_KEYS.includes(key)));
 }

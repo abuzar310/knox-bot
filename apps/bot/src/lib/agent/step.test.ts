@@ -166,6 +166,13 @@ describe("prepareCall", () => {
     expect(await rows()).toMatchObject([{ status: "refused", error: "2 members are called that", tool: "fake_poke", requesterId: ctx.member.id }]);
   });
 
+  it("keeps the words of a refused DM out of the record", async () => {
+    const t = fakeTool({ name: "dm_member", input: z.object({ member: z.string(), text: z.string() }), prepare: async () => Promise.reject(new ToolRefusal("limit", "not now")) });
+    expect((await prepareCall(t, { member: "a", text: "your ticket is solved" }, ctx)).ok).toBe(false);
+    expect(await rows()).toMatchObject([{ status: "refused", input: { member: "a" } }]);
+    expect(JSON.stringify(await rows())).not.toContain("ticket");
+  });
+
   it("refuses at the gate before prepare runs", async () => {
     const prepare = vi.fn();
     expect(await prepareCall(fakeTool({ askerPerms: ["ManageGuild"], prepare }), { id: "a" }, ctx)).toMatchObject({ ok: false, error: expect.stringContaining("Manage Server") });

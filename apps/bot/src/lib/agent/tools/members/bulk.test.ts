@@ -4,6 +4,7 @@ import { applyMigrations, createDb, guilds, memberDailyMessages, modCases, type 
 import { sql } from "drizzle-orm";
 import { createCase, createCases } from "../../../../modules/moderation/lib/cases.js";
 import { dayKeyAgo } from "../../../stats.js";
+import { loadGovernance } from "../../governance/policy-cache.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { createdRegistry } from "../../step.js";
 import { contextFor, discordError, nextId } from "../../testing/fakes.js";
@@ -218,6 +219,8 @@ describe("limits", () => {
     const here = regulars(3);
     const created = createdRegistry();
     const ban = list("ban", here, { delete_message_days: 1 });
+    // the server's AI settings are known: without them every step is refused sooner
+    await loadGovernance(w.client, w.guild.id);
     const read = vi.spyOn(w.client.db as { select(): unknown }, "select").mockImplementation(() => {
       throw new Error("down");
     });
