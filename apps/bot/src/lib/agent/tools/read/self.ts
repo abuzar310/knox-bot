@@ -141,11 +141,11 @@ const myReminders: AgentTool<RemindersInput, RemindersStep> = {
   name: "my_reminders",
   group: "knowledge",
   description:
-    "Reminders for the asker only. create: remind them later in this channel (when = ISO 8601 date-time with offset from zaru_context, or minutes from now; a length of time in any language, such as \"in half an hour\", is minutes and needs no time zone). list: show theirs. cancel: remove one by id. What and when may come from the conversation (a time before an event just named). Never use it to message other people.",
+    "Reminders for the asker only. create: remind them later in this channel (when = ISO 8601 date-time with offset from zaru_context, or minutes from now; a length of time in any language, such as \"in half an hour\", is minutes and needs no time zone). list: show theirs. cancel: remove one by id. What and when may come from the conversation: \"10 min before\" counts back from the event itself, also when it changes a reminder you already set. Never use it to message other people.",
   inputSchema: toolSchema({
     action: p.str("What to do", ["create", "list", "cancel"]),
     text: p.str('create: what to remind them about, in their words; else ""'),
-    when: p.str('create: ISO 8601 date-time with offset; "" when minutes is used. A clock time without am/pm is the one that fits what it is for (evening plans: evening)'),
+    when: p.str('create: ISO 8601 date-time with offset; "" when minutes is used. A clock time without am/pm belongs to the plan it is for: work out first when that is (dinner at 8 is 8 pm)'),
     minutes: p.int("create: minutes from now (0-525600); 0 when when is used"),
     id: p.int("cancel: the reminder's id; else 0"),
   }),
