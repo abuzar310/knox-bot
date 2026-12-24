@@ -276,7 +276,7 @@ describe("editing a posted card", () => {
   });
 
   it("stays within Discord's 6,000 characters with every line marked undone", () => {
-    const steps = Array.from({ length: 12 }, (_, i) => ({ step: i + 1, tool: "t", summary: "s", ok: true, line: `✅ ${"x".repeat(90)}`, actionId: i + 1, undoable: true }));
+    const steps = Array.from({ length: 12 }, (_, i) => ({ step: i + 1, tool: "t", summary: "s", ok: true, line: `✅ ${"x".repeat(130)}`, actionId: i + 1, undoable: true }));
     const marked = markUndone(doneBlock(steps, { turnId: "t" })!.embed.data.description!, new Set(steps.map((s) => s.step)), THEM);
     // beside the fullest card there can be
     expect(marked.length + "Done".length + 4_096 + CARD_TITLE.length + 40).toBeLessThanOrEqual(6_000);
