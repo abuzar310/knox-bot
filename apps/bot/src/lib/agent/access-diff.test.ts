@@ -91,6 +91,10 @@ describe("overwrite edits", () => {
     const give = (add: string[], remove: string[] = []) => accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add, remove }, rows).lines;
     expect(give([w.roles.vip.id]).at(-1)).toBe("ZARU can't see 1 channel here, so what this opens there isn't listed");
     expect(give([], [w.roles.member.id]).join()).not.toContain("can't see");
+    const gains = () => accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add: [w.roles.vip.id], remove: [] }, rows).gains;
+    const one = gains();
+    w.home.addChannel({ name: "___hidden___" });
+    expect(gains()).not.toBe(one);
   });
 
   it("reports nothing when nothing changes", () => {

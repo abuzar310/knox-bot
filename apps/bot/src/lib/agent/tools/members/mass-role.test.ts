@@ -151,6 +151,11 @@ describe("mass_role", () => {
       w.home.setOverwrites(w.channels.voice.id, [{ id: newbie, deny: ["AttachFiles"] }]);
       w.home.addChannel({ name: "another" });
     });
+    // a channel ZARU no longer sees: nobody can tell what the role opens there now
+    const unseen = await w.prepare("mass_role", mass({ has_role: `<@&${w.roles.member.id}>` }), w.members.admin);
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: newbie, allow: ["ViewChannel"] }]);
+    expect((await w.approve(unseen)).ok).toBe(false);
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.mod.id, allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
     // a way past another role's deny, which not everyone on the list has
     await refused(() => w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.vip.id, deny: ["ReadMessageHistory"] }, { id: newbie, allow: ["ReadMessageHistory"] }]));
     expect(holders()).toEqual([]);

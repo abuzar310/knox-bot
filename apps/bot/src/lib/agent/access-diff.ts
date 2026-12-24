@@ -557,6 +557,7 @@ export function accessDiff(guild: Guild, change: AccessChange, rows: readonly Pe
     }
     // a role may open more in the channels Discord hides from ZARU, and nobody else would say so
     const hidden = (change.kind === "member_roles" && change.add.length) || (change.kind === "role_permissions" && anyGain) ? hiddenChannels(guild) : 0;
+    if (hidden) gainEntries.add(`hidden ${hidden}`);
     if (hidden) extra.push(`ZARU can't see ${hidden} channel${hidden === 1 ? "" : "s"} here, so what this opens there isn't listed`);
     // people hold several of these roles: never more than the whole server
     result.membersLosing = Math.min(result.membersLosing, Math.max(before.memberCount, before.members.size));

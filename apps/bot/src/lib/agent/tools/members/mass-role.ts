@@ -3,7 +3,7 @@
 import type { GuildMember, Role } from "discord.js";
 import { z } from "zod";
 import { isQuarantined } from "../../../role-guard.js";
-import { accessDataOf, accessDiff, refreshRoleCounts, rolesPermissionsIn } from "../../access-diff.js";
+import { accessDataOf, accessDiff, hiddenChannels, refreshRoleCounts, rolesPermissionsIn } from "../../access-diff.js";
 import { auditReason } from "../../audit.js";
 import { fetchAllMembers, runBatch, saveProgress } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
@@ -70,7 +70,9 @@ function roleOpens(ctx: ToolContext, roleId: string): string {
     const gives = allowed | (rolesPermissionsIn(data, [roleId], id) & ~rolesPermissionsIn(data, [], id));
     if (gives) parts.push(`${id ?? "server"}:${gives}`);
   }
-  return fingerprint(parts);
+  // one more channel hidden from ZARU may be one the role opens
+  const hidden = hiddenChannels(ctx.guild);
+  return fingerprint(hidden ? [...parts, `hidden:${hidden}`] : parts);
 }
 
 /** the channels the role opens, from the member with the fewest roles: they gain the most */
