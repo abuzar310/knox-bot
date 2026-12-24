@@ -13,32 +13,31 @@ import {
   updateGuildSettings,
   getGuildSettings,
   loadGuildSettings,
-  getPermissionRoles,
   setPermissionRole,
   type DiscordGuild,
 } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
 import { MAX_DASHBOARD_FEEDS, parseFeedKind, parseFeedSource } from "@/lib/feed-source";
-import { LOGIN_EXPIRED_PATH, checkRankMappingAccess, getUserGuilds } from "../_lib/discord";
-import { FormError, formErrorMessage, formId, formIdList, formInt, formRolePairs, formText, formWords } from "../_lib/rules";
+import { LOGIN_EXPIRED_PATH, getSaveAccess, getUserGuilds } from "../_lib/discord";
+import { FormError, formErrorMessage, formId, formIdList, formInt, formRolePairs, formText, formWords, saveRefusal } from "../_lib/rules";
 
 const SNOWFLAKE = /^\d{17,20}$/;
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 
 /**
- * Every save must come from someone who can manage that server on Discord: the page checks this before it
- * renders, and this checks it again before anything is written, because a form can name any guild id.
+ * Every save must come from the server owner or a ZARU admin, as things stand right now: a form can name any
+ * server, and a page may have been open for hours. Each action calls this before anything else.
  */
-async function requireGuildManager(
-  guildId: string,
-): Promise<{ userId: string; accessToken: string; guild: DiscordGuild }> {
+async function requireSaveAccess(guildId: string): Promise<{ userId: string; guild: DiscordGuild }> {
   const session = await auth();
   // signed out, or the Discord login ran out (auth.ts ends the session with it): log in again
   if (!session?.user?.id || !session.accessToken) redirect(LOGIN_EXPIRED_PATH);
   if (!SNOWFLAKE.test(guildId)) throw new FormError("Bad server id");
-  const guild = (await getUserGuilds(session.accessToken)).find((g) => g.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken, { fresh: true })).find((g) => g.id === guildId);
   if (!guild || !canManageGuild(guild)) throw new FormError("You can't manage that server");
-  return { userId: session.user.id, accessToken: session.accessToken, guild };
+  const refusal = saveRefusal(await getSaveAccess(guild, session.accessToken, { fresh: true }));
+  if (refusal) throw new FormError(refusal);
+  return { userId: session.user.id, guild };
 }
 
 /** a number field where an empty box means 0 */
@@ -63,7 +62,7 @@ async function savedList<S extends "moderation" | "features", K extends string &
 
 export async function saveOverviewAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const embedColor = String(formData.get("embedColor") ?? "#E8FF47").trim();
   if (!HEX_COLOR.test(embedColor)) throw new FormError("Colour must look like #E8FF47");
   const logChannelId = formId(formData.get("logChannelId"), "Log channel");
@@ -84,19 +83,12 @@ export async function saveOverviewAction(formData: FormData) {
 
 export async function saveRankRoleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { guild, accessToken } = await requireGuildManager(guildId);
+  const { guild } = await requireSaveAccess(guildId);
   const rank = String(formData.get("rank") ?? "mod") as KnoxRank;
   const roleId = String(formData.get("roleId") ?? "").trim();
   // "owner" is the server owner and nobody else; @everyone (the role whose id is the server's) is never a rank
   if (!KNOX_RANKS.includes(rank) || rank === "owner") throw new FormError("That rank can't be mapped to a role");
   if (!SNOWFLAKE.test(roleId) || roleId === guildId) throw new FormError("Pick a real role, not @everyone");
-  // Manage Server alone is not enough: it would let anyone with it give their own role the admin rank. Only the
-  // owner or an existing ZARU admin may change who holds a rank, as with /set-rank-role in Discord.
-  const access = await checkRankMappingAccess(guild, accessToken, await getPermissionRoles(guildId));
-  if (access === "need-roles") {
-    throw new FormError("ZARU couldn't read your roles in this server. Sign out and back in, or use /set-rank-role in Discord.");
-  }
-  if (access !== "allowed") throw new FormError("Only the server owner or a ZARU admin can change rank roles.");
 
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -106,7 +98,7 @@ export async function saveRankRoleAction(formData: FormData) {
 
 export async function saveModerationAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const ignoredChannelIds = formIdList(formData.get("ignoredChannelIds"), { label: "Ignored channels" });
   // 0 switches the mention limit off (the field says so); it used to be saved as 5
   const maxMentions = intOrZero(formData.get("maxMentions"), "Max mentions", 50);
@@ -148,7 +140,7 @@ export async function saveModerationAction(formData: FormData) {
 
 export async function saveTicketsAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const ticketCategoryId = formId(formData.get("ticketCategoryId"), "Ticket category");
   const ticketLogChannelId = formId(formData.get("ticketLogChannelId"), "Ticket log channel");
   const maxOpenTicketsPerUser = formInt(formData.get("maxOpenTicketsPerUser"), { label: "Max open tickets", min: 1, max: 5 });
@@ -173,7 +165,7 @@ export async function saveTicketsAction(formData: FormData) {
 
 export async function saveEconomyAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const payout = (name: string, label: string) => formInt(formData.get(name), { label, min: 1, max: 1_000_000 });
   const economyEnabled = formData.get("economyEnabled") === "on";
   const currencyName = formText(formData.get("currencyName"), { label: "Currency name", max: 30 }) || "coins";
@@ -209,7 +201,7 @@ const ACTIONS = ["delete", "warn", "timeout", "kick", "ban"] as const;
 
 export async function saveLogChannelsAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   await updateGuildSettings(
@@ -234,7 +226,7 @@ export async function saveLogChannelsAction(formData: FormData) {
 
 export async function saveWelcomeAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const background = formText(formData.get("welcomeBackgroundUrl"), { label: "Background image URL", max: 500 });
   if (background && !(background.startsWith("https://") && URL.canParse(background))) {
     throw new FormError("Background must be an https link, or empty");
@@ -262,7 +254,7 @@ export async function saveWelcomeAction(formData: FormData) {
 
 export async function saveAutomodRuleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const kind = String(formData.get("kind") ?? "");
   const action = String(formData.get("action") ?? "delete");
   if (!KINDS.includes(kind as (typeof KINDS)[number])) throw new FormError("Unknown detector");
@@ -293,7 +285,7 @@ export async function saveAutomodRuleAction(formData: FormData) {
 
 export async function removeAutomodRuleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const id = String(formData.get("id") ?? "");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -308,7 +300,7 @@ export async function removeAutomodRuleAction(formData: FormData) {
 
 export async function saveSetupAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   await updateGuildSettings(
@@ -326,7 +318,7 @@ export async function saveSetupAction(formData: FormData) {
 
 export async function addDelayRoleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const roleId = formId(formData.get("roleId"), "Role id");
   if (!roleId) throw new FormError("Role id is required");
   // everyone has @everyone already (its id is the server's), so Discord refuses to hand it out
@@ -343,7 +335,7 @@ export async function addDelayRoleAction(formData: FormData) {
 
 export async function removeDelayRoleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const roleId = String(formData.get("roleId") ?? "");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -358,7 +350,7 @@ export async function removeDelayRoleAction(formData: FormData) {
 
 export async function addPurgeAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const channelId = formId(formData.get("channelId"), "Channel id");
   if (!channelId) throw new FormError("Channel id is required");
   const hours = formInt(formData.get("hours"), { label: "Hours", min: 1, max: 168 });
@@ -373,7 +365,7 @@ export async function addPurgeAction(formData: FormData) {
 
 export async function removePurgeAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const channelId = String(formData.get("channelId") ?? "");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -390,7 +382,7 @@ const SELF_MODES = ["toggle", "unique", "verify", "reversed", "binding", "tempor
 
 export async function saveSelfRoleDraftAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const channelId = formId(formData.get("channelId"), "Channel id");
   const title = formText(formData.get("title"), { label: "Title", max: 80 });
   const mode = String(formData.get("mode") ?? "toggle");
@@ -422,7 +414,7 @@ export async function saveSelfRoleDraftAction(formData: FormData) {
 
 export async function saveMusicAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const musicVolume = formInt(formData.get("musicVolume"), { label: "Volume", min: 1, max: 100 });
   const musicLeaveSeconds = formInt(formData.get("musicLeaveSeconds"), { label: "Leave time in seconds", min: 0, max: 600 });
   const { db } = getDb();
@@ -444,7 +436,7 @@ export async function saveMusicAction(formData: FormData) {
 
 export async function addFeedAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   // their messages ("Kind must be youtube, …", "Source is required") are for the person filling in the form
   const { kind, source, label } = (() => {
     try {
@@ -490,7 +482,7 @@ export async function addFeedAction(formData: FormData) {
 
 export async function removeFeedAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  await requireGuildManager(guildId);
+  await requireSaveAccess(guildId);
   const id = Number(formData.get("id"));
   if (!Number.isInteger(id) || id < 1) throw new FormError("Unknown feed");
   const { db } = getDb();
@@ -500,7 +492,7 @@ export async function removeFeedAction(formData: FormData) {
 
 export async function setFeedPausedAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  await requireGuildManager(guildId);
+  await requireSaveAccess(guildId);
   const id = Number(formData.get("id"));
   const paused = String(formData.get("paused") ?? "") === "1";
   if (!Number.isInteger(id) || id < 1) throw new FormError("Unknown feed");
@@ -514,7 +506,7 @@ export async function setFeedPausedAction(formData: FormData) {
 
 export async function saveAutoPublishAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const autoPublishChannelIds = formIdList(formData.get("autoPublishChannelIds"), { label: "Auto-publish channels", max: 10 });
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });

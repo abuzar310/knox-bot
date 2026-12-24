@@ -1,4 +1,4 @@
-// Small pure rules behind the dashboard: who may map ranks, how long Discord wants us to wait, which errors a
+// Small pure rules behind the dashboard: who may save, how long Discord wants us to wait, which errors a
 // person filling in a form should see. No imports, so `node --test` can run the tests without Next.js.
 
 const ADMINISTRATOR = 0x8n;
@@ -12,15 +12,13 @@ function hasPermission(permissions: string, bit: bigint): boolean {
   }
 }
 
-export type RankMappingAccess = "allowed" | "denied" | "need-roles";
+export type ZaruAdminAnswer = "allowed" | "denied" | "need-roles";
 
 /**
- * Whether this person may change which roles hold the ZARU ranks: the server owner, or someone who is already a
- * ZARU admin the way the bot counts it (permissions/resolve.ts). Without this, anyone with Manage Server could map
- * the admin rank to their own role and get /zaru, /config and /safety. "need-roles": the answer depends on their
- * roles in the server, which only a Discord lookup can tell.
+ * Whether this person is the server owner or a ZARU admin, the way the bot counts it (permissions/resolve.ts).
+ * "need-roles": the answer depends on their roles in the server, which only a Discord lookup can tell.
  */
-export function rankMappingAccess(input: {
+export function zaruAdminAnswer(input: {
   /** from Discord's list of their servers */
   owner: boolean;
   /** their permission bits in the server, from the same list */
@@ -29,7 +27,7 @@ export function rankMappingAccess(input: {
   rankRoles: ReadonlyArray<{ rank: string; roleId: string }>;
   /** their role ids in the server; null or missing when not looked up (or the lookup failed) */
   memberRoleIds?: readonly string[] | null;
-}): RankMappingAccess {
+}): ZaruAdminAnswer {
   if (input.owner) return "allowed";
   // Discord Administrator is always a ZARU admin, so a server is never locked out of its own bot
   if (hasPermission(input.permissions, ADMINISTRATOR)) return "allowed";
@@ -40,6 +38,36 @@ export function rankMappingAccess(input: {
   if (!adminRoles.length) return "denied";
   if (!input.memberRoleIds) return "need-roles";
   return adminRoles.some((roleId) => input.memberRoleIds?.includes(roleId)) ? "allowed" : "denied";
+}
+
+/** whether someone may save a server's settings; "unknown" (their rank couldn't be read) saves nothing either */
+export type SaveAccess = "allowed" | "denied" | "unknown";
+
+/**
+ * Who may save dashboard settings: the server owner and ZARU admins. The two lookups give null when the database
+ * or Discord doesn't answer; the owner is settled before either, so neither can keep the owner out.
+ */
+export async function saveAccess(
+  guild: { owner: boolean; permissions: string },
+  lookup: {
+    rankRoles: () => Promise<ReadonlyArray<{ rank: string; roleId: string }> | null>;
+    memberRoleIds: () => Promise<readonly string[] | null>;
+  },
+): Promise<SaveAccess> {
+  if (guild.owner) return "allowed";
+  const rankRoles = await lookup.rankRoles();
+  if (!rankRoles) return "unknown";
+  const base = { owner: guild.owner, permissions: guild.permissions, rankRoles };
+  let answer = zaruAdminAnswer(base);
+  if (answer === "need-roles") answer = zaruAdminAnswer({ ...base, memberRoleIds: await lookup.memberRoleIds() });
+  return answer === "need-roles" ? "unknown" : answer;
+}
+
+/** what a refused save says */
+export function saveRefusal(access: SaveAccess): string | null {
+  if (access === "allowed") return null;
+  if (access === "denied") return "Only the server owner and ZARU admins can save changes.";
+  return "ZARU couldn't check your rank in this server, so nothing was saved. Try again in a minute, or sign out and back in.";
 }
 
 /** how long a 429 from Discord asks us to wait, in ms: the JSON body's retry_after, else the headers */
@@ -189,4 +217,25 @@ export class TtlCache<V> {
   get size(): number {
     return this.entries.size;
   }
+}
+
+/**
+ * One shared request per key while it is fresh; a failed one is forgotten at once so the next try asks again.
+ * `fresh` skips the kept answer (and replaces it): a save asks what is true now, not what was true a moment ago.
+ */
+export function sharedLoad<T>(
+  cache: TtlCache<Promise<T>>,
+  key: string,
+  ttlMs: number,
+  load: () => Promise<T>,
+  fresh = false,
+): Promise<T> {
+  const kept = fresh ? undefined : cache.get(key);
+  if (kept) return kept;
+  const loading = load();
+  cache.set(key, loading, ttlMs);
+  loading.catch(() => {
+    if (cache.get(key) === loading) cache.delete(key);
+  });
+  return loading;
 }
