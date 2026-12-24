@@ -1,0 +1,464 @@
+// What the AI's cards look like (design.md §1.9): embeds and buttons only. Everything a person approves is written by
+// code from the stored steps, with ids before names. Claude's own words come last, and only when the turn read
+// nobody else's text and holds nothing private.
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, escapeMarkdown, type ButtonComponent, type ButtonInteraction, type Guild, type Message, type MessageMentionOptions } from "discord.js";
+import type { KnoxClient } from "../../../client.js";
+import { knoxEmbed } from "../../../interactions/embed.js";
+import { logger } from "../../../logger.js";
+import { TICKET_OPEN_ID } from "../../../modules/community/lib/ticket-open.js";
+import { AI_BUTTON_PREFIX } from "../resolve.js";
+import { cut } from "../sanitize.js";
+import type { AgentStore, ExecutedStep, PlannedStep, PlanRecord, StepResult, TargetRef } from "../types.js";
+import { scheduleEdit } from "./scheduler.js";
+
+/** on every send and edit: an AI message never pings anyone */
+export const NO_PINGS = { parse: [], repliedUser: false } as const satisfies MessageMentionOptions;
+
+export const CARD_TITLE = "Approve these steps?";
+export const CANT_UNDO = "⚠️ Can't be undone";
+const DONE_TITLES = ["Done", "Done, except for some", "Not done"] as const;
+
+const RED = 0xff3b30;
+const DESCRIPTION_MAX = 4_096;
+/** Claude's prose inside a card; longer prose is posted as its own message */
+const PROSE_MAX = 1_500;
+/** a Done block may share its message with a card, and Discord allows 6,000 characters of embeds in one message */
+const DONE_MAX = 1_700;
+export const TEXT_PREVIEW = 300;
+const SAMPLE_MAX = 10;
+const ROW_BUTTONS = 5;
+const ROWS_MAX = 5;
+
+// ───────────────────────────────────────────────────────────── text
+
+/** what Discord renders from an id: people, roles, channels, times */
+const TOKEN = /(<(?:@[!&]?\d{17,20}|#\d{17,20}|t:-?\d{1,13}(?::[tTdDfFRsS])?)>)/;
+const ESCAPED = /\\([\\*_~`|>#[\]()-])/g;
+
+function escapePiece(text: string): string {
+  // labels arrive escaped: take that off first, so nothing is escaped twice
+  return escapeMarkdown(text.replace(ESCAPED, "$1"), { heading: true, maskedLink: true, bulletedList: true, numberedList: true }).replace(/^(\s*)-#/gm, "$1\\-#");
+}
+
+/** a line as plain text: mentions, channels and times stay, every other markdown is shown as typed */
+export function safeLine(text: string): string {
+  return text
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(TOKEN)
+    .map((piece, i) => (i % 2 ? piece : escapePiece(piece)))
+    .join("");
+}
+
+/** a warning or access line: written by code, so its spoilers and bold stay; a link can't hide where it leads */
+function codeLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim().replace(/\]\(/g, "]\u200b(");
+}
+
+/** cut without leaving half a mention, a lone backslash or an open spoiler behind */
+export function cutLine(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let out = cut(text, max - 3).slice(0, -1).replace(/<[^>]*$/, "").replace(/\\+$/, "").trimEnd();
+  if ((out.match(/(?<!\\)\|\|/g)?.length ?? 0) % 2) out += "||";
+  return `${out}…`;
+}
+
+const number = (n: number): string => n.toLocaleString("en-US");
+const mention = (id: string): string => `<@${id}>`;
+const unixTime = (at: Date): number => Math.floor(at.getTime() / 1000);
+
+/** blocks at the most detail that fits; every block stays, whatever has to be shortened */
+function fit(blocks: (level: number) => string[], levels: number, budget: number): string {
+  for (let level = 0; level < levels; level++) {
+    const text = blocks(level).join("\n");
+    if (text.length <= budget) return text;
+  }
+  const last = blocks(levels - 1);
+  const each = Math.floor(budget / Math.max(1, last.length)) - 1;
+  return last.map((block) => cutLine(block, each)).join("\n");
+}
+
+// ───────────────────────────────────────────────────────────── one step on the card
+
+type Detail = { summary: number; text: number; access: number; warnings: number; line: number; names: boolean };
+const DETAILS: readonly Detail[] = [
+  { summary: 500, text: TEXT_PREVIEW, access: 8, warnings: 10, line: 600, names: true },
+  { summary: 300, text: TEXT_PREVIEW, access: 8, warnings: 8, line: 300, names: true },
+  { summary: 180, text: 150, access: 4, warnings: 4, line: 180, names: true },
+  { summary: 120, text: 60, access: 2, warnings: 2, line: 110, names: false },
+];
+
+const SUB = "   ↳ ";
+/** Discord shows these from their id, so a name is only added when the step makes the thing disappear */
+const SHOWN_BY_ID: ReadonlySet<TargetRef["kind"]> = new Set<TargetRef["kind"]>(["role", "channel", "category", "thread"]);
+const NAMELESS: ReadonlySet<TargetRef["kind"]> = new Set<TargetRef["kind"]>(["zaru_row", "setting"]);
+
+/** the names behind the ids, in brackets: "(@rahul)". Core escaped them already */
+function namesOf(step: PlannedStep): string {
+  const { targets, summary, effect } = step.prepared;
+  if (targets.length > 3) return "";
+  const names = targets
+    .filter((t) => t.label && t.label !== t.id && !NAMELESS.has(t.kind) && !t.id.startsWith("pending:"))
+    .filter((t) => !SHOWN_BY_ID.has(t.kind) || effect?.destroys)
+    .map((t) => codeLine(t.label))
+    .filter((name) => !summary.includes(name));
+  return names.length ? ` (${[...new Set(names)].join(", ")})` : "";
+}
+
+function unitOf(step: PlannedStep): string {
+  const kinds = new Set((step.prepared.velocity ?? []).map((charge) => charge.kind));
+  const targets = step.prepared.targets.map((t) => t.kind);
+  if (kinds.has("messages") || targets.includes("message")) return "messages";
+  if (["members", "grant", "dm", "ban", "kick", "punish"].some((kind) => kinds.has(kind as never)) || targets.some((kind) => kind === "member" || kind === "user")) return "members";
+  if (targets.length > 1 && targets.every((kind) => kind === "channel" || kind === "category")) return "channels";
+  return "things";
+}
+
+/** the exact text a step posts, quoted: its first 300 characters and how long it is */
+function postedText(text: string, max: number): string[] {
+  const all = [...text];
+  const shown = all.slice(0, max).join("");
+  const head = all.length > max ? `posts this text (the first ${number(max)} of ${number(all.length)} characters):` : `posts this text (${number(all.length)} character${all.length === 1 ? "" : "s"}):`;
+  const quoted = shown
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => `> ${line.split(TOKEN).map((piece, i) => (i % 2 ? piece : escapePiece(piece))).join("")}`);
+  return [`${SUB}${head}`, ...quoted];
+}
+
+function subLines(lines: readonly string[], shown: number, line: number, what: string): string[] {
+  const out = lines.slice(0, shown).map((text) => `${SUB}${cutLine(codeLine(text), line)}`);
+  if (lines.length > shown) out.push(`${SUB}(and ${lines.length - shown} more ${what})`);
+  return out;
+}
+
+/** a mass step's first ten people, when the step names them */
+function sampleLine(step: PlannedStep, max: number): string[] {
+  const people = step.prepared.targets.filter((t) => t.kind === "member" || t.kind === "user");
+  if (people.length <= 3) return [];
+  const shown = people.slice(0, SAMPLE_MAX).map((t) => `${mention(t.id)} (${codeLine(t.label)})`);
+  const rest = Math.max(people.length, step.prepared.count ?? 0) - shown.length;
+  return [`${SUB}${cutLine(shown.join(", "), max)}${rest > 0 ? ` and ${number(rest)} more` : ""}`];
+}
+
+/** one step as the person approving it reads it: what it does, the text it posts, who gains or loses what, warnings */
+function stepBlock(step: PlannedStep, d: Detail): string {
+  const { prepared } = step;
+  const badge = step.why === "risk" || prepared.risk === "confirm" ? "⛔" : "🔶";
+  const undoes = step.undoOf === undefined ? "" : ` · undoes action #${step.undoOf}`;
+  const count = (prepared.count ?? 0) > 1 ? ` · affects about ${number(prepared.count!)} ${unitOf(step)}` : "";
+  const forever = prepared.irreversible ? ` · can't be fully undone (${cutLine(safeLine(prepared.irreversible), 160)})` : "";
+  const lines = [`${step.step}. ${badge} ${cutLine(safeLine(prepared.summary), d.summary)}${d.names ? namesOf(step) : ""}${count}${undoes}${forever}`];
+  if (prepared.text) lines.push(...postedText(prepared.text, d.text));
+  lines.push(...subLines(prepared.effect?.access ?? [], d.access, d.line, "access changes"));
+  if (d.names) lines.push(...sampleLine(step, d.line));
+  lines.push(...subLines((prepared.warnings ?? []).map((w) => (/^\p{Extended_Pictographic}/u.test(w.trim()) ? w : `⚠️ ${w}`)), d.warnings, d.line, "warnings"));
+  return lines.join("\n");
+}
+
+/** "⚠️ Can't be undone: step 2 (delete <#…>), step 3 (kick <@…>)", or null */
+function irreversibleLine(steps: readonly PlannedStep[]): string | null {
+  const lasting = steps.filter((step) => step.prepared.irreversible);
+  if (!lasting.length) return null;
+  const full = `${CANT_UNDO}: ${lasting.map((step) => `step ${step.step} (${cutLine(safeLine(step.prepared.summary), 90)})`).join(", ")}`;
+  if (full.length <= 900) return full;
+  return `${CANT_UNDO}: steps ${lasting.map((step) => step.step).join(", ")}`;
+}
+
+/** why the steps wait for a tap */
+function reasonLine(plan: PlanRecord): string {
+  const reasons: string[] = [];
+  const effects = plan.steps.map((step) => step.prepared.effect);
+  const has = (key: "destroys" | "punishes" | "grants" | "lowers" | "alarm") => effects.some((effect) => effect?.[key]);
+  if (has("destroys") || plan.steps.some((step) => step.prepared.irreversible)) reasons.push("destructive");
+  if (has("punishes")) reasons.push("acts against someone");
+  if (has("grants")) reasons.push("gives access or power");
+  if (has("lowers")) reasons.push("lowers a protection");
+  if (has("alarm")) reasons.push("switches off or moves an alarm");
+  if (effects.some((effect) => (effect?.fanout ?? 0) > 1) || plan.steps.some((step) => (step.prepared.count ?? 0) > 1)) reasons.push("touches several things at once");
+  const read = plan.tainted ? `I read ${cutLine(plan.taintSources.length ? plan.taintSources.slice(0, 4).map(safeLine).join(", ") : "other people's text", 400)}, so I need your OK.` : null;
+  if (reasons.length) return [`Needs a tap: ${reasons.join(", ")}.`, read].filter(Boolean).join(" ");
+  return read ?? "Needs a tap: I want to be sure you meant this.";
+}
+
+// ───────────────────────────────────────────────────────────── buttons
+
+export const planButtonId = (action: "ok" | "no", planId: string): string => `${AI_BUTTON_PREFIX}${action}:${planId}`;
+export const undoButtonId = (kind: "a" | "p" | "t", id: string | number): string => `${AI_BUTTON_PREFIX}undo:${kind}:${id}`;
+export const stopButtonId = (kind: "t" | "p", id: string): string => `${AI_BUTTON_PREFIX}stop:${kind}:${id}`;
+export const showButtonId = (turnId: string): string => `${AI_BUTTON_PREFIX}show:${turnId}`;
+
+const button = (customId: string, label: string, style: ButtonStyle): ButtonBuilder => new ButtonBuilder().setCustomId(customId).setLabel(label).setStyle(style);
+
+export const approveButtons = (planId: string): ButtonBuilder[] => [button(planButtonId("ok", planId), "Approve", ButtonStyle.Danger), button(planButtonId("no", planId), "Cancel", ButtonStyle.Secondary)];
+export const stopButton = (kind: "t" | "p", id: string): ButtonBuilder => button(stopButtonId(kind, id), "Stop", ButtonStyle.Secondary);
+export const undoButton = (kind: "a" | "p" | "t", id: string | number): ButtonBuilder => button(undoButtonId(kind, id), kind === "p" ? "Undo all" : "Undo", ButtonStyle.Secondary);
+export const showButton = (turnId: string): ButtonBuilder => button(showButtonId(turnId), "Show me", ButtonStyle.Primary);
+/** opens the server's normal ticket form for whoever presses it */
+export const ticketButton = (): ButtonBuilder => button(TICKET_OPEN_ID, "Talk to staff", ButtonStyle.Secondary).setEmoji("🎫");
+
+export function rowsOf(buttons: readonly ButtonBuilder[]): ActionRowBuilder<ButtonBuilder>[] {
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+  for (let i = 0; i < buttons.length && rows.length < ROWS_MAX; i += ROW_BUTTONS) rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(buttons.slice(i, i + ROW_BUTTONS)));
+  return rows;
+}
+
+// ───────────────────────────────────────────────────────────── the approval card
+
+const planFooter = (planId: string): string => `plan #${planId}`;
+
+export type ApprovalCard = {
+  embed: EmbedBuilder;
+  buttons: ButtonBuilder[];
+  /** whether Claude's prose fitted on the card */
+  proseShown: boolean;
+};
+
+/**
+ * What can't be undone, who acts, the steps, why they wait (and `notes`: what an undo leaves out), then Claude's
+ * words, then who may approve and until when.
+ * The prose is left out when the plan read others' text, whatever the caller passes; a sensitive turn passes none.
+ */
+export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: string | null; notes?: readonly string[] }): ApprovalCard {
+  const lasting = irreversibleLine(plan.steps);
+  const head = [...(lasting ? [lasting] : []), `Acting as ${mention(plan.requesterId)} with their own Discord permissions.`];
+  const notes = fit((level) => (opts.notes ?? []).map((note) => cutLine(safeLine(note), DETAILS[level]!.line)), DETAILS.length, 1_200);
+  const why = [reasonLine(plan), ...(notes ? [notes] : [])].join("\n");
+  const foot = `Only ${mention(plan.requesterId)} can approve · expires <t:${unixTime(plan.expiresAt)}:R>`;
+  // everything but the steps, with the line they go on
+  const fixed = [...head, "", "", "", why, "", foot].join("\n").length;
+  const steps = fit((level) => plan.steps.map((step) => stepBlock(step, DETAILS[level]!)), DETAILS.length, DESCRIPTION_MAX - fixed);
+
+  // a link in an embed could hide where it leads
+  const prose = plan.tainted ? "" : (opts.prose ?? "").trim().replace(/\]\(/g, "]\u200b(");
+  const room = Math.min(PROSE_MAX, DESCRIPTION_MAX - fixed - steps.length - 20);
+  const proseShown = prose.length > 0 && prose.length <= room;
+  const embed = knoxEmbed(opts.color)
+    .setTitle(CARD_TITLE)
+    .setDescription([...head, "", steps, "", why, ...(proseShown ? ["", `**ZARU:** ${prose}`] : []), "", foot].join("\n"))
+    .setFooter({ text: planFooter(plan.id) });
+  if (lasting) embed.setColor(RED);
+  return { embed, buttons: approveButtons(plan.id), proseShown };
+}
+
+// ───────────────────────────────────────────────────────────── the card while it runs, and after
+
+/** one step's result on a card, with what its tool adds for people */
+export type StepView = StepResult & { detail?: string | null };
+
+function resultLines(plan: PlanRecord, results: ReadonlyMap<number, StepView>, waiting: (step: PlannedStep) => string): (level: number) => string[] {
+  return (level) => {
+    const d = DETAILS[level]!;
+    return plan.steps.map((step) => {
+      const result = results.get(step.step);
+      if (!result) return waiting(step);
+      const lines = [`${step.step}. ${cutLine(safeLine(result.line), d.summary)}`];
+      if (result.ok) {
+        lines.push(...subLines(step.prepared.effect?.access ?? [], d.access, d.line, "access changes"));
+        if (result.detail) lines.push(`${SUB}${cutLine(safeLine(result.detail), d.line)}`);
+      }
+      return lines.join("\n");
+    });
+  };
+}
+
+const shortStep = (step: PlannedStep): string => cutLine(safeLine(step.prepared.summary), 140);
+
+/** ✅ done, ▸ running, ▢ waiting; with [Stop], which works between steps */
+export function progressCard(plan: PlanRecord, state: { results: readonly StepView[]; current: number | null; note?: string | null; color?: string }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } {
+  const results = new Map(state.results.map((r) => [r.step, r]));
+  const note = state.note ? cutLine(safeLine(state.note), 200) : null;
+  const lines = resultLines(plan, results, (step) => (step.step === state.current ? [`${step.step}. ▸ ${shortStep(step)}`, ...(note ? [`${SUB}${note}`] : [])].join("\n") : `${step.step}. ▢ ${shortStep(step)}`));
+  const head = state.current === null && note ? `${note}\n` : "";
+  const embed = knoxEmbed(state.color)
+    .setTitle("Working on it…")
+    .setDescription(head + fit(lines, DETAILS.length, DESCRIPTION_MAX - head.length))
+    .setFooter({ text: planFooter(plan.id) });
+  return { embed, buttons: [stopButton("p", plan.id)] };
+}
+
+/** the card once a plan ended: ✅ and ❌ lines, ⏭ for what never ran, and [Undo all] when something can be undone */
+export function resultCard(plan: PlanRecord, input: { title: string; note?: string | null; results: readonly StepView[]; undoable: boolean; color?: string }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } {
+  const results = new Map(input.results.filter((r) => !r.skipped).map((r) => [r.step, r]));
+  const head = input.note ? `${cutLine(safeLine(input.note), 700)}\n\n` : "";
+  const foot = plan.decidedBy ? `\n\nApproved by ${mention(plan.decidedBy)}` : "";
+  const lines = resultLines(plan, results, (step) => `${step.step}. ⏭ ${shortStep(step)}`);
+  const embed = knoxEmbed(input.color)
+    .setTitle(input.title)
+    .setDescription(head + fit(lines, DETAILS.length, DESCRIPTION_MAX - head.length - foot.length) + foot)
+    .setFooter({ text: planFooter(plan.id) });
+  if (input.results.some((r) => !r.ok && !r.skipped)) embed.setColor(RED);
+  return { embed, buttons: input.undoable ? [undoButton("p", plan.id)] : [] };
+}
+
+/** a card that is over before it ran: "Cancelled.", "Expired. Ask again." */
+export function closedCard(planId: string, text: string, color?: string): { embed: EmbedBuilder; buttons: ButtonBuilder[] } {
+  return { embed: knoxEmbed(color).setDescription(text).setFooter({ text: planFooter(planId) }), buttons: [] };
+}
+
+// ───────────────────────────────────────────────────────────── steps that ran at once
+
+/** an immediate step; `access` holds its effect's access lines when the caller has them */
+export type DoneStep = ExecutedStep & { access?: readonly string[] };
+
+/** the "Done" block under an answer: ✅ and ❌ lines, with [Undo] when any step can be undone */
+export function doneBlock(executed: readonly DoneStep[], opts: { turnId: string; color?: string }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } | null {
+  if (!executed.length) return null;
+  const numbered = executed.length > 1;
+  const worked = executed.filter((step) => step.ok).length;
+  const title = worked === executed.length ? DONE_TITLES[0] : worked ? DONE_TITLES[1] : DONE_TITLES[2];
+  const lines = (level: number): string[] =>
+    executed.map((step) => {
+      const d = DETAILS[level]!;
+      return [`${numbered ? `${step.step}. ` : ""}${cutLine(safeLine(step.line), d.summary)}`, ...subLines(step.access ?? [], d.access, d.line, "access changes")].join("\n");
+    });
+  return {
+    embed: knoxEmbed(opts.color).setTitle(title).setDescription(fit(lines, DETAILS.length, DONE_MAX)),
+    buttons: executed.some((step) => step.undoable) ? [undoButton("t", opts.turnId)] : [],
+  };
+}
+
+const UNDONE = "↩️ undone by";
+
+/** adds "↩️ undone by <@x>" to the lines of these steps; "only" is a block with a single, unnumbered step */
+export function markUndone(description: string, steps: ReadonlySet<number>, by: string): string {
+  const lines = description.split("\n");
+  const numbered = lines.some((line) => /^\d+\. /.test(line));
+  const marked = lines.map((line) => {
+    const at = /^(\d+)\. ✅/.exec(line);
+    const hit = numbered ? at !== null && steps.has(Number(at[1])) : line.startsWith("✅");
+    return hit && !line.includes(UNDONE) ? `${line} · ${UNDONE} ${mention(by)}` : line;
+  });
+  const out = marked.join("\n");
+  return out.length <= DESCRIPTION_MAX ? out : description;
+}
+
+// ───────────────────────────────────────────────────────────── editing a posted message
+
+/** what our own edits answered with: the gateway repeats an edit a moment later, and the next patch must not miss it */
+const edited = new Map<string, Message>();
+const EDITED_MAX = 200;
+
+/** the message as Discord last reported it: the one on a button press grows old while a plan runs */
+function latest(message: Message): Message {
+  const known = [message, message.channel?.messages?.cache.get(message.id), edited.get(message.id)].filter((m): m is Message => m != null);
+  return known.reduce((newest, m) => ((m.editedTimestamp ?? 0) >= (newest.editedTimestamp ?? 0) ? m : newest));
+}
+
+/** edits a posted card in its channel's order; the patch starts from what the message shows by then */
+export function editMessage(message: Message, patch: (now: Message) => MessagePatch & { content?: string }, final = true): Promise<boolean> {
+  return scheduleEdit(
+    message.channelId,
+    message.id,
+    async () => {
+      const now = await message.edit(patch(latest(message)));
+      edited.delete(message.id);
+      edited.set(message.id, now);
+      for (const id of edited.keys()) if (edited.size > EDITED_MAX) edited.delete(id);
+    },
+    { final },
+  );
+}
+
+/**
+ * Stores which message a plan's card is, as soon as it is posted: Approve works on that message only. Tried twice.
+ * After false nobody can ever approve it, so the caller cancels the plan and takes the card away.
+ */
+export async function bindCard(store: AgentStore, plan: PlanRecord, message: Message): Promise<boolean> {
+  for (const lastTry of [false, true]) {
+    try {
+      await store.plans.setCard(plan.id, plan.guildId, message.channelId, message.id);
+      return true;
+    } catch (err) {
+      logger.warn({ err, planId: plan.id, lastTry }, "could not store where an approval card is");
+    }
+  }
+  return false;
+}
+
+/** a card's message by its stored ids, only in this guild; null when it is gone */
+export async function findMessage(guild: Guild, channelId: string | null, messageId: string | null): Promise<Message | null> {
+  if (!channelId || !messageId) return null;
+  try {
+    const channel = guild.channels.cache.get(channelId) ?? (await guild.channels.fetch(channelId));
+    if (!channel?.isTextBased() || channel.guildId !== guild.id) return null;
+    return await channel.messages.fetch(messageId);
+  } catch (err) {
+    logger.debug({ err, guildId: guild.id, channelId, messageId }, "an AI card's message can't be read");
+    return null;
+  }
+}
+
+/** the server's embed colour; undefined (the default) while its settings can't be read */
+export async function cardColor(client: KnoxClient, guildId: string): Promise<string | undefined> {
+  return client.guildConfig.get(guildId).then(
+    (config) => config.settings.embedColor,
+    () => undefined,
+  );
+}
+
+/** an answer only the person who pressed the button sees */
+export async function tell(interaction: ButtonInteraction, content: string): Promise<void> {
+  const body = { content: cut(content, 2_000), allowedMentions: NO_PINGS } as const;
+  try {
+    if (interaction.deferred || interaction.replied) await interaction.followUp({ ...body, flags: MessageFlags.Ephemeral });
+    else await interaction.reply({ ...body, flags: MessageFlags.Ephemeral });
+  } catch (err) {
+    logger.debug({ err, customId: interaction.customId }, "could not answer an AI button");
+  }
+}
+
+export type MessagePatch = { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[]; allowedMentions: typeof NO_PINGS };
+
+function buttonsOf(message: Message): ButtonBuilder[] {
+  const out: ButtonBuilder[] = [];
+  for (const row of message.components ?? []) {
+    const inner = (row as { components?: unknown }).components;
+    if (!Array.isArray(inner)) continue;
+    for (const part of inner as ButtonComponent[]) if (typeof part.customId === "string") out.push(ButtonBuilder.from(part));
+  }
+  return out;
+}
+
+const customIdOf = (b: ButtonBuilder): string => (b.data as { custom_id?: string }).custom_id ?? "";
+const isPlanEmbed = (embed: { footer: { text: string } | null }, planId: string): boolean => embed.footer?.text === planFooter(planId);
+const isDoneEmbed = (embed: { title: string | null; footer: unknown }): boolean => !embed.footer && (DONE_TITLES as readonly string[]).includes(embed.title ?? "");
+
+/** a message with one plan's card and buttons replaced; an answer's Done block, [Undo] and [Show me] stay as they are */
+export function withPlanCard(message: Message, planId: string, card: { embed: EmbedBuilder; buttons: ButtonBuilder[] }): MessagePatch {
+  let placed = false;
+  const embeds = message.embeds.map((embed) => {
+    if (!isPlanEmbed(embed, planId)) return EmbedBuilder.from(embed);
+    placed = true;
+    return card.embed;
+  });
+  if (!placed) embeds.unshift(card.embed);
+  const own = new Set([planButtonId("ok", planId), planButtonId("no", planId), stopButtonId("p", planId), undoButtonId("p", planId)]);
+  return { embeds, components: rowsOf([...card.buttons, ...buttonsOf(message).filter((b) => !own.has(customIdOf(b)))]), allowedMentions: NO_PINGS };
+}
+
+/** a message without some of its buttons */
+export function withoutButtons(message: Message, customIds: readonly string[]): MessagePatch {
+  const gone = new Set(customIds);
+  return { embeds: message.embeds.map((embed) => EmbedBuilder.from(embed)), components: rowsOf(buttonsOf(message).filter((b) => !gone.has(customIdOf(b)))), allowedMentions: NO_PINGS };
+}
+
+/** a message whose undone steps say so: on a plan's card, or in the Done block of a turn; `done` drops the Undo button, and the one `pressed` always goes */
+export function withUndone(message: Message, where: { planId: string } | { turnId: string }, steps: ReadonlySet<number>, by: string, done: boolean, pressed: string | null = null): MessagePatch {
+  const embeds = message.embeds.map((embed) => {
+    const mine = "planId" in where ? isPlanEmbed(embed, where.planId) : isDoneEmbed(embed);
+    const copy = EmbedBuilder.from(embed);
+    return mine && embed.description ? copy.setDescription(markUndone(embed.description, steps, by)) : copy;
+  });
+  const undo = "planId" in where ? undoButtonId("p", where.planId) : undoButtonId("t", where.turnId);
+  return { embeds, components: rowsOf(buttonsOf(message).filter((b) => customIdOf(b) !== pressed && (!done || customIdOf(b) !== undo))), allowedMentions: NO_PINGS };
+}
+
+/** adds one line under an alert's text, without its button ("Lifted by <@owner>") */
+export function withNote(message: Message, note: string): MessagePatch & { content?: string } {
+  const [first, ...rest] = message.embeds.map((embed) => EmbedBuilder.from(embed));
+  const patch = { components: [], allowedMentions: NO_PINGS };
+  if (!first) return { ...patch, embeds: [], content: cut(`${message.content}\n${note}`, 2_000) };
+  const text = first.data.description ?? "";
+  return { ...patch, embeds: [first.setDescription(`${cut(text, DESCRIPTION_MAX - note.length - 1)}\n${note}`), ...rest] };
+}

@@ -1,0 +1,523 @@
+// The Discord message of one AI turn (design.md §1.9, §3.7): typing, then status lines and the answer as it is written,
+// then the finished answer with its sources, what was done ([Undo]) and what needs a tap (the approval card).
+// Every text is checked right before it is posted, no send or edit pings anyone, and what other members must not read
+// never appears on the way: it goes behind [Show me], or privately to the asker.
+import { AttachmentBuilder, MessageFlags, type ButtonBuilder, type ChatInputCommandInteraction, type EmbedBuilder, type Message, type SendableChannels } from "discord.js";
+import { logger } from "../../../logger.js";
+import { postable } from "../../ai-reply-guard.js";
+import { HELD_BACK } from "../../assistant/chat.js";
+import { findPhishingHost } from "../../safety/phish-list.js";
+import { agentRuntime } from "../runtime.js";
+import { cut } from "../sanitize.js";
+import type { AgentMode, PlanRecord, TurnResult, TurnUi } from "../types.js";
+import { NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, rowsOf, showButton, stopButton, ticketButton } from "./cards.js";
+import { HELD_NOTICE, SENT_PRIVATELY, holdAnswer } from "./leak-guard.js";
+import { dropLiveEdit, openStream, scheduleEdit } from "./scheduler.js";
+
+export type StreamTarget =
+  | { kind: "reply"; message: Message }
+  | { kind: "interaction"; interaction: ChatInputCommandInteraction; ephemeral: boolean };
+
+export interface TurnStreamer extends TurnUi {
+  /** the answer, the Done block, the approval card, the leak guard and the staff button */
+  finish(result: TurnResult, opts: { color: string; staffButton?: boolean }): Promise<{ messageIds: string[]; cardChannelId: string | null; cardMessageId: string | null }>;
+  /** the turn broke: one line in place of whatever is shown */
+  fail(text: string): Promise<string[]>;
+}
+
+/** one message of an answer; short of Discord's 2,000 so a re-opened code block or a note still fits */
+export const PAGE_MAX = 1_880;
+const PUBLIC_PAGES = 2;
+const PAGES = 4;
+export const CUT_SHORT = "-# Cut short here: ask with /ask private:true for the whole answer";
+const IN_THE_FILE = "-# The rest is in the file.";
+const OWN_WORDS = "-# ZARU's own words. It had read what others wrote, so go by the steps on the card.";
+const OWN_WORDS_HINT = "-# I read what others wrote for this, so my own words wait behind [Show me].";
+const NO_CARD = "I couldn't post the approval card in that channel, so nothing was queued.";
+const CARD_LOST = "I couldn't save the approval card, so nothing was queued. Ask me again in a minute.";
+const NO_ANSWER = "I couldn't come up with an answer. Ask me another way.";
+const NOTHING_QUEUED = "-# Nothing was queued: this ended before I was done.";
+const ON_THE_CARD = "The steps are on the card below.";
+const TYPING_MS = 8_000;
+/** a turn ends long before this; a streamer nobody finished stops typing */
+const TYPING_MAX = 40;
+/** a bad word or link at the very end of a live text may still be half of a good one: this long without more, it counts */
+const SUSPECT_MS = 800;
+const LINK_FOOTER_LINE = /\n(-# AI answer · [^\n]*)$/;
+
+// ───────────────────────────────────────────────────────────── pages
+
+/** where to end a page: a paragraph, a line, a sentence, a word, else the limit */
+function breakAt(text: string, max: number): number {
+  const window = text.slice(0, max);
+  for (const [mark, keep] of [["\n\n", 0], ["\n", 0], [". ", 1], [" ", 0]] as const) {
+    const at = window.lastIndexOf(mark);
+    if (at >= max / 2) return at + keep;
+  }
+  // never inside a surrogate pair
+  const code = text.charCodeAt(max - 1);
+  return code >= 0xd800 && code <= 0xdbff ? max - 1 : max;
+}
+
+/** the language of a code block still open at the end of this text, or null */
+function openFence(text: string): string | null {
+  let open: string | null = null;
+  for (const line of text.split("\n")) {
+    const fence = /^\s*```(\S*)/.exec(line);
+    if (!fence) continue;
+    // "```code```" on one line opens nothing
+    if (open === null && line.trim().length > 3 && line.trim().endsWith("```")) continue;
+    open = open === null ? fence[1]! : null;
+  }
+  return open;
+}
+
+/** the text in at most `pages` messages, split at line ends, code blocks closed and opened again; the rest is what didn't fit */
+export function splitAnswer(text: string, pages: number, max = PAGE_MAX): { pages: string[]; rest: string } {
+  const out: string[] = [];
+  let left = text.trim();
+  while (left && out.length < pages) {
+    if (left.length <= max) {
+      out.push(left);
+      return { pages: out, rest: "" };
+    }
+    const at = breakAt(left, max - 24);
+    let page = left.slice(0, at).trimEnd();
+    left = left.slice(at).replace(/^\n+|^ +/, "");
+    const lang = openFence(page);
+    if (lang !== null) {
+      page = `${page}\n\`\`\``;
+      left = `\`\`\`${lang.slice(0, 16)}\n${left}`;
+    }
+    out.push(page);
+  }
+  return { pages: out, rest: left };
+}
+
+/** a live snapshot without the link or mention still being typed: it is only shown once it is whole */
+function withoutLooseEnd(text: string): string {
+  return text.replace(/(?:https?:|www\.|discord)\S*$|<[^>\s]{0,40}$|\[[^\]\n]{0,200}(?:\](?:\([^)\n]*)?)?$/i, "").trimEnd();
+}
+
+// ───────────────────────────────────────────────────────────── the streamer
+
+type Payload = { content: string; embeds?: EmbedBuilder[]; buttons?: ButtonBuilder[]; file?: string | null };
+type Finished = Awaited<ReturnType<TurnStreamer["finish"]>>;
+/** what goes with a finished turn, worked out once for both kinds of reply */
+type Ending = { answer: string; sensitive: boolean; done: ReturnType<typeof doneBlock>; extras: ButtonBuilder[]; color: string };
+
+function bodyOf(payload: Payload) {
+  return {
+    content: payload.content,
+    embeds: payload.embeds ?? [],
+    components: rowsOf(payload.buttons ?? []),
+    ...(payload.file ? { files: [new AttachmentBuilder(Buffer.from(payload.file, "utf8"), { name: "answer.md" })] } : {}),
+    allowedMentions: NO_PINGS,
+  };
+}
+
+export function createStreamer(
+  target: StreamTarget,
+  opts: { turnId: string; askerId: string; mode: AgentMode; publicReply: boolean; showStop: boolean; blockedWords: readonly string[] },
+): TurnStreamer {
+  const isPrivate = target.kind === "interaction" && target.ephemeral;
+  const isPublic = opts.publicReply && !isPrivate;
+  const channelId = target.kind === "reply" ? target.message.channelId : target.interaction.channelId;
+  const guildId = target.kind === "reply" ? target.message.guildId : target.interaction.guildId;
+  const channel = (target.kind === "reply" ? target.message.channel : target.interaction.channel) as SendableChannels | null;
+  const messageKey = `turn:${opts.turnId}`;
+  const stream = openStream(channelId);
+
+  let text = "";
+  let preamble = "";
+  let statusLine = "";
+  let quiet = opts.mode === "agent" && isPublic;
+  /** a scam link or blocked word showed up: nothing more is streamed, the finished answer is checked on its own */
+  let held = false;
+  let closed = false;
+  let posted: Message | null = null;
+  let posting: Promise<Message | null> | null = null;
+  let shown = "";
+  /** the plain text a final edit left in the message */
+  let settled: string | null = null;
+  let typing: ReturnType<typeof setInterval> | null = null;
+  let suspect: ReturnType<typeof setTimeout> | null = null;
+
+  const check = (said: string): { text: string; held: string | null } => postable(said, { hasScamLink: (t) => findPhishingHost(t) !== null, blockedWords: opts.blockedWords }, HELD_BACK);
+  /** what this text may be posted as: itself, HELD_BACK, or "" when there is nothing */
+  const checked = (said: string): string => (said.trim() ? check(said).text : "");
+
+  // ─────────────────────────────── typing
+
+  let typed = 0;
+  const type = (): void => {
+    if (++typed > TYPING_MAX) return stopTyping();
+    void channel?.sendTyping?.().catch(() => undefined);
+  };
+  const stopTyping = (): void => {
+    if (typing) clearInterval(typing);
+    typing = null;
+  };
+  // a slash command shows "thinking…" by itself
+  if (target.kind === "reply") {
+    type();
+    typing = setInterval(type, TYPING_MS);
+    typing.unref?.();
+  }
+
+  // ─────────────────────────────── sending
+
+  async function sendFirst(payload: Payload): Promise<Message | null> {
+    try {
+      if (target.kind === "reply") return await target.message.reply({ ...bodyOf(payload), failIfNotExists: false });
+      const { interaction } = target;
+      if (!interaction.deferred && !interaction.replied) await interaction.deferReply(target.ephemeral ? { flags: MessageFlags.Ephemeral } : {});
+      return await interaction.editReply(bodyOf(payload));
+    } catch (err) {
+      logger.warn({ err, turnId: opts.turnId, channelId }, "could not post an AI message");
+      return null;
+    }
+  }
+
+  async function sendMore(payload: Payload): Promise<Message | null> {
+    try {
+      if (target.kind === "interaction") return await target.interaction.followUp({ ...bodyOf(payload), ...(target.ephemeral ? { flags: MessageFlags.Ephemeral } : {}) });
+      return (await channel?.send(bodyOf(payload))) ?? null;
+    } catch (err) {
+      logger.warn({ err, turnId: opts.turnId, channelId }, "could not post the rest of an AI answer");
+      return null;
+    }
+  }
+
+  const editPosted = (message: Message, payload: Payload, final: boolean): Promise<boolean> =>
+    scheduleEdit(channelId, messageKey, () => (target.kind === "interaction" ? target.interaction.editReply(bodyOf(payload)) : message.edit(bodyOf(payload))), { final });
+
+  /** puts this in the turn's message: posts it, or edits the one that is live; posts anew when that one is gone */
+  async function put(payload: Payload): Promise<Message | null> {
+    stopTyping();
+    dropLiveEdit(channelId, messageKey);
+    const live = posting ? await posting : posted;
+    const plain = !payload.embeds?.length && !payload.buttons?.length && !payload.file;
+    // the loop already put a refusal or failure here (replace), and finish repeats it
+    if (live && plain && settled === payload.content) return live;
+    settled = plain ? payload.content : null;
+    if (live) {
+      if (await editPosted(live, payload, true)) return live;
+      if (target.kind === "interaction") return null;
+    }
+    const message = await sendFirst(payload);
+    posted = message ?? posted;
+    return message;
+  }
+
+  // ─────────────────────────────── live
+
+  const stopRow = (): ButtonBuilder[] => (opts.showStop ? [stopButton("t", opts.turnId)] : []);
+
+  function liveContent(): string {
+    if (held) return HELD_BACK;
+    if (text && !quiet) {
+      let said = withoutLooseEnd(text);
+      if (check(said).held) said = said.replace(/\S+$/, "");
+      const { pages, rest } = splitAnswer(said, 1);
+      const page = pages[0] ?? "";
+      if (page) return rest ? `${page}\n-# …` : page;
+    }
+    const lines = [quiet ? "" : preamble, statusLine].filter(Boolean).map((line) => `-# ${line}`);
+    return lines.join("\n");
+  }
+
+  function flush(): void {
+    if (closed || !stream.live) return;
+    const raw = liveContent();
+    if (!raw) return;
+    const content = held ? raw : checked(raw);
+    if (!content || content === shown) return;
+    shown = content;
+    stopTyping();
+    const payload: Payload = { content, buttons: stopRow() };
+    if (posted) {
+      void editPosted(posted, payload, held);
+    } else if (!posting) {
+      posting = sendFirst(payload).then((message) => {
+        posted = message;
+        posting = null;
+        // what arrived while the first message was on its way
+        if (message && !closed) {
+          const newer = shown;
+          if (newer !== content) void editPosted(message, { content: newer, buttons: stopRow() }, held);
+        } else if (!message) {
+          shown = "";
+        }
+        return message;
+      });
+    }
+  }
+
+  /**
+   * Checks everything written so far. A scam link or blocked word replaces the message at once; when only the last,
+   * perhaps unfinished word looks bad ("https://steamcommunity.co"), it does so once nothing follows for a moment.
+   */
+  function guard(said: string): void {
+    if (suspect) clearTimeout(suspect);
+    suspect = null;
+    if (held || !said.trim() || !check(said).held) return;
+    const tail = /\S+$/.exec(said)?.[0] ?? "";
+    const whole = tail === "" || /:\/\/[^/\s]+\//.test(tail);
+    const before = said.slice(0, said.length - tail.length);
+    if (whole || (before.trim() && check(before).held)) {
+      held = true;
+      return;
+    }
+    suspect = setTimeout(() => {
+      suspect = null;
+      held = true;
+      flush();
+    }, SUSPECT_MS);
+    suspect.unref?.();
+  }
+
+  // ─────────────────────────────── the end
+
+  function close(): void {
+    closed = true;
+    stream.close();
+    stopTyping();
+    if (suspect) clearTimeout(suspect);
+    suspect = null;
+  }
+
+  /** sources go right under the answer, above the "check links" line when it has one */
+  function withSources(answer: string, sources: TurnResult["sources"]): string {
+    const urls = sources.map((s) => s.url).filter((url) => /^https?:\/\/[^\s<>]+$/i.test(url));
+    if (!urls.length || !answer) return answer;
+    const line = `Sources: ${urls.slice(0, 3).map((url) => `<${url}>`).join(" · ")}`;
+    const footer = LINK_FOOTER_LINE.exec(answer);
+    return footer ? `${answer.slice(0, footer.index)}\n${line}\n${footer[1]}` : `${answer}\n${line}`;
+  }
+
+  /** every page checked again; one that may not be posted holds back the whole answer */
+  function checkedPages(answer: string, max: number, last: string | null): { pages: string[]; file: string | null } {
+    const { pages, rest } = splitAnswer(answer, max);
+    const safe: string[] = [];
+    for (const page of pages) {
+      const verdict = check(page);
+      if (verdict.held && verdict.held !== "empty") return { pages: [HELD_BACK], file: null };
+      if (!verdict.held) safe.push(verdict.text);
+    }
+    if (!rest) return { pages: safe, file: null };
+    if (last) return { pages: [...safe.slice(0, -1), `${safe.at(-1) ?? ""}\n${last}`], file: null };
+    // the rest is checked in pieces too (one check looks at a message's length), and goes in whole when nothing changed
+    const pieces = splitAnswer(rest, Number.MAX_SAFE_INTEGER).pages;
+    const parts = pieces.map((piece) => check(piece));
+    if (parts.some((part) => part.held && part.held !== "empty")) return { pages: [HELD_BACK], file: null };
+    const same = parts.every((part, i) => part.text === pieces[i]);
+    return { pages: [...safe.slice(0, -1), `${safe.at(-1) ?? ""}\n${IN_THE_FILE}`], file: same ? rest : parts.map((part) => (part.held ? "" : part.text)).join("\n") };
+  }
+
+  const answerPages = (answer: string) => (isPublic ? checkedPages(answer, PUBLIC_PAGES, CUT_SHORT) : checkedPages(answer, PAGES, null));
+
+  /** a channel the client hasn't cached (a slash command in a thread) is fetched before the card goes there */
+  async function sendInChannel(payload: Payload): Promise<Message | null> {
+    try {
+      const where = channel ?? ((await (target.kind === "interaction" ? target.interaction : target.message).client.channels.fetch(channelId)) as SendableChannels | null);
+      return (await where?.send(bodyOf(payload))) ?? null;
+    } catch (err) {
+      logger.warn({ err, turnId: opts.turnId, channelId }, "could not post an AI card in the channel");
+      return null;
+    }
+  }
+
+  /** stores where the card is; without that Approve could never work, so the plan is dropped and this is false */
+  async function keepCard(plan: PlanRecord, message: Message): Promise<boolean> {
+    const store = agentRuntime()?.store;
+    if (store && (await bindCard(store, plan, message))) return true;
+    await dropPlan(plan);
+    return false;
+  }
+
+  async function dropPlan(plan: PlanRecord): Promise<void> {
+    await agentRuntime()
+      ?.store.plans.cancel(plan.id, plan.guildId, plan.requesterId)
+      .catch((err: unknown) => logger.warn({ err, planId: plan.id }, "could not cancel a plan whose card wasn't posted"));
+  }
+
+  /** the messages of an answer after the first one, in order */
+  async function sendPages(pages: readonly string[], last: Partial<Payload>): Promise<string[]> {
+    const ids: string[] = [];
+    for (const [i, page] of pages.entries()) {
+      const message = await sendMore({ content: page, ...(i === pages.length - 1 ? last : {}) });
+      if (message) ids.push(message.id);
+    }
+    return ids;
+  }
+
+  /** a first message and the ones after it; buttons and blocks go on the last, where the answer ends */
+  async function putPages(pages: readonly string[], end: Partial<Payload>): Promise<string[]> {
+    const [first = "", ...more] = pages;
+    const head = await put({ content: first, ...(more.length ? {} : end) });
+    const ids = head ? [head.id] : [];
+    return [...ids, ...(more.length ? await sendPages(more, end) : [])];
+  }
+
+  /** queued steps that were dropped are never passed over in silence */
+  function finalText(result: TurnResult): string {
+    const answer = withSources(result.text.trim(), result.sources);
+    if (!result.discarded || result.plan || /nothing was queued/i.test(answer)) return answer;
+    return answer ? `${answer}\n${NOTHING_QUEUED}` : NOTHING_QUEUED;
+  }
+
+  /** kept for the asker behind [Show me] */
+  function hold(answer: string): void {
+    const { pages, file } = checkedPages(answer, PAGES, null);
+    holdAnswer({ turnId: opts.turnId, guildId, askerId: opts.askerId, pages, attachment: file });
+  }
+
+  /** a message in a channel: the answer, or the card when steps wait. Its text sits above the card, so Claude's words never go there */
+  async function finishReply(result: TurnResult, x: Ending): Promise<Finished> {
+    const { answer, sensitive, done, extras, color } = x;
+    const { plan } = result;
+    if (!plan) {
+      const end = { embeds: done ? [done.embed] : [], buttons: [...(done?.buttons ?? []), ...extras] };
+      if (sensitive && answer) {
+        hold(answer);
+        const message = await put({ content: HELD_NOTICE, embeds: end.embeds, buttons: [showButton(opts.turnId), ...end.buttons] });
+        return { messageIds: message ? [message.id] : [], cardChannelId: null, cardMessageId: null };
+      }
+      const { pages, file } = answerPages(answer);
+      return { messageIds: await putPages(pages.length || done ? pages : [NO_ANSWER], { ...end, file }), cardChannelId: null, cardMessageId: null };
+    }
+
+    const mayShow = answer !== "" && !sensitive && !plan.tainted && !result.tainted;
+    const behind = answer !== "" && !mayShow;
+    if (behind) hold(sensitive ? answer : `${OWN_WORDS}\n${answer}`);
+    const { pages, file } = mayShow ? answerPages(answer) : { pages: [], file: null };
+    const card = approvalCard(plan, { color, prose: pages.length === 1 ? pages[0] : null });
+    const message = await put({
+      content: !behind ? "" : sensitive ? HELD_NOTICE : OWN_WORDS_HINT,
+      embeds: [card.embed, ...(done ? [done.embed] : [])],
+      buttons: [...card.buttons, ...(behind ? [showButton(opts.turnId)] : []), ...(done?.buttons ?? []), ...extras],
+    });
+    if (!message) await dropPlan(plan);
+    if (!message || !(await keepCard(plan, message))) {
+      const note = await put({ content: message ? CARD_LOST : NO_CARD, embeds: done ? [done.embed] : [], buttons: done?.buttons ?? [] });
+      return { messageIds: note ? [note.id] : [], cardChannelId: null, cardMessageId: null };
+    }
+    const more = pages.length && !card.proseShown ? await sendPages(pages, { file }) : [];
+    return { messageIds: [message.id, ...more], cardChannelId: message.channelId, cardMessageId: message.id };
+  }
+
+  /** /zaru and /ask: the answer in the reply; the card, and what a private turn did, in the channel for all to see */
+  async function finishSlash(result: TurnResult, x: Ending): Promise<Finished> {
+    const { sensitive, extras, color } = x;
+    const { plan } = result;
+    let { answer, done } = x;
+    let card: Message | null = null;
+    let lost = false;
+    if (plan || (done && isPrivate)) {
+      const own = plan ? approvalCard(plan, { color }) : null;
+      const visible = isPrivate ? done : null;
+      // a public answer that read others' text doesn't sit above its card either
+      const behind = plan !== null && !isPrivate && !sensitive && (plan.tainted || result.tainted) && answer !== "";
+      if (behind) hold(`${OWN_WORDS}\n${answer}`);
+      card = await sendInChannel({
+        content: behind ? OWN_WORDS_HINT : "",
+        embeds: [...(own ? [own.embed] : []), ...(visible ? [visible.embed] : [])],
+        buttons: [...(own?.buttons ?? []), ...(behind ? [showButton(opts.turnId)] : []), ...(visible?.buttons ?? [])],
+      });
+      if (card && visible) done = null;
+      if (plan && !card) await dropPlan(plan);
+      if (plan && card && !(await keepCard(plan, card))) {
+        lost = true;
+        await editMessage(card, () => bodyOf({ content: CARD_LOST, embeds: visible ? [visible.embed] : [], buttons: visible?.buttons ?? [] }));
+      }
+      if (plan && (!card || lost)) answer = [lost ? CARD_LOST : NO_CARD, answer].filter(Boolean).join("\n\n");
+      else if (behind) answer = ON_THE_CARD;
+    }
+    const onCard = plan !== null && card !== null && !lost;
+    const finished = (ids: string[]): Finished => ({ messageIds: [...ids, ...(card ? [card.id] : [])], cardChannelId: onCard ? card!.channelId : null, cardMessageId: onCard ? card!.id : null });
+    const end = { embeds: done ? [done.embed] : [], buttons: [...(done?.buttons ?? []), ...extras] };
+
+    if (sensitive && answer) {
+      // a public "thinking…" can't be made private, so the answer follows on its own
+      const head = await put({ content: SENT_PRIVATELY, ...end });
+      const { pages, file } = checkedPages(answer, PAGES, null);
+      let sent = true;
+      for (const [i, page] of pages.entries()) sent = (await followUpPrivately({ content: page, file: i === pages.length - 1 ? file : null })) && sent;
+      if (!sent) {
+        hold(answer);
+        await put({ content: HELD_NOTICE, embeds: end.embeds, buttons: [showButton(opts.turnId), ...end.buttons] });
+      }
+      return finished(head ? [head.id] : []);
+    }
+    const { pages, file } = answerPages(answer);
+    return finished(await putPages(pages.length || done ? pages : [plan ? ON_THE_CARD : NO_ANSWER], { ...end, file }));
+  }
+
+  async function followUpPrivately(payload: Payload): Promise<boolean> {
+    if (target.kind !== "interaction") return false;
+    try {
+      await target.interaction.followUp({ ...bodyOf(payload), flags: MessageFlags.Ephemeral });
+      return true;
+    } catch (err) {
+      logger.warn({ err, turnId: opts.turnId }, "could not send an AI answer privately");
+      return false;
+    }
+  }
+
+  return {
+    text(snapshot) {
+      if (closed) return;
+      text = snapshot;
+      if (snapshot.trim()) statusLine = "";
+      if (quiet && !held) return;
+      guard(snapshot);
+      flush();
+    },
+    status(line) {
+      if (closed) return;
+      statusLine = cut(line.replace(/\s+/g, " ").trim(), 200);
+      flush();
+    },
+    demoteText() {
+      if (closed) return;
+      // the first line of what Claude said before using a tool, as a status line; hidden where it may not be shown
+      preamble = quiet ? "" : cut(text.replace(/\s+/g, " ").trim(), 200);
+      text = "";
+      flush();
+    },
+    sensitive() {
+      if (closed || isPrivate) return;
+      quiet = true;
+      text = "";
+      preamble = "";
+      statusLine ||= "Working…";
+      flush();
+    },
+    async replace(said) {
+      if (closed) return;
+      text = "";
+      preamble = "";
+      statusLine = "";
+      close();
+      await put({ content: checked(said) || NO_ANSWER });
+    },
+    finish(result, { color, staffButton }) {
+      close();
+      const ending: Ending = {
+        answer: finalText(result),
+        // others can read the reply, and the answer holds what not all of them may know
+        sensitive: result.sensitive && !isPrivate,
+        done: doneBlock(result.executed, { turnId: opts.turnId, color }),
+        extras: staffButton ? [ticketButton()] : [],
+        color,
+      };
+      return target.kind === "interaction" ? finishSlash(result, ending) : finishReply(result, ending);
+    },
+    async fail(said) {
+      close();
+      const message = await put({ content: checked(said) || NO_ANSWER });
+      return message ? [message.id] : [];
+    },
+  };
+}
