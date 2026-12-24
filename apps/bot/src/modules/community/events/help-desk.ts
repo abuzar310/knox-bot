@@ -4,6 +4,7 @@ import { Events, type Collection, type Message, type PartialMessage } from "disc
 import { agentReady } from "../../../lib/agent/entry.js";
 import { agentEnabledFor } from "../../../lib/agent/flags.js";
 import { logger } from "../../../logger.js";
+import type { KnoxClient } from "../../../client.js";
 import type { KnoxBoundEvent } from "../../../types.js";
 
 const failed = (what: string, guildId: string) => (err: unknown): void => void logger.warn({ err, guildId }, what);
@@ -53,7 +54,10 @@ export const helpUpdateEvent: KnoxBoundEvent = {
 export const helpPlaceEvents: KnoxBoundEvent[] = ([Events.ThreadDelete, Events.ChannelDelete] as const).map((name) => ({
   name,
   async execute(...args: unknown[]) {
-    const place = args[0] as { id: string; guildId?: string };
-    if (place.guildId && (await store())) await (await import("../../../lib/agent/kb/setup.js")).placeGone(place.guildId, place.id).catch(failed(KEPT, place.guildId));
+    const place = args[0] as { id: string; guildId?: string; client: KnoxClient };
+    if (!place.guildId || !(await store())) return;
+    await (await import("../../../lib/agent/kb/setup.js")).placeGone(place.guildId, place.id).catch(failed(KEPT, place.guildId));
+    // its threads go with it, and Discord reports none of them
+    if (name === Events.ChannelDelete) await (await import("../../../lib/agent/kb/ends.js")).sweepPlaces(place.client, [place.guildId]).catch(failed(KEPT, place.guildId));
   },
 }));

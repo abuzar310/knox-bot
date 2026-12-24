@@ -13,7 +13,7 @@ import { helpChannelOf } from "./desk.js";
 import { ADMINS_ONLY, GONE, KB_PREFIX, mayManage, runKnowledge } from "./run.js";
 import { kbRuntime } from "./runtime.js";
 import { titleOf } from "./search.js";
-import { placeGone, setHelpChannel, staffChannelOf } from "./setup.js";
+import { placeGone, setHelpChannel, staffChannelOf, updateSettings } from "./setup.js";
 import type { KbEntry } from "./types.js";
 
 const DAY = 86_400_000;
@@ -119,9 +119,7 @@ export async function askToStart(client: KnoxClient): Promise<void> {
       const n = would.filter((one) => askedIn.get(one.channelId) === id).length;
       const said = n ? `I would have answered ${n} question${n === 1 ? "" : "s"} in <#${id}> last week.` : `I watched <#${id}> for a week, and no saved answer fitted a question there yet.`;
       await channel.send({ content: said, components: row(button("show", "Show me"), button(`start:${id}`, "Start answering", ButtonStyle.Primary), button(`watch:${id}`, "Keep watching")), allowedMentions: NO_PINGS });
-      // read again: an admin may have changed something meanwhile
-      const now = await store.settings.get(guild.id);
-      await store.settings.save(guild.id, { ...now, helpChannels: now.helpChannels.map((one) => (one.id === id ? { ...one, askedAt: new Date().toISOString() } : one)) }, "0");
+      await updateSettings(guild.id, "0", (now) => ({ ...now, helpChannels: now.helpChannels.map((one) => (one.id === id ? { ...one, askedAt: new Date().toISOString() } : one)) }));
     }
   });
 }
@@ -146,11 +144,11 @@ export async function pressStart(press: ButtonInteraction<"cached">, client: Kno
 
 // ───────────────────────────────────────────────────────────── what was deleted while ZARU was away
 
-/** questions and help channels whose channel is gone */
-export async function sweepPlaces(client: KnoxClient): Promise<void> {
+/** questions and help channels whose channel is gone: everywhere, or in one server */
+export async function sweepPlaces(client: KnoxClient, guildIds: Iterable<string> = [...client.guilds.cache.keys()]): Promise<void> {
   const store = kbRuntime()?.store;
   if (!store) return;
-  await eachGuild(client, [...client.guilds.cache.keys()], "questions from deleted channels could not be looked up", async (guild) => {
+  await eachGuild(client, guildIds, "questions from deleted channels could not be looked up", async (guild) => {
     const known = [...(await store.questions.channelIds(guild.id)), ...(await store.settings.get(guild.id)).helpChannels.map((one) => one.id)];
     const unsure = [...new Set(known)].filter((id) => !guild.channels.cache.has(id));
     for (const id of unsure.slice(0, LOOKUPS_MAX)) if ((await channelFor(guild, id)) === null) await placeGone(guild.id, id);

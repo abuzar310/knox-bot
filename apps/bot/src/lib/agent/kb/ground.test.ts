@@ -26,14 +26,22 @@ describe("what an answer may say", () => {
   it("is nothing else: another time, day, place, role, command, number or person", () => {
     for (const [answer, why] of [
       ["Opens at 22:00", "22"],
-      ["Opens at 8 pm", "8"],
+      ["Opens at 8 pm", "8 pm"],
       ["Opens on Monday", "mon"],
+      ["Opens at 9 am", "9 am"],
+      ["Opens at 21:00 pm", "21 pm"],
       ["Look in <#222222222222222222>", "<#222222222222222222>"],
       ["Get <@&333333333333333333>", "<@&333333333333333333>"],
       ["Use /admin", "/admin"],
       ["It costs 100 coins", "100"],
     ] as const) expect(inventedIn(answer, shop.body), answer).toBe(why);
     for (const answer of ["Ask <@444444444444444444>", "@everyone come", "", "x".repeat(701)]) expect(ground(answer, [shop]).ok, answer.slice(0, 20)).toBe(false);
+  });
+
+  it("isn't mistaken by a word that only begins like a day", () => {
+    expect(inventedIn("It is on Monday", "Win money at the sunny event on Friday")).toBe("mon");
+    expect(inventedIn("It is on Friday", "Open on Fridays")).toBeNull();
+    expect(inventedIn("9 p.m.", "9 pm")).toBeNull();
   });
 
   it("may repeat a number from the question", () => {

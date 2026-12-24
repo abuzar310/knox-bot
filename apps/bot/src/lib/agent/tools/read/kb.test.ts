@@ -207,6 +207,13 @@ describe("knowledge: what was approved is what is saved", () => {
     expect(await world.kb.store.titles(world.guild.id)).toEqual([]);
   });
 
+  it("needs the old message no more once an entry's text is typed anew", async () => {
+    const old = await world.kb.save({ guildId: world.guild.id, body: "Friday", authorId: admin.id, sourceChannelId: world.channels.general.id, sourceMessageId: "9".repeat(18) });
+    const input = { action: "edit", id: old.id, answer: "Saturday" };
+    expect((await approve(input, await prepared(input))).executed.ok).toBe(true);
+    expect(await entry(old.id)).toMatchObject({ body: "Saturday" });
+  });
+
   it("changes nothing when the entry was changed since", async () => {
     const id = await saved({ answer: "Friday" });
     const [edit, remove] = [{ action: "edit", id, answer: "Sunday" }, { action: "remove", id }];
@@ -273,6 +280,8 @@ describe("knowledge_list", () => {
     expect(outcome.sensitive).toBe(false);
     await world.kb.save({ ...at, body: "staff fact", audience: "staff" });
     expect((await list()).sensitive).toBe(true);
+    // the number on another page, or of another search, counts it too
+    expect((await list({ page: 9 })).sensitive).toBe(true);
     expect((await list({ search: "owner" })).data).toMatchObject({ entries: [{ text: "owner fact" }] });
   });
 

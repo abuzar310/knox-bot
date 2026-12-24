@@ -96,14 +96,17 @@ export async function listPage(guild: Guild, member: GuildMember, search: string
 const DAYS = 7;
 const WOULD_MAX = 10;
 const GAPS_MAX = 5;
+/** posts that were archived aren't in the cache: so many are looked up, the newest first */
+const LOOKUPS_MAX = 50;
 
 /** the last week for one admin: only questions from channels they can open themselves */
 export async function reportFor(guild: Guild, member: GuildMember): Promise<{ content: string; embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[]; allowedMentions: typeof NO_PINGS }> {
   const { store } = kbRuntime()!;
   const opens = new Map<string, boolean>();
+  let lookups = 0;
   const mayOpen = async (id: string): Promise<boolean> => {
     if (!opens.has(id)) {
-      const channel = guild.channels.cache.get(id) ?? (await guild.channels.fetch(id).catch(() => null));
+      const channel = guild.channels.cache.get(id) ?? (lookups++ < LOOKUPS_MAX ? await guild.channels.fetch(id).catch(() => null) : null);
       opens.set(id, !!channel && (await canRead(member, channel)));
     }
     return opens.get(id)!;

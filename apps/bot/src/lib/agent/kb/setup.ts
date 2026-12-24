@@ -48,9 +48,22 @@ async function blockOf(client: KnoxClient, member: GuildMember, channel: GuildBa
   return null;
 }
 
-async function changed(client: KnoxClient, member: GuildMember, next: KbSettings, line: string): Promise<void> {
+const changing = new Map<string, Promise<unknown>>();
+/** one change after another in a server, each made to what stands there then: two at once would undo each other */
+export function updateSettings(guildId: string, by: string, change: (now: KbSettings) => KbSettings | null): Promise<void> {
+  const { settings } = kbRuntime()!.store;
+  const mine = (changing.get(guildId) ?? Promise.resolve()).then(async () => {
+    const next = change(await settings.get(guildId));
+    if (next) await settings.save(guildId, next, by);
+  });
+  const done = mine.catch(() => undefined).then(() => void (changing.get(guildId) === done && changing.delete(guildId)));
+  changing.set(guildId, done);
+  return mine;
+}
+
+async function changed(client: KnoxClient, member: GuildMember, change: (now: KbSettings) => KbSettings, line: string): Promise<void> {
   const { guild } = member;
-  await kbRuntime()!.store.settings.save(guild.id, next, member.id);
+  await updateSettings(guild.id, member.id, change);
   await logLine(guild, (await client.guildConfig.get(guild.id)).settings, "Help desk", `${line}, by <@${member.id}>`);
 }
 
@@ -72,20 +85,22 @@ export async function setHelpChannel(client: KnoxClient, member: GuildMember, ch
   const { store } = kbRuntime()!;
   const kb = await store.settings.get(member.guild.id);
   const now = kb.helpChannels.find((one) => one.id === channel.id);
-  const others = kb.helpChannels.filter((one) => one !== now);
+  const others = (all: KbSettings) => all.helpChannels.filter((one) => one.id !== channel.id);
   const no = (line: string) => ({ ok: false, line });
   const was = now ? ` (it was: ${now.mode})` : "";
   if (mode === "off") {
     if (!now) return no(`<#${channel.id}> isn't a help channel.`);
-    await changed(client, member, { ...kb, helpChannels: others }, `<#${channel.id}> is no help channel any more${was}`);
+    await changed(client, member, (all) => ({ ...all, helpChannels: others(all) }), `<#${channel.id}> is no help channel any more${was}`);
     return { ok: true, line: `<#${channel.id}> is an ordinary channel again.` };
   }
   const block = await blockOf(client, member, channel, kb);
   if (block) return no(block);
   if (now?.mode === mode) return no(mode === "answer" ? `I already answer questions in <#${channel.id}>.` : `I'm already watching <#${channel.id}>.`);
-  if (!now && others.length >= KB_LIMITS.helpChannels) return no(`There can be at most ${KB_LIMITS.helpChannels} help channels.`);
+  if (!now && others(kb).length >= KB_LIMITS.helpChannels) return no(`There can be at most ${KB_LIMITS.helpChannels} help channels.`);
+  const role = kb.helperRoleId ? member.guild.roles.cache.get(kb.helperRoleId) : undefined;
+  if (mode === "answer" && role && !canPing(member, role, channel)) return no(`I would ping <@&${role.id}> there, and you can't do that yourself. Ask an admin who can, or take the role away with \`/kb settings clear\`.`);
   const next: KbHelpChannel = { id: channel.id, mode, since: new Date().toISOString(), askedAt: null };
-  await changed(client, member, { ...kb, helpChannels: [...others, next] }, mode === "answer" ? `ZARU answers questions in <#${channel.id}> now${was}` : `ZARU watches <#${channel.id}> now and posts nothing there${was}`);
+  await changed(client, member, (all) => ({ ...all, helpChannels: [...others(all), next] }), mode === "answer" ? `ZARU answers questions in <#${channel.id}> now${was}` : `ZARU watches <#${channel.id}> now and posts nothing there${was}`);
   const line =
     mode === "answer"
       ? `I answer questions in <#${channel.id}> now, when a saved answer fits.`
@@ -99,7 +114,7 @@ export type SettingsChange = { helperRole?: Role | null; staffChannel?: GuildBas
 export async function changeSettings(client: KnoxClient, member: GuildMember, { helperRole, staffChannel, topics }: SettingsChange): Promise<string> {
   const { guild } = member;
   const kb = await kbRuntime()!.store.settings.get(guild.id);
-  const next: KbSettings = { ...kb };
+  const next: Partial<KbSettings> = {};
   const lines: string[] = [];
   if (helperRole) {
     if (helperRole.id === guild.id || helperRole.managed) return "Pick a role that people are given: not @everyone, and not one that Discord or a bot manages.";
@@ -134,7 +149,7 @@ export async function changeSettings(client: KnoxClient, member: GuildMember, { 
     lines.push(topics ? `${TOPIC_NAMES} always go to staff` : `${TOPIC_NAMES} are handled like any other question`);
   }
   if (!lines.length) return "Nothing changed.";
-  await changed(client, member, next, lines.join(". "));
+  await changed(client, member, (all) => ({ ...all, ...next }), lines.join(". "));
   return lines.map((line) => `${line}.`).join("\n");
 }
 
@@ -177,7 +192,8 @@ export async function settingsText(client: KnoxClient, member: GuildMember): Pro
 export async function placeGone(guildId: string, channelId: string): Promise<void> {
   const { store } = kbRuntime()!;
   await store.channelsGone(guildId, [channelId]);
-  const kb = await store.settings.get(guildId);
-  const helpChannels = kb.helpChannels.filter((one) => one.id !== channelId);
-  if (helpChannels.length < kb.helpChannels.length) await store.settings.save(guildId, { ...kb, helpChannels }, "0");
+  await updateSettings(guildId, "0", (now) => {
+    const helpChannels = now.helpChannels.filter((one) => one.id !== channelId);
+    return helpChannels.length < now.helpChannels.length ? { ...now, helpChannels } : null;
+  });
 }

@@ -47,6 +47,16 @@ describe("other ways to ask", () => {
     expect(lines.every((line) => line.length <= 100)).toBe(true);
   });
 
+  it("of a server that keeps its money for answers don't hold up the others", async () => {
+    vi.stubEnv("AI_HOME_GUILDS", w.guild.id);
+    vi.stubEnv("AI_AGENT_GUILDS", w.away.guild.id);
+    for (let i = 0; i < 50; i++) await kb.save({ guildId: w.away.guild.id, body: `fact ${i}` });
+    const entry = await add();
+    await writeMissing(w.client);
+    expect(claude.ask).toHaveBeenCalledTimes(1);
+    expect(await linesOf(entry.id)).not.toEqual([]);
+  });
+
   it("are thrown away when the entry changed meanwhile", async () => {
     const entry = await add();
     claude.ask.mockImplementationOnce(async () => {

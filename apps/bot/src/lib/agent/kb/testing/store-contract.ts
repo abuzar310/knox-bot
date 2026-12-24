@@ -114,9 +114,9 @@ export function kbStoreContract(name: string, make: () => Promise<KbHarness>): v
       expect(mine(await s.ending(48))).toEqual([]);
       const longer = await s.edit(h.guildA, soon.id, { validUntil: new Date(Date.now() + 30 * HOUR) }, soon.updatedAt);
       expect(mine(await s.ending(48))).toEqual([soon.id]);
-      expect(mine(await s.withoutPhrasings(1_000))).toEqual([soon.id, later.id]);
+      expect(mine(await s.withoutPhrasings([h.guildA, h.guildB], 1_000))).toEqual([soon.id, later.id]);
       await s.setPhrasings(h.guildA, soon.id, ["x"], longer!.updatedAt);
-      expect(mine(await s.withoutPhrasings(1_000))).toEqual([later.id]);
+      expect(mine(await s.withoutPhrasings([h.guildA, h.guildB], 1_000))).toEqual([later.id]);
     });
 
     it("keeps a question once per turn, and drops it with its message, its channel or its asker", async () => {

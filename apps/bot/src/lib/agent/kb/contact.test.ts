@@ -198,6 +198,13 @@ describe("sending it", () => {
     expect(await send(ref, "again please", null)).toBe("You already have one open. Reply to ZARU's DM and staff will see it.");
   });
 
+  it("says what to do when the thread opened without their words", async () => {
+    w.settings.features.ticketCategoryId = null;
+    modmail.open.mockResolvedValue({ row: { id: 1 }, thread: { id: "77", send: async () => Promise.reject(new Error("no")) } });
+    expect(await send(await turnBy(member), "My boost role is missing", null)).toMatch(/Send it to me as a DM/);
+    expect(modmail.remember).toHaveBeenCalled();
+  });
+
   it("marks a stored question as with staff", async () => {
     const question = await kb.store.questions.note({ guildId: w.guild.id, channelId: w.channels.general.id, messageId: "5".repeat(18), userId: member.id, turnId: null, question: "where is my role", gist: "", outcome: "unanswered", posted: true });
     expect(parts((await press(`q-${question!.id}`)).form())[0].value).toBe("where is my role");

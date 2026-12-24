@@ -357,7 +357,8 @@ export const knowledge: AgentTool<Input, Step> = {
     }
     const was = fieldsOf(await entryAt(ctx, step.id, step.stamp));
     const change = step.change.text ? { ...step.change, text: marked(step.change.text) } : step.change;
-    if (change.text && change.text.body !== was.text.body) await requireSameSource(ctx, change.text, step.copied);
+    // typed over an old copy: its message needn't be there any more
+    if (change.text && change.text.body !== was.text.body && (step.copied || !sameJson(change.text.source, was.text.source))) await requireSameSource(ctx, change.text, step.copied);
     const { warnings: _old, ...rest } = prepared;
     return { ...rest, input: { ...step, change }, ...(await checked(ctx, { ...was, ...change }, was, step.id)) };
   },
@@ -500,7 +501,8 @@ async function listEntries({ search, page }: ListInput, ctx: ToolContext): Promi
       data: { entries: data },
       untrusted: blocksOf("fact", others),
     }),
-    sensitive: entries.some((entry) => entry.audience === "staff"),
+    // the number counts staff's entries too, also when none of them stands on this page
+    sensitive: total > 0 && (await requireKb().store.titles(ctx.guild.id)).some((entry) => entry.audience === "staff"),
   };
 }
 
