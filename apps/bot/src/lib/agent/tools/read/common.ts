@@ -78,6 +78,12 @@ export async function resolvePlace(ctx: ToolContext, ref: string, opts: { kinds?
   return channel;
 }
 
+/** age-restricted; a thread has no setting of its own and follows its channel */
+export function isNsfw(channel: GuildBasedChannel): boolean {
+  const place = channel.isThread() ? channel.parent : channel;
+  return !!place && "nsfw" in place && place.nsfw === true;
+}
+
 /** a stored channel id → the place, or null when it is gone or the asker can't open it */
 export async function openPlace(ctx: ToolContext, id: string | null | undefined): Promise<GuildBasedChannel | null> {
   if (!id || !SNOWFLAKE.test(id)) return null;
