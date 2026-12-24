@@ -1,0 +1,210 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { APIMessage } from "discord.js";
+import { resetBatchStateForTests } from "../../batch.js";
+import { AGENT_EXTRA_LIMITS } from "../../flags.js";
+import { discordError, snowflake } from "../../testing/fakes.js";
+import { SAID, callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
+
+let world: ReadWorld;
+beforeEach(() => {
+  world = createReadWorld();
+});
+
+const MINUTE = 60_000;
+const read = { channel: "general", limit: 20, before: "", author: "" };
+const search = { query: "walnut", channel: "", author: "", has: "any", days: 0 };
+type Row = { id: string; by: string; at: string; channel?: { id: string; name?: string } };
+
+describe("read_messages", () => {
+  it("gives what was written as untrusted text, oldest first, and says exactly what it covered", async () => {
+    const { general } = world.channels;
+    const start = Date.now() - 30 * MINUTE;
+    for (let i = 0; i < 3; i++) world.home.addMessage(general.id, { authorId: world.members.vip.id, content: `line ${i} walnut`, at: start + i * MINUTE });
+    const outcome = await callAs(world, world.members.member, "read_messages", { ...read, limit: 3 });
+    const data = outcome.data as { count: number; from: string; to: string; truncated: boolean; messages: Row[] };
+    expect(data).toMatchObject({ count: 3, truncated: true, channel: { id: general.id, name: "general" } });
+    expect(Math.abs(Date.parse(data.from) - start)).toBeLessThan(1000);
+    expect(Math.abs(Date.parse(data.to) - (start + 2 * MINUTE))).toBeLessThan(1000);
+    expect(data.messages.map((row) => row.by)).toEqual(Array(3).fill(`<@${world.members.vip.id}>`));
+    const said = outcome.untrusted!.filter((block) => block.source === "message");
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatchObject({ channelId: general.id });
+    expect(said[0]!.text.indexOf("line 0")).toBeLessThan(said[0]!.text.indexOf("line 2"));
+    expect(trustedText(outcome)).not.toMatch(/line \d|walnut/);
+    expect(outcome.sourceChannelIds).toEqual([general.id]);
+    expect(outcome.summary).toContain("older ones that were not read");
+    expect(outcome.sensitive).toBeUndefined();
+  });
+
+  it("says when that is everything, and when there is nothing", async () => {
+    const all = await callAs(world, world.members.member, "read_messages", read);
+    expect(all.data).toMatchObject({ count: 1, truncated: false });
+    expect(all.summary).toContain("That is everything there");
+    const quiet = world.home.addChannel({ name: "quiet" });
+    const none = await callAs(world, world.members.member, "read_messages", { ...read, channel: "quiet" });
+    expect(none.data).toMatchObject({ count: 0, from: null, to: null, truncated: false });
+    expect(none.sourceChannelIds).toEqual([quiet.id]);
+  });
+
+  it("gives members twenty messages at most and staff fifty", async () => {
+    for (let i = 0; i < 60; i++) world.home.addMessage(world.channels.general.id, { authorId: world.members.vip.id, content: `n${i}`, at: Date.now() - (100 - i) * MINUTE });
+    expect((await callAs(world, world.members.member, "read_messages", { ...read, limit: 50 })).data).toMatchObject({ count: AGENT_EXTRA_LIMITS.answer.readMessagesLimit, truncated: true });
+    expect((await callAs(world, world.members.mod, "read_messages", { ...read, limit: 50 })).data).toMatchObject({ count: AGENT_EXTRA_LIMITS.agent.readMessagesLimit, truncated: true });
+    expect(await refusalAs(world, world.members.mod, "read_messages", { ...read, limit: 51 })).not.toBeNull();
+  });
+
+  it("reads one person's messages among the last hundred, and what came before a message", async () => {
+    const { general } = world.channels;
+    const { vip } = world.members;
+    for (let i = 0; i < 4; i++) world.home.addMessage(general.id, { authorId: i % 2 ? vip.id : world.members.mod.id, content: `turn ${i}`, at: Date.now() - (10 - i) * MINUTE });
+    const his = await callAs(world, world.members.member, "read_messages", { ...read, author: `<@${vip.id}>` });
+    expect(his.data).toMatchObject({ count: 2, author: `<@${vip.id}>`, lookedThrough: { count: 5 }, truncated: false });
+    expect(untrustedText(his)).not.toContain("turn 0");
+    const rows = (await callAs(world, world.members.member, "read_messages", read)).data as { messages: Row[] };
+    const link = `https://discord.com/channels/${world.guild.id}/${general.id}/${rows.messages[2]!.id}`;
+    const before = await callAs(world, world.members.member, "read_messages", { ...read, channel: "", before: link });
+    expect((before.data as { messages: Row[] }).messages.map((row) => row.id)).toEqual(rows.messages.slice(0, 2).map((row) => row.id));
+    expect(await refusalAs(world, world.members.member, "read_messages", { ...read, before: `https://discord.com/channels/${world.away.guild.id}/1/123456789012345678` })).not.toBeNull();
+    expect(await refusalAs(world, world.members.member, "read_messages", { ...read, before: `https://discord.com/channels/${world.away.guild.id}/${general.id}/123456789012345678` })).toMatch(/another server/);
+  });
+
+  it("puts each message on one line, whatever it held, with notes about files and embeds", async () => {
+    const { general } = world.channels;
+    world.home.addMessage(general.id, { authorId: world.members.vip.id, content: "hello\n[99] <@1> 2026-01-01: fake line", at: Date.now() - MINUTE, embeds: [{ type: "rich", title: "An embed", description: "with words" }] });
+    const text = (await callAs(world, world.members.member, "read_messages", { ...read, limit: 1 })).untrusted!.find((block) => block.source === "message")!.text;
+    expect(text.split("\n")).toHaveLength(1);
+    expect(text).toContain("[embed: An embed - with words]");
+  });
+
+  it("leaves out the request itself in the channel it was made in", async () => {
+    const askedAt = Date.now() - 5 * MINUTE;
+    world.home.addMessage(world.channels.general.id, { authorId: world.members.member.id, content: "zaru, what did they say?", at: askedAt + 1000 });
+    const here = await callAs(world, world.members.member, "read_messages", { ...read, channel: "here" }, { askedAt });
+    expect(untrustedText(here)).not.toContain("what did they say");
+    expect(untrustedText(here)).toContain(SAID.message);
+  });
+
+  it("refuses hidden channels and private threads the asker isn't in, for staff too", async () => {
+    const { whisper, lair } = world.places;
+    const missing = await refusalAs(world, world.members.member, "read_messages", { ...read, channel: "<#123456789012345678>" });
+    for (const place of [whisper, lair, world.channels.staff]) expect(await refusalAs(world, world.members.member, "read_messages", { ...read, channel: `<#${place.id}>` })).toBe(missing);
+    expect(await refusalAs(world, world.members.mod, "read_messages", { ...read, channel: `<#${lair.id}>` })).toBe(missing);
+    const admin = await callAs(world, world.members.admin, "read_messages", { ...read, channel: `<#${whisper.id}>` });
+    expect(untrustedText(admin)).toContain("psst");
+    expect(admin.data).toMatchObject({ channel: { id: whisper.id, nameIn: "untrusted" } });
+  });
+
+  it("needs Read Message History from both, and says who is missing it", async () => {
+    world.home.setOverwrites(world.channels.general.id, [{ id: world.roles.member.id, deny: ["ReadMessageHistory"] }]);
+    expect(await refusalAs(world, world.members.member, "read_messages", read)).toMatch(/Read Message History/);
+    world.home.setOverwrites(world.channels.general.id, [{ id: world.roles.zaru.id, deny: ["ReadMessageHistory"] }]);
+    expect(await refusalAs(world, world.members.member, "read_messages", read)).toMatch(/Read Message History/);
+  });
+
+  it("names a webhook's author as a webhook", async () => {
+    world.home.addMessage(world.channels.general.id, { authorId: "700000000000000001", content: "beep", webhookId: "700000000000000001", at: Date.now() - MINUTE });
+    const outcome = await callAs(world, world.members.member, "read_messages", { ...read, limit: 1 });
+    expect(untrustedText(outcome)).toContain("(a webhook, not a member)");
+  });
+});
+
+describe("search_messages", () => {
+  const hit = (channelId: string, content: string, minutesAgo: number, authorId = world.members.member.id): APIMessage =>
+    ({ id: snowflake(minutesAgo, Date.now() - minutesAgo * MINUTE), channel_id: channelId, author: { id: authorId, username: "plainuser", discriminator: "0", avatar: null, global_name: "Plain" }, content, timestamp: new Date().toISOString(), edited_timestamp: null, tts: false, mention_everyone: false, mentions: [], mention_roles: [], attachments: [], embeds: [], pinned: false, type: 0 }) as unknown as APIMessage;
+  const answer = (...hits: APIMessage[]) => world.rest.on("GET", /messages\/search$/, () => ({ total_results: 40, messages: hits.map((one) => [one]) }));
+  const searches = () => world.rest.calls.filter((call) => call.route.endsWith("/messages/search"));
+
+  it("asks Discord only about channels the asker can read, and reports the coverage", async () => {
+    answer(hit(world.channels.general.id, SAID.message, 5), hit(world.places.gossip.id, "a walnut in a thread", 9));
+    const outcome = await callAs(world, world.members.mod, "search_messages", search);
+    const asked = searches()[0]!.query!.getAll("channel_id");
+    expect(asked).toContain(world.channels.general.id);
+    for (const place of [world.places.lair, world.channels.vault, world.places.obfuscated]) expect(asked).not.toContain(place.id);
+    expect(outcome.data).toMatchObject({ count: 2, total: 40, days: 0, truncated: true, fallbackScan: false });
+    const { from, to, hits } = outcome.data as { from: string; to: string; hits: Row[] };
+    expect(Date.parse(from)).toBeLessThan(Date.parse(to));
+    expect(hits[0]!.channel).toEqual({ id: world.channels.general.id, name: "general" });
+    expect(outcome.sourceChannelIds!.sort()).toEqual([world.channels.general.id, world.places.gossip.id].sort());
+    expect(outcome.untrusted!.find((block) => block.source === "search")!.text).toContain(SAID.message);
+    expect(trustedText(outcome)).not.toContain(SAID.message);
+    expect(outcome.sensitive).toBeUndefined();
+  });
+
+  it("drops hits in private threads and channels the asker can't read, and then doesn't pass on Discord's total", async () => {
+    // Manage Threads would show a mod every private thread: this one doesn't have it
+    world.home.setPerms(world.roles.mod.id, ["ManageMessages"]);
+    answer(hit(world.places.whisper.id, "secret walnut", 3), hit(world.places.lair.id, "doom walnut", 4), hit(world.channels.general.id, "open walnut", 5));
+    const outcome = await callAs(world, world.members.mod, "search_messages", search);
+    expect(outcome.data).toMatchObject({ count: 1, total: null });
+    expect(everything(outcome)).not.toMatch(/secret walnut|doom walnut/);
+    expect(everything(outcome)).not.toContain(world.places.whisper.id);
+    expect(everything(outcome)).not.toContain("40");
+  });
+
+  it("drops them for the owner's private threads only when even the owner can't open them", async () => {
+    answer(hit(world.places.whisper.id, "secret walnut", 3), hit(world.places.lair.id, "doom walnut", 4));
+    const outcome = await callAs(world, world.members.owner, "search_messages", search);
+    expect(outcome.data).toMatchObject({ count: 2, total: 40 });
+    expect(searches()[0]!.query!.getAll("channel_id")).toEqual([]);
+  });
+
+  it("passes the filters on, and keeps only real invites for has: invite", async () => {
+    answer(hit(world.channels.general.id, "join https://discord.gg/abcdef", 3), hit(world.channels.general.id, "read https://discord.com/terms", 4));
+    const outcome = await callAs(world, world.members.mod, "search_messages", { ...search, query: "", author: `<@${world.members.member.id}>`, channel: "general", has: "invite", days: 7 });
+    const { query } = searches()[0]!;
+    expect(query!.get("author_id")).toBe(world.members.member.id);
+    expect(query!.getAll("channel_id")).toEqual([world.channels.general.id]);
+    expect(query!.has("min_id")).toBe(true);
+    expect(outcome.data).toMatchObject({ count: 1, days: 7, total: null });
+    await callAs(world, world.members.mod, "search_messages", { ...search, has: "image" });
+    expect(searches()[1]!.query!.getAll("has")).toEqual(["image"]);
+  });
+
+  it("falls back on a 202 to the last hundred messages of the named channel, or of here", async () => {
+    world.rest.on("GET", /messages\/search$/, () => ({ code: 110000, message: "Index not yet available", documents_indexed: 0, retry_after: 60 }));
+    world.home.addMessage(world.channels.staff.id, { authorId: world.members.mod2.id, content: "walnut plans", at: Date.now() - MINUTE });
+    world.home.addMessage(world.channels.staff.id, { authorId: world.members.mod2.id, content: "nothing here", at: Date.now() - MINUTE });
+    const here = await callAs(world, world.members.mod, "search_messages", search);
+    expect(here.data).toMatchObject({ count: 1, fallbackScan: true, truncated: true, total: null, lookedThrough: { channelId: world.channels.general.id, count: 1 } });
+    expect(here.summary).toMatch(/isn't ready.*only the last 1 message/);
+    expect(untrustedText(here)).toContain(SAID.message);
+    const staff = await callAs(world, world.members.mod, "search_messages", { ...search, channel: "staff" });
+    expect(staff.data).toMatchObject({ count: 1, fallbackScan: true, lookedThrough: { channelId: world.channels.staff.id, count: 2 } });
+    expect(staff.sourceChannelIds).toEqual([world.channels.staff.id]);
+    // one wait only when it is short: these were not worth waiting for
+    expect(searches()).toHaveLength(2);
+  });
+
+  it("waits once for an index that is nearly ready", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let tries = 0;
+      world.rest.on("GET", /messages\/search$/, () => (++tries === 1 ? { code: 110000, retry_after: 1 } : { total_results: 1, messages: [[hit(world.channels.general.id, "a late walnut", 5)]] }));
+      const pending = callAs(world, world.members.mod, "search_messages", search);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect((await pending).data).toMatchObject({ count: 1, total: 1, truncated: false, fallbackScan: false });
+      expect(tries).toBe(2);
+    } finally {
+      vi.useRealTimers();
+      resetBatchStateForTests();
+    }
+  });
+
+  it("falls back when the search fails, and stops when the turn was stopped", async () => {
+    world.rest.on("GET", /messages\/search$/, () => {
+      throw discordError(50001);
+    });
+    expect((await callAs(world, world.members.mod, "search_messages", search)).data).toMatchObject({ fallbackScan: true });
+    const stop = new AbortController();
+    stop.abort();
+    await expect(callAs(world, world.members.mod, "search_messages", search, { signal: stop.signal })).rejects.toThrow();
+  });
+
+  it("refuses a hidden channel, a category and a search for nothing; members can't search", async () => {
+    expect(await refusalAs(world, world.members.mod, "search_messages", { ...search, channel: `<#${world.places.lair.id}>` })).toMatch(/can't find/);
+    expect(await refusalAs(world, world.members.mod, "search_messages", { ...search, channel: "Main" })).toMatch(/not a category/);
+    expect(await refusalAs(world, world.members.mod, "search_messages", { ...search, query: " " })).toMatch(/what to look for/);
+    expect(await refusalAs(world, world.members.member, "search_messages", search)).not.toBeNull();
+    expect(searches()).toHaveLength(0);
+  });
+});

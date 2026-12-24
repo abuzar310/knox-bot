@@ -1,0 +1,106 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { SAID, callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
+
+let world: ReadWorld;
+beforeEach(() => {
+  world = createReadWorld();
+});
+
+const settings = async (section: string) => callAs(world, world.members.admin, "get_settings", { section });
+
+describe("get_settings", () => {
+  it("shows ids as mentions and texts people typed as untrusted", async () => {
+    world.settings.community.welcomeMessage = "Welcome, dear walnut";
+    world.settings.moderation.blockedWords = ["walnutty", "peanut"];
+    world.settings.moderation.antiInvite = true;
+    const community = await settings("community");
+    expect(untrustedText(community)).toContain("Welcome, dear walnut");
+    expect(trustedText(community)).not.toContain("dear walnut");
+    expect(community.sensitive).toBeUndefined();
+    const moderation = await settings("moderation");
+    expect(moderation.data).toMatchObject({ logChannelId: `<#${world.channels.log.id}>` });
+    expect(moderation.sourceChannelIds).toContain(world.channels.log.id);
+    expect(untrustedText(moderation)).toContain("walnutty, peanut");
+    expect(trustedText(moderation)).not.toContain("walnutty");
+    expect((await settings("protections")).data).toMatchObject({ antiInvite: true });
+    expect((await settings("modules")).data).toMatchObject({ moderation: true });
+  });
+
+  it("answers the summary with the names other tools use for settings", async () => {
+    const outcome = await settings("summary");
+    expect(outcome.data).toMatchObject({ on: expect.any(Array), off: expect.any(Array), modules: expect.any(Object) });
+    expect(everything(outcome)).toContain(world.channels.log.id);
+  });
+
+  it("section ai shows spend, limits, the policy, holds, and whether anti-nuke is on", async () => {
+    const off = await settings("ai");
+    expect(off.data).toMatchObject({ antiNuke: { on: false }, thisServerToday: { usd: 0, webSearches: 0 }, holds: [], limits: { undoHours: expect.any(Number) }, spendToday: { usd: expect.any(Number) }, thisServer: { home: expect.any(Boolean) } });
+    expect(off.summary).toMatch(/Anti-nuke is off/);
+    expect((off.data as { antiNuke: { note: string } }).antiNuke.note).toMatch(/off \(the default\).*limits.*apply all the same/);
+    world.settings.moderation.antiNuke = true;
+    await world.store.holds.add({ guildId: world.guild.id, userId: world.members.admin.id, reason: "too fast" });
+    const on = await settings("ai");
+    expect(on.summary).toMatch(/Anti-nuke is on/);
+    expect(on.data).toMatchObject({ antiNuke: { on: true }, holds: [{ who: `<@${world.members.admin.id}>` }] });
+  });
+
+  it("is for admins, and never names a channel the asker can't open", async () => {
+    expect(await refusalAs(world, world.members.mod, "get_settings", { section: "summary" })).not.toBeNull();
+    // an admin by ZARU's rank only, without Discord's Administrator
+    world.home.setPerms(world.roles.admin.id, ["ManageGuild"]);
+    world.settings.logChannelId = world.places.lair.id;
+    const outcome = await settings("moderation");
+    expect(outcome.data).toMatchObject({ logChannelId: "set, to a channel the asker can't open" });
+    expect(everything(outcome)).not.toContain(world.places.lair.id);
+  });
+
+  it("says when the saved settings couldn't be loaded", async () => {
+    world.home.setConfig({ degraded: true });
+    expect((await settings("modules")).summary).toMatch(/stand-ins/);
+  });
+});
+
+describe("list_managed", () => {
+  const managed = async (kind: string, who = world.members.mod) => callAs(world, who, "list_managed", { kind });
+  type Item = Record<string, unknown> & { id?: number };
+  const items = (data: unknown) => (data as { items: Item[] }).items;
+
+  it.each([
+    ["feeds", SAID.feed],
+    ["tags", SAID.tag],
+    ["auto_responses", SAID.autoReply],
+    ["scheduled_posts", SAID.post],
+    ["stickies", SAID.sticky],
+    ["giveaways", SAID.prize],
+    ["temp_roles", SAID.tempReason],
+    ["open_tickets", SAID.ticketReason],
+  ])("%s: the ids are data and the stored text is untrusted", async (kind, text) => {
+    const outcome = await managed(kind);
+    expect(items(outcome.data).length).toBe(1);
+    expect(untrustedText(outcome)).toContain(text);
+    expect(trustedText(outcome)).not.toContain(text);
+    expect(outcome.sensitive).toBeUndefined();
+  });
+
+  it("counts reminders per member, never their text, time or place", async () => {
+    const outcome = await managed("reminders");
+    expect(items(outcome.data)).toEqual(expect.arrayContaining([{ who: `<@${world.members.member.id}>`, reminders: 1 }, { who: `<@${world.members.vip.id}>`, reminders: 1 }]));
+    expect(everything(outcome)).not.toMatch(/walnut tree|someone else's reminder/);
+    expect(outcome.sourceChannelIds).toBeUndefined();
+  });
+
+  it("counts what is in channels hidden from the asker without naming it; a gone channel is listed", async () => {
+    const mod = await managed("scheduled_posts");
+    expect(mod.data).toMatchObject({ notShown: 1 });
+    expect(everything(mod)).not.toMatch(/doom/);
+    expect(everything(mod)).not.toContain(world.places.lair.id);
+    expect(items((await managed("scheduled_posts", world.members.owner)).data)).toHaveLength(2);
+    world.settings.features.autoPublishChannelIds = [world.channels.general.id, "444444444444444444"];
+    expect(items((await managed("autopublish")).data)).toEqual([{ channel: { id: world.channels.general.id, name: "general" } }, { channel: { gone: true } }]);
+  });
+
+  it("lists quarantines by member and case", async () => {
+    expect(items((await managed("quarantines")).data)).toMatchObject([{ id: 51, who: `<@${world.members.vip.id}>`, case: 3, rolesKept: 1 }]);
+    expect(await refusalAs(world, world.members.member, "list_managed", { kind: "tags" })).not.toBeNull();
+  });
+});
