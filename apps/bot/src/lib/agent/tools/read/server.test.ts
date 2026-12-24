@@ -138,6 +138,26 @@ describe("list_server_items", () => {
   });
 });
 
+describe("list_server_items, further", () => {
+  it("looks through every page of bans, and says when there are more", async () => {
+    const all = Array.from({ length: 1_500 }, (_, i) => ({ reason: null, user: { id: String(600000000000000000n + BigInt(i)), username: `raider${i}`, global_name: null, discriminator: "0", avatar: null } }));
+    let rows = all;
+    world.rest.on("GET", /\/bans$/, (call) => rows.filter((ban) => BigInt(ban.user.id) > BigInt(call.query?.get("after") ?? 0)).slice(0, Number(call.query?.get("limit"))));
+    const newest = await callAs(world, world.members.mod, "list_server_items", { kind: "bans", query: "raider1499" });
+    expect(newest.data).toMatchObject({ items: [{ who: `<@${all[1_499]!.user.id}>` }] });
+    expect((await callAs(world, world.members.mod, "list_server_items", { kind: "bans", query: "" })).summary).toMatch(/^1,?500 bans/);
+    rows = Array.from({ length: 1_000 }, (_, i) => all[i]!);
+    world.rest.on("GET", /\/bans$/, () => rows);
+    expect(await callAs(world, world.members.mod, "list_server_items", { kind: "bans", query: "nobody" })).toMatchObject({ data: { partial: true }, summary: expect.stringContaining("Only the first 10000 bans") });
+  });
+
+  it("gives timed-out staff no staff list", async () => {
+    world.members.mod.communicationDisabledUntilTimestamp = Date.now() + 600_000;
+    expect(await refusalAs(world, world.members.mod, "list_server_items", { kind: "bans", query: "" })).toMatch(/timed out/);
+    expect(await refusalAs(world, world.members.mod, "list_server_items", { kind: "emojis", query: "" })).toBeNull();
+  });
+});
+
 describe("staff_list", () => {
   type Staff = { staff: Array<{ rank: string; roles: Array<{ name: string }>; people: Array<{ who: string; lastActive?: string }> }>; humanRoute: Record<string, unknown> };
 

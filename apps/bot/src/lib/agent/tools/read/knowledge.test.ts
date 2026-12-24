@@ -111,6 +111,14 @@ describe("server_faq", () => {
     expect(everything(vip)).not.toContain(rules.id);
   });
 
+  it("leaves a switched-off welcome screen alone", async () => {
+    world.guild.features.push("COMMUNITY");
+    world.rest.on("GET", /\/welcome-screen$/, () => ({ description: "a turtle draft", welcome_channels: [] }));
+    world.rest.on("GET", /\/onboarding$/, () => ({ guild_id: world.guild.id, prompts: [], default_channel_ids: [], enabled: false, mode: 0 }));
+    expect(everything(await ask("welcome"))).not.toContain("draft");
+    expect(world.rest.find("GET", /\/welcome-screen$/)).toBeUndefined();
+  });
+
   it("tells an onboarding question apart from its answers, all of it untrusted", async () => {
     world.guild.features.push("COMMUNITY");
     world.rest.on("GET", /\/welcome-screen$/, () => ({ description: null, welcome_channels: [] }));

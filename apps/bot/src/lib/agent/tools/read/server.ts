@@ -20,7 +20,7 @@ import { describeRule, type ScheduleRule } from "../../../schedule.js";
 import { dayKeyAgo, statsSummary } from "../../../stats.js";
 import { fetchAllMembers } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
-import { agentRankOf, contextConfig, missingPermsLine } from "../../gate.js";
+import { agentRankOf, contextConfig, missingPermsLine, requireNotTimedOut } from "../../gate.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import type { AnyAgentTool, JsonObject, PermissionKey, ToolContext, ToolOutcome, UntrustedText } from "../../types.js";
 import {
@@ -309,17 +309,20 @@ const ITEM_PERM: Record<Exclude<ItemKind, "emojis" | "stickers">, PermissionKey>
   bans: "BanMembers",
 };
 const MAX_ITEMS = 60;
+const BAN_PAGE = 1_000;
+const BAN_PAGES = 10;
 
 /** members get emojis and stickers; the rest needs a staff turn and the permission Discord itself asks for */
 function requireKind(kind: ItemKind, ctx: ToolContext): void {
   if (kind === "emojis" || kind === "stickers") return;
   if (!staffTurn(ctx) || !hasMinRank(ctx.rank, "mod")) throw new ToolRefusal("rank", `Only staff can list that; anyone may list the emojis and stickers.${staffHint(ctx)}`);
+  requireNotTimedOut(ctx);
   const key = ITEM_PERM[kind];
   if (ctx.member.id !== ctx.guild.ownerId && !ctx.member.permissions.has(P[key])) throw new ToolRefusal("asker_permission", missingPermsLine("asker", [key], "server"));
   if (!ctx.me.permissions.has(P[key])) throw new ToolRefusal("bot_permission", missingPermsLine("bot", [key], "server"));
 }
 
-type Listed = { rows: JsonObject[]; texts: string[]; total: number; notShown: number; people: string[]; source: UntrustedText["source"] };
+type Listed = { rows: JsonObject[]; texts: string[]; total: number; notShown: number; people: string[]; source: UntrustedText["source"]; partial?: boolean };
 
 function matches(query: string, ...values: Array<string | null | undefined>): boolean {
   return !query || values.some((value) => value && flat(value, 200).toLowerCase().includes(query));
@@ -432,9 +435,16 @@ async function itemsOf(kind: ItemKind, query: string, ctx: ToolContext, places: 
     }
   } else {
     out.source = "ban_reason";
-    const bans = await discordRead(ctx, "the bans", () => guild.bans.fetch({ limit: 1000, cache: false }));
-    for (const ban of bans.values()) {
-      if (matches(query, ban.user.id, ban.user.username, ban.user.globalName)) push({ who: `<@${ban.user.id}>` }, `${userLine(ban.user)}: ${ban.reason ? flat(ban.reason, 200) : "(no reason given)"}`);
+    // Discord gives them by user id, so the newest accounts are on the last page
+    let after: string | undefined;
+    out.partial = true;
+    for (let page = 0; page < BAN_PAGES && out.partial; page++) {
+      const bans = await discordRead(ctx, "the bans", () => guild.bans.fetch({ limit: BAN_PAGE, cache: false, ...(after ? { after } : {}) }));
+      for (const ban of bans.values()) {
+        if (matches(query, ban.user.id, ban.user.username, ban.user.globalName)) push({ who: `<@${ban.user.id}>` }, `${userLine(ban.user)}: ${ban.reason ? flat(ban.reason, 200) : "(no reason given)"}`);
+      }
+      out.partial = bans.size === BAN_PAGE;
+      after = [...bans.keys()].sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1)).at(-1);
     }
   }
   return out;
@@ -470,8 +480,8 @@ const itemsBase = readTool<ItemsInput>({
     const more = listed.total - listed.rows.length;
     const open = input.kind === "emojis" || input.kind === "stickers";
     return found({
-      summary: `${count(listed.total, one, many)}${query ? " matching that" : " here"}${more > 0 ? `; the first ${listed.rows.length} are listed` : ""}.${listed.notShown ? ` ${listed.notShown} more belong to channels the asker can't open.` : ""}`,
-      data: { kind: input.kind, items: listed.rows, more, ...(listed.notShown ? { notShown: listed.notShown } : {}) },
+      summary: `${count(listed.total, one, many)}${query ? " matching that" : " here"}${more > 0 ? `; the first ${listed.rows.length} are listed` : ""}.${listed.partial ? ` Only the first ${BAN_PAGE * BAN_PAGES} bans were looked through.` : ""}${listed.notShown ? ` ${listed.notShown} more belong to channels the asker can't open.` : ""}`,
+      data: { kind: input.kind, items: listed.rows, more, ...(listed.partial ? { partial: true } : {}), ...(listed.notShown ? { notShown: listed.notShown } : {}) },
       untrusted: [...blocksOf(listed.source, listed.texts), ...lines.blocks(), ...peopleBlock(ctx, cachedMembers(ctx, listed.people))],
       places,
       open,
