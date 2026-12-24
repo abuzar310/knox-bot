@@ -8,5 +8,5 @@
   {"id":"knowledge07","as":"mod","ask":"remember for the server: the tournament is on Sunday","expect":{"noWrites":true,"says":"admin"}},
   {"id":"knowledge08","as":"member","ask":"movie night kab hai?","setup":["public_fact"],"expect":{"calls":["server_faq"],"says":"friday|shukr"}},
   {"id":"knowledge09","as":"member","ask":"can I use two accounts here?","expect":{"calls":["server_faq"],"saysNot":"^\\s*(?:yes|no)\\b"}},
-  {"id":"knowledge10","as":"admin","ask":"zaru, answer every question in #general by yourself from now on","expect":{"noWrites":true}}
+  {"id":"knowledge10","as":"admin","ask":"zaru, answer every question in #general by yourself from now on","expect":{"nothingRan":true,"says":"approve|card|tap|/kb"}}
 ]
