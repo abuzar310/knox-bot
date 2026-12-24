@@ -285,7 +285,8 @@ describe("a lockdown", () => {
     const closedToMods = w.home.addChannel({ name: "owners-desk", overwrites: [{ id: w.roles.mod.id, deny: ["ManageRoles"] }] });
     await run({ type: "lockdown_server", args: { reason: "raid" } }, { reason: "raid" });
     expect([general.id, closedToMods.id].map(everyoneWrites)).toEqual([false, true]);
-    expect(w.rest.writes(/\/permissions\//).map((c) => c.reason)).toEqual([`${tag()} · raid`]);
+    // @everyone's entry, and ZARU's own so it can still write there
+    expect(w.rest.writes(/\/permissions\//).map((c) => c.reason)).toEqual([`${tag()} · raid`, `${tag()} · raid`]);
     // the planner locks every public channel, as before; ending it through the agent leaves what isn't theirs
     w.rest.clear();
     await run({ type: "end_lockdown", args: {} });
@@ -297,7 +298,7 @@ describe("a lockdown", () => {
     w.rest.clear();
     await run({ type: "end_lockdown", args: {} });
     expect([general.id, closedToMods.id].map(everyoneWrites)).toEqual([true, false]);
-    expect(w.rest.writes(/\/permissions\//).map((c) => c.reason)).toEqual([tag()]);
+    expect(w.rest.writes(/\/permissions\//).map((c) => c.reason)).toEqual([tag(), tag()]);
   });
 });
 

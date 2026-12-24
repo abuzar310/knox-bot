@@ -84,8 +84,9 @@ const createThread: AgentTool<z.infer<typeof threadInput>, { channel: string; na
     const row = await undoneRow(ctx);
     const thread = channelStillHere(ctx, plan.thread);
     if (!thread.isThread() || thread.name !== plan.name) throw new ToolRefusal("drift", "Changed since: that thread was renamed.");
-    // ZARU's own thread, made for them: only ZARU needs the right to delete it
-    await requireChannelPerms(ctx, thread, ["ManageThreads"], "bot");
+    // ZARU's own thread, made for them: only ZARU needs the right to delete it, and to read who posted (without that,
+    // Discord answers with an empty list instead of an error)
+    await requireChannelPerms(ctx, thread, ["ManageThreads", "ReadMessageHistory"], "bot");
     const posts = await thread.messages.fetch({ limit: 50 });
     if (posts.some(byPerson(ctx))) throw new ToolRefusal("drift", `I left <#${thread.id}> alone: people have posted in it.`);
     await requireNoNewerAction(ctx, row, [thread.id]);

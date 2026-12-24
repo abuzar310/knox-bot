@@ -111,6 +111,8 @@ const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, { member: strin
     const reason = cleanReason(input.reason);
     const ms = input.hours === 0 ? null : Math.min(input.hours * HOUR_MS, MAX_QUARANTINE_MS);
     const held = await heldRecord(ctx, member.id);
+    // the new end gives the kept roles back by timer, so setting it takes the same rank as releasing them now
+    if (held) releaseEffect(ctx, member.id, held, member, false);
     return {
       input: { member: member.id, reason, ms, again: held !== null },
       summary: withReason(`quarantine <@${member.id}> ${ms === null ? "until someone releases them" : `for ${formatDuration(ms)}`}`, reason),

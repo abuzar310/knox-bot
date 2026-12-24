@@ -33,6 +33,13 @@ describe("create_role", () => {
     expect(await w.undoRefusal(other, w.members.admin)).toContain("Changed since");
   });
 
+  it("the Undo asks first where Discord hides channels from ZARU", async () => {
+    w.home.addChannel({ name: "___hidden___" });
+    const ran = await w.run("create_role", create(), w.members.admin);
+    const { prepared } = await w.prepareUndo(ran, w.members.admin);
+    expect(prepared).toMatchObject({ risk: "confirm", warnings: [expect.stringContaining("can't see 1 channel here")] });
+  });
+
   it("a staff name in a server without a staff mapping waits for a card with a warning", async () => {
     expect((await w.prepare("create_role", create({ name: "Moderator" }), w.members.admin)).prepared.risk).toBe("low");
     unmapped();

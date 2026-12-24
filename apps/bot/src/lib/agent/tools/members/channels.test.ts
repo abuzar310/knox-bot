@@ -2,7 +2,7 @@ import { ChannelType } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { createdRegistry } from "../../step.js";
-import { bits } from "../../testing/fakes.js";
+import { ZARU_PERMS, bits } from "../../testing/fakes.js";
 import { PLANTED, toolWorld, type ToolWorld } from "./testing/world.js";
 
 let w: ToolWorld;
@@ -43,6 +43,14 @@ describe("create_channel", () => {
     const other = await w.run("create_channel", create({ name: "second" }), w.members.admin);
     w.home.setOverwrites(named("second").id, [{ id: w.guild.id, deny: ["ViewChannel"] }]);
     expect(await w.undoRefusal(other, w.members.admin)).toContain("Changed since");
+  });
+
+  it("the Undo says it can't tell when ZARU can't read the history, instead of taking the channel for unused", async () => {
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((perm) => perm !== "ReadMessageHistory"));
+    w.home.setPerms(w.guild.id, ["ViewChannel", "SendMessages"]);
+    const ran = await w.run("create_channel", create(), w.members.admin);
+    expect(await w.undoRefusal(ran, w.members.admin)).toMatch(/ZARU.*Read Message History/);
+    expect(named("plans")).toBeDefined();
   });
 
   it("the Undo knows the channel as Discord has it, also what ZARU hasn't heard of yet", async () => {

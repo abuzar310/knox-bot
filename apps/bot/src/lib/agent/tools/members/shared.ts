@@ -155,6 +155,8 @@ function dataAfter(ctx: ToolContext, channel: AreaChannel, entries: readonly Ove
 
 /** what ZARU needs in a channel for the next overwrite write there */
 const TO_WRITE = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ManageRoles;
+/** in a voice or stage channel nothing else works without Connect */
+const toWriteIn = (channel: AreaChannel): bigint => (channel.isVoiceBased() ? TO_WRITE | PermissionFlagsBits.Connect : TO_WRITE);
 
 /**
  * The order these entries are written in. Each is a request of its own, and Discord refuses the next one once ZARU
@@ -166,10 +168,11 @@ export function inSafeOrder(ctx: ToolContext, channel: AreaChannel, entries: rea
   const left = [...entries].sort((a, b) => Number(a.id === ctx.me.id) - Number(b.id === ctx.me.id));
   const data = accessDataOf(ctx.guild, rowsOf(ctx));
   const { overwrites } = data.channels.get(channel.id)!;
+  const needs = toWriteIn(channel);
   const canGoOn = (entry: OverwriteSnapshot): boolean => {
     const was = overwrites.get(entry.id);
     applyEntry(data, channel.id, entry);
-    const can = (memberPermissionsIn(data, ctx.me.id, channel.id) & TO_WRITE) === TO_WRITE;
+    const can = (memberPermissionsIn(data, ctx.me.id, channel.id) & needs) === needs;
     if (was) overwrites.set(entry.id, was);
     else overwrites.delete(entry.id);
     return can;
@@ -177,7 +180,7 @@ export function inSafeOrder(ctx: ToolContext, channel: AreaChannel, entries: rea
   const ordered: OverwriteSnapshot[] = [];
   while (left.length) {
     const next = left.findIndex(canGoOn);
-    if (next < 0) throw new ToolRefusal("bot_permission", `ZARU would lose its own access to <#${channel.id}> that way, so I left it alone. Give ZARU's role **View Channel** and **Manage Roles** there first.`);
+    if (next < 0) throw new ToolRefusal("bot_permission", `ZARU would lose its own access to <#${channel.id}> that way, so I left it alone. Give ZARU's role **View Channel**${channel.isVoiceBased() ? ", **Connect**" : ""} and **Manage Roles** there first.`);
     const entry = left.splice(next, 1)[0]!;
     applyEntry(data, channel.id, entry);
     ordered.push(entry);
