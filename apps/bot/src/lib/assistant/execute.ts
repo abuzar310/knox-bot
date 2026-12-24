@@ -215,6 +215,8 @@ export async function runLegacyAction(
   return { line, created: agent.created, touchedIds: [...agent.touched] };
 }
 
+/** Discord's answer when ZARU lacks a permission for what it asked */
+const MISSING_PERMISSIONS = 50013;
 /** Discord's answer for someone who isn't banned */
 const UNKNOWN_BAN = 10026;
 /** how many bans Discord lists in one answer */
@@ -489,7 +491,15 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const type =
         g.kind === "voice" ? ChannelType.GuildVoice : g.kind === "stage" ? ChannelType.GuildStageVoice : g.kind === "forum" && community ? ChannelType.GuildForum : g.kind === "announcement" && community ? ChannelType.GuildAnnouncement : ChannelType.GuildText;
       const voice = type === ChannelType.GuildVoice || type === ChannelType.GuildStageVoice;
-      const ch = await guild.channels.create({ name, type, parent: category ?? undefined, topic: type === ChannelType.GuildText ? g.topic : undefined, permissionOverwrites: role && role.id !== guild.id ? privateOverwrites(guild, me, role.id, voice) : [...(category?.permissionOverwrites.cache.values() ?? [])], reason: why });
+      const make = (permissionOverwrites: OverwriteResolvable[]) => guild.channels.create({ name, type, parent: category ?? undefined, topic: type === ChannelType.GuildText ? g.topic : undefined, permissionOverwrites, reason: why });
+      const forRole = role && role.id !== guild.id ? privateOverwrites(guild, me, role.id, voice) : null;
+      const copied = [...(category?.permissionOverwrites.cache.values() ?? [])];
+      const ch = await make(forRole ?? copied).catch((err: { code?: unknown }) => {
+        // Discord takes no entry with a permission ZARU lacks. A category that hides itself from nobody can do without the copy
+        const open = !!category?.permissionsFor(guild.roles.everyone).has(P.ViewChannel) && copied.every((ow) => !ow.deny.has(P.ViewChannel));
+        if (forRole || !copied.length || !open || err?.code !== MISSING_PERMISSIONS) throw err;
+        return make([]);
+      });
       created.set(plainName(name), ch.id);
       made("channel", ch.id);
       return `created <#${ch.id}>${role && role.id !== guild.id ? `, only <@&${role.id}> can see and ${voice ? "join" : "chat in"} it` : ""}`;

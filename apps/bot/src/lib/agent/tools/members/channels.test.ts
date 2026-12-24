@@ -91,6 +91,27 @@ describe("create_channel", () => {
     expect(overwrite(named("plans").id, w.guild.id)).toEqual(["0", bits("SendMessages")]);
   });
 
+  describe("in a category with a permission ZARU lacks", () => {
+    const holding = (deny: "ViewChannel"[]) => w.home.setOverwrites(w.channels.category.id, [{ id: w.roles.vip.id, allow: ["UseExternalApps"], deny }]);
+    const creates = () => w.rest.writes(/^\/guilds\/\d+\/channels$/).map((call) => call.body.permission_overwrites.length);
+
+    it("is made without the category's entries when everyone sees the category", async () => {
+      holding([]);
+      const ran = await w.run("create_channel", create({ category: "Main" }), w.members.admin);
+      expect(ran.ok).toBe(true);
+      expect(ran.line).toContain("I couldn't copy the category's permissions to it");
+      expect(named("plans").parentId).toBe(w.channels.category.id);
+      expect(creates()).toEqual([1, 0]);
+    });
+
+    it("isn't made at all when the category is hidden from someone", async () => {
+      holding(["ViewChannel"]);
+      expect((await w.run("create_channel", create({ category: "Main" }), w.members.admin)).ok).toBe(false);
+      expect(named("plans")).toBeUndefined();
+      expect(creates()).toEqual([1]);
+    });
+  });
+
   describe("in a private category", () => {
     const shut = (...zaruDenies: "ManageRoles"[]) => w.home.setOverwrites(w.channels.category.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"], deny: zaruDenies }]);
     const inMain = () => create({ category: "Main" });
