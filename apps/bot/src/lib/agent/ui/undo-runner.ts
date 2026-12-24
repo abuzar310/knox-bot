@@ -122,11 +122,11 @@ export function listed(items: readonly string[], separator: string, room: number
 }
 
 /** What was left out, one line per reason, so that a long list of names never cuts the reason off. */
-export function byReason(skipped: UndoReport["skipped"], max = REASONS_MAX): string[] {
+export function byReason(skipped: UndoReport["skipped"], max = REASONS_MAX, words: (summary: string) => string = (summary) => summary): string[] {
   const groups = new Map<string, string[]>();
   for (const { action, reason } of skipped) {
     const key = reason.replace(/\.$/, "");
-    groups.set(key, [...(groups.get(key) ?? []), `${action.summary} (action #${action.id})`]);
+    groups.set(key, [...(groups.get(key) ?? []), `${words(action.summary)} (action #${action.id})`]);
   }
   const all = [...groups];
   const shown = all.length > max ? all.slice(0, max - 1) : all;
@@ -260,15 +260,18 @@ export async function runUndo(input: {
   return report;
 }
 
-/** "undone: …; skipped: …", for the presser and for Claude: ids only, never a member's name. A long list ends in "and N more", so what was skipped always follows */
-export function reportLines(report: UndoReport, room = 900): string[] {
+/**
+ * "undone: …; skipped: …", for the presser and for Claude: ids only, never a member's name. A long list ends in "and N more", so
+ * what was skipped always follows. For Claude `words` is withoutTyped: a stored reason may be someone else's text
+ */
+export function reportLines(report: UndoReport, room = 900, words: (summary: string) => string = (summary) => summary): string[] {
   const lines: string[] = [];
-  if (report.undone.length) lines.push(`↩️ Undone: ${listed(report.undone.map((u) => u.line.replace(/\.$/, "")), "; ", room)}.`);
+  if (report.undone.length) lines.push(`↩️ Undone: ${listed(report.undone.map((u) => words(u.line.replace(/\.$/, ""))), "; ", room)}.`);
   if (report.card) {
     const n = report.card.plan.steps.length;
     lines.push(`${n} undo step${n === 1 ? " needs" : "s need"} an OK on a card for <@${report.card.plan.requesterId}>: ${report.card.message.url}`);
   }
-  if (report.skipped.length) lines.push(`Skipped: ${byReason(report.skipped).join("; ")}.`);
+  if (report.skipped.length) lines.push(`Skipped: ${byReason(report.skipped, REASONS_MAX, words).join("; ")}.`);
   return [...lines, ...report.notes];
 }
 

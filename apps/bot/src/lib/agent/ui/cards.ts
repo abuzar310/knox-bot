@@ -5,7 +5,9 @@ import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlag
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { logger } from "../../../logger.js";
+import { extractHosts } from "../../safety/phish-list.js";
 import { TICKET_OPEN_ID } from "../../../modules/community/lib/ticket-open.js";
+import { isGainLine } from "../access-diff.js";
 import { AI_BUTTON_PREFIX } from "../resolve.js";
 import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
@@ -91,6 +93,10 @@ const DETAILS: readonly Detail[] = [
   { summary: 180, text: 150, access: 4, warnings: 4, line: 180, names: true },
   { summary: 120, text: 60, access: 2, warnings: 2, line: 110, names: false },
 ];
+/** what a step gets on a card that is still too full: a short look at everything, or one line that counts what it leaves out */
+const SHORT: Detail = { summary: 80, text: 20, access: 1, warnings: 1, line: 90, names: false };
+const BRIEF_MAX = 130;
+const TOO_FULL = "⚠️ Too much for one card: some steps only count what isn't shown. To read all of it, cancel and ask for fewer steps at a time.";
 
 const SUB = "   ↳ ";
 /** Discord shows these from their id, so a name is only added when the step makes the thing disappear */
@@ -138,6 +144,24 @@ function subLines(lines: readonly string[], shown: number, line: number, what: s
   return out;
 }
 
+/** the links in the part of a text that `quotedText` leaves out: who approves must know of them */
+function hiddenLinks(text: string | undefined, max: number): string[] {
+  const all = [...(text ?? "")];
+  if (all.length <= max) return [];
+  const seen = new Set(extractHosts(all.slice(0, max).join("")).map(({ host }) => host));
+  const hosts = extractHosts(text!).map(({ host }) => host).filter((host) => !seen.has(host));
+  return hosts.length ? [`The part not shown links to ${hosts.slice(0, 3).join(", ")}${hosts.length > 3 ? ` and ${hosts.length - 3} more` : ""}`] : [];
+}
+
+/** `textIsPrivate`: the card says nothing of what is in the text, its links included; the asker reads them in private */
+const warningsOf = (step: PlannedStep, text: number, textIsPrivate = false): string[] => [...(textIsPrivate ? [] : hiddenLinks(step.prepared.text, text)), ...(step.prepared.warnings ?? [])];
+
+/** what someone gains comes first, so the lines there is no room for are the others */
+function accessOf(step: PlannedStep): string[] {
+  const lines = step.prepared.effect?.access ?? [];
+  return [...lines.filter(isGainLine), ...lines.filter((line) => !isGainLine(line))];
+}
+
 /** a mass step's first ten people, when the step names them */
 function sampleLine(step: PlannedStep, max: number): string[] {
   const people = step.prepared.targets.filter((t) => t.kind === "member" || t.kind === "user");
@@ -147,19 +171,20 @@ function sampleLine(step: PlannedStep, max: number): string[] {
   return [`${SUB}${cutLine(shown.join(", "), max)}${rest > 0 ? ` and ${number(rest)} more` : ""}`];
 }
 
+const badgeOf = (step: PlannedStep): string => (step.why === "risk" || step.prepared.risk === "confirm" ? "⛔" : "🔶");
+
 /** one step as the person approving it reads it: what it does, its text (or that they have it in private), who gains or loses what, warnings */
 function stepBlock(step: PlannedStep, d: Detail, textIsPrivate = false): string {
   const { prepared } = step;
-  const badge = step.why === "risk" || prepared.risk === "confirm" ? "⛔" : "🔶";
   const undoes = step.undoOf === undefined ? "" : ` · undoes action #${step.undoOf}`;
   const count = (prepared.count ?? 0) > 1 ? ` · affects about ${number(prepared.count!)} ${unitOf(step)}` : "";
-  const forever = prepared.irreversible ? ` · can't be fully undone (${cutLine(safeLine(prepared.irreversible), 160)})` : "";
-  const lines = [`${step.step}. ${badge} ${cutLine(safeLine(prepared.summary), d.summary)}${d.names ? namesOf(step) : ""}${count}${undoes}${forever}`];
+  const forever = prepared.irreversible ? ` · can't be fully undone (${cutLine(safeLine(prepared.irreversible), Math.min(160, d.line))})` : "";
+  const lines = [`${step.step}. ${badgeOf(step)} ${cutLine(safeLine(prepared.summary), d.summary)}${d.names ? namesOf(step) : ""}${count}${undoes}${forever}`];
   if (prepared.text && textIsPrivate) lines.push(`${SUB}(their own text, ${characters([...prepared.text].length)}: only they see it)`);
   else if (prepared.text) lines.push(...quotedText(isPersonal(step.tool) ? "with this text" : "posts this text", prepared.text, d.text));
-  lines.push(...subLines(prepared.effect?.access ?? [], d.access, d.line, "access changes"));
+  lines.push(...subLines((prepared.effect?.access.length ?? 0) > d.access ? accessOf(step) : (prepared.effect?.access ?? []), d.access, d.line, "access changes"));
   if (d.names) lines.push(...sampleLine(step, d.line));
-  lines.push(...subLines((prepared.warnings ?? []).map((w) => (/^\p{Extended_Pictographic}/u.test(w.trim()) ? w : `⚠️ ${w}`)), d.warnings, d.line, "warnings"));
+  lines.push(...subLines(warningsOf(step, d.text, textIsPrivate).map((w) => (/^\p{Extended_Pictographic}/u.test(w.trim()) ? w : `⚠️ ${w}`)), d.warnings, d.line, "warnings"));
   return lines.join("\n");
 }
 
@@ -175,12 +200,39 @@ export function ownTexts(plan: PlanRecord, color?: string): EmbedBuilder | null 
     .setDescription(fit((level) => steps.map((step) => stepBlock(step, DETAILS[level]!)), DETAILS.length, DESCRIPTION_MAX));
 }
 
+/** a step on one line of at most `max` characters: the summary gives way, never the count of what isn't shown */
+function briefBlock(step: PlannedStep, max: number, textIsPrivate = false): string {
+  const { prepared } = step;
+  const count = (n: number, what: string): string[] => (n ? [`${n} ${what}${n === 1 ? "" : "s"}`] : []);
+  const left = [...count(warningsOf(step, 0, textIsPrivate).length, "warning"), ...count(prepared.effect?.access.length ?? 0, "access change"), ...(prepared.text ? ["its text"] : [])];
+  const start = `${step.step}. ${badgeOf(step)} `;
+  const end = left.length ? ` (not shown: ${left.join(", ")})` : "";
+  return `${start}${cutLine(safeLine(prepared.summary), max - start.length - end.length)}${end}`;
+}
+
+/** the steps at the most detail that fits; the ones with a warning or an access line keep theirs longest. null when only counting them would */
+function fitSteps(plan: PlanRecord, budget: number, tooFull: boolean): string | null {
+  const { steps } = plan;
+  const [, , , compact] = DETAILS;
+  const careful = new Set(steps.filter((step) => step.prepared.effect?.access.length || warningsOf(step, SHORT.text, isPrivateText(plan, step)).length));
+  const brief = (step: PlannedStep): string => briefBlock(step, BRIEF_MAX, isPrivateText(plan, step));
+  const at = (d: Detail) => (step: PlannedStep): string => stepBlock(step, d, isPrivateText(plan, step));
+  const ways: Array<[others: (step: PlannedStep) => string, careful: (step: PlannedStep) => string]> = tooFull
+    ? [[brief, at(compact!)], [brief, at(SHORT)]]
+    : [...DETAILS.map((d): [(step: PlannedStep) => string, (step: PlannedStep) => string] => [at(d), at(d)]), [at(SHORT), at(compact!)], [at(SHORT), at(SHORT)]];
+  for (const [others, own] of ways) {
+    const text = steps.map((step) => (careful.has(step) ? own : others)(step)).join("\n");
+    if (text.length <= budget) return text;
+  }
+  return tooFull ? steps.map((step) => briefBlock(step, Math.min(BRIEF_MAX, Math.floor(budget / steps.length) - 1), isPrivateText(plan, step))).join("\n") : null;
+}
+
 /** "⚠️ Can't be undone: step 2 (delete <#…>), step 3 (kick <@…>)", or null */
-function irreversibleLine(steps: readonly PlannedStep[]): string | null {
+function irreversibleLine(steps: readonly PlannedStep[], room = 900): string | null {
   const lasting = steps.filter((step) => step.prepared.irreversible);
   if (!lasting.length) return null;
   const full = `${CANT_UNDO}: ${lasting.map((step) => `step ${step.step} (${cutLine(safeLine(step.prepared.summary), 90)})`).join(", ")}`;
-  if (full.length <= 900) return full;
+  if (full.length <= room) return full;
   return `${CANT_UNDO}: steps ${lasting.map((step) => step.step).join(", ")}`;
 }
 
@@ -240,13 +292,19 @@ export type ApprovalCard = {
  */
 export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: string | null; notes?: readonly string[] }): ApprovalCard {
   const lasting = irreversibleLine(plan.steps);
-  const head = [...(lasting ? [lasting] : []), `Acting as ${mention(plan.requesterId)} with their own Discord permissions.`];
   const notes = fit((level) => (opts.notes ?? []).map((note) => cutLine(safeLine(note), DETAILS[level]!.line)), DETAILS.length, 1_200);
-  const why = [reasonLine(plan), ...(notes ? [notes] : [])].join("\n");
   const foot = `Only ${mention(plan.requesterId)} can approve · expires <t:${unixTime(plan.expiresAt)}:R>`;
-  // everything but the steps, with the line they go on
-  const fixed = [...head, "", "", "", why, "", foot].join("\n").length;
-  const steps = fit((level) => plan.steps.map((step) => stepBlock(step, DETAILS[level]!, isPrivateText(plan, step))), DETAILS.length, DESCRIPTION_MAX - fixed);
+  const lay = (tooFull: boolean) => {
+    const first = tooFull ? irreversibleLine(plan.steps, 0) : lasting;
+    const head = [...(first ? [first] : []), `Acting as ${mention(plan.requesterId)} with their own Discord permissions.`];
+    const why = [...(tooFull ? [TOO_FULL] : []), reasonLine(plan), ...(notes ? [notes] : [])].join("\n");
+    // everything but the steps, with the line they go on
+    const fixed = [...head, "", "", "", why, "", foot].join("\n").length;
+    return { head, why, fixed, steps: fitSteps(plan, DESCRIPTION_MAX - fixed, tooFull) };
+  };
+  const roomy = lay(false);
+  const { head, why, fixed, steps: laid } = roomy.steps === null ? lay(true) : roomy;
+  const steps = laid ?? "";
 
   // a link in an embed could hide where it leads
   const prose = plan.tainted ? "" : (opts.prose ?? "").trim().replace(/\]\(/g, "]\u200b(");

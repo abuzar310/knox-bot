@@ -197,6 +197,42 @@ describe("the approval card", () => {
     expect(linesOf(embed)[0]).toMatch(/^⚠️ Can't be undone: steps 1, 2/);
   });
 
+  it("keeps the warnings and access lines of one step beside 24 long posts", () => {
+    const post = { summary: `post in <#${CHANNEL}>`, text: "t".repeat(900) };
+    const access = ["held by about 214 members", `<@&${ROLE}> lose Speak`, `<@&${ROLE}> gain View Channel in <#${CHANNEL}>`];
+    const { embed } = approvalCard(plan(Array.from({ length: 25 }, (_, i) => step(i + 1, i === 24 ? { ...post, warnings: ["This pings @everyone or @here."], effect: stepEffect({ access }) } : post))), {});
+    const lines = linesOf(embed);
+    const last = lines.slice(lines.findIndex((l) => l.startsWith("25. ")));
+    expect(last).toContain("   ↳ ⚠️ This pings @everyone or @here.");
+    // what someone gains comes first when there isn't room for all
+    expect(last).toContain(`   ↳ ${access[2]}`);
+    expect(last).toContain("   ↳ (and 1 more access changes)");
+  });
+
+  it("counts what a full card has no room for, on every step, and says so", () => {
+    const steps = Array.from({ length: 25 }, (_, i) => step(i + 1, { summary: `post in <#${CHANNEL}> ${"word ".repeat(40)}`, text: "t".repeat(900), irreversible: "gone", effect: stepEffect({ access: Array.from({ length: 8 }, () => "a".repeat(200)) }), warnings: Array.from({ length: 6 }, () => "w".repeat(200)) }));
+    for (const notes of [[], Array.from({ length: 7 }, () => "n".repeat(700))]) {
+      const { embed } = approvalCard(plan(steps), { notes });
+      expect(embed.data.description!.length).toBeLessThanOrEqual(4_096);
+      for (let i = 1; i <= 25; i++) expect(embed.data.description).toMatch(new RegExp(`^${i}\\. ⛔ .*\\(not shown: 6 warnings, 8 access changes, its text\\)$`, "m"));
+      expect(embed.data.description).toContain("⚠️ Too much for one card");
+    }
+  });
+
+  it("says nothing of the links in a text that only the asker sees", () => {
+    const w = createWorld();
+    setAgentRuntime({ registry: createRegistry([fakeTool({ name: "fake_note", targetRule: "self_only" })], { env: {} }), store: w.store });
+    const note = plan([step(1, { text: `${"x ".repeat(400)} https://second.example/b` }, { tool: "fake_note" })], { replyVisibility: "private" });
+    expect(approvalCard(note, {}).embed.data.description).not.toContain("second.example");
+    expect(ownTexts(note)!.data.description).toContain("links to second.example");
+  });
+
+  it("names the sites a text links to after the part it shows", () => {
+    const body = (text: string) => approvalCard(plan([step(1, { text })]), {}).embed.data.description!;
+    expect(body(`https://first.example/a ${"x ".repeat(200)} https://second.example/b https://first.example/c`)).toContain("   ↳ ⚠️ The part not shown links to second.example\n");
+    expect(body("see https://first.example/a")).not.toContain("not shown");
+  });
+
   it("fills Discord's 4,096 characters to the last one, and never passes them", () => {
     // building an embed throws when its description is one character too long
     const lengthOf = (last: number) => approvalCard(plan(Array.from({ length: 9 }, (_, i) => step(i + 1, { summary: "x".repeat(i === 8 ? last : 430) }))), { notes: ["Left out: one"] }).embed.data.description!.length;

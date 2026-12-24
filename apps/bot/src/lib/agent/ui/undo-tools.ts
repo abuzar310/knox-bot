@@ -6,7 +6,7 @@ import { ToolRefusal } from "../errors.js";
 import { stepEffect } from "../policy.js";
 import { lowerEnum, maxRisk, p, toolSchema } from "../registry.js";
 import { resolveUser } from "../resolve.js";
-import { cut, label } from "../sanitize.js";
+import { cut, label, withoutTyped } from "../sanitize.js";
 import { prepareUndoStep } from "../step.js";
 import type { ActionRow, AgentTool, AnyAgentTool, Prepared, RiskClass, StepEffect, TargetRef, ToolContext } from "../types.js";
 import { cutLine, isPersonal } from "./cards.js";
@@ -272,7 +272,7 @@ const undoRecent: AgentTool<Input, Bound> = {
       await markUndone(ctx.guild, ctx.store, report.undone.map((u) => u.action), ctx.member.id);
     }
     const personal = report.undone.length > 0 && !report.card && [...report.undone, ...report.skipped].every(({ action }) => isPersonal(action.tool));
-    return { ok: report.undone.length > 0 || report.card !== null, personal, summary: cut(reportLines(report, UNDONE_ROOM).join(" ") || NOTHING, 1_800), sensitive: false };
+    return { ok: report.undone.length > 0 || report.card !== null, personal, summary: cut(reportLines(report, UNDONE_ROOM, withoutTyped).join(" ") || NOTHING, 1_800), sensitive: false };
   },
 };
 

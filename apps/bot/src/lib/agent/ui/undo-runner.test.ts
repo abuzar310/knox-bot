@@ -654,6 +654,17 @@ describe("undo_recent", () => {
     expect(plan).toMatchObject({ requesterId: w.members.admin.id, steps: [{ undoOf: rows[3]!.id }, { undoOf: rows[0]!.id }] });
   });
 
+  it("tells Claude what was undone and what stays without the words typed for it; the card shows them", async () => {
+    await did('the name "first words"', { turnId: "turn1" });
+    const kept = await did("x (reason: other words)", { undo: false });
+    const { step } = await run(w.members.mod, { scope: "last" });
+    expect(step!.outcome!.summary).toBe('↩️ Undone: set the name "…" back to 0.');
+    await did("c");
+    const window = await run(w.members.mod, { scope: "window", hours: 6 });
+    expect(window.step!.outcome!.summary).toContain(`Skipped: set x (action #${kept.id}): it can't be undone.`);
+    expect(cardsIn().at(-1)!.embeds[0].description).toContain("set x (reason: other words)");
+  });
+
   it("window: a step on the requester themself doesn't stop the others, nor a later undo of it", async () => {
     await did("a");
     const onThem = await did("their role", { on: w.members.mod });
