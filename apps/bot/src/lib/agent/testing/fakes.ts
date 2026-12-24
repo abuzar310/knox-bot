@@ -43,8 +43,11 @@ export function bits(...perms: PermissionKey[]): string {
   return perms.reduce((sum, key) => sum | PermissionFlagsBits[key], 0n).toString();
 }
 
+/** an empty message, one too old to delete in bulk, a body outside Discord's limits */
+const BAD_REQUEST: ReadonlySet<number> = new Set([50006, 50034, 50035]);
+
 /** the error discord.js throws when Discord refuses a call: 50013, 50001, 10007… */
-export function discordError(code: number, message = `Discord error ${code}`, status = code >= 50000 ? 403 : 404): DiscordAPIError {
+export function discordError(code: number, message = `Discord error ${code}`, status = BAD_REQUEST.has(code) ? 400 : code >= 50000 ? 403 : 404): DiscordAPIError {
   return new DiscordAPIError({ code, message }, code, status, "GET", "https://discord.test/", { files: undefined, body: undefined });
 }
 
@@ -186,6 +189,48 @@ function rawUser(id: string, username: string, bot = false, globalName: string |
 
 const rawOverwrite = (o: OverwriteSpec): Raw => ({ id: o.id, type: o.type === "member" ? OverwriteType.Member : OverwriteType.Role, allow: bits(...(o.allow ?? [])), deny: bits(...(o.deny ?? [])) });
 
+const tooLong = (what: string): never => raise(50035, `Invalid Form Body: ${what}`);
+const within = (what: string, text: unknown, max: number, min = 0): number => {
+  const length = typeof text === "string" ? text.trim().length : 0;
+  return (typeof text === "string" && (length > max || length < min)) ? tooLong(`${what} must be ${min}-${max} characters, not ${length}`) : length;
+};
+
+/** Discord's documented limits for what a message may hold; an edit may leave parts out */
+function checkMessage(body: Raw = {}, isNew = true): void {
+  const embeds: Raw[] = body.embeds ?? [];
+  const rows: Raw[] = body.components ?? [];
+  if (isNew && !String(body.content ?? "").trim() && ![embeds, rows, body.attachments, body.sticker_ids].some((list) => list?.length) && !body.poll) raise(50006, "Cannot send an empty message");
+  within("content", body.content, 2_000);
+  if (embeds.length > 10) tooLong("at most 10 embeds");
+  let total = 0;
+  for (const embed of embeds) {
+    if ((embed.fields?.length ?? 0) > 25) tooLong("at most 25 fields");
+    total += within("embed title", embed.title, 256) + within("embed description", embed.description, 4_096) + within("embed footer", embed.footer?.text, 2_048) + within("embed author", embed.author?.name, 256);
+    for (const field of embed.fields ?? []) total += within("field name", field.name, 256, 1) + within("field value", field.value, 1_024, 1);
+  }
+  if (total > 6_000) tooLong(`the embeds hold ${total} characters, more than 6000`);
+  if (rows.length > 5) tooLong("at most 5 rows");
+  const parts = rows.flatMap((row) => (row.components?.length > 5 ? tooLong("at most 5 buttons in a row") : (row.components as Raw[] | undefined) ?? []));
+  const ids = parts.flatMap((part) => part.custom_id ?? []);
+  for (const id of ids) within("custom_id", id, 100, 1);
+  if (new Set(ids).size !== ids.length) tooLong("a custom_id is in there twice");
+  for (const part of parts) within("button label", part.label, 80);
+  if (body.poll) {
+    within("poll question", body.poll.question?.text, 300, 1);
+    if (body.poll.answers?.length > 10) tooLong("at most 10 answers");
+    for (const answer of body.poll.answers ?? []) within("poll answer", answer.poll_media?.text, 55, 1);
+  }
+}
+
+/** what an administrator may do, permissions discord.js has no name for among them */
+const EVERY_BIT = (1n << 64n) - 1n;
+const VOICE = [ChannelType.GuildVoice, ChannelType.GuildStageVoice];
+const bit = (value: unknown): bigint => BigInt((value as string | undefined) ?? 0);
+const sameOverwrites = (a: Raw[], b: Raw[]): boolean => {
+  const key = (list: Raw[]) => list.filter((o) => bit(o.allow) || bit(o.deny)).map((o) => `${o.id} ${o.allow} ${o.deny}`).sort().join();
+  return key(a) === key(b);
+};
+
 export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
   const client = new KnoxClient();
   const botId = opts.botId ?? snowflake(1, Date.UTC(2020, 0, 1));
@@ -220,6 +265,57 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
       if (raw) return { server, raw };
     }
     return raise(10003, "Unknown Channel");
+  };
+  /** what the bot may do on the server, or in a channel (a thread has its parent's permissions): Discord's math on Discord's rows, whatever ZARU's cache says */
+  const botPerms = (server: FakeServer, channel?: Raw): bigint => {
+    const { roles, members, channels } = server.raw;
+    const roleIds: string[] = [server.guild.id, ...(members.get(botId)?.roles ?? [])];
+    let held = roleIds.reduce((sum, id) => sum | bit(roles.get(id)?.permissions), 0n);
+    if (server.guild.ownerId === botId || held & PermissionFlagsBits.Administrator) return EVERY_BIT;
+    const list: Raw[] = (channel?.thread_metadata ? channels.get(channel.parent_id) : channel)?.permission_overwrites ?? [];
+    for (const group of [list.filter((o) => o.id === server.guild.id), list.filter((o) => o.id !== server.guild.id && roleIds.includes(o.id)), list.filter((o) => o.id === botId)]) {
+      held = (held & ~group.reduce((sum, o) => sum | bit(o.deny), 0n)) | group.reduce((sum, o) => sum | bit(o.allow), 0n);
+    }
+    return held;
+  };
+  const sees = (server: FakeServer, raw: Raw): boolean => !!(botPerms(server, raw) & PermissionFlagsBits.ViewChannel) || (raw.type === ChannelType.GuildCategory && [...server.raw.channels.values()].some((c) => c.parent_id === raw.id && sees(server, c)));
+  /** no View Channel: 50001; anything else that is missing, Connect in a voice channel among it: 50013 */
+  const mustHold = ({ server, raw }: { server: FakeServer; raw: Raw }, ...perms: PermissionKey[]) => {
+    const held = botPerms(server, raw);
+    if (!(held & PermissionFlagsBits.ViewChannel)) raise(50001, "Missing Access");
+    const needs = perms.reduce((sum, key) => sum | PermissionFlagsBits[key], VOICE.includes(raw.type) ? PermissionFlagsBits.Connect : 0n);
+    if ((held & needs) !== needs) raise(50013, "Missing Permissions");
+  };
+  /** a channel as the gateway sends it: one the bot can't view has no name, and a single made-up entry */
+  const shown = (server: FakeServer, raw: Raw): Raw =>
+    plainJson(raw.thread_metadata || sees(server, raw) ? raw : { ...raw, name: "___hidden___", topic: null, flags: 1 << 17, permission_overwrites: [{ id: server.guild.id, type: OverwriteType.Role, allow: "0", deny: bits("ViewChannel") }] });
+  const hiddenNow = new Set<string>();
+  /** tells the bot about these channels, and about every one it began or stopped seeing */
+  const announce = (server: FakeServer, ...ids: string[]) => {
+    for (const raw of server.raw.channels.values()) {
+      if (raw.thread_metadata) continue;
+      const hidden = !sees(server, raw);
+      const changed = hidden !== hiddenNow.has(raw.id);
+      if (hidden) hiddenNow.add(raw.id);
+      else hiddenNow.delete(raw.id);
+      if ((changed || ids.includes(raw.id)) && server.guild.channels.cache.has(raw.id)) internals.actions.ChannelUpdate.handle(shown(server, raw));
+    }
+  };
+  /** new overwrites for a channel; the channels in a category that had the same ones get them too */
+  const overwrite = (server: FakeServer, raw: Raw, next: Raw[]) => {
+    const synced = raw.type === ChannelType.GuildCategory ? [...server.raw.channels.values()].filter((c) => c.parent_id === raw.id && sameOverwrites(c.permission_overwrites, raw.permission_overwrites)) : [];
+    for (const row of [raw, ...synced]) row.permission_overwrites = structuredClone(next);
+    announce(server, raw.id, ...synced.map((c) => c.id));
+  };
+  /** the bot may only change bits it has on the server or in the category, unless its own entry there has Manage Roles */
+  const mayChange = (server: FakeServer, raw: Raw | null, before: Raw[], next: Raw[]) => {
+    const mine: string[] = [botId, ...(server.raw.members.get(botId)?.roles ?? [])];
+    if (raw && before.some((o) => mine.includes(o.id) && bit(o.allow) & PermissionFlagsBits.ManageRoles)) return;
+    const parent = raw?.parent_id ? server.raw.channels.get(raw.parent_id) : undefined;
+    const held = botPerms(server) | (parent ? botPerms(server, parent) : 0n);
+    const was = new Map(before.map((o) => [o.id, o]));
+    const touched = [...next, ...before.filter((o) => !next.some((n) => n.id === o.id)).map((o) => ({ id: o.id, allow: "0", deny: "0" }))];
+    for (const o of touched) if (((bit(o.allow) ^ bit(was.get(o.id)?.allow)) | (bit(o.deny) ^ bit(was.get(o.id)?.deny))) & ~held) raise(50013, "Missing Permissions");
   };
   const newMessage = (channelId: string, body: Raw, extra: Raw = {}): Raw => {
     const guildId = [...servers.values()].find((s) => s.raw.channels.has(channelId))?.guild.id;
@@ -263,6 +359,11 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     return { id, type: ChannelType.DM, recipients: [user], last_message_id: null };
   });
   def("GET", /^\/guilds\/(\d+)\/members\/(\d+|@me)$/, (_c, m) => memberOf(serverOf(m[1]!), m[2]!));
+  def("GET", /^\/guilds\/(\d+)\/members$/, (c, m) => {
+    const after = BigInt(c.query?.get("after") ?? 0);
+    const rows = [...serverOf(m[1]!).raw.members.values()].filter((r) => BigInt(r.user.id) > after).sort((a, b) => (BigInt(a.user.id) < BigInt(b.user.id) ? -1 : 1));
+    return rows.slice(0, Number(c.query?.get("limit") ?? 1));
+  });
   def("GET", /^\/guilds\/(\d+)\/members\/search$/, (c, m) => {
     const query = (c.query?.get("query") ?? "").toLowerCase();
     return [...serverOf(m[1]!).raw.members.values()].filter((r) => [r.user.username, r.user.global_name, r.nick].some((n) => n?.toLowerCase().startsWith(query))).slice(0, Number(c.query?.get("limit") ?? 1));
@@ -270,6 +371,7 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
   def("PATCH", /^\/guilds\/(\d+)\/members\/(\d+|@me)$/, (c, m) => {
     const server = serverOf(m[1]!);
     const raw = memberOf(server, m[2]!);
+    within("nick", c.body?.nick, 32);
     for (const key of ["nick", "roles", "communication_disabled_until", "mute", "deaf", "channel_id"]) if (c.body?.[key] !== undefined) raw[key] = c.body[key];
     patchCachedMember(server, raw);
     return raw;
@@ -308,8 +410,9 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
   });
   def("POST", /^\/guilds\/(\d+)\/roles$/, (c, m) => {
     const server = serverOf(m[1]!);
-    // Discord puts a new role just above @everyone
-    const raw = { id: nextId(), name: "new role", permissions: "0", position: 1, color: 0, colors: { primary_color: 0 }, hoist: false, managed: false, mentionable: false, flags: 0, ...plainJson(c.body) };
+    within("name", c.body?.name, 100);
+    // Discord puts a new role just above @everyone, with the same permissions
+    const raw = { id: nextId(), name: "new role", permissions: server.raw.roles.get(m[1]!)!.permissions, position: 1, color: 0, colors: { primary_color: 0 }, hoist: false, managed: false, mentionable: false, flags: 0, ...plainJson(c.body) };
     server.raw.roles.set(raw.id, raw);
     return raw;
   });
@@ -330,61 +433,86 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     }
   });
   def("PATCH", /^\/guilds\/(\d+)$/, (c, m) => ({ ...(serverOf(m[1]!) as any).rawGuild(), ...c.body }));
-  def("GET", /^\/guilds\/(\d+)\/channels$/, (_c, m) => [...serverOf(m[1]!).raw.channels.values()].filter((r) => !r.thread_metadata));
+  def("GET", /^\/guilds\/(\d+)\/channels$/, (_c, m) => [...serverOf(m[1]!).raw.channels.values()].filter((r) => !r.thread_metadata && sees(serverOf(m[1]!), r)));
   def("POST", /^\/guilds\/(\d+)\/channels$/, (c, m) => {
     const server = serverOf(m[1]!);
-    const raw = { id: nextId(), guild_id: m[1], position: server.raw.channels.size, permission_overwrites: [], parent_id: null, ...c.body };
+    if (!(botPerms(server) & PermissionFlagsBits.ManageChannels)) raise(50013, "Missing Permissions");
+    channelLimits(c.body, c.body.type);
+    mayChange(server, null, [], c.body.permission_overwrites ?? []);
+    const raw = { id: nextId(), guild_id: m[1], position: server.raw.channels.size, permission_overwrites: [], parent_id: null, topic: null, ...c.body };
     server.raw.channels.set(raw.id, raw);
     return raw;
   });
-  /** Discord changes no channel the bot can't see, and only what its permissions there allow; threads have rules of their own */
-  const mustHold = ({ server, raw }: { server: FakeServer; raw: Raw }, ...perms: PermissionKey[]) => {
-    const channel = server.guild.channels.cache.get(raw.id);
-    if (!channel || channel.isThread()) return;
-    const held = channel.permissionsFor(botId);
-    if (!held?.has("ViewChannel")) raise(50001, "Missing Access");
-    if (!held?.has(perms)) raise(50013, "Missing Permissions");
+  const channelLimits = (body: Raw = {}, type: ChannelType) => {
+    within("name", body.name, 100, 1);
+    within("topic", body.topic, type === ChannelType.GuildForum || type === ChannelType.GuildMedia ? 4_096 : 1_024);
   };
-  def("GET", /^\/channels\/(\d+)$/, (_c, m) => channelOf(m[1]!).raw);
+  def("GET", /^\/channels\/(\d+)$/, (_c, m) => {
+    const found = channelOf(m[1]!);
+    if (!sees(found.server, found.raw)) raise(50001, "Missing Access");
+    return found.raw;
+  });
   def("PATCH", /^\/channels\/(\d+)$/, (c, m) => {
-    const { raw } = channelOf(m[1]!);
-    mustHold(channelOf(m[1]!), "ManageChannels", ...(c.body?.permission_overwrites === undefined ? [] : (["ManageRoles"] as const)));
-    const { archived, locked, ...rest } = c.body ?? {};
+    const { server, raw } = channelOf(m[1]!);
+    const { archived, locked, permission_overwrites: next, ...rest } = c.body ?? {};
+    mustHold({ server, raw }, raw.thread_metadata ? "ManageThreads" : "ManageChannels", ...(next === undefined ? [] : (["ManageRoles"] as const)));
+    channelLimits(rest, raw.type);
+    if (next) mayChange(server, raw, raw.permission_overwrites, next);
     Object.assign(raw, rest);
+    if (next) overwrite(server, raw, next);
     if (raw.thread_metadata) Object.assign(raw.thread_metadata, archived === undefined ? {} : { archived }, locked === undefined ? {} : { locked });
     return raw;
   });
   def("DELETE", /^\/channels\/(\d+)$/, (_c, m) => {
     const { server, raw } = channelOf(m[1]!);
-    mustHold({ server, raw }, "ManageChannels");
+    mustHold({ server, raw }, raw.thread_metadata ? "ManageThreads" : "ManageChannels");
     server.raw.channels.delete(raw.id);
     return raw;
   });
   def("PUT", /^\/channels\/(\d+)\/permissions\/(\d+)$/, (c, m) => {
-    const { raw } = channelOf(m[1]!);
-    mustHold(channelOf(m[1]!), "ManageRoles");
-    raw.permission_overwrites = [...raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]), { id: m[2], type: c.body.type, allow: String(c.body.allow), deny: String(c.body.deny) }];
-    internals.actions.ChannelUpdate.handle(raw);
+    const { server, raw } = channelOf(m[1]!);
+    mustHold({ server, raw }, "ManageRoles");
+    const next = [...raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]), { id: m[2], type: c.body.type, allow: String(c.body.allow), deny: String(c.body.deny) }];
+    mayChange(server, raw, raw.permission_overwrites, next);
+    overwrite(server, raw, next);
   });
   def("DELETE", /^\/channels\/(\d+)\/permissions\/(\d+)$/, (_c, m) => {
-    const { raw } = channelOf(m[1]!);
-    mustHold(channelOf(m[1]!), "ManageRoles");
-    raw.permission_overwrites = raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]);
-    internals.actions.ChannelUpdate.handle(raw);
+    const { server, raw } = channelOf(m[1]!);
+    mustHold({ server, raw }, "ManageRoles");
+    const next = raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]);
+    mayChange(server, raw, raw.permission_overwrites, next);
+    overwrite(server, raw, next);
   });
-  def("POST", /^\/channels\/(\d+)\/messages$/, (c, m) => newMessage(m[1]!, c.body));
+  /** the channel of a message, unless it is a direct one */
+  const placeOf = (id: string) => ([...dms.values()].includes(id) ? null : channelOf(id));
+  def("POST", /^\/channels\/(\d+)\/messages$/, (c, m) => {
+    const place = placeOf(m[1]!);
+    if (place) mustHold(place, place.raw.thread_metadata ? "SendMessagesInThreads" : "SendMessages");
+    if (place && c.body?.message_reference && !(botPerms(place.server, place.raw) & PermissionFlagsBits.ReadMessageHistory)) raise(160002, "Cannot reply without permission to read message history");
+    checkMessage(c.body);
+    return newMessage(m[1]!, c.body);
+  });
   def("GET", /^\/channels\/(\d+)\/messages$/, (c, m) => {
     const before = c.query?.get("before");
     const after = c.query?.get("after");
+    const place = placeOf(m[1]!);
+    if (place) mustHold(place);
+    // no error: Discord answers as if nobody had written
+    if (place && !(botPerms(place.server, place.raw) & PermissionFlagsBits.ReadMessageHistory)) return [];
     return [...(messages.get(m[1]!) ?? [])]
       .filter((r) => (!before || BigInt(r.id) < BigInt(before)) && (!after || BigInt(r.id) > BigInt(after)))
       .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? 1 : -1))
       .slice(0, Number(c.query?.get("limit") ?? 50));
   });
   const messageOf = (channelId: string, id: string) => (messages.get(channelId) ?? []).find((r) => r.id === id) ?? raise(10008, "Unknown Message");
-  def("GET", /^\/channels\/(\d+)\/messages\/(\d+)$/, (_c, m) => messageOf(m[1]!, m[2]!));
+  def("GET", /^\/channels\/(\d+)\/messages\/(\d+)$/, (_c, m) => {
+    const place = placeOf(m[1]!);
+    if (place) mustHold(place, "ReadMessageHistory");
+    return messageOf(m[1]!, m[2]!);
+  });
   def("PATCH", /^\/channels\/(\d+)\/messages\/(\d+)$/, (c, m) => {
     const raw = messageOf(m[1]!, m[2]!);
+    checkMessage(c.body, false);
     for (const key of ["content", "embeds", "components"]) if (c.body?.[key] !== undefined) raw[key] = c.body[key];
     return raw;
   });
@@ -393,7 +521,11 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     messages.set(m[1]!, messages.get(m[1]!)!.filter((r) => r.id !== m[2]));
   });
   def("POST", /^\/channels\/(\d+)\/messages\/bulk-delete$/, (c, m) => {
-    const gone = new Set<string>(c.body.messages);
+    const ids: string[] = c.body.messages;
+    mustHold(channelOf(m[1]!), "ManageMessages");
+    const gone = new Set<string>(ids);
+    if (ids.length < 2 || ids.length > 100 || gone.size !== ids.length) raise(50035, "Invalid Form Body: 2-100 different messages");
+    if (ids.some((id) => Number((BigInt(id) >> 22n) + 1420070400000n) < Date.now() - 14 * 86_400_000)) raise(50034, "A message provided was too old to bulk delete");
     messages.set(m[1]!, (messages.get(m[1]!) ?? []).filter((r) => !gone.has(r.id)));
   });
   def("PUT", /^\/channels\/\d+\/messages\/(?:pins\/)?\d+/, () => undefined);
@@ -402,14 +534,18 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     if (!raw.fakeMembers?.includes(m[2]!)) raise(10007, "Unknown Member");
     return { id: m[1], user_id: m[2], join_timestamp: new Date().toISOString(), flags: 0 };
   });
+  def("GET", /^\/channels\/(\d+)\/thread-members$/, (_c, m) => (channelOf(m[1]!).raw.fakeMembers ?? []).map((id: string) => ({ id: m[1], user_id: id, join_timestamp: new Date().toISOString(), flags: 0 })));
   def("POST", /^\/channels\/(\d+)(?:\/messages\/\d+)?\/threads$/, (c, m) => {
     const { server, raw: parent } = channelOf(m[1]!);
+    mustHold({ server, raw: parent }, c.body.type === ChannelType.PrivateThread ? "CreatePrivateThreads" : "CreatePublicThreads");
+    within("name", c.body.name, 100, 1);
     const raw = rawThread({ name: c.body.name, parentId: parent.id, private: c.body.type === ChannelType.PrivateThread, ownerId: botId }, server.guild.id);
     server.raw.channels.set(raw.id!, raw);
     return raw;
   });
   def("POST", /^\/channels\/(\d+)\/invites$/, (c, m) => {
     const { server, raw } = channelOf(m[1]!);
+    mustHold({ server, raw }, "CreateInstantInvite");
     return { code: `inv${nextId().slice(-6)}`, type: 0, channel: { id: raw.id, name: raw.name, type: raw.type }, guild: { id: server.guild.id, name: server.guild.name }, max_age: c.body?.max_age ?? 0, max_uses: c.body?.max_uses ?? 0, uses: 0, temporary: false, created_at: new Date().toISOString() };
   });
   def("POST", /^\/channels\/\d+\/typing$/, () => undefined);
@@ -504,8 +640,6 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     };
     const config: Config = { settings: parseGuildSettings({}), permissionRows: [], overrides: [] };
     configs.set(id, config);
-    const update = (channelId: string) => internals.actions.ChannelUpdate.handle(plainJson(raw.channels.get(channelId)));
-
     const server: FakeServer & { rawGuild(): Raw } = {
       guild,
       raw,
@@ -545,7 +679,9 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
           ...(type === ChannelType.GuildForum ? { available_tags: [], default_reaction_emoji: null, default_sort_order: null, default_forum_layout: 0 } : {}),
         };
         raw.channels.set(row.id, row);
-        return (client.channels as any)._add(plainJson(row), guild) as NonThreadGuildBasedChannel;
+        const channel = (client.channels as any)._add(shown(server, row), guild) as NonThreadGuildBasedChannel;
+        announce(server);
+        return channel;
       },
       addThread(t) {
         const row = rawThread(t, id);
@@ -576,12 +712,14 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
         const row = raw.members.get(memberId)!;
         row.roles = [...roleIds];
         patchCachedMember(server, plainJson(row));
+        if (memberId === botId) announce(server);
         return guild.members.cache.get(memberId)!;
       },
       setPerms(roleId, perms) {
         const row = raw.roles.get(roleId)!;
         row.permissions = bits(...perms);
         (guild.roles.cache.get(roleId) as any)._patch(plainJson(row));
+        announce(server);
       },
       removeMember(memberId) {
         raw.members.delete(memberId);
@@ -589,8 +727,7 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
         guild.memberCount = raw.members.size;
       },
       setOverwrites(channelId, overwrites) {
-        raw.channels.get(channelId)!.permission_overwrites = overwrites.map(rawOverwrite);
-        update(channelId);
+        overwrite(server, raw.channels.get(channelId)!, overwrites.map(rawOverwrite));
       },
       setConfig(patch) {
         Object.assign(config, patch);

@@ -302,6 +302,9 @@ export function checkAnswer(raw: string, options: AnswerOptions): CheckedAnswer 
     .join("")
     .trim();
 
+  // "Source: (link removed…)" on a line of its own tells nobody anything
+  text = text.replace(/^[^\w\n]*sources?\b[^\w\n]*\(link removed[^)\n]*\)\W*$/gim, "").trim();
+
   if (text && (hasLink(text) || options.sources?.length)) text = `${text}\n${LINK_FOOTER}`;
   return { text, held: null, changed: [...changed] };
 }

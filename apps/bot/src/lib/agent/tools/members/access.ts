@@ -350,6 +350,15 @@ export function requireNoOverlap(...lists: ReadonlyArray<readonly PermissionKey[
   }
 }
 
+/** Discord lets ZARU set only permissions it has on the server or in the category, unless its own entry in the channel has Manage Roles; that one is for administrators */
+function requireZaruMaySet(ctx: ToolContext, channel: AreaChannel, keys: readonly PermissionKey[]): void {
+  const { me } = ctx;
+  const entrusted = channel.permissionOverwrites.cache.some((ow) => (ow.id === me.id || me.roles.cache.has(ow.id)) && ow.allow.has("ManageRoles"));
+  if (entrusted || me.permissions.has("Administrator")) return;
+  const missing = keys.filter((key) => key === "ManageRoles" || !(me.permissions.has(key) || channel.parent?.permissionsFor(me).has(key)));
+  if (missing.length) throw new ToolRefusal("bot_permission", `Discord doesn't let ZARU change ${permissionList(missing)} there: ${missing.includes("ManageRoles") ? "that takes Administrator" : "ZARU's role needs it on the server first"}.`);
+}
+
 const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
   name: "set_channel_access",
   group: "channels",
@@ -389,8 +398,7 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
     if (isRole) requireRoleInReach(ctx, who, { allowEveryone: true });
     else requireMemberTarget(ctx, who, { rule: "affect", protectedApplies: false });
     requireHoldsPerms(ctx, keys, channel);
-    // Discord only lets ZARU set permissions it has there itself
-    await requireChannelPerms(ctx, channel, keys, "bot");
+    requireZaruMaySet(ctx, channel, keys);
     const edit: PermissionEdit = {};
     for (const key of allow) edit[key] = true;
     for (const key of deny) edit[key] = false;

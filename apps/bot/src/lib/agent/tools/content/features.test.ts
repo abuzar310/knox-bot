@@ -289,11 +289,13 @@ describe("feed, removing one of several", () => {
     expect(await step(w, "feed", w.members.owner, remove())).toMatchObject({ input: { id: hidden } });
     const gone = follow("123456789012345678");
     expect(await step(w, "feed", w.members.admin, remove())).toMatchObject({ input: { id: gone } });
-    // ZARU losing sight of a channel doesn't keep a feed there for ever
+    // ZARU losing sight of a channel doesn't keep a feed there for ever: Discord hides from ZARU who may see it, so
+    // that takes someone who may see everything
     w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.zaru.id, deny: ["ViewChannel"] }]);
-    tables.rows(feedSubscriptions).pop();
+    tables.rows(feedSubscriptions).splice(0);
     const lost = follow(w.channels.general.id);
-    expect(await step(w, "feed", w.members.admin, remove(), { channel: w.channels.staff })).toMatchObject({ input: { id: lost } });
+    expect(await refusal(w, "feed", w.members.admin, remove(), { channel: w.channels.staff })).toMatch(/No Twitch feed matches/i);
+    expect(await step(w, "feed", w.members.owner, remove(), { channel: w.channels.staff })).toMatchObject({ input: { id: lost } });
   });
 });
 

@@ -22,6 +22,7 @@ type ServerSetting = (typeof SERVER_SETTINGS)[number];
 
 /** Discord's limit on a server icon */
 const MAX_ICON_BYTES = 10 * 1024 * 1024;
+const ICON_TYPES = ["image/png", "image/jpeg", "image/gif"];
 
 type ServerSettingInput = { setting: ServerSetting; value: string };
 /** value: the level as a number, the channel's id, the name, or which picture; before: the same as it was (an icon's link) */
@@ -111,7 +112,7 @@ async function readValue(ctx: ToolContext, setting: ServerSetting, raw: string):
       return value;
     }
     // the asker's own picture: this only finds and checks it, nothing is downloaded
-    return String((await assetFromTurn(ctx, value, MAX_ICON_BYTES)).attachment);
+    return String((await assetFromTurn(ctx, value, MAX_ICON_BYTES, ICON_TYPES)).attachment);
   }
   if (setting !== "system_channel" && !ctx.guild.features.includes("COMMUNITY")) throw new ToolRefusal("unsupported", `Only Community servers have a ${LABEL[setting]}.`);
   return (await resolveChannel(ctx, value, { kinds: TEXT_KINDS })).id;
@@ -130,7 +131,7 @@ const LEGACY: Record<Exclude<ServerSetting, "icon">, ActionType> = {
 async function apply(ctx: ToolContext, setting: ServerSetting, value: string | null): Promise<void> {
   const { guild, auditReason: reason } = ctx;
   if (setting === "icon") {
-    await guild.setIcon(value === null ? null : (await assetFromTurn(ctx, value, MAX_ICON_BYTES)).attachment, reason);
+    await guild.setIcon(value === null ? null : (await assetFromTurn(ctx, value, MAX_ICON_BYTES, ICON_TYPES)).attachment, reason);
     return;
   }
   if (setting.endsWith("_channel")) {

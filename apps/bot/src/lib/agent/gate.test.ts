@@ -246,6 +246,34 @@ describe("requireChannelPerms", () => {
   });
 });
 
+describe("private threads", () => {
+  it("are asked about once, not once for every person and every look", async () => {
+    w.rest.clear();
+    for (let i = 0; i < 3; i++) for (const who of [w.members.member, w.members.vip]) expect(await memberCanView(who, w.threads.secret)).toBe(false);
+    expect(w.rest.calls.map((call) => call.route)).toEqual([`/channels/${w.threads.secret.id}/thread-members`]);
+    w.rest.fail("GET", /thread-members$/, 50001);
+    const other = w.home.addThread({ name: "other", parentId: w.channels.general.id, private: true, memberIds: [w.members.member.id] });
+    expect(await memberCanView(w.members.member, other)).toBe(false);
+  });
+
+  it("with fifty members or more are never called staff-only: Discord stops counting there", async () => {
+    const thread = w.home.addThread({ name: "big", parentId: w.channels.general.id, private: true, memberIds: [w.members.mod.id] }) as ThreadChannel;
+    await thread.members.fetch();
+    expect(nonStaffCanView(thread, contextConfig(mod)!.rows)).toBe(false);
+    thread.memberCount = 50;
+    for (let i = 0; i < 50; i++) (thread.members as any)._add({ id: thread.id, user_id: w.home.addMember({ username: `m${i}`, roles: [w.roles.mod.id] }).id, join_timestamp: new Date().toISOString(), flags: 0 });
+    expect(nonStaffCanView(thread, contextConfig(mod)!.rows)).toBe(true);
+  });
+});
+
+describe("a timed-out ZARU", () => {
+  it("says so before anything is tried", () => {
+    w.me.communicationDisabledUntilTimestamp = Date.now() + 600_000;
+    expectCode(refusal(() => gate({}, mod)), "bot_permission", /ZARU is timed out/);
+    expect(() => gate({ risk: "read" }, mod)).not.toThrow();
+  });
+});
+
 describe("requireMemberTarget", () => {
   const punish = { rule: "punish" as const, protectedApplies: true };
 
@@ -343,7 +371,7 @@ describe("requireGrantable", () => {
     expect(() => requireGrantable(owner, helper, w.members.member)).not.toThrow();
     // a channel the asker can't see is not named
     w.home.setOverwrites(w.channels.general.id, []);
-    w.home.setOverwrites(w.channels.vault.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: helper.id, allow: ["ManageMessages"] }, { id: w.roles.mod.id, deny: ["ManageMessages"] }]);
+    w.home.setOverwrites(w.channels.vault.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: helper.id, allow: ["ManageMessages"] }, { id: w.roles.mod.id, deny: ["ManageMessages"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
     const hidden = refusal(() => requireGrantable(mod, helper, w.members.member));
     expectCode(hidden, "asker_permission", /in a channel you can't see/);
     expect(hidden.reason).not.toContain(w.channels.vault.id);
@@ -398,7 +426,7 @@ describe("audiences", () => {
     expect(nonStaffCanView(w.channels.general, rows)).toBe(true);
     expect(nonStaffCanView(w.channels.staff, rows)).toBe(false);
     expect(nonStaffCanView(w.threads.secret, rows)).toBe(true);
-    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.members.member.id, type: "member", allow: ["ViewChannel"] }]);
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.members.member.id, type: "member", allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
     expect(nonStaffCanView(w.channels.staff, rows)).toBe(true);
   });
 

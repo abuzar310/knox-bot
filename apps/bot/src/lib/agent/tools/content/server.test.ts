@@ -49,6 +49,12 @@ describe("server_setting", () => {
     }
   });
 
+  it("takes only the picture types Discord takes for an icon", async () => {
+    const icon = (contentType: string) => step(w, "server_setting", w.members.admin, change("icon", ""), { attachments: [picture(w.members.admin, { contentType })] });
+    expect((await icon("image/gif")).risk).toBe("confirm");
+    await expect(icon("image/webp")).rejects.toThrow(/only PNG, JPG, GIF/);
+  });
+
   it("puts a name or a channel back, unless it changed since", async () => {
     const old = w.guild.name;
     const done = await perform(w, "server_setting", w.members.admin, change("name", "Night Owls"));

@@ -43,7 +43,7 @@ const AUDIT_ACTIONS = {
   ban: [E.MemberBanAdd],
   unban: [E.MemberBanRemove],
   kick: [E.MemberKick],
-  timeout: [E.MemberUpdate],
+  timeout: [E.MemberUpdate, E.AutoModerationUserCommunicationDisabled],
   member_roles: [E.MemberRoleUpdate],
   member_update: [E.MemberUpdate],
   channel_create: [E.ChannelCreate],
@@ -59,7 +59,7 @@ const AUDIT_ACTIONS = {
   invite: [E.InviteCreate, E.InviteUpdate, E.InviteDelete],
   emoji: [E.EmojiCreate, E.EmojiUpdate, E.EmojiDelete],
   server_update: [E.GuildUpdate],
-  automod: [E.AutoModerationRuleCreate, E.AutoModerationRuleUpdate, E.AutoModerationRuleDelete, E.AutoModerationBlockMessage, E.AutoModerationUserCommunicationDisabled],
+  automod: [E.AutoModerationRuleCreate, E.AutoModerationRuleUpdate, E.AutoModerationRuleDelete, E.AutoModerationBlockMessage, E.AutoModerationFlagToChannel, E.AutoModerationUserCommunicationDisabled, E.AutoModerationQuarantineUser],
   prune: [E.MemberPrune],
 } as const satisfies Record<string, readonly AuditLogEvent[]>;
 type AuditAction = keyof typeof AUDIT_ACTIONS;
@@ -291,7 +291,7 @@ const auditLog = readTool<{ action: AuditAction; user: string; target: string; l
     const matching: Entry[] = [];
     let notShown = 0;
     for (const entry of all) {
-      const timeout = changesOf(entry).some((change) => change.key === "communication_disabled_until");
+      const timeout = entry.action === E.AutoModerationUserCommunicationDisabled || changesOf(entry).some((change) => change.key === "communication_disabled_until");
       if (input.action === "timeout" && !timeout) continue;
       if (user && entry.executorId !== user) continue;
       if (target && targetIdOf(entry) !== target && extraChannelId(entry) !== target) continue;

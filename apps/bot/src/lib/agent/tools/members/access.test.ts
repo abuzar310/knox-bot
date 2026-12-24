@@ -235,6 +235,20 @@ describe("set_channel_access", () => {
     expect(await w.refusalCode("set_channel_access", access(role(w.roles.vip), { allow: ["manage_messages"] }), person)).toBe("asker_permission");
   });
 
+  it("ZARU needs the permission on the server or in the category, not in the channel itself", async () => {
+    // read-only for everyone, ZARU too: Discord still lets it open the channel for one role
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["SendMessages"] }]);
+    expect((await w.run("set_channel_access", access(role(w.roles.vip), { allow: ["send"] }), w.members.admin)).ok).toBe(true);
+    // allowed in this channel only: not enough
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.zaru.id, allow: ["UseExternalApps"] }]);
+    const apps = () => w.refusal("set_channel_access", access(role(w.roles.vip), { allow: ["UseExternalApps"] }), w.members.admin);
+    expect(await apps()).toMatch(/ZARU's role needs it on the server first/);
+    expect(await w.refusal("set_channel_access", access(role(w.roles.vip), { allow: ["ManageRoles"] }), w.members.owner)).toMatch(/takes Administrator/);
+    // Manage Roles in ZARU's own entry lifts both
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.zaru.id, allow: ["ManageRoles"] }]);
+    for (const perm of ["UseExternalApps", "ManageRoles"]) expect((await w.prepare("set_channel_access", access(role(w.roles.vip), { allow: [perm] }), w.members.owner)).prepared.risk).toBe("confirm");
+  });
+
   it("explains a word it doesn't know, and refuses contradictions and no change", async () => {
     expect(await w.refusal("set_channel_access", access("everyone", { deny: ["yelling"] }), w.members.admin)).toMatch(/don't know.*"yelling".*view, send/);
     expect(await w.refusalCode("set_channel_access", access("everyone", { deny: ["send"], allow: ["chat"] }), w.members.admin)).toBe("invalid");

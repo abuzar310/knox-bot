@@ -209,6 +209,18 @@ describe("an answer", () => {
 
 // ───────────────────────────────────────────────────────────── tool calls
 
+describe("an answer in several blocks", () => {
+  it("keeps what was said before a search apart from the answer, and joins cited pieces without a gap", async () => {
+    const { result } = await turn([message([text("One moment."), ...webSearch("x", [{ url: "https://a.example/p" }]), text("They won "), text("by three.")], { webSearches: 1 })]);
+    expect(result.text).toContain("One moment.\n\nThey won by three.");
+  });
+
+  it("drops a source line whose link was taken out", async () => {
+    const { result } = await turn([says("KKR bought him.\nSource: https://never-seen.example/x")]);
+    expect(result.text).toBe("KKR bought him.");
+  });
+});
+
 describe("tool calls", () => {
   it("runs reads side by side and answers them in call order", async () => {
     let running = 0;

@@ -19,6 +19,7 @@ import {
   count,
   flat,
   found,
+  isNsfw,
   iso,
   kindOf,
   lean,
@@ -64,10 +65,6 @@ function topicOf(channel: GuildBasedChannel): string {
 
 function slowmodeOf(channel: GuildBasedChannel): number {
   return "rateLimitPerUser" in channel ? (channel.rateLimitPerUser ?? 0) : 0;
-}
-
-function isNsfw(channel: GuildBasedChannel): boolean {
-  return "nsfw" in channel && channel.nsfw === true;
 }
 
 const isRoom = (channel: GuildBasedChannel): channel is VoiceBasedChannel => channel.type === ChannelType.GuildVoice || channel.type === ChannelType.GuildStageVoice;

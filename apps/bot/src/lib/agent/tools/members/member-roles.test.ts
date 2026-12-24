@@ -161,6 +161,14 @@ describe("temp_role", () => {
     expect(await w.undoRefusal(ran, w.members.mod)).toContain("Changed since");
   });
 
+  it("taking the role away ends its timer, so one given for good later stays", async () => {
+    await w.run("temp_role", temp(w.roles.vip), w.members.mod);
+    const ran = await w.run("member_role", { member: at(w.members.member), role: role(w.roles.vip), action: "remove", reason: "" }, w.members.admin);
+    expect(ran.ok).toBe(true);
+    expect(has(w.members.member, w.roles.vip)).toBe(false);
+    expect(w.tables.rows(tempRoles)).toEqual([]);
+  });
+
   it("leaves no timer behind when Discord refuses the role", async () => {
     w.rest.fail("PUT", /\/roles\//, 50013);
     const ran = await w.run("temp_role", temp(w.roles.vip), w.members.mod);

@@ -17,6 +17,7 @@ import { agentRankOf, askerFrom } from "../gate.js";
 import { resetRestGuardForTests } from "../rest-guard.js";
 import { createWorld, nextId, type MessageSpec, type World } from "../testing/fakes.js";
 import { buildTurnContent, type BuiltContent, type ContentInput, type TurnSource } from "./content.js";
+import type { TurnEntry } from "../types.js";
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16)]);
 const NOW = new Date("2026-12-24T15:35:00Z");
@@ -271,7 +272,7 @@ describe("recent chat", () => {
   });
 
   it("is left out when the asker can't read back", async () => {
-    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["ReadMessageHistory"] }]);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["ReadMessageHistory"] }, { id: w.roles.zaru.id, allow: ["ReadMessageHistory"] }]);
     expect((await build("when?", { member: w.members.member })).all).not.toContain("the final is at 9");
   });
 });
@@ -351,5 +352,66 @@ describe("pictures", () => {
     expect(pictures.asked).toEqual([]);
     expect((await build("lock the channel", { files: [file({ filename: "SPOILER_cat.png", flags: 1 << 3 })] })).all).toContain("marked as a spoiler");
     expect((await build("what's in the picture?", { files: [file({ filename: "SPOILER_cat.png", flags: 1 << 3 })] })).content.some((b) => b.type === "image")).toBe(true);
+  });
+});
+
+describe("a staff member's earlier requests", () => {
+  type Earlier = { id: string; question: string; answer?: string; tainted?: boolean; sensitive?: boolean; channel?: string; user?: string; entry?: TurnEntry };
+  const earlier = async ({ id, question, answer = "Done.", tainted = false, sensitive = false, channel = w.channels.general.id, user = w.members.mod.id, entry = "zaru_word" }: Earlier) => {
+    await w.store.turns.start({ id, guildId: w.guild.id, channelId: channel, userId: user, mode: "agent", entry, parentTurnId: null, question });
+    await w.store.turns.finish(id, w.guild.id, { status: "answered", answer, model: "m", requests: 1, tools: [], webSearches: 0, costUsd: 0, tainted, sensitive, planId: null, ms: 1 });
+  };
+
+  it("are there without a Discord reply, with ZARU's clean answer, and don't taint", async () => {
+    await earlier({ id: "t1", question: `who is <@${w.members.vip.id}>`, answer: "A member." });
+    const built = await build("give her the event role", { now: new Date() });
+    expect(built.all).toContain(`the asker, 0 min ago: who is <@${w.members.vip.id}>\nyou, then: A member.`);
+    expect(built.tainted).toBe(false);
+    expect(built.seenIds).toContain(w.members.vip.id);
+  });
+
+  it("never show an answer that had read others' words, or that this channel may not read", async () => {
+    await earlier({ id: "t1", question: "one", answer: "PLANTED", tainted: true });
+    await earlier({ id: "t2", question: "two", answer: "SECRET", sensitive: true });
+    await earlier({ id: "t3", question: "three", answer: "PRIVATE", entry: "slash_zaru" });
+    const { all } = await build("and now?", { now: new Date() });
+    expect(all).toContain("the asker, 0 min ago: two");
+    expect(all).toContain("the asker, 0 min ago: three");
+    expect(all).not.toMatch(/PLANTED|SECRET|PRIVATE/);
+  });
+
+  it("leave out other people's, and what was asked where this channel's readers can't look", async () => {
+    await earlier({ id: "t1", question: "from the staff room", channel: w.channels.staff.id });
+    await earlier({ id: "t2", question: "someone else's", user: w.members.admin.id });
+    const { all } = await build("and now?", { now: new Date() });
+    expect(all).not.toMatch(/staff room|someone else/);
+    expect((await build("and now?", { now: new Date(), channel: w.channels.staff })).all).toContain("from the staff room");
+  });
+
+  it("aren't given to members, whose words come last", async () => {
+    await w.store.turns.start({ id: "t1", guildId: w.guild.id, channelId: w.channels.general.id, userId: w.members.member.id, mode: "answer", entry: "zaru_word", parentTurnId: null, question: "earlier one" });
+    w.home.addMessage(w.channels.general.id, { authorId: w.members.vip.id, content: "hello all" });
+    const built = await build("and now?", { member: w.members.member });
+    expect(built.all).not.toContain("earlier one");
+    expect(built.all).toContain(`Very Important <@${w.members.vip.id}>: hello all`);
+    expect(built.seenIds).toContain(w.members.vip.id);
+    expect(built.all.trimEnd()).toMatch(/and now\?<\/request>$/);
+  });
+});
+
+describe("the asker's cards that didn't run", () => {
+  it("say what waits, and what was cancelled or expired, in ids only", async () => {
+    const steps = [{ step: 1, tool: "ban_user", rawInput: {}, prepared: { input: {}, summary: "ban them for a walnut", risk: "confirm" as const, targets: [{ kind: "user" as const, id: w.members.vip.id, label: "walnut" }] }, why: "risk" as const }];
+    const plan = { guildId: w.guild.id, channelId: w.channels.general.id, requesterId: w.members.mod.id, turnId: "t", instruction: "walnut", steps, tainted: false, taintSources: [], askedAt: 0, attachments: [], replyVisibility: "public" as const };
+    await w.store.plans.create({ ...plan, id: "p1", ttlMinutes: 10 });
+    await w.store.plans.create({ ...plan, id: "p2", ttlMinutes: 0 });
+    await w.store.plans.create({ ...plan, id: "p3", ttlMinutes: 10 });
+    await w.store.plans.cancel("p3", w.guild.id, w.members.mod.id);
+    const { header } = await build("done?", { now: new Date() });
+    expect(header).toMatch(new RegExp(`ban_user on ${w.members.vip.id} · 0 min ago in <#${w.channels.general.id}> · WAITING`));
+    expect(header).toContain("· expired, nothing ran");
+    expect(header).toContain("· cancelled, nothing ran");
+    expect(header).not.toContain("walnut");
+    expect((await build("done?", { now: new Date(), member: w.members.mod2 })).header).not.toContain("ban_user");
   });
 });

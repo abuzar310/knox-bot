@@ -184,14 +184,14 @@ export const PERMISSION_FOR: Record<ActionType, bigint> = {
   take_coins: P.ManageGuild,
   give_xp: P.ManageGuild,
   purge: P.ManageMessages,
-  pin_last: P.ManageMessages,
+  pin_last: P.PinMessages,
   edit_last: P.ManageMessages,
   react_last: P.AddReactions,
   send_message: P.SendMessages,
   send_embed: P.SendMessages,
   send_poll: P.SendPolls,
   create_invite: P.CreateInstantInvite,
-  create_event: P.ManageEvents,
+  create_event: P.CreateEvents,
   schedule_message: P.ManageGuild,
   remind: P.SendMessages,
   start_giveaway: P.ManageMessages,
@@ -210,7 +210,7 @@ export const PERMISSION_FOR: Record<ActionType, bigint> = {
   set_notifications: P.ManageGuild,
   set_content_filter: P.ManageGuild,
   set_verification: P.ManageGuild,
-  create_emoji: P.ManageGuildExpressions,
+  create_emoji: P.CreateGuildExpressions,
   delete_emoji: P.ManageGuildExpressions,
   lockdown_server: P.ManageChannels,
   end_lockdown: P.ManageChannels,
@@ -367,12 +367,24 @@ const POSTS: ReadonlySet<ActionType> = new Set<ActionType>([
   "add_feed",
 ]);
 
+/** what Discord asked for these jobs before it split them off */
+const BEFORE_THE_SPLIT: Partial<Record<ActionType, bigint>> = {
+  pin_last: P.ManageMessages,
+  create_event: P.ManageEvents,
+  create_emoji: P.ManageGuildExpressions,
+};
+
+/** what the asker must hold. The planner from before the AI brain keeps asking for what it always did, so AI_AGENT=off changes nothing for staff */
+export function askerPermission(type: ActionType, byAgent: boolean): bigint {
+  return (byAgent ? undefined : BEFORE_THE_SPLIT[type]) ?? PERMISSION_FOR[type];
+}
+
 /**
  * What the asker must hold IN the channel an action touches, not only server-wide: a mod with Manage Messages
  * everywhere still may not clear a staff room they can't open, or rewrite the #rules post they can't write in.
  */
-export function channelPermissions(type: ActionType): bigint[] {
-  const needs = [P.ViewChannel, PERMISSION_FOR[type]];
+export function channelPermissions(type: ActionType, byAgent = false): bigint[] {
+  const needs = [P.ViewChannel, askerPermission(type, byAgent)];
   if (POSTS.has(type)) needs.push(P.SendMessages);
   return [...new Set(needs)];
 }

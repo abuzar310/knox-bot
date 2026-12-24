@@ -2,7 +2,7 @@ import { ChannelType } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { createdRegistry } from "../../step.js";
-import { ZARU_PERMS, bits } from "../../testing/fakes.js";
+import { ZARU_PERMS, bits, nextId } from "../../testing/fakes.js";
 import { PLANTED, toolWorld, type ToolWorld } from "./testing/world.js";
 
 let w: ToolWorld;
@@ -91,6 +91,27 @@ describe("create_channel", () => {
     expect(overwrite(named("plans").id, w.guild.id)).toEqual(["0", bits("SendMessages")]);
   });
 
+  describe("in a category with a permission ZARU lacks", () => {
+    const holding = (deny: "ViewChannel"[]) => w.home.setOverwrites(w.channels.category.id, [{ id: w.roles.vip.id, allow: ["UseExternalApps"], deny }]);
+    const creates = () => w.rest.writes(/^\/guilds\/\d+\/channels$/).map((call) => call.body.permission_overwrites.length);
+
+    it("is made without the category's entries when everyone sees the category", async () => {
+      holding([]);
+      const ran = await w.run("create_channel", create({ category: "Main" }), w.members.admin);
+      expect(ran.ok).toBe(true);
+      expect(ran.line).toContain("I couldn't copy the category's permissions to it");
+      expect(named("plans").parentId).toBe(w.channels.category.id);
+      expect(creates()).toEqual([1, 0]);
+    });
+
+    it("isn't made at all when the category is hidden from someone", async () => {
+      holding(["ViewChannel"]);
+      expect((await w.run("create_channel", create({ category: "Main" }), w.members.admin)).ok).toBe(false);
+      expect(named("plans")).toBeUndefined();
+      expect(creates()).toEqual([1]);
+    });
+  });
+
   describe("in a private category", () => {
     const shut = (...zaruDenies: "ManageRoles"[]) => w.home.setOverwrites(w.channels.category.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"], deny: zaruDenies }]);
     const inMain = () => create({ category: "Main" });
@@ -109,8 +130,20 @@ describe("create_channel", () => {
       expect(await w.refusalCode("create_channel", inMain(), w.members.admin)).toBe("bot_permission");
     });
 
+    it("starts with the category's permissions in the very request that makes it", async () => {
+      shut();
+      await w.run("create_channel", inMain(), w.members.admin);
+      expect(w.rest.find("POST", /\/channels$/)!.body.permission_overwrites).toHaveLength(2);
+      expect(w.rest.writes(/^\/channels\//)).toEqual([]);
+    });
+
     it("goes away again when the permissions can't be copied, and says so when it can't", async () => {
       shut();
+      w.rest.on("POST", /^\/guilds\/\d+\/channels$/, (call) => {
+        const raw = { ...call.body, id: nextId(), guild_id: w.guild.id, position: 9, permission_overwrites: [] };
+        w.home.raw.channels.set(raw.id, raw);
+        return raw;
+      });
       w.rest.fail("PATCH", /^\/channels\/\d+$/, 50013);
       const ran = await w.run("create_channel", inMain(), w.members.admin);
       expect(ran).toMatchObject({ ok: false, undoable: false });
@@ -153,7 +186,7 @@ describe("create_channel", () => {
   });
 
   it("refuses what Discord wouldn't do, and a mod", async () => {
-    expect(await w.refusalCode("create_channel", create({ kind: "forum" }), w.members.admin)).toBe("unsupported");
+    for (const kind of ["forum", "stage"]) expect(await w.refusalCode("create_channel", create({ kind }), w.members.admin)).toBe("unsupported");
     expect(await w.refusalCode("create_channel", create({ kind: "voice", topic: "x" }), w.members.admin)).toBe("invalid");
     expect(await w.refusalCode("create_channel", create({ kind: "category", category: "Main" }), w.members.admin)).toBe("invalid");
     expect(await w.refusalCode("create_channel", create({ name: "" }), w.members.admin)).toBe("invalid");
@@ -223,6 +256,49 @@ describe("edit_channel", () => {
     expect(w.channels.log.position).toBe(0);
     expect(await w.undo(top, w.members.admin)).toMatchObject({ ok: true });
     expect(w.channels.log.position).toBe(before);
+  });
+
+  it("top, bottom and numbers count among the channels Discord sorts together", async () => {
+    const at = async (channel: { id: string }, value: string) => {
+      await w.run("edit_channel", edit(channel, "position", value), w.members.admin);
+      return (w.guild.channels.cache.get(channel.id) as { position: number }).position;
+    };
+    // beside general: one text channel and two voice rooms
+    w.home.addChannel({ name: "second", parentId: w.channels.category.id });
+    for (const name of ["Den", "Attic"]) w.home.addChannel({ name, type: ChannelType.GuildVoice, parentId: w.channels.category.id });
+    expect(await at(w.channels.general, "bottom")).toBe(1);
+    await at(w.channels.general, "top");
+    expect(await at(w.channels.general, "40")).toBe(1);
+    // five categories, and fewer or more loose channels than that
+    for (const name of ["A", "B", "C", "D"]) w.home.addChannel({ name, type: ChannelType.GuildCategory });
+    expect(await at(w.channels.category, "bottom")).toBe(4);
+  });
+
+  it("the Undo of a rename knows the name the way Discord writes it", async () => {
+    w.rest.on("PATCH", /^\/channels\/\d+$/, (call) => {
+      const raw = w.home.raw.channels.get(w.channels.general.id)!;
+      return Object.assign(raw, call.body, { name: call.body.name.toLowerCase().replaceAll(" ", "-") });
+    });
+    const ran = await w.run("edit_channel", edit(w.channels.general, "name", "New Room"), w.members.admin);
+    expect(w.channels.general.name).toBe("new-room");
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
+    expect(w.channels.general.name).toBe("general");
+  });
+
+  it("a stage holds more people and less bitrate than a voice room", async () => {
+    const stage = w.home.addChannel({ name: "Talks", type: ChannelType.GuildStageVoice });
+    expect((await w.run("edit_channel", edit(stage, "user_limit", "500"), w.members.admin)).ok).toBe(true);
+    expect((stage as any).userLimit).toBe(500);
+    expect(await w.refusalCode("edit_channel", edit(stage, "bitrate_kbps", "96"), w.members.admin)).toBe("invalid");
+    expect(await w.refusalCode("edit_channel", edit(w.channels.voice, "user_limit", "500"), w.members.admin)).toBe("invalid");
+  });
+
+  it("refuses an archived thread and a full category", async () => {
+    Object.assign(w.threads.open, { archived: true });
+    expect(await w.refusal("edit_channel", edit(w.threads.open, "slowmode_seconds", "10"), w.members.mod)).toContain("is archived");
+    for (let i = 0; i < 49; i++) w.home.addChannel({ name: `room-${i}`, parentId: w.channels.category.id });
+    expect(await w.refusalCode("edit_channel", edit(w.channels.log, "category", "Main"), w.members.admin)).toBe("limit");
+    expect(await w.refusalCode("create_channel", create({ category: "Main" }), w.members.admin)).toBe("limit");
   });
 
   it("refuses values Discord wouldn't take, settings the channel hasn't, and no change", async () => {

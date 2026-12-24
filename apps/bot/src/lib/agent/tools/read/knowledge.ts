@@ -189,7 +189,8 @@ async function readWelcome(ctx: ToolContext): Promise<Kept["welcome"]> {
   const { guild } = ctx;
   const out: Kept["welcome"] = [];
   if (!guild.features.includes("COMMUNITY")) return out;
-  const screen = await tryDiscordRead(ctx, "the welcome screen", () => guild.fetchWelcomeScreen());
+  // a switched-off one is a draft, which Discord shows only to those with Manage Server (ZARU may have it)
+  const screen = guild.features.includes("WELCOME_SCREEN_ENABLED") ? await tryDiscordRead(ctx, "the welcome screen", () => guild.fetchWelcomeScreen()) : null;
   if (screen?.description) out.push({ text: flat(screen.description, 300), channelIds: [], about: "welcome start new about server" });
   for (const row of screen?.welcomeChannels.values() ?? []) if (row.description && row.channelId) out.push({ text: `<#${row.channelId}>: ${flat(row.description, 200)}`, channelIds: [row.channelId], about: "welcome start new channel" });
   const onboarding = await tryDiscordRead(ctx, "the onboarding questions", () => guild.fetchOnboarding());

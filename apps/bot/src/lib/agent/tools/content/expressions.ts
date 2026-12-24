@@ -18,6 +18,8 @@ import { P, RESTORES, driftSince, readUndo, requireLatest, requireSeenId, requir
 type EmojiInput = { action: "add" | "delete"; name: string; image_url: string };
 type EmojiPlan = { action: "add"; name: string; image: string } | { action: "delete"; emojiId: string };
 
+const EMOJI_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+
 const undoSchema = z.object({ emojiId: z.string(), name: z.string() }).strict();
 
 const emojiTarget = (emoji: { id: string; name: string | null }): TargetRef => ({ kind: "emoji", id: emoji.id, label: label(`:${emoji.name ?? "?"}:`, 60) });
@@ -108,12 +110,13 @@ export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
       await ctx.guild.emojis.delete(input.emojiId, ctx.auditReason);
       return { ok: true, summary: "deleted that emoji", sensitive: false };
     }
-    const { attachment } = await assetFromTurn(ctx, input.image, MAX_EMOJI_BYTES);
+    const { attachment } = await assetFromTurn(ctx, input.image, MAX_EMOJI_BYTES, EMOJI_TYPES);
     let made: GuildEmoji;
     try {
       made = await ctx.guild.emojis.create({ attachment, name: input.name, reason: ctx.auditReason });
     } catch (err) {
-      if (discordCode(err) === 30008) throw new ToolRefusal("limit", "This server has no free emoji slot for that; delete one first.");
+      // 30008: no still slot left, 30018: no animated one
+      if ([30008, 30018].includes(discordCode(err) ?? 0)) throw new ToolRefusal("limit", "This server has no free emoji slot for that; delete one first.");
       throw err;
     }
     return {

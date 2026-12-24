@@ -383,7 +383,7 @@ const setNickname: AgentTool<z.infer<typeof nicknameInput>, { member: string; ni
     const member = await resolveMember(ctx, input.member, { exact: true, allowSelf: true });
     if (member.id === ctx.member.id && isServerOwner(ctx)) throw new ToolRefusal("owner", "Discord doesn't let bots rename the server owner; change it in your server profile.");
     requireNicknameTarget(ctx, member);
-    const wanted = input.nickname.trim();
+    const wanted = input.nickname.replace(/\s+/g, " ").trim();
     if (wanted.length > NICK_MAX) throw new ToolRefusal("invalid", `Nicknames are ${NICK_MAX} characters at most.`);
     const nickname = wanted ? checkPostText(ctx, wanted) : null;
     if (member.nickname === nickname) throw new ToolRefusal("invalid", nickname === null ? `<@${member.id}> has no nickname.` : `<@${member.id}> is already called that.`);

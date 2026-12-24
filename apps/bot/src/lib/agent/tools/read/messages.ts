@@ -20,6 +20,7 @@ import {
   discordRead,
   flat,
   found,
+  isNsfw,
   iso,
   lean,
   madeAt,
@@ -77,6 +78,7 @@ function apiOf(message: Message): APIMessage {
     sticker_items: [...message.stickers.values()].map((sticker) => ({ name: sticker.name })),
     message_snapshots: [...(message.messageSnapshots?.values() ?? [])].map((snapshot) => ({ message: { content: snapshot.content } })),
     webhook_id: message.webhookId ?? undefined,
+    application_id: message.applicationId ?? undefined,
     edited_timestamp: message.editedAt?.toISOString() ?? null,
     message_reference: message.reference?.messageId ? { message_id: message.reference.messageId } : undefined,
     type: message.type,
@@ -112,7 +114,8 @@ function lineOf(message: APIMessage): Line {
     channelId: message.channel_id,
     authorId: message.author.id,
     authorName: message.author.global_name ?? message.author.username,
-    webhook: !!message.webhook_id && !message.application_id,
+    // a bot's answer to a command goes through a webhook with the bot's own id
+    webhook: !!message.webhook_id && message.webhook_id !== message.application_id,
     bot: !!message.author.bot,
     text,
     notes,
@@ -249,7 +252,8 @@ async function searchDiscord(ctx: ToolContext, params: URLSearchParams): Promise
       return null;
     }
     if (Array.isArray(answer?.messages)) return answer as Required<Pick<SearchAnswer, "messages">> & SearchAnswer;
-    const wait = Number(answer?.retry_after ?? 0);
+    // 0 means "in a moment"
+    const wait = answer?.retry_after === 0 ? 1 : Number(answer?.retry_after ?? 0);
     if (attempt > 0 || !(wait > 0 && wait <= RETRY_WITHIN_S)) return null;
     await new Promise((resolve) => setTimeout(resolve, wait * 1000));
   }
@@ -301,7 +305,7 @@ const searchMessages = readTool<SearchInput>({
     let partial = false;
     if (channel) {
       params.append("channel_id", channel.id);
-      if ("nsfw" in channel && channel.nsfw) params.set("include_nsfw", "true");
+      if (isNsfw(channel)) params.set("include_nsfw", "true");
     } else if (!seesEverything(ctx)) {
       // naming the readable channels keeps the total from counting what the asker can't read
       const readable: string[] = [];
@@ -329,12 +333,15 @@ const searchMessages = readTool<SearchInput>({
     const answer = await searchDiscord(ctx, params);
     let hits: Line[];
     let total: number | null = null;
+    /** Discord has more than this page, whatever could be shown of it */
+    let more = false;
     let looked: JsonObject | null = null;
     if (answer) {
       const seen = new Set<string>();
       const raw = answer.messages.flat().filter((message) => message && !seen.has(message.id) && !!seen.add(message.id));
       const kept: Line[] = [];
       let dropped = 0;
+      more = Number(answer.total_results ?? 0) > raw.length;
       for (const message of raw) {
         // Discord also returns private threads ZARU can see: every hit is checked against the asker
         if (!(await roomOf(message.channel_id))) {
@@ -377,12 +384,12 @@ const searchMessages = readTool<SearchInput>({
       );
     }
     const covered = span(hits);
-    const truncated = looked !== null || partial || (total !== null ? total > hits.length : hits.length >= MAX_HITS);
+    const truncated = looked !== null || partial || more || (total !== null ? total > hits.length : hits.length >= MAX_HITS);
     const scope = channel ? `<#${channel.id}>` : "the channels the asker can read";
     return found({
       summary: looked
         ? `Discord's search isn't ready for this server, so only the last ${count(Number(looked.count), "message")} in <#${String(looked.channelId)}> were looked through: ${count(hits.length, "match", "matches")}.`
-        : `${count(hits.length, "message")} found in ${scope}${total !== null && total > hits.length ? ` (Discord counts ${total} in all)` : ""}${input.days ? `, looking ${count(input.days, "day")} back` : ""}, newest first.${channel ? "" : " Age-restricted channels are only searched when named."}`,
+        : `${count(hits.length, "message")} found in ${scope}${total !== null && total > hits.length ? ` (Discord counts ${total} in all)` : ""}${input.days ? `, looking ${count(input.days, "day")} back` : ""}, newest first.${more && total === null ? " There may be older ones." : ""}${channel ? "" : " Age-restricted channels are only searched when named."}`,
       data: {
         count: rows.length,
         ...covered,

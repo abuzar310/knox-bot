@@ -11,6 +11,7 @@ import { aliasRewrite } from "../../../lib/command-aliases.js";
 import { parseMusicAsk } from "../../../lib/music-words.js";
 import { DEFAULT_PREFIX, matchPrefix, tokenize, zaruInvocation } from "../../../lib/prefix.js";
 import { replayedByCatchUp } from "../../../lib/prefix-message.js";
+import { agentReady, isThanks, startAgentTurn } from "../../../lib/agent/entry.js";
 
 export function extractInstruction(content: string, botId: string | undefined): string | null {
   const trimmed = content.trim();
@@ -51,13 +52,17 @@ export const assistantEvent: KnoxBoundEvent = {
       if (!named.rest || client.commands.has(name) || aliasRewrite(name, tokens.slice(1)) || parseMusicAsk(named.rest)) return;
     }
     const instruction = extractInstruction(message.content, client.user?.id);
-    if (!instruction || instruction.length < 3) return;
+    // "zaru ty" is too short for the planner, but the AI answers it with a 👍
+    const short = !instruction || instruction.length < 3;
+    if (!instruction || (short && !(agentReady() && isThanks(instruction)))) return;
     const channel = message.channel;
     if (!channel.isTextBased() || channel.isDMBased()) return;
     const cached = await client.guildConfig.get(message.guild.id);
     // the Admin module switch turns the whole assistant off, not only slash /zaru
     if (!cached.settings.moduleFlags.admin) return;
     if (prefixRouterOwns(message.content, cached.settings.features.commandPrefix || DEFAULT_PREFIX, client.user?.id)) return;
+    if (agentReady() && (await startAgentTurn({ client, source: { kind: "message", message }, text: instruction, entry: "zaru_word", private: false })) === "handled") return;
+    if (short) return;
     const staff = await mayCommand(client, message.member);
     if (!staff && isModerationAsk(instruction)) {
       await message.reply({ content: NO_MOD_POWER, allowedMentions: { repliedUser: false } });

@@ -94,6 +94,8 @@ async function stop(interaction: ButtonInteraction<"cached">, client: KnoxClient
     return tell(interaction, "Stopping. What I already did stays done.");
   }
   if (plan) {
+    // answered first: checking both people with Discord may take longer than the three seconds it waits
+    await interaction.deferUpdate();
     const may = await mayActFor(guild, client, user.id, plan.requesterId);
     if (may === "unknown") return tell(interaction, CANT_CHECK);
     if (!may) return tell(interaction, `Only <@${plan.requesterId}>, or someone of higher rank, can stop this.`);
@@ -131,7 +133,8 @@ async function liftHold(interaction: ButtonInteraction, client: KnoxClient, butt
   if (interaction.user.id !== guild.ownerId) return tell(interaction, "Only the server owner can lift this.");
   const runtime = agentRuntime();
   if (!runtime) return tell(interaction, AI_OFF);
+  await interaction.deferUpdate();
   const lifted = await runtime.store.holds.lift(guild.id, button.holdId, interaction.user.id);
-  await interaction.update(withNote(interaction.message, lifted ? `Lifted by <@${interaction.user.id}>` : "This was lifted already."));
+  await interaction.editReply(withNote(interaction.message, lifted ? `Lifted by <@${interaction.user.id}>` : "This was lifted already."));
   logger.info({ guildId: guild.id, holdId: button.holdId, lifted }, "AI hold lift pressed");
 }

@@ -68,6 +68,10 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       async get(guildId, id) {
         return copy(turnOf(guildId, id) ?? null);
       },
+      async recent(guildId, { userId, mode, sinceMinutes, limit }) {
+        const rows = [...turns.values()].filter((t) => t.guildId === guildId && t.userId === userId && t.mode === mode && t.status !== undefined && t.createdAt.getTime() >= now() - sinceMinutes * 60_000);
+        return copy(rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, limit));
+      },
       async countToday(guildId, userId, mode) {
         const rows = [...turns.values()].filter((t) => t.guildId === guildId && t.userId === userId && t.mode === mode && today(t));
         return { turns: rows.length, searchTurns: rows.filter((t) => (t.webSearches ?? 0) > 0).length };
@@ -125,6 +129,11 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async get(guildId, id) {
         return copy(planOf(guildId, id) ?? null);
+      },
+      async recent(guildId, { requesterId, sinceMinutes, limit }) {
+        const rows = [...plans.values()].filter((p) => p.guildId === guildId && p.requesterId === requesterId && p.createdAt.getTime() >= now() - sinceMinutes * 60_000);
+        rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        return copy(rows.slice(0, limit)).map((p) => (p.status === "pending" && !live(p.expiresAt) ? { ...p, status: "expired" as const } : p));
       },
       async expireDue() {
         const rows = [...plans.values()].filter((p) => p.status === "pending" && !live(p.expiresAt));

@@ -3,7 +3,7 @@
 // Only this file takes the ai_* tables from @knox/db, and it is loaded dynamically: a stale @knox/db build must not
 // stop the bot from starting (§4.6).
 import { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity, type KnoxDb } from "@knox/db";
-import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql, sum, type SQL } from "drizzle-orm";
+import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, sum, type SQL } from "drizzle-orm";
 import { agentCaps } from "./flags.js";
 import { cut } from "./sanitize.js";
 import type { ActionRow, AgentStore, HoldRow, MemoryRow, MemoryScope, PlanRecord, StepResult, TurnRow, UndoPlan, VelocityKind } from "./types.js";
@@ -119,6 +119,15 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
         const [row] = await db.select().from(aiTurns).where(turnIs(guildId, id));
         return row ? turnRow(row) : null;
       },
+      async recent(guildId, { userId, mode, sinceMinutes, limit }) {
+        const rows = await db
+          .select()
+          .from(aiTurns)
+          .where(and(eq(aiTurns.guildId, guildId), eq(aiTurns.userId, userId), eq(aiTurns.mode, mode), isNotNull(aiTurns.status), gte(aiTurns.createdAt, fromNow(-sinceMinutes, "minute"))))
+          .orderBy(desc(aiTurns.createdAt))
+          .limit(limit);
+        return rows.map(turnRow);
+      },
       async countToday(guildId, userId, mode) {
         const [row] = await db
           .select({ turns: count(), searchTurns: sql<number>`count(*) filter (where ${aiTurns.webSearches} > 0)`.mapWith(Number) })
@@ -182,6 +191,15 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
       async get(guildId, id) {
         const [row] = await db.select().from(aiPlans).where(planIs(guildId, id));
         return row ? planRecord(row) : null;
+      },
+      async recent(guildId, { requesterId, sinceMinutes, limit }) {
+        const rows = await db
+          .select({ plan: aiPlans, late: sql<boolean>`${aiPlans.expiresAt} <= now()` })
+          .from(aiPlans)
+          .where(and(eq(aiPlans.guildId, guildId), eq(aiPlans.requesterId, requesterId), gte(aiPlans.createdAt, fromNow(-sinceMinutes, "minute"))))
+          .orderBy(desc(aiPlans.createdAt))
+          .limit(limit);
+        return rows.map(({ plan, late }) => planRecord(plan.status === "pending" && late ? { ...plan, status: "expired" } : plan));
       },
       async expireDue() {
         const rows = await db

@@ -90,7 +90,13 @@ export function echoable(content: readonly Block[]): BlockParam[] {
   }) as unknown as BlockParam[];
 }
 
-const textOf = (content: readonly Block[]): string => content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+/** the words of one message; what was said before a web search is a paragraph of its own (cited text comes in many blocks, which join without a gap) */
+const textOf = (content: readonly Block[]): string =>
+  content.reduce((said, block, i) => {
+    if (block.type !== "text") return said;
+    const afterTool = i > 0 && content[i - 1]!.type !== "text" && said.trim() !== "";
+    return afterTool ? `${said.trimEnd()}\n\n${block.text.trimStart()}` : said + block.text;
+  }, "");
 
 function hostName(url: string): string {
   try {

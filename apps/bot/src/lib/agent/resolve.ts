@@ -15,6 +15,7 @@ import {
 import { RANK_ORDER } from "@knox/shared";
 import type { KnoxClient } from "../../client.js";
 import { AGENT_PREFIX } from "../assistant/actions.js";
+import { aiReadSlot } from "./batch.js";
 import { ToolRefusal, type Candidate } from "./errors.js";
 import { NO_SUCH_CHANNEL, agentRankOf, contextConfig, memberCanView } from "./gate.js";
 import { zaruLogChannelIds } from "./policy.js";
@@ -30,6 +31,9 @@ const LINK = /^<?https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\
 const DISCORD_EPOCH = 1420070400000n;
 const MAX_CANDIDATES = 5;
 const MEMBER_SEARCH_LIMIT = 100;
+/** up to 10,000 members are looked through before a name counts as one person's; ZARU keeps them, so it is asked once */
+const MEMBER_PAGE = 1_000;
+const MEMBER_PAGES = 10;
 
 export const AI_BUTTON_PREFIX = "knox:ai:" as const;
 
@@ -182,6 +186,20 @@ function memberCandidates(members: GuildMember[]): Candidate[] {
   return members.slice(0, MAX_CANDIDATES).map((m) => ({ id: m.id, label: label(`@${m.user.username}`, 40) }));
 }
 
+/** adds every member to the pool, page by page over REST; false when there are too many or Discord doesn't answer */
+async function listEveryone(ctx: ToolContext, pool: Map<string, GuildMember>): Promise<boolean> {
+  let after: string | undefined;
+  for (let page = 0; page < MEMBER_PAGES; page++) {
+    await aiReadSlot(ctx.signal);
+    const members = await ctx.guild.members.list({ limit: MEMBER_PAGE, after }).catch(() => null);
+    if (!members) return false;
+    for (const member of members.values()) pool.set(member.id, member);
+    if (members.size < MEMBER_PAGE) return true;
+    after = [...members.keys()].reduce((a, b) => (BigInt(a) > BigInt(b) ? a : b));
+  }
+  return false;
+}
+
 /** a member of this guild: a mention, an id, @name, or the username / display name / global name; "" or "me" is the asker where self is allowed */
 export async function resolveMember(ctx: ToolContext, ref: string, opts: { exact?: boolean; allowSelf?: boolean } = {}): Promise<GuildMember> {
   const exact = opts.exact ?? true;
@@ -194,7 +212,12 @@ export async function resolveMember(ctx: ToolContext, ref: string, opts: { exact
   const id = USER_MENTION.exec(raw)?.[1] ?? (SNOWFLAKE.test(raw) ? raw : null);
   if (id) {
     requireSeen(ctx, id);
-    const member = ctx.guild.members.cache.get(id) ?? (await ctx.guild.members.fetch(id).catch(() => null));
+    const member =
+      ctx.guild.members.cache.get(id) ??
+      (await ctx.guild.members.fetch(id).catch((err: unknown) => {
+        if ([10007, 10013].includes(discordCode(err) ?? 0)) return null;
+        throw new ToolRefusal("not_found", `I couldn't check <@${id}> with Discord right now; try again in a moment.`);
+      }));
     if (!member || member.guild.id !== ctx.guild.id) throw new ToolRefusal("not_found", `<@${id}> isn't a member of this server.`);
     return member;
   }
@@ -202,15 +225,17 @@ export async function resolveMember(ctx: ToolContext, ref: string, opts: { exact
   const want = nameKey(typed);
   if (!want) throw new ToolRefusal("invalid", "Say which member: a mention, an id or their exact name.");
   const pool = new Map<string, GuildMember>(ctx.guild.members.cache);
+  const namesakes = () => [...pool.values()].filter((m) => memberNames(m).includes(want));
   let complete = pool.size >= ctx.guild.memberCount;
   if (!complete) {
     // someone ZARU hasn't cached may have the same name (anyone can take another's name as a nickname), so Discord's
     // member search is always asked (REST: it never waits on the gateway's member-request limit)
     const found = await ctx.guild.members.search({ query: typed.slice(0, 32), limit: MEMBER_SEARCH_LIMIT }).catch(() => null);
     for (const member of found?.values() ?? []) pool.set(member.id, member);
-    complete = !!found && found.size < MEMBER_SEARCH_LIMIT;
+    // the search only knows usernames and nicknames that start with these letters: for an exact name the list decides
+    if (exact && namesakes().length < 2) complete = await listEveryone(ctx, pool);
   }
-  const same = [...pool.values()].filter((m) => memberNames(m).includes(want));
+  const same = namesakes();
   if (same.length > 1) throw new ToolRefusal("ambiguous", `${same.length} members are called that; which one did you mean?`, memberCandidates(same));
   if (same.length === 1) {
     // no candidate is offered: the one ZARU knows of may be the wrong person
