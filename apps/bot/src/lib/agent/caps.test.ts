@@ -261,6 +261,14 @@ describe("web searches", () => {
     vi.stubEnv("AI_WEB", "off");
     expect(ok(await ask())).toMatchObject({ webSearch: false, searchesLeft: null, notice: null });
   });
+
+  it("is off too once Anthropic refused the web tools, without blaming a used-up day", async () => {
+    vi.spyOn(claude, "currentApiFlags").mockImplementation((job) => ({ strict: true, web: job === "agent", fallbacks: false }));
+    await pastTurns(8, { webSearches: 1 });
+    expect(ok(await ask())).toMatchObject({ webSearch: false, searchesLeft: null, notice: null });
+    expect(ok(await ask({ mode: "agent" })).webSearch).toBe(true);
+    vi.restoreAllMocks();
+  });
 });
 
 describe("capLine", () => {

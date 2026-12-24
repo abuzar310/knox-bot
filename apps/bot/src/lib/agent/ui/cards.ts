@@ -413,6 +413,9 @@ export function isPersonal(tool: string): boolean {
   return agentRuntime()?.registry.get(tool)?.targetRule === "self_only";
 }
 
+/** the same for a step that ran, also one that took such a step back */
+export const wasPersonal = (step: ExecutedStep): boolean => step.personal === true || isPersonal(step.tool);
+
 /** the server's embed colour; undefined (the default) while its settings can't be read */
 export async function cardColor(client: KnoxClient, guildId: string): Promise<string | undefined> {
   return client.guildConfig.get(guildId).then(

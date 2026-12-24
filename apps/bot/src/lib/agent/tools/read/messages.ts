@@ -5,14 +5,13 @@ import { ChannelType, MessageReferenceType, MessageType, PermissionFlagsBits, Ro
 import { z } from "zod";
 import { ToolRefusal } from "../../errors.js";
 import { AGENT_EXTRA_LIMITS } from "../../flags.js";
-import { commandFamily, missingPermsLine } from "../../gate.js";
+import { NO_SUCH_CHANNEL, commandFamily, missingPermsLine } from "../../gate.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import { cut, defangUrls } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, PermissionKey, ToolContext, UntrustedText } from "../../types.js";
 import {
   BOTH_MODES,
   DAY_MS,
-  NO_PLACE,
   NameLines,
   Places,
   STAFF_ONLY,
@@ -221,7 +220,7 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
     const channel = await resolvePlace(ctx, input.channel.trim() || (link ? `<#${link[2]}>` : ""), { kinds: TEXT_KINDS });
     if (link && link[2] !== channel.id) throw new ToolRefusal("invalid", "That message link points to another channel than the one you named.");
     requireHistory(ctx, channel);
-    if (!channel.isTextBased() || !(await mayRead(ctx, channel))) throw new ToolRefusal("not_found", NO_PLACE);
+    if (!channel.isTextBased() || !(await mayRead(ctx, channel))) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
 
     const limit = Math.min(input.limit, AGENT_EXTRA_LIMITS[staffTurn(ctx) ? "agent" : "answer"].readMessagesLimit);
     const author = await resolvePerson(ctx, input.author);

@@ -2,9 +2,7 @@
 // entry points (its buttons and its jobs).
 import fs from "node:fs";
 import path from "node:path";
-import { applyMigrations, createDb, guilds, reminders } from "@knox/db";
-import { sql } from "drizzle-orm";
-import type { Message } from "discord.js";
+import { createDb, reminders } from "@knox/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const loaded = vi.hoisted(() => {
@@ -41,10 +39,7 @@ import { agentReady } from "./entry.js";
 import { initAgentRuntime, recoverAgent } from "./init.js";
 import { agentRuntime, clearAgentRuntimeForTests, setAgentRuntime } from "./runtime.js";
 import { createWorld, fakeTool, type World } from "./testing/fakes.js";
-import { snowflake } from "./testing/ids.js";
 import { REMINDER_DM_CHANNEL } from "./tools/read/self.js";
-import type { AgentStore, AnyAgentTool, NewActionRow, NewPlan, NewTurn } from "./types.js";
-import { resetSchedulerForTests } from "./ui/scheduler.js";
 
 const SRC = path.join(import.meta.dirname, "../..");
 let w: World;
@@ -215,131 +210,13 @@ describe("starting", () => {
   });
 });
 
-const newPlan = (over: Partial<NewPlan> = {}): NewPlan => ({ id: "p1", guildId: w.guild.id, channelId: w.channels.general.id, requesterId: w.members.admin.id, turnId: "t1", instruction: "ban them", steps: [], tainted: false, taintSources: [], askedAt: Date.now(), attachments: [], replyVisibility: "public", ttlMinutes: 10, ...over });
-const newTurn = (over: Partial<NewTurn> = {}): NewTurn => ({ id: "t1", guildId: w.guild.id, channelId: w.channels.general.id, userId: w.members.mod.id, mode: "agent", entry: "zaru_word", parentTurnId: null, question: "lock this", ...over });
-const newAction = (over: Partial<NewActionRow> = {}): NewActionRow => ({ guildId: w.guild.id, channelId: w.channels.general.id, turnId: "t1", planId: null, step: 1, tool: "lock_channel", requesterId: w.members.mod.id, approverId: null, input: {}, summary: "Lock #general", risk: "notice", status: "running", error: null, resultSummary: null, undo: null, auditReason: "ZARU AI", targetIds: [], createdIds: [], ...over });
-
-describe("answers a restart cut off", () => {
-  const LINE = "A restart interrupted this. Ask again.";
-  const button = (customId: string) => ({ type: 1, components: [{ type: 2, style: 2, label: "Press", custom_id: customId }] });
-  let store: AgentStore;
-  let tables: typeof import("./store-db.js").agentTables;
-
-  // imported here, so that the tests above still see what loads these files
-  beforeEach(async () => {
-    vi.spyOn(logger, "warn").mockImplementation(() => undefined);
-    store = w.store;
-    const [{ createRegistry }, { AGENT_TOOLS }, { agentTables }] = await Promise.all([import("./registry.js"), import("./tools/index.js"), import("./store-db.js")]);
-    tables = agentTables;
-    setAgentRuntime({ registry: createRegistry(AGENT_TOOLS as readonly AnyAgentTool[], { env: {} }), store });
-  });
-  afterEach(() => resetSchedulerForTests());
-
-  /** what ZARU had posted for turn t1 when the process ended */
-  const posted = async (content: string, over: { mode?: "agent" | "answer"; components?: unknown[]; embeds?: unknown[] } = {}): Promise<Message> => {
-    const { mode = "agent", components = [button("knox:ai:stop:t:t1")], embeds = [] } = over;
-    const id = w.home.addMessage(w.channels.general.id, { authorId: w.discord.botId, content, components, embeds } as never);
-    await store.turns.start(newTurn({ mode }));
-    w.db.rows.set(tables.aiTurns, [{ turnId: "t1", mode, guildId: w.guild.id, channelId: w.channels.general.id, messageId: id }]);
-    return w.channels.general.messages.fetch(id);
-  };
-  const recovered = async (message: Message) => {
-    w.rest.clear();
-    await recoverAgent(w.client, new Date(Date.now() + 1_000));
-    return w.rest.calls.filter((c) => c.method === "PATCH" && c.route.endsWith(`/messages/${message.id}`)).map((c) => c.body);
-  };
-
-  it("say so, with the steps that ran and their Undo", async () => {
-    const message = await posted("-# Looking things up…");
-    const undo = { tool: "lock_channel", data: {}, summary: "Unlock #general", fidelity: "full" as const };
-    const ran = await store.actions.record(newAction({ undo }));
-    await store.actions.finish(ran, w.guild.id, { status: "done", error: null, resultSummary: "ok", undo, createdIds: [], snapshot: null });
-    await store.actions.record(newAction({ step: 2, tool: "slowmode", summary: "Slow #general down" }));
-    // what a card did is on the card
-    await store.actions.record(newAction({ step: 3, planId: "p1", summary: "Ban @x" }));
-
-    const [body, ...more] = await recovered(message);
-    expect(more).toEqual([]);
-    expect(body.content).toBe(LINE);
-    const { description } = body.embeds[0];
-    expect(description).toContain("1. ✅ Lock #general");
-    expect(description).toMatch(/2\. ❔ Slow #general down.*may or may not/);
-    expect(description).not.toContain("Ban @x");
-    expect(body.components[0].components.map((c: any) => c.custom_id)).toEqual(["knox:ai:undo:t:t1"]);
-  });
-
-  it("keep the part that was written", async () => {
-    const [body] = await recovered(await posted("Black holes are places where\n-# …", { mode: "answer", components: [] }));
-    expect(body).toMatchObject({ content: `Black holes are places where\n-# ${LINE}`, embeds: [], components: [] });
-  });
-
-  it("leave a message alone that had become a card", async () => {
-    expect(await recovered(await posted("", { components: [button("knox:ai:ok:p1")], embeds: [{ type: "rich", title: "Approve?" }] }))).toEqual([]);
-  });
-
-  it("leave a message alone that had become an answer with steps", async () => {
-    expect(await recovered(await posted("Set.", { mode: "answer", components: [], embeds: [{ type: "rich", title: "Done" }] }))).toEqual([]);
-  });
-
-  it("don't keep the cards from being closed when they can't be looked up", async () => {
-    vi.spyOn(w.client.db, "select").mockImplementation(() => {
-      throw new Error("the database is down");
-    });
-    const closed = vi.spyOn(store.plans, "failInterrupted");
-    await recoverAgent(w.client, new Date());
-    expect(closed).toHaveBeenCalledTimes(1);
-  });
-
-  it("aren't asked for while the AI didn't start", async () => {
-    clearAgentRuntimeForTests();
-    const asked = vi.spyOn(w.client.db, "select");
-    await recoverAgent(w.client, new Date());
-    expect(asked).not.toHaveBeenCalled();
-  });
-
-  const SERVER = process.env.TEST_DATABASE_URL;
-  it.skipIf(!SERVER)("are found in the real tables: started before this run, not ended, and posted", async () => {
-    const name = `zaru_init_${process.pid}_${Date.now()}`;
-    const admin = createDb(SERVER!);
-    await admin.db.execute(sql.raw(`create database ${name}`));
-    const url = new URL(SERVER!);
-    url.pathname = `/${name}`;
-    const own = createDb(url.href);
-    try {
-      await applyMigrations(url.href);
-      await own.db.insert(guilds).values({ id: w.guild.id, name: "Home", ownerId: w.guild.ownerId });
-      store = (await import("./store-db.js")).createDbStore(own.db);
-      setAgentRuntime({ registry: agentRuntime()!.registry, store });
-      w.client.db = own.db;
-      const live = async (id: string): Promise<Message> => {
-        const messageId = w.home.addMessage(w.channels.general.id, { authorId: w.discord.botId, content: "-# Looking things up…", components: [button(`knox:ai:stop:t:${id}`)] } as never);
-        await store.turns.start(newTurn({ id }));
-        await store.turns.linkMessages(id, w.guild.id, w.channels.general.id, [messageId]);
-        return w.channels.general.messages.fetch(messageId);
-      };
-      const cut = await live("cut");
-      const ended = await live("ended");
-      await store.turns.finish("ended", w.guild.id, { status: "answered", answer: "ok", model: null, requests: 1, tools: [], webSearches: 0, costUsd: 0, tainted: false, sensitive: false, planId: null, ms: 1 });
-      await store.turns.start(newTurn({ id: "silent" }));
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      const startedAt = new Date();
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      const fresh = await live("fresh");
-
-      w.rest.clear();
-      await recoverAgent(w.client, startedAt);
-      const edited = w.rest.calls.filter((c) => c.method === "PATCH").map((c) => c.route.split("/").at(-1));
-      expect(edited).toEqual([cut.id]);
-      expect(edited).not.toContain(ended.id);
-      expect(edited).not.toContain(fresh.id);
-      expect(await store.turns.get(w.guild.id, "cut")).toMatchObject({ status: "failed" });
-      expect((await store.turns.get(w.guild.id, "fresh"))!.status).toBeUndefined();
-    } finally {
-      await own.pool.end();
-      await admin.db.execute(sql.raw(`drop database ${name} with (force)`));
-      await admin.pool.end();
-    }
-  }, 60_000);
+it("closes what a restart cut off only when the AI runs", async () => {
+  const closed = vi.spyOn(w.store.turns, "failInterrupted");
+  await recoverAgent(w.client, new Date());
+  expect(closed).not.toHaveBeenCalled();
+  setAgentRuntime({ registry: null as never, store: w.store });
+  await recoverAgent(w.client, new Date());
+  expect(closed).toHaveBeenCalledTimes(1);
 });
 
 describe("the AI's buttons", () => {
@@ -364,46 +241,6 @@ describe("the AI's buttons", () => {
     await handleKnoxButton(old.interaction, w.client);
     expect(old.reply.mock.calls[0]![0]).toMatchObject({ content: expect.stringMatching(/AI is off/), ephemeral: true });
     expect(loaded.files).toEqual([]);
-  });
-});
-
-describe("cards from before AI_AGENT=members", () => {
-  const step = (tool: string, over: object = {}) => ({ step: 1, tool, rawInput: {}, prepared: { summary: tool }, why: "risk", ...over }) as never;
-  /** null: it goes on to the card's own code */
-  const approve = async (id: string): Promise<string | null> => {
-    loaded.button.mockReset();
-    const reply = vi.fn(async (_body: { content: string; ephemeral?: boolean }) => undefined);
-    await handleKnoxButton({ customId: `knox:ai:ok:${id}`, guild: w.guild, guildId: w.guild.id, reply } as never, w.client);
-    if (loaded.button.mock.calls.length) return null;
-    expect(reply.mock.calls[0]![0].ephemeral).toBe(true);
-    return reply.mock.calls[0]![0].content;
-  };
-
-  beforeEach(async () => {
-    await initAgentRuntime(w.client);
-    setAgentRuntime({ registry: agentRuntime()!.registry, store: w.store });
-    await w.store.plans.create(newPlan({ id: "staff", steps: [step("ban_user"), step("my_reminders", { step: 2 })] }));
-    await w.store.plans.create(newPlan({ id: "undo", steps: [step("lock_channel", { undoOf: 7 })] }));
-    await w.store.plans.create(newPlan({ id: "own", steps: [step("my_reminders")] }));
-  });
-
-  it("do no staff work any more", async () => {
-    expect(await approve("staff")).toBeNull();
-    vi.stubEnv("AI_AGENT", "members");
-    expect(await approve("staff")).toMatch(/does no staff work right now/);
-  });
-
-  it("still take changes back, set a member's own things and can be cancelled", async () => {
-    vi.stubEnv("AI_AGENT", "members");
-    expect(await approve("undo")).toBeNull();
-    expect(await approve("own")).toBeNull();
-    // gone: the card's own code says so
-    expect(await approve("nothing")).toBeNull();
-    for (const id of ["knox:ai:no:staff", "knox:ai:undo:t:t1", "knox:ai:stop:t:t1"]) {
-      loaded.button.mockReset();
-      await handleKnoxButton({ customId: id, guild: w.guild, guildId: w.guild.id } as never, w.client);
-      expect(loaded.button).toHaveBeenCalledTimes(1);
-    }
   });
 });
 

@@ -156,13 +156,24 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
 
       it("fails turns a restart interrupted, and only those", async () => {
         const [old, ended, fresh] = [turn(), turn(), turn()];
-        await s.turns.start(old);
-        await s.turns.start(ended);
+        const silent = turn({ guildId: h.guildB, mode: "answer" });
+        for (const t of [old, ended, silent]) await s.turns.start(t);
         await s.turns.finish(ended.id, h.guildA, finish());
+        const messages = [snowflake(921), snowflake(922)];
+        await s.turns.linkMessages(old.id, h.guildA, CHANNEL, messages);
+        await s.turns.linkMessages(ended.id, h.guildA, CHANNEL, [snowflake(923)]);
         await h.advance(HOUR);
         await s.turns.start(fresh);
         const cut = (await s.turns.get(h.guildA, fresh.id))!.createdAt;
-        expect(await s.turns.failInterrupted(new Date(cut.getTime() - 60_000))).toBe(1);
+        const before = new Date(cut.getTime() - 60_000);
+        const failed = (await s.turns.failInterrupted(before)).sort((a, b) => a.mode.localeCompare(b.mode));
+        for (const t of failed) t.messages.sort((a, b) => a.messageId.localeCompare(b.messageId));
+        // with what they had posted, so that it can say so
+        expect(failed).toEqual([
+          { id: old.id, guildId: h.guildA, mode: "agent", messages: messages.map((messageId) => ({ channelId: CHANNEL, messageId })) },
+          { id: silent.id, guildId: h.guildB, mode: "answer", messages: [] },
+        ]);
+        expect(await s.turns.failInterrupted(before)).toEqual([]);
         // nobody knows what it had read by then
         expect(await s.turns.get(h.guildA, old.id)).toMatchObject({ status: "failed", tainted: true, sensitive: true });
         expect(await s.turns.get(h.guildA, ended.id)).toMatchObject({ status: "answered", tainted: false, sensitive: false });
@@ -341,6 +352,9 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         await s.actions.progress(rowId, h.guildB, ["1"]);
         expect((await s.actions.get(h.guildA, rowId))?.progressIds).toEqual([]);
         await s.actions.progress(rowId, h.guildA, [USER, OTHER]);
+        expect((await s.actions.get(h.guildA, rowId))?.progressIds).toEqual([USER, OTHER]);
+        // an earlier save that arrives late never shortens the list
+        await s.actions.progress(rowId, h.guildA, [USER]);
         expect((await s.actions.get(h.guildA, rowId))?.progressIds).toEqual([USER, OTHER]);
       });
 

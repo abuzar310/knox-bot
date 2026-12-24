@@ -12,7 +12,7 @@ import { commandFamily, dragAboveLine, isStaffRole, requireChannelPerms, require
 import { parsePermissionWords, permissionWord } from "../../perm-words.js";
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
-import { channelKind, resolveChannel, resolveMember, resolveRole, targetOf } from "../../resolve.js";
+import { channelKind, requireSeen, resolveChannel, resolveMember, resolveRole, targetOf } from "../../resolve.js";
 import { label } from "../../sanitize.js";
 import { requireNoNewerAction, restoreOverwrites, snapshotOverwrites, type OverwriteSnapshot } from "../../undo-kit.js";
 import type { ActionRow, AgentTool, JsonValue, PermissionKey, Prepared, StepEffect, ToolContext, ToolOutcome, UndoPlan } from "../../types.js";
@@ -42,7 +42,6 @@ import {
   refuseOpenTicket,
   refuseOpeningQuarantine,
   requireAdmin,
-  requireSeenId,
   requireUnchanged,
   rowsOf,
   sameEntry,
@@ -358,7 +357,7 @@ async function resolveWho(ctx: ToolContext, ref: string): Promise<Role | GuildMe
   if (/^<@!?\d+>$/.test(raw)) return resolveMember(ctx, raw, { exact: true });
   if (/^<@&\d+>$/.test(raw) || /^@?everyone$/i.test(raw)) return resolveRole(ctx, raw, { exact: true, allowEveryone: true });
   if (/^\d{17,20}$/.test(raw)) {
-    requireSeenId(ctx, raw);
+    requireSeen(ctx, raw);
     return ctx.guild.roles.cache.has(raw) ? resolveRole(ctx, raw, { exact: true, allowEveryone: true }) : resolveMember(ctx, raw, { exact: true });
   }
   const missing = (err: unknown): null => {

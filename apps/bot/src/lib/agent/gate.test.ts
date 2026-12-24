@@ -28,7 +28,7 @@ import {
   secretIn,
   setSelfRolePanelsForTests,
 } from "./gate.js";
-import { contextFor, createWorld, fakeTool, type World } from "./testing/fakes.js";
+import { contextFor, createWorld, fakeTool, type World, discordError } from "./testing/fakes.js";
 import type { ToolContext } from "./types.js";
 
 let w: World;
@@ -251,9 +251,28 @@ describe("private threads", () => {
     w.rest.clear();
     for (let i = 0; i < 3; i++) for (const who of [w.members.member, w.members.vip]) expect(await memberCanView(who, w.threads.secret)).toBe(false);
     expect(w.rest.calls.map((call) => call.route)).toEqual([`/channels/${w.threads.secret.id}/thread-members`]);
-    w.rest.fail("GET", /thread-members$/, 50001);
-    const other = w.home.addThread({ name: "other", parentId: w.channels.general.id, private: true, memberIds: [w.members.member.id] });
-    expect(await memberCanView(w.members.member, other)).toBe(false);
+  });
+
+  it("whose members Discord refuses are asked about again only once ZARU is in them", async () => {
+    const asked = () => w.rest.calls.filter((call) => call.route.endsWith("/thread-members")).length;
+    const other = w.home.addThread({ name: "other", parentId: w.channels.general.id, private: true, memberIds: [w.members.member.id] }) as ThreadChannel;
+    w.rest.clear();
+    let refusals = [50001];
+    w.rest.on("GET", /thread-members$/, () => {
+      const code = refusals.shift();
+      if (code !== undefined) throw discordError(code);
+      return [{ id: other.id, user_id: w.members.member.id, join_timestamp: new Date().toISOString(), flags: 0 }];
+    });
+    for (let i = 0; i < 3; i++) expect(await memberCanView(w.members.member, other)).toBe(false);
+    expect(asked()).toBe(1);
+    (other.members as any)._add({ id: other.id, user_id: w.me.id, join_timestamp: new Date().toISOString(), flags: 0 });
+    expect(await memberCanView(w.members.member, other)).toBe(true);
+    expect(asked()).toBe(2);
+    // a list that only failed to come is asked for again right away
+    const third = w.home.addThread({ name: "third", parentId: w.channels.general.id, private: true, memberIds: [w.members.member.id] }) as ThreadChannel;
+    refusals = [0];
+    expect(await memberCanView(w.members.member, third)).toBe(false);
+    expect(await memberCanView(w.members.member, third)).toBe(true);
   });
 
   it("with fifty members or more are never called staff-only: Discord stops counting there", async () => {

@@ -11,7 +11,7 @@ import { discordCode } from "../resolve.js";
 import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
 import type { AgentMode, PlanRecord, TurnResult, TurnUi } from "../types.js";
-import { NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, isPersonal, ownTexts, rowsOf, showButton, stopButton, ticketButton } from "./cards.js";
+import { NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, ownTexts, rowsOf, showButton, stopButton, ticketButton, wasPersonal } from "./cards.js";
 import { HELD_NOTICE, SENT_PRIVATELY, holdAnswer } from "./leak-guard.js";
 import { dropLiveEdit, openStream, scheduleEdit } from "./scheduler.js";
 import { rememberDone } from "./undo-runner.js";
@@ -466,7 +466,7 @@ export function createStreamer(
     let lost = false;
     const numbered = result.executed.length > 1;
     const doneOf = (steps: TurnResult["executed"]) => doneBlock(steps, { turnId: opts.turnId, color, numbered });
-    const forAll = isPrivate ? result.executed.filter((step) => !isPersonal(step.tool)) : [];
+    const forAll = isPrivate ? result.executed.filter((step) => !wasPersonal(step)) : [];
     const visible = doneOf(forAll);
     if (plan || visible) {
       const own = plan ? approvalCard(plan, { color }) : null;
@@ -479,7 +479,7 @@ export function createStreamer(
         buttons: [...(own?.buttons ?? []), ...(behind ? [showButton(opts.turnId)] : []), ...(visible?.buttons ?? [])],
       });
       if (card && visible) {
-        done = doneOf(result.executed.filter((step) => isPersonal(step.tool)));
+        done = doneOf(result.executed.filter(wasPersonal));
         // the [Undo] in the reply undoes these too
         if (done) rememberDone(card, forAll.flatMap((step) => step.actionId ?? []));
       }

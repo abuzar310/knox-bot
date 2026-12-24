@@ -7,7 +7,7 @@ import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArr
 import { logger } from "../../logger.js";
 import { agentCaps } from "./flags.js";
 import { cut } from "./sanitize.js";
-import type { ActionRow, AgentStore, HoldRow, MemoryRow, MemoryScope, PlanRecord, StepResult, TurnRow, UndoPlan, VelocityKind } from "./types.js";
+import type { ActionRow, AgentMode, AgentStore, CutOffTurn, HoldRow, MemoryRow, MemoryScope, PlanRecord, StepResult, TurnRow, UndoPlan, VelocityKind } from "./types.js";
 
 /** the tables, for retention.ts */
 export const agentTables = { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity };
@@ -160,13 +160,22 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
         return { costUsd: row?.costUsd ?? 0, webSearches: row?.webSearches ?? 0 };
       },
       async failInterrupted(before) {
+        const cutOff = () => and(isNull(aiTurns.status), lt(aiTurns.createdAt, onDatabaseClock(before)));
+        // looked up first: a second try after an error would no longer find what the update closed
         const rows = await db
-          .update(aiTurns)
-          // nothing says what the turn had read by then: a turn that continues it must assume the worst
-          .set({ status: "failed", tainted: true, sensitive: true })
-          .where(and(isNull(aiTurns.status), lt(aiTurns.createdAt, onDatabaseClock(before))))
-          .returning({ id: aiTurns.id });
-        return rows.length;
+          .select({ id: aiTurns.id, guildId: aiTurns.guildId, mode: aiTurns.mode, channelId: aiTurnMessages.channelId, messageId: aiTurnMessages.messageId })
+          .from(aiTurns)
+          .leftJoin(aiTurnMessages, eq(aiTurnMessages.turnId, aiTurns.id))
+          .where(cutOff());
+        // nothing says what the turn had read by then: a turn that continues it must assume the worst
+        await db.update(aiTurns).set({ status: "failed", tainted: true, sensitive: true }).where(cutOff());
+        const turns = new Map<string, CutOffTurn>();
+        for (const { id, guildId, mode, channelId, messageId } of rows) {
+          const turn = turns.get(id) ?? { id, guildId, mode: mode as AgentMode, messages: [] };
+          if (channelId && messageId) turn.messages.push({ channelId, messageId });
+          turns.set(id, turn);
+        }
+        return [...turns.values()];
       },
     },
 

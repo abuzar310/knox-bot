@@ -508,6 +508,15 @@ describe("slash commands", () => {
       expect(said.at(-1)!.body.embeds.map((e: any) => e.data.description)).toEqual([`1. ${REMINDED}`]);
     });
 
+    it("stay in the private reply when undo_recent takes them back", async () => {
+      const { said, s } = slash(true);
+      const undid = step({ tool: "fake_undo", line: "✅ ↩️ Undone: Reminder #3 is cancelled.", personal: true });
+      const out = await done(s.finish(result({ text: "Cancelled.", executed: [undid] }), { color: "#112233" }));
+      expect(said.at(-1)!.body.embeds[0].data.description).toContain("Reminder #3 is cancelled");
+      expect(out.cardMessageId).toBeNull();
+      expect(w.rest.calls.filter((c) => c.method === "POST" && c.route.endsWith("/messages"))).toEqual([]);
+    });
+
     it("the channel's part of a mixed turn is marked when the reply's Undo took it back", async () => {
       const id = await w.store.actions.record({ guildId: w.guild.id, channelId: w.channels.general.id, turnId: TURN, planId: null, step: 2, tool: "fake_poke", requesterId: w.members.mod.id, approverId: null, input: {}, summary: "s", risk: "low", status: "undo", error: null, resultSummary: null, undo: null, auditReason: "x", targetIds: [], createdIds: [] });
       const { s } = slash(true);

@@ -19,7 +19,7 @@ import { ToolRefusal } from "../../errors.js";
 import { canPingRole, checkPostText, commandFamily } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
-import { resolveRole } from "../../resolve.js";
+import { requireSeen, resolveRole } from "../../resolve.js";
 import { cut, label, quoted } from "../../sanitize.js";
 import type { AgentTool, JsonObject, JsonValue, Prepared, ToolContext, ToolOutcome } from "../../types.js";
 import {
@@ -39,7 +39,6 @@ import {
   preparePostUndo,
   readUndo,
   requireLatest,
-  requireSeenId,
   rowTarget,
   runPostUndo,
   shortHash,
@@ -262,7 +261,7 @@ async function findGiveaway(ctx: ToolContext, channelId: string, action: "end" |
   let hits = all;
   if (named.trim()) {
     const messageId = MESSAGE_REF.exec(named.trim())?.[1];
-    if (messageId) requireSeenId(ctx, messageId);
+    if (messageId) requireSeen(ctx, messageId);
     const plain = plainName(named);
     hits = all.filter((r) => r.messageId === messageId || (!!plain && plainName(r.prize) === plain));
     if (!hits.length && !messageId && plain) hits = all.filter((r) => plainName(r.prize).includes(plain));

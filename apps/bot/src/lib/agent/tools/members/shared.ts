@@ -75,11 +75,6 @@ export function caseNumberIn(line: string): number | null {
 }
 export const caseNote = (n: number | null): string => (n === null ? "" : ` (case #${n})`);
 
-/** raw ids the model may use only when the turn saw them, as core's resolvers check */
-export function requireSeenId(ctx: ToolContext, id: string): void {
-  if (ctx.seenIds && !ctx.seenIds.has(id)) throw new ToolRefusal("not_found", "I haven't seen that id in a lookup result yet. Look it up first (member_info, channel_info or role_info), then call this again.");
-}
-
 // ───────────────────────────────────────────────────────────── channels ZARU logs to
 
 /** no AI tool deletes, purges, locks, syncs or edits the overwrites of a channel ZARU logs to, whoever asks (RA4) */

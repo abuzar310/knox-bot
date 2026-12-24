@@ -110,16 +110,16 @@ describe("the database store's SQL", () => {
   it("fails only unfinished rows older than the restart", async () => {
     const { store, sent } = recorded();
     const before = new Date();
-    expect(await store.turns.failInterrupted(before)).toBe(0);
+    expect(await store.turns.failInterrupted(before)).toEqual([]);
     expect(await store.plans.failInterrupted(before)).toEqual([]);
     expect(await store.actions.failInterrupted(before)).toEqual({ actions: 0, undos: 0 });
-    const [turns, plans, actions, undos] = sent.map((s) => where(s.sql));
+    const [cutOff, turns, plans, actions, undos] = sent.map((s) => where(s.sql));
     const ago = String.raw`now\(\) - \$\d::float8 \* interval '1 millisecond'`;
-    expect(turns).toMatch(new RegExp(String.raw`^ where \("ai_turns"\."status" is null and "ai_turns"\."created_at" < ${ago}\)$`));
+    for (const text of [cutOff, turns]) expect(text).toMatch(new RegExp(String.raw`^ where \("ai_turns"\."status" is null and "ai_turns"\."created_at" < ${ago}\)$`));
     expect(plans).toMatch(new RegExp(String.raw`^ where \("ai_plans"\."status" = \$\d and "ai_plans"\."decided_at" < ${ago}\)$`));
     expect(actions).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."status" = \$\d and "ai_actions"\."created_at" < ${ago}\)$`));
     expect(undos).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."undo_state" = \$\d and \("ai_actions"\."undone_at" is null or "ai_actions"\."undone_at" < ${ago}\)\)$`));
-    expect(sent[3]!.sql).toMatch(/"undo_state" = case when exists \(select 1 from "ai_actions" as back where .* and back\.status = 'undo'\) then 'done' when "ai_actions"\."undo_expires_at" > now\(\) then 'available' else 'expired' end/);
+    expect(sent[4]!.sql).toMatch(/"undo_state" = case when exists \(select 1 from "ai_actions" as back where .* and back\.status = 'undo'\) then 'done' when "ai_actions"\."undo_expires_at" > now\(\) then 'available' else 'expired' end/);
   });
 
   it("offers an Undo that didn't work again, by the database's clock and only while somebody holds it", async () => {

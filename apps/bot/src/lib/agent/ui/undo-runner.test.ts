@@ -530,6 +530,18 @@ describe("undo_recent", () => {
     expect((await run(w.members.mod, {})).refused).toMatch(/nothing left to undo/);
   });
 
+  it("says when it took back only the asker's own notes and reminders", async () => {
+    setAgentRuntime({ registry: createRegistry([setTool, { ...setTool, name: "fake_note", targetRule: "self_only" }, ...UNDO_TOOLS], { env: {} }), store: w.store });
+    await did("note", { tool: "fake_note", turnId: "turn0" });
+    expect((await run(w.members.mod, {})).step!.executed).toMatchObject({ ok: true, personal: true });
+    await did("note", { tool: "fake_note", step: 1 });
+    await did("b", { step: 2 });
+    const { executed } = (await run(w.members.mod, { scope: "turn" })).step!;
+    expect(undone).toEqual(["note", "b", "note"]);
+    expect(executed.ok).toBe(true);
+    expect(executed.personal).toBeUndefined();
+  });
+
   it("turn: the asker's last request, newest first", async () => {
     await did("old", { turnId: "turn0" });
     await did("a", { step: 1 });

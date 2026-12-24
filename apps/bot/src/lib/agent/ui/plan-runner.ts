@@ -7,6 +7,7 @@ import { logger } from "../../../logger.js";
 import { postAuditLog } from "../audit.js";
 import { withGuildJob } from "../batch.js";
 import { ToolRefusal } from "../errors.js";
+import { agentFlag } from "../flags.js";
 import { aiDiscordPausedUntil, pausedLine } from "../rest-guard.js";
 import { agentRuntime } from "../runtime.js";
 import { contextBaseFor, createdRegistry, makeToolContext, recheckAndExecute } from "../step.js";
@@ -21,6 +22,7 @@ const PLAN_DEADLINE_MS = 30 * 60_000;
 
 export const CARD_GONE = "This card has expired or already ran.";
 export const AI_OFF = "ZARU's AI is off right now, so this button does nothing. Try again later.";
+const NO_STAFF_WORK = "ZARU's AI does no staff work right now, so this card can't be approved.";
 const NOT_ITS_CARD = "This isn't that plan's own card, so it can't be approved from here.";
 const NOT_READY = "I'm still setting this card up. Press it again in a moment.";
 const ALREADY_RUNNING = "It's already running.";
@@ -67,6 +69,9 @@ export function resetPlansForTests(): void {
   closing = false;
 }
 
+/** only takes ZARU's changes back, or only concerns the member who asked: neither is staff work */
+const noStaffWork = (plan: PlanRecord): boolean => plan.steps.every((step) => step.undoOf !== undefined || isPersonal(step.tool));
+
 /** Approve: claims the plan and runs it */
 export async function approvePlan(interaction: ButtonInteraction<"cached">, client: KnoxClient, planId: string): Promise<void> {
   const runtime = agentRuntime();
@@ -77,6 +82,11 @@ export async function approvePlan(interaction: ButtonInteraction<"cached">, clie
   // no step could run now, and a claimed card is used up: it keeps waiting
   const paused = aiDiscordPausedUntil();
   if (paused) return tell(interaction, pausedLine(paused));
+  // a card can be older than the switch
+  if (agentFlag() === "members") {
+    const plan = await runtime.store.plans.get(guild.id, planId);
+    if (plan && !noStaffWork(plan)) return tell(interaction, NO_STAFF_WORK);
+  }
 
   const claimed = await runtime.store.plans.claim({ id: planId, guildId: guild.id, userId: user.id, cardMessageId: message.id });
   if (!claimed) {

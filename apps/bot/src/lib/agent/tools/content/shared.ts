@@ -45,11 +45,6 @@ export function shortHash(text: string): string {
   return createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
 
-/** a raw id the model wrote must be one this turn saw in a trusted place (the rule core's resolvers apply) */
-export function requireSeenId(ctx: ToolContext, id: string): void {
-  if (ctx.seenIds && !ctx.seenIds.has(id)) throw new ToolRefusal("not_found", "I haven't seen that id in a lookup result yet. Look it up first (member_info, channel_info, role_info or read_messages), then call this again.");
-}
-
 // ───────────────────────────────────────────────────────────── permissions and channels
 
 /** server-wide permissions that depend on the action, checked like the gate's own (owner and Administrator pass) */

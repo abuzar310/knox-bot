@@ -5,7 +5,7 @@ import { PermissionFlagsBits, type Guild, type GuildMember } from "discord.js";
 import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../client.js";
 import { AI_LIMITS, makeAiBudget } from "../ai-reply-guard.js";
-import { blockedFor, claudeOnlyBusy, claudePausedUntil } from "../claude.js";
+import { blockedFor, claudeOnlyBusy, claudePausedUntil, currentApiFlags } from "../claude.js";
 import { agentCaps, guildAiPolicy, webEnabled, type AgentCaps } from "./flags.js";
 import type { AgentMode, AgentStore, Asker } from "./types.js";
 
@@ -27,7 +27,7 @@ export type CapDecision =
       ok: true;
       /** false: the web is off, or a cap on searches (or 80 % of the server's dollars) is reached */
       webSearch: boolean;
-      /** web searches left in this server today; 0 when a cap holds them back; null when the web is switched off */
+      /** web searches left in this server today; 0 when a cap holds them back; null when the web is switched off or Anthropic refused it */
       searchesLeft: number | null;
       /** one line worth saying under the answer (searches just ran out), at most once an hour per person */
       notice: string | null;
@@ -168,16 +168,16 @@ function lockedDown(guild: Guild, channelIds: readonly string[]): boolean {
   return channelIds.some((id) => guild.channels.cache.get(id)?.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.SendMessages) === false);
 }
 
-/** why a member gets no answer right now, before anything is counted or said: they are too new here, or the server is under a raid */
-export function heldBack(member: GuildMember, asker: Asker, moderation: GuildSettings["moderation"], now: number): { reason: "new_member" | "raid"; until: number | null } | null {
+/** too new here, or the server is under a raid: no answers for now, and until when; null for everyone else, staff included */
+export function heldBack(member: GuildMember, asker: Asker, { moderation }: GuildSettings, at: number): { reason: "new_member" | "raid"; retryAt: number | null } | null {
   if (isStaff(asker)) return null;
   const caps = agentCaps();
   const from = Math.max((member.joinedTimestamp ?? 0) + caps.newMemberMinutes * MINUTE, member.user.createdTimestamp + caps.newAccountDays * DAY);
-  if (from > now) return { reason: "new_member", until: from };
+  if (from > at) return { reason: "new_member", retryAt: from };
   const raidEnds = moderation.raidModeUntil ? Date.parse(moderation.raidModeUntil) : NaN;
   // raid mode is switched off by a job: past its end it no longer counts, even before the job ran
-  if (moderation.raidMode && !(raidEnds <= now)) return { reason: "raid", until: Number.isFinite(raidEnds) ? raidEnds : null };
-  return lockedDown(member.guild, moderation.lockdownChannelIds) ? { reason: "raid", until: null } : null;
+  if (moderation.raidMode && !(raidEnds <= at)) return { reason: "raid", retryAt: Number.isFinite(raidEnds) ? raidEnds : null };
+  return lockedDown(member.guild, moderation.lockdownChannelIds) ? { reason: "raid", retryAt: null } : null;
 }
 
 /** caps, concurrency slots (release() when the turn ends) and the new-member / raid rules; DB counts only after the reply is deferred */
@@ -196,9 +196,8 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
 
   if (mode === "answer") {
     if (!isStaff(asker)) {
-      const { moderation } = (await (guild.client as KnoxClient).guildConfig.get(guild.id)).settings;
-      const held = heldBack(member, asker, moderation, at);
-      if (held) return no(held.reason, held.until);
+      const held = heldBack(member, asker, (await (guild.client as KnoxClient).guildConfig.get(guild.id)).settings, at);
+      if (held) return no(held.reason, held.retryAt);
     }
     const rests = pausedUntil.get(who);
     if (ahead(rests, at)) return no("paused", rests!);
@@ -235,7 +234,8 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
       channelAnswers.set(channelId, [...lately, at]);
     }
 
-    if (!webEnabled()) return { ok: true, webSearch: false, searchesLeft: null, notice: null, release };
+    // off by AI_WEB, or refused by Anthropic for this organization: nothing to count, and nothing to promise
+    if (!webEnabled() || !currentApiFlags(mode).web) return { ok: true, webSearch: false, searchesLeft: null, notice: null, release };
     const left = Math.max(0, caps.guildDailySearches - server.webSearches);
     const mineUsed = mode === "answer" && mine.searchTurns >= caps.memberDailySearchAnswers;
     const webSearch = left > 0 && !mineUsed && !soft;

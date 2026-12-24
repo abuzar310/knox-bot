@@ -11,11 +11,11 @@ import { ToolRefusal } from "../../errors.js";
 import { commandFamily, requireMemberTarget } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
-import { discordCode, resolveUser, targetOf } from "../../resolve.js";
+import { discordCode, requireSeen, resolveUser, targetOf } from "../../resolve.js";
 import { label } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { MODES, caseLine, caseNote, caseReason, charge, cleanReason, freshMember, plural, requireSeenId, stamp, undoData, undoneRow, withReason } from "./shared.js";
+import { MODES, caseLine, caseNote, caseReason, charge, cleanReason, freshMember, plural, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
 const DAY_S = 86_400;
@@ -198,7 +198,7 @@ async function resolveBan(ctx: ToolContext, ref: string): Promise<GuildBan> {
   const raw = ref.trim();
   const id = /^<@!?(\d{17,20})>$/.exec(raw)?.[1] ?? (/^\d{17,20}$/.test(raw) ? raw : null);
   if (id) {
-    requireSeenId(ctx, id);
+    requireSeen(ctx, id);
     const ban = await fetchBan(ctx, id);
     if (!ban) throw new ToolRefusal("invalid", `<@${id}> isn't banned here.`);
     return ban;

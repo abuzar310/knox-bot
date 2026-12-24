@@ -128,6 +128,13 @@ describe("block_words", () => {
     expect(rule.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.admin.id} · `));
   });
 
+  it("says what Discord answered when it refuses the rule, and that chat doesn't follow the list yet", async () => {
+    w.rest.fail("POST", /\/auto-moderation\/rules$/, 50013, "Missing Permissions");
+    const done = await perform(w, "block_words", w.members.admin, words("add", "delta"));
+    expect(done.outcome!.summary).toBe("added 1 blocked word. The list is saved, but Discord refused its AutoMod rule (Missing Permissions), so chat doesn't follow the new list yet");
+    expect(now()).toContain("delta");
+  });
+
   it("removes and clears on a card that lists every word that goes", async () => {
     const one = await step(w, "block_words", w.members.admin, words("remove", "beta", "nothere"));
     expect(one).toMatchObject({ risk: "confirm", count: 1, effect: { lowers: true }, input: { drop: ["beta"] } });

@@ -2,12 +2,10 @@
 // mod; turning it off, or undoing that it was turned on, needs an admin and a card. A lockdown touches only channels
 // the asker can see and manage; the others stay as they are and are listed.
 import { ChannelType, GuildFeature, PermissionFlagsBits, Routes, type APIGuild, type GuildBasedChannel } from "discord.js";
-import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { auditLogs } from "@knox/db";
 import { RANK_ORDER } from "@knox/shared";
 import { DEFAULT_RAID_MINUTES } from "../../../../modules/moderation/lib/raid.js";
-import { MAX_LOCKDOWN_CHANNELS, lockdownGuild, openChannels } from "../../../../modules/moderation/lib/lockdown.js";
+import { MAX_LOCKDOWN_CHANNELS, MAX_RECORDED, channelLockIds, lockdownGuild, openChannels } from "../../../../modules/moderation/lib/lockdown.js";
 import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, commandFamily, contextConfig, isStaffRole } from "../../gate.js";
@@ -45,8 +43,6 @@ const DEFAULT_PAUSE_HOURS = 1;
 const CLOCK_SLACK_MS = 2_000;
 const LISTED = 15;
 const LISTED_ROLES = 5;
-/** the most locked channels ZARU's settings remember (lockdown.ts) */
-const MAX_RECORDED = 200;
 /** the card shows at most 8 access lines, the last of them the count of the rest */
 const ACCESS_LINES = 7;
 
@@ -149,23 +145,14 @@ function stillWritesLine(ctx: ToolContext, locked: readonly string[]): string[] 
   return open ? [`${open.roles} can still write in ${open.channels}: a lockdown only covers @everyone`] : [];
 }
 
-/** the channels a moderator closed with /lock as well: ending the lockdown leaves those closed. None when the records can't be read, as in lockdown.ts */
-async function lockedOnTheirOwn(ctx: ToolContext): Promise<Set<string>> {
-  const records = await ctx.client.db
-    .select({ payload: auditLogs.payload })
-    .from(auditLogs)
-    .where(and(eq(auditLogs.guildId, ctx.guild.id), eq(auditLogs.action, "channel-lock")))
-    .catch(() => []);
-  return new Set(records.map((r) => String(r.payload.channelId)));
-}
-
 async function prepareLockdown(ctx: ToolContext, action: "lockdown" | "end_lockdown", reason: string, only: string[] | null): Promise<Prepared<SecurityPlan>> {
   const on = action === "lockdown";
   const channels = lockdownChannels(ctx, action, only);
   const { skipped } = channels;
   const active = ctx.settings.moderation.lockdownChannelIds.length > 0;
   if (!on && !active) throw new ToolRefusal("invalid", "No lockdown is on.");
-  const locks = on ? null : await lockedOnTheirOwn(ctx);
+  // a channel a moderator closed with /lock as well stays closed when the lockdown ends
+  const locks = on ? null : await channelLockIds(ctx.client, ctx.guild.id);
   const kept = channels.ids.filter((id) => locks?.has(id));
   const ids = channels.ids.filter((id) => !locks?.has(id));
   if (!ids.length && !kept.length) {
@@ -205,16 +192,14 @@ async function runLockdown(ctx: ToolContext, plan: SecurityPlan): Promise<{ summ
   const on = plan.action === "lockdown";
   const may = manageable(ctx);
   const only = plan.only ? new Set(plan.only) : null;
-  // read before it runs: the lockdown rewrites the record these come from
-  const channels = lockdownChannels(ctx, on ? "lockdown" : "end_lockdown", plan.only);
-  const more = on ? leftLine(ctx, channels) : [];
-  const locks = on ? null : await lockedOnTheirOwn(ctx);
+  // counted before it runs: the lockdown rewrites the record these come from
+  const more = on ? leftLine(ctx, lockdownChannels(ctx, "lockdown", plan.only)) : [];
   const result = await lockdownGuild(ctx.client, ctx.guild, on ? "on" : "off", plan.reason || null, ctx.member.user.tag, {
     include: (channel) => (!only || only.has(channel.id)) && may(channel),
     auditReason: auditReason(ctx.auditReason, plan.reason),
   });
   if (!result.ok) throw new ToolRefusal("drift", result.error);
-  const kept = channels.ids.filter((id) => locks?.has(id) && !result.channelIds.includes(id) && !result.failedIds.includes(id));
+  const kept = result.keptIds;
   if (!result.count && !kept.length) throw new ToolRefusal("bot_permission", `Discord refused every channel, so nothing was ${on ? "locked" : "opened"}.`);
   // an undo leaves the other channels alone on purpose: only what this person can't manage is worth saying
   const skipped = result.skippedIds.filter((id) => !only || only.has(id));

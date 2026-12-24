@@ -137,6 +137,41 @@ describe("Approve through the router", () => {
   });
 });
 
+describe("with AI_AGENT=members", () => {
+  const NO = /does no staff work right now/;
+  const own = fakeTool({ name: "own_note", targetRule: "self_only", execute: async () => (ran++, { ok: true, summary: "noted" }) });
+  const staff = fakeTool({ execute: async () => (ran++, { ok: true, summary: "poked" }) });
+  afterEach(() => vi.unstubAllEnvs());
+  /** what a press on Approve says when the plan has these steps; the card was made before the switch */
+  const approve = async (...steps: Array<{ tool: string; undoOf?: number }>): Promise<Said[]> => {
+    setAgentRuntime({ registry: createRegistry([own, staff], { env: {} }), store: w.store });
+    const made = await plan();
+    const list = steps.map((step, i) => ({ ...made.steps[0]!, step: i + 1, ...step }));
+    vi.spyOn(w.store.plans, "get").mockResolvedValue({ ...made, steps: list });
+    vi.stubEnv("AI_AGENT", "members");
+    return press(w.members.mod, `knox:ai:ok:${made.id}`);
+  };
+
+  it("approves no staff work any more, and the card can still be cancelled", async () => {
+    expect(texts(await approve({ tool: "own_note" }, { tool: "fake_poke" }))).toEqual([expect.stringMatching(NO)]);
+    expect(ran).toBe(0);
+    vi.mocked(w.store.plans.get).mockRestore();
+    expect(await w.store.plans.get(w.guild.id, "k3f9a2m1qz")).toMatchObject({ status: "pending" });
+    await press(w.members.mod, "knox:ai:no:k3f9a2m1qz");
+    expect(await w.store.plans.get(w.guild.id, "k3f9a2m1qz")).toMatchObject({ status: "cancelled" });
+  });
+
+  it("still takes changes back and sets a member's own things", async () => {
+    for (const steps of [[{ tool: "fake_poke", undoOf: 7 }], [{ tool: "own_note" }]]) {
+      const said = await approve(...steps);
+      expect(texts(said).join(" ")).not.toMatch(NO);
+      vi.mocked(w.store.plans.get).mockRestore();
+      expect((await w.store.plans.get(w.guild.id, "k3f9a2m1qz"))!.status).not.toBe("pending");
+      w = createWorld();
+    }
+  });
+});
+
 describe("with the Admin module switched off", () => {
   const OFF = "The admin module is off in this server.";
 

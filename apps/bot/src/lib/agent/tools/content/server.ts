@@ -10,7 +10,7 @@ import { checkPostText, commandFamily } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveChannel } from "../../resolve.js";
-import { quoted } from "../../sanitize.js";
+import { oneLine, quoted } from "../../sanitize.js";
 import type { ActionType } from "../../../assistant/actions.js";
 import type { AgentTool, JsonObject, Prepared, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
 import { TEXT_KINDS, driftSince, legacy, plural, readUndo, requireLatest, settingTarget, shownLink } from "./shared.js";
@@ -260,7 +260,8 @@ async function changeWords(ctx: ToolContext, plan: { add: readonly string[]; dro
   // the comma at the end keeps a list of one word a list: "all" and "default" have their own meaning in these actions
   if (plan.drop.length) ({ line } = await legacy(ctx, "unblock_words", { text: `${plan.drop.join(",")},` }));
   if (plan.add.length) ({ line } = await legacy(ctx, "block_words", { text: `${plan.add.join(",")},` }));
-  return /Discord refused the rule/.test(line) ? ". The list is saved, but Discord refused its AutoMod rule, so only ZARU's own filter has it for now" : "";
+  const refused = /Discord refused the rule: ([\s\S]*)$/.exec(line);
+  return refused ? `. The list is saved, but Discord refused its AutoMod rule (${oneLine(refused[1]!, 120)}), so chat doesn't follow the new list yet` : "";
 }
 
 function changeLine(plan: { add: readonly string[]; drop: readonly string[] }): string {
@@ -271,7 +272,7 @@ export const blockWords: AgentTool<BlockWordsInput, BlockWordsPlan> = {
   name: "block_words",
   group: "automod",
   description:
-    "Manage ZARU's blocked-word list, which a Discord AutoMod rule and ZARU's own filter enforce: add or remove words, reset_default (the Hindi/Hinglish list) or clear. Removing, clearing, or a reset that drops words goes on the approval card, which lists every word that goes.",
+    "Manage the server's blocked-word list: a Discord AutoMod rule blocks the words in chat, and ZARU never says them. add or remove words, reset_default (the Hindi/Hinglish list) or clear. Removing, clearing, or a reset that drops words goes on the approval card, which lists every word that goes.",
   inputSchema: toolSchema({
     action: p.str("What to do with the list", WORD_ACTIONS),
     words: p.strs("add and remove: the words, each up to 60 characters; *word* also matches inside longer words. An empty list for reset_default and clear"),

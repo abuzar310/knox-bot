@@ -233,6 +233,29 @@ describe("my_memory", () => {
     expect(await world.store.memories.count(world.guild.id, "server", null)).toBe(1);
   });
 
+  it("forgets every note of the asker's in one step, and one Undo brings them back in their order", async () => {
+    const { member, vip } = world.members;
+    expect(await refusalAs(world, member, "my_memory", { ...base, action: "forget_all" })).toMatch(/no notes about you/);
+    for (const text of ["one", "two", "three"]) await add({ text, originTainted: text === "two" });
+    await add({ subjectId: vip.id });
+    await add({ guildId: world.away.guild.id });
+    const step = await prepared(member, "my_memory", { ...base, action: "forget_all", text: "" });
+    expect(step).toMatchObject({ risk: "low", summary: `forget 3 notes about <@${member.id}>`, effect: { fanout: 1 } });
+    const gone = await callAs(world, member, "my_memory", { ...base, action: "forget_all", text: "" });
+    expect(gone.summary).toBe(`3 notes about <@${member.id}> forgotten.`);
+    expect(await all()).toEqual([]);
+    expect(await all(vip.id)).toHaveLength(1);
+    expect(await world.store.memories.count(world.away.guild.id, "self", member.id)).toBe(1);
+
+    await expect(undo(vip, gone)).rejects.toThrow(/Only the person/);
+    await undo(member, gone);
+    expect((await all()).sort((a, b) => a.id - b.id).map((row) => [row.text, row.originTainted])).toEqual([["one", false], ["two", true], ["three", false]]);
+    // only while there is room for all of them
+    const again = await callAs(world, member, "my_memory", { ...base, action: "forget_all", text: "" });
+    for (let n = 0; n < MAX_MEMORIES - 2; n++) await add({ text: `newer ${n}` });
+    await expect(undo(member, again)).rejects.toThrow(/already keep 30/);
+  });
+
   it("undoing a remember forgets it, undoing a forget brings it back as it was, and only for its owner", async () => {
     const { member, vip } = world.members;
     const made = await callAs(world, member, "my_memory", base);

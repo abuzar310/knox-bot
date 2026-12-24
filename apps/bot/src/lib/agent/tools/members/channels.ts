@@ -223,6 +223,7 @@ function readSetting(channel: GuildBasedChannel, setting: Setting): Scalar | und
 const sortedWith = (channel: GuildBasedChannel): string => (channel.type === ChannelType.GuildCategory ? "category" : `${channel.isVoiceBased() ? "voice" : "text"} ${channel.parentId}`);
 const placesOf = (channel: GuildBasedChannel): number => channel.guild.channels.cache.filter((c) => !c.isThread() && sortedWith(c) === sortedWith(channel)).size;
 const TOP_OR_BOTTOM = /^(top|bottom)$/i;
+const NO_CATEGORY = /^(none)?$/i;
 
 const YES = /^(true|yes|on|1)$/i;
 const NO = /^(false|no|off|0)$/i;
@@ -268,7 +269,7 @@ async function parseSetting(ctx: ToolContext, channel: GuildBasedChannel, settin
       return wholeNumber(value, "position (1 is the top; or say top or bottom)", 1, places) - 1;
     }
     case "category": {
-      if (!value || /^none$/i.test(value)) return "none";
+      if (NO_CATEGORY.test(value)) return "none";
       return (await resolveChannel(ctx, value, { kinds: ["category"], exact: true })).id;
     }
   }
@@ -414,6 +415,17 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     await requireSetting(ctx, channel, setting);
     const before = readSetting(channel, setting);
     if (before === undefined) throw new ToolRefusal("invalid", `<#${channel.id}> is a ${channelKind(channel)} channel; it has no ${WORDS[setting]}${VOICE_SETTINGS.includes(setting) ? " (only voice channels do)" : ""}.`);
+    const into = setting === "category" && !NO_CATEGORY.test(input.value.trim()) ? await categoryOrPending(ctx, input.value) : null;
+    if (into && "pending" in into) {
+      // prepared again, with every check, once the card has made it
+      return {
+        input: { channel: channel.id, setting, value: null, before, apart: false },
+        summary: `move <#${channel.id}> into the new category ${quoted(into.pending)}`,
+        risk: "low",
+        targets: [targetOf(channel), pendingTarget("category", into.pending)],
+        effect: settingEffect(setting, before, null),
+      };
+    }
     const value = await parseSetting(ctx, channel, setting, input.value);
     if (value === before) throw new ToolRefusal("invalid", `Nothing to change: the ${WORDS[setting]} of <#${channel.id}> is already that.`);
     const targets = [targetOf(channel)];

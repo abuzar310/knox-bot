@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, type World } from "../testing/fakes.js";
-import type { PlanRecord } from "../types.js";
-import { approvalCard, rowsOf } from "./cards.js";
+import type { NewActionRow, PlanRecord } from "../types.js";
+import { approvalCard, rowsOf, stopButton } from "./cards.js";
 import { interruptedCard, recoverAfterRestart } from "./recover.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
@@ -143,5 +143,57 @@ describe("after a restart", () => {
     expect(await recoverAfterRestart(w.client, later(), [])).toEqual({ plans: 1, actions: 0, undos: 0 });
     clearAgentRuntimeForTests();
     expect(await recoverAfterRestart(w.client, later())).toEqual({ plans: 0, actions: 0, undos: 0 });
+  });
+});
+
+describe("answers a restart cut off", () => {
+  const LINE = "A restart interrupted this. Ask again.";
+  const button = (customId: string) => ({ type: 1, components: [{ type: 2, style: 2, label: "Press", custom_id: customId }] });
+  const action = (over: Partial<NewActionRow> = {}): NewActionRow => ({ guildId: w.guild.id, channelId: w.channels.general.id, turnId: "t1", planId: null, step: 1, tool: "lock_channel", requesterId: w.members.mod.id, approverId: null, input: {}, summary: "Lock #general", risk: "notice", status: "running", error: null, resultSummary: null, undo: null, auditReason: "ZARU AI", targetIds: [], createdIds: [], ...over });
+
+  /** what ZARU had posted for turn t1 when the process ended */
+  const posted = async (content: string, over: { mode?: "agent" | "answer"; components?: unknown[]; embeds?: unknown[] } = {}): Promise<string> => {
+    const { mode = "agent", components = [rowsOf([stopButton("t", "t1")])[0]!.toJSON()], embeds = [] } = over;
+    const id = w.home.addMessage(w.channels.general.id, { authorId: w.discord.botId, content, components, embeds } as never);
+    await w.store.turns.start({ id: "t1", guildId: w.guild.id, channelId: w.channels.general.id, userId: w.members.mod.id, mode, entry: "zaru_word", parentTurnId: null, question: "lock this" });
+    await w.store.turns.linkMessages("t1", w.guild.id, w.channels.general.id, [id]);
+    return id;
+  };
+  const recovered = async (messageId: string) => {
+    w.rest.clear();
+    await recoverAfterRestart(w.client, later());
+    return w.rest.calls.filter((c) => c.method === "PATCH" && c.route.endsWith(`/messages/${messageId}`)).map((c) => c.body);
+  };
+
+  it("say so, with the steps that ran and their Undo", async () => {
+    const id = await posted("-# Looking things up…");
+    const undo = { tool: "lock_channel", data: {}, summary: "Unlock #general", fidelity: "full" as const };
+    const did = await w.store.actions.record(action({ undo }));
+    await w.store.actions.finish(did, w.guild.id, { status: "done", error: null, resultSummary: "ok", undo, createdIds: [], snapshot: null });
+    await w.store.actions.record(action({ step: 2, tool: "slowmode", summary: "Slow #general down" }));
+    // what a card did is on the card
+    await w.store.actions.record(action({ step: 3, planId: "p1", summary: "Ban @x" }));
+
+    const [body, ...more] = await recovered(id);
+    expect(more).toEqual([]);
+    expect(body.content).toBe(LINE);
+    const { description } = body.embeds[0];
+    expect(description).toContain("1. ✅ Lock #general");
+    expect(description).toMatch(/2\. ❔ Slow #general down.*may or may not/);
+    expect(description).not.toContain("Ban @x");
+    expect(body.components[0].components.map((c: any) => c.custom_id)).toEqual(["knox:ai:undo:t:t1"]);
+  });
+
+  it("keep the part that was written", async () => {
+    const [body] = await recovered(await posted("Black holes are places where\n-# …", { mode: "answer", components: [] }));
+    expect(body).toMatchObject({ content: `Black holes are places where\n-# ${LINE}`, embeds: [], components: [] });
+  });
+
+  it("leave a message alone that had become a card", async () => {
+    expect(await recovered(await posted("", { components: [button("knox:ai:ok:p1")], embeds: [{ type: "rich", title: "Approve?" }] }))).toEqual([]);
+  });
+
+  it("leave a message alone that had become an answer with steps", async () => {
+    expect(await recovered(await posted("Set.", { mode: "answer", components: [], embeds: [{ type: "rich", title: "Done" }] }))).toEqual([]);
   });
 });

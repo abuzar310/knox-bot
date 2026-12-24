@@ -6,7 +6,7 @@ import { tempVoiceChannels, tickets } from "@knox/db";
 import { isObfuscated } from "../../access-diff.js";
 import { aiReadSlot } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
-import { contextConfig, memberCanView, nonStaffCanView } from "../../gate.js";
+import { NO_SUCH_CHANNEL, contextConfig, memberCanView, nonStaffCanView } from "../../gate.js";
 import { canRead, canView, channelKind, discordCode, resolveChannel, resolveMember, resolveRole, resolveUser, type ChannelKind } from "../../resolve.js";
 import { cleanText, cut, namesBlock, oneLine, stripTrustedTags } from "../../sanitize.js";
 import type { AgentMode, JsonObject, JsonValue, ToolContext, ToolOutcome, UntrustedText } from "../../types.js";
@@ -85,9 +85,6 @@ export async function openPlaces(ctx: ToolContext, { threads = true }: { threads
     .sort((a, b) => position(a.parent, -1) - position(b.parent, -1) || position(a, 0) - position(b, 0) || (a.id < b.id ? -1 : 1));
 }
 
-/** true whichever of the two it is, so an answer can't tell that a hidden channel exists */
-export const NO_PLACE = "I can't find that among the channels we can both open.";
-
 /** the place a name fits when it may be of any kind, or null; an id or a mention already says which kind it is */
 async function placeOfAnyKind(ctx: ToolContext, ref: string): Promise<GuildBasedChannel | null> {
   if (/\d{17,20}/.test(ref)) return null;
@@ -106,11 +103,11 @@ export async function resolvePlace(ctx: ToolContext, ref: string, opts: { kinds?
   } catch (err) {
     if (!(err instanceof ToolRefusal) || err.code !== "not_found" || !err.reason.startsWith("I can't find")) throw err;
     const other = opts.kinds ? await placeOfAnyKind(ctx, ref) : null;
-    if (!other) throw new ToolRefusal("not_found", NO_PLACE);
+    if (!other) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
     const kind = kindOf(other);
     throw new ToolRefusal("invalid", `<#${other.id}> is a ${kind} channel; this needs ${opts.kinds!.join(" or ")}.${kind === "forum" || kind === "media" ? " Name one of its posts; list_channels shows the open ones." : ""}`);
   }
-  if (isObfuscated(channel)) throw new ToolRefusal("not_found", NO_PLACE);
+  if (isObfuscated(channel)) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
   return channel;
 }
 

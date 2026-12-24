@@ -306,6 +306,18 @@ describe("edit_channel", () => {
     expect(w.channels.general.position).toBe(0);
   });
 
+  it("can move a channel into a category an earlier step on the card creates", async () => {
+    const created = createdRegistry();
+    created.set("category", "Hangout", "pending");
+    const step = await w.prepare("edit_channel", edit(w.channels.general, "category", "Hangout"), w.members.admin, { created });
+    expect(step.prepared).toMatchObject({ risk: "low", summary: `move ${ch(w.channels.general)} into the new category "Hangout"` });
+    const made = w.home.addChannel({ name: "Hangout", type: ChannelType.GuildCategory });
+    created.set("category", "Hangout", made.id);
+    expect(await w.approve(step)).toMatchObject({ ok: true, line: `✅ done: move ${ch(w.channels.general)} into <#${made.id}>` });
+    expect(w.channels.general.parentId).toBe(made.id);
+    expect(await w.refusalCode("edit_channel", edit(w.channels.general, "category", "Nowhere"), w.members.admin)).toBe("not_found");
+  });
+
   it("says when more people see a channel than the category it moves into", async () => {
     const area = w.home.addChannel({ name: "Area", type: ChannelType.GuildCategory, overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }] });
     const note = "It keeps its own permissions, so more people can see it than its new category; ask me to sync it";

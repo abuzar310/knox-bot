@@ -10,10 +10,10 @@ import { ToolRefusal } from "../../errors.js";
 import { checkPostText, missingPermsLine } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
-import { discordCode } from "../../resolve.js";
+import { discordCode, requireSeen } from "../../resolve.js";
 import { label } from "../../sanitize.js";
 import type { AgentTool, JsonObject, JsonValue, Prepared, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { P, RESTORES, driftSince, readUndo, requireLatest, requireSeenId, requireServerPerms, settingTarget, shownLink } from "./shared.js";
+import { P, RESTORES, driftSince, readUndo, requireLatest, requireServerPerms, settingTarget, shownLink } from "./shared.js";
 
 type EmojiInput = { action: "add" | "delete"; name: string; image_url: string };
 type EmojiPlan = { action: "add"; name: string; image: string } | { action: "delete"; emojiId: string };
@@ -39,7 +39,7 @@ function findEmoji(ctx: ToolContext, raw: string): GuildEmoji {
   if (id) {
     const found = cache.get(id);
     if (!found) throw new ToolRefusal("not_found", "This server has no such emoji.");
-    if (/^\d+$/.test(want)) requireSeenId(ctx, id);
+    if (/^\d+$/.test(want)) requireSeen(ctx, id);
     return found;
   }
   const name = want.replace(/:/g, "");

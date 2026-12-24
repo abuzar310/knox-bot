@@ -106,6 +106,15 @@ describe("mass_role", () => {
     expect(step.prepared.warnings!.join("\n")).toMatch(/3 members skipped[\s\S]*1 member already had it/);
   });
 
+  it("counts who joined since the last look at the member list", async () => {
+    joined("n1", 1);
+    expect((await w.prepare("mass_role", mass({ joined_within_hours: 24, no_roles: true }), w.members.admin)).prepared.count).toBe(1);
+    const late = joined("late", 0);
+    const again = await w.prepare("mass_role", mass({ joined_within_hours: 24, no_roles: true }), w.members.admin);
+    expect(again.prepared.count).toBe(2);
+    expect(again.prepared.targets.map((t) => t.id)).toContain(late.id);
+  });
+
   it("takes a list instead of filters, and keeps the limit", async () => {
     const step = await w.prepare("mass_role", mass({ members: [`<@${w.members.member.id}>`, "vipuser"] }), w.members.admin);
     expect(step.prepared.summary).toBe(`give <@&${newbie}> to <@${w.members.member.id}> and <@${w.members.vip.id}> (from the list)`);

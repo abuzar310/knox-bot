@@ -246,6 +246,8 @@ export type ToolOutcome = {
   images?: ImageInput[];
   /** staff-only content. Agent mode: undefined counts as true (a read is sensitive unless it says false). */
   sensitive?: boolean;
+  /** undo_recent: it took back only the asker's own notes and reminders, which are nobody else's business */
+  personal?: boolean;
   /** channels whose content this result carries: the turn becomes sensitive when the reply channel's audience is wider (audienceCovers) */
   sourceChannelIds?: string[];
   /** how to reverse this; omitted for reads and irreversible steps */
@@ -423,6 +425,8 @@ export type ExecutedStep = {
   undoable: boolean;
   /** who gained or lost what: its effect's access lines, on a step that worked and had any */
   access?: string[];
+  /** as in ToolOutcome */
+  personal?: true;
 };
 
 /** why a step waits for the card: its risk, the turn read others' text, an earlier step already waits, or the turn forces cards */
@@ -564,6 +568,9 @@ export type TurnFinish = {
  */
 export type TurnRow = NewTurn & Partial<TurnFinish> & { createdAt: Date };
 
+/** a turn that was running when the process ended, and the messages it had posted by then */
+export type CutOffTurn = { id: string; guildId: string; mode: AgentMode; messages: Array<{ channelId: string; messageId: string }> };
+
 export type MemoryScope = "self" | "server";
 export type MemoryAudience = "public" | "staff";
 
@@ -596,14 +603,14 @@ export interface AgentStore {
     linkMessages(turnId: string, guildId: string, channelId: string, messageIds: string[]): Promise<void>;
     byMessage(guildId: string, messageId: string): Promise<TurnRow | null>;
     get(guildId: string, id: string): Promise<TurnRow | null>;
-    /** UTC day counts for caps */
     /** one person's finished turns of the last `sinceMinutes`, newest first */
     recent(guildId: string, filter: { userId: string; mode: AgentMode; sinceMinutes: number; limit: number }): Promise<TurnRow[]>;
+    /** UTC day counts for caps */
     countToday(guildId: string, userId: string, mode: AgentMode): Promise<{ turns: number; searchTurns: number }>;
     /** UTC day totals for the guild */
     guildToday(guildId: string): Promise<{ costUsd: number; webSearches: number }>;
-    /** turns with no status that started before `before` (a restart) become "failed", and count as tainted and sensitive */
-    failInterrupted(before: Date): Promise<number>;
+    /** turns with no status that started before `before` (a restart) become "failed", count as tainted and sensitive, and are returned (to edit their messages) */
+    failInterrupted(before: Date): Promise<CutOffTurn[]>;
   };
   plans: {
     create(plan: NewPlan): Promise<PlanRecord>;
@@ -614,9 +621,9 @@ export interface AgentStore {
     /** pending → cancelled, only for the requester */
     cancel(id: string, guildId: string, userId: string): Promise<boolean>;
     get(guildId: string, id: string): Promise<PlanRecord | null>;
-    /** pending plans past expiresAt (database clock) become "expired" and are returned (to edit their cards) */
     /** one person's plans made in the last `sinceMinutes`, newest first; a pending one past expiresAt (database clock) comes back as "expired" */
     recent(guildId: string, filter: { requesterId: string; sinceMinutes: number; limit: number }): Promise<PlanRecord[]>;
+    /** pending plans past expiresAt (database clock) become "expired" and are returned (to edit their cards) */
     expireDue(): Promise<PlanRecord[]>;
     /** running plans claimed before `before` (a restart) become "failed" with "interrupted by a restart" and are returned */
     failInterrupted(before: Date): Promise<PlanRecord[]>;

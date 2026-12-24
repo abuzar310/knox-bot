@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Agent, setGlobalDispatcher } from "undici";
 import { ActivityType, Events, type Message } from "discord.js";
-import { eq } from "drizzle-orm";
+import { eq, notInArray } from "drizzle-orm";
 import { applyMigrations, createDb, guilds } from "@knox/db";
 import { acquireInstanceLock, type InstanceLock } from "./lib/instance-lock.js";
 import { KnoxClient } from "./client.js";
@@ -332,6 +332,16 @@ client.once(Events.ClientReady, async (readyClient) => {
     await attachPlayer(client);
   } catch (error) {
     logger.error({ err: error }, "music player failed to start");
+  }
+  // a server that removed ZARU while it wasn't running sent no GuildDelete. READY names every server it is still in,
+  // one in an outage included
+  const here = [...readyClient.guilds.cache.keys()];
+  if (here.length) {
+    await client.db
+      .update(guilds)
+      .set({ ownerId: "unknown" })
+      .where(notInArray(guilds.id, here))
+      .catch((error) => logger.warn({ err: error }, "could not mark the servers ZARU has left"));
   }
   for (const guild of readyClient.guilds.cache.values()) {
     await upsertGuild(client, {

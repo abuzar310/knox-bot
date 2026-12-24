@@ -26,7 +26,7 @@ import { agentRuntime } from "./runtime.js";
 import { cut } from "./sanitize.js";
 import { contextBaseFor, createdRegistry, makeToolContext, prepareCall } from "./step.js";
 import type { AgentMode, AgentRuntime, Asker, PlanRecord, TurnEntry, TurnFinish, TurnResult } from "./types.js";
-import { NO_PINGS, isPersonal } from "./ui/cards.js";
+import { NO_PINGS, wasPersonal } from "./ui/cards.js";
 import { HELD_NOTICE } from "./ui/leak-guard.js";
 import { resetPlansForTests, stopAllPlans, stopReason } from "./ui/plan-runner.js";
 import { registerRunningTurn, runningPlansOf } from "./ui/running.js";
@@ -58,13 +58,14 @@ function whoIs(config: Config, member: GuildMember, channelId: string, entry: Tu
   let mode: AgentMode = entry === "ai_channel" || denied ? "answer" : asker.mode;
   // nothing older answers /ask or a reply, so where staff turns are switched off they get answers like everyone
   if (mode === "agent" && (entry === "slash_ask" || entry === "reply") && !agentEnabledFor("agent")) mode = "answer";
-  const held = mode === "answer" ? heldBack(member, asker, config.settings.moderation, Date.now()) : null;
+  // decided before anything is said, so a raider learns nothing (§3.2 step 4)
+  const held = mode === "answer" ? heldBack(member, asker, config.settings, Date.now()) : null;
   return {
     asker: { ...asker, mode },
     mode,
     enabled: agentEnabledFor(mode),
     blocked: mode === "answer" && !asker.isGuildOwner && overrideDecision(member, "ask", config.overrides) === "deny",
-    heldBack: held ? capLine(held.reason, held.until) : null,
+    heldBack: held && capLine(held.reason, held.retryAt),
   };
 }
 
@@ -304,7 +305,7 @@ function openStreamer(turn: Turn, turnId: string): Opened {
     gone = question.gone;
     target = { kind: "reply", message: noting(question.message, "reply", posted) };
   } else {
-    // staff may well delete their own order with it ("clear the last 20 messages")
+    // staff may delete their own order while ZARU works
     target = { kind: "reply", message: noting(source.message, "reply", posted) };
   }
   const { blockedWords } = config.settings.moderation;
@@ -474,7 +475,7 @@ async function close(turn: Turn, turnId: string, streamer: TurnStreamer, result:
   if (posted.messageIds.length) {
     await store.turns.linkMessages(turnId, guild.id, channel.id, posted.messageIds).catch((err: unknown) => logger.warn({ err, turnId }, "the messages of an AI answer could not be stored: replies continue it only until a restart"));
   }
-  const lines = result.executed.filter((step) => !isPersonal(step.tool)).map((step) => step.line);
+  const lines = result.executed.filter((step) => !wasPersonal(step)).map((step) => step.line);
   if (lines.length) await postAuditLog(guild, settings, { title: "steps done", askerId: who.asker.userId, turnId, lines });
 }
 

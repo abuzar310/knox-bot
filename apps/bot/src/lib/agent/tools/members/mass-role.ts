@@ -136,8 +136,9 @@ async function pick(ctx: ToolContext, input: MassInput): Promise<{ members: Guil
     ...(input.no_roles ? ["with no roles"] : []),
     ...(input.no_avatar ? ["with no avatar"] : []),
   ];
-  const all = await fetchAllMembers(ctx.guild);
-  const members = [...all.values()].filter(
+  await fetchAllMembers(ctx.guild);
+  // the list is asked for once a minute at most; the cache it fills also knows who joined or left since
+  const members = [...ctx.guild.members.cache.values()].filter(
     (m) =>
       (!input.joined_within_hours || (m.joinedTimestamp !== null && now - m.joinedTimestamp <= input.joined_within_hours * HOUR_MS)) &&
       (!input.account_younger_than_days || now - m.user.createdTimestamp < input.account_younger_than_days * DAY_MS) &&

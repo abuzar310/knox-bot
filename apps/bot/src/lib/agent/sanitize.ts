@@ -21,9 +21,15 @@ const SELECTORS = /[\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u{E0000}-\u{E007F}]/gu;
 /** blank letters that render as nothing and are used to make names and text look empty (Hangul fillers, CGJ) */
 const BLANKS = /[\u034F\u115F\u1160\u3164\uFFA0]/g;
 
+/** small raised digits and signs, which NFKC would write as plain ones: 12² must not read as 122 */
+const RAISED = /[\u00B2\u00B3\u00B9\u2070\u2074-\u207E]+/g;
+/** "½" and the like, which NFKC writes as 1⁄2: 5½ must not read as 51⁄2 */
+const FRACTION_AFTER_DIGIT = /(?<=\d)(?=[\u00BC-\u00BE\u2150-\u215E\u2189])/g;
+
 /** NFKC; strips control, format (Cf), private-use (Co), Unicode tag and variation-selector characters; cuts to max */
 export function cleanText(text: string, max: number = CLEAN_MAX): string {
-  let out = String(text ?? "").normalize("NFKC");
+  let out = String(text ?? "").replace(RAISED, (power, at: number, all: string) => (/[\p{L}\p{N})\]]/u.test(all[at - 1] ?? "") ? `^${power}` : power));
+  out = out.replace(FRACTION_AFTER_DIGIT, " ").normalize("NFKC");
   out = out.replace(/\r\n?/g, "\n").replace(/\t/g, " ");
   out = out.replace(INVISIBLE, (ch) => (ch === "\n" ? ch : "")).replace(SELECTORS, "").replace(BLANKS, "");
   return cut(out, max);
