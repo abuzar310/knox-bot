@@ -232,6 +232,13 @@
       "when": 1798118323649,
       "tag": "0032_ai_agent",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1798137043030,
+      "tag": "0033_ai_wave2",
+      "breakpoints": true
     }
   ]
 }
