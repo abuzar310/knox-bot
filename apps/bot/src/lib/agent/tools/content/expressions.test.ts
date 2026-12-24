@@ -1,0 +1,76 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { downloadImage } from "../../../assistant/image.js";
+import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { ZARU_PERMS } from "../../testing/fakes.js";
+import { addEmoji, contentWorld, perform, picture, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
+
+vi.mock("../../../assistant/image.js", async (original) => ({ ...(await original<object>()), downloadImage: vi.fn(async () => ({ bytes: Buffer.from("png"), type: "image/png" })) }));
+vi.mock("../../../safe-url.js", async (original) => {
+  const real = await original<{ isSafePublicUrl(url: string): Promise<boolean> }>();
+  return { ...real, isSafePublicUrl: async (url: string) => /^https?:\/\/cdn\.example\.com\//.test(url) || real.isSafePublicUrl(url) };
+});
+
+let w: ContentWorld;
+beforeEach(() => {
+  w = contentWorld();
+  vi.mocked(downloadImage).mockClear();
+});
+afterEach(clearAgentRuntimeForTests);
+
+const add = (over: object = {}) => ({ action: "add", name: ":Pepe Sad:", image_url: "https://cdn.example.com/p.png", ...over });
+const remove = (name: string) => ({ action: "delete", name, image_url: "" });
+
+describe("emoji", () => {
+  it("adds one from a link, and the Undo deletes it", async () => {
+    const done = await perform(w, "emoji", w.members.admin, add());
+    expect(done.prepared).toMatchObject({ risk: "low", creates: [{ kind: "emoji", name: "Pepe_Sad" }] });
+    // checked before the card, downloaded once, when it runs
+    expect(downloadImage).toHaveBeenCalledTimes(1);
+    expect(w.rest.find("POST", /emojis$/)).toMatchObject({ body: { name: "Pepe_Sad", image: expect.stringMatching(/^data:/) }, reason: expect.stringMatching(/^ZARU AI · /) });
+    const { id } = done.outcome!.created![0]!;
+    const back = await takeBack(w, done.row!.id, w.members.admin);
+    expect(back.prepared).toMatchObject({ risk: "low", targets: [{ kind: "emoji", id }] });
+    expect(w.rest.find("DELETE", new RegExp(`/emojis/${id}$`))).toBeDefined();
+  });
+
+  it("won't undo once someone renamed it", async () => {
+    const done = await perform(w, "emoji", w.members.admin, add());
+    const id = done.outcome!.created![0]!.id;
+    w.rest.on("GET", /\/emojis\/\d+$/, () => ({ id, name: "other", roles: [], managed: false, animated: false, available: true }));
+    expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: false, error: expect.stringContaining("Changed since") });
+  });
+
+  it("takes only the asker's own picture or a public link", async () => {
+    expect((await step(w, "emoji", w.members.admin, add({ image_url: "" }), { attachments: [picture(w.members.admin)] })).input).toMatchObject({ image: expect.stringContaining("cat.png") });
+    expect(await refusal(w, "emoji", w.members.admin, add({ image_url: "" }), { attachments: [picture(w.members.member)] })).toMatch(/Attach/);
+    expect(await refusal(w, "emoji", w.members.admin, add({ image_url: "" }), { attachments: [picture(w.members.admin, { size: 300_000 })] })).toMatch(/256 KB/);
+    for (const image_url of ["http://cdn.example.com/p.png", "https://127.0.0.1/p.png", "https://169.254.169.254/latest"]) expect(await refusal(w, "emoji", w.members.admin, add({ image_url }))).toMatch(/public https/);
+  });
+
+  it("deletes the named one after a card, with no Undo", async () => {
+    const id = addEmoji(w, "old_one");
+    const done = await perform(w, "emoji", w.members.admin, remove(":old_one:"));
+    expect(done.prepared).toMatchObject({ risk: "confirm", effect: { destroys: true }, irreversible: expect.any(String), targets: [{ kind: "emoji", id }] });
+    expect(w.rest.find("DELETE", new RegExp(`/emojis/${id}$`))!.reason).toMatch(/^ZARU AI · /);
+    expect(done.outcome!.undo).toBeUndefined();
+  });
+
+  it("asks which one when two share a name, and never touches an integration's", async () => {
+    addEmoji(w, "twin");
+    const second = addEmoji(w, "twin");
+    expect(await refusal(w, "emoji", w.members.admin, remove("twin"))).toMatch(/Several/);
+    expect((await step(w, "emoji", w.members.admin, remove(`<:twin:${second}>`))).targets[0]!.id).toBe(second);
+    addEmoji(w, "twitch", { managed: true });
+    expect(await refusal(w, "emoji", w.members.admin, remove("twitch"))).toMatch(/integration/);
+    expect(await refusal(w, "emoji", w.members.admin, remove("nothing"))).toMatch(/no emoji/);
+  });
+
+  it("needs Create Expressions to add and Manage Expressions to delete, for both", async () => {
+    addEmoji(w, "old_one");
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild", "CreateGuildExpressions"]);
+    expect((await step(w, "emoji", w.members.admin, add())).risk).toBe("low");
+    expect(await refusal(w, "emoji", w.members.admin, remove("old_one"))).toMatch(/^You need/);
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((p) => p !== "CreateGuildExpressions"));
+    expect(await refusal(w, "emoji", w.members.admin, add())).toMatch(/ZARU/);
+  });
+});

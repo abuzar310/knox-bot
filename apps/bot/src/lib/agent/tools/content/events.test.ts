@@ -1,0 +1,67 @@
+import { ChannelType, GuildScheduledEventEntityType } from "discord.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { ZARU_PERMS } from "../../testing/fakes.js";
+import { contentWorld, perform, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
+
+let w: ContentWorld;
+beforeEach(() => {
+  w = contentWorld();
+});
+afterEach(clearAgentRuntimeForTests);
+
+const inHours = (hours: number) => new Date(Math.floor(Date.now() / 1000) * 1000 + hours * 3_600_000).toISOString();
+const event = (over: object = {}) => ({ name: "Game night", start: inHours(5), minutes: 90, channel: "", location: "the park", description: "Bring snacks", ...over });
+
+describe("create_event", () => {
+  it("creates it and is undone by deleting it, while it hasn't started", async () => {
+    const start = inHours(5);
+    const done = await perform(w, "create_event", w.members.admin, event({ start }));
+    expect(done.prepared).toMatchObject({ risk: "low", text: "Game night\nthe park\nBring snacks" });
+    const call = w.rest.find("POST", /scheduled-events/)!;
+    expect(call.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.admin.id}`));
+    expect(call.body).toMatchObject({ name: "Game night", entity_type: GuildScheduledEventEntityType.External, entity_metadata: { location: "the park" }, scheduled_start_time: start, scheduled_end_time: new Date(Date.parse(start) + 90 * 60_000).toISOString() });
+    const { id } = done.outcome!.created![0]!;
+    const back = await takeBack(w, done.row!.id, w.members.admin);
+    expect(back.prepared).toMatchObject({ risk: "low", targets: [{ kind: "event", id }] });
+    expect(w.events.size).toBe(0);
+  });
+
+  it("leaves an event that has started, or is gone, alone", async () => {
+    const done = await perform(w, "create_event", w.members.admin, event());
+    const row = [...w.events.values()][0]!;
+    row.status = 2;
+    expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: false, error: expect.stringContaining("already started") });
+    w.events.clear();
+    expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: false, error: expect.stringContaining("already gone") });
+  });
+
+  it("checks Create Events for the asker and for ZARU, not Manage Events", async () => {
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild", "ManageEvents"]);
+    expect(await refusal(w, "create_event", w.members.admin, event())).toMatch(/You need \*\*Create Events/);
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild", "CreateEvents"]);
+    expect((await step(w, "create_event", w.members.admin, event())).risk).toBe("low");
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((p) => p !== "CreateEvents"));
+    expect(await refusal(w, "create_event", w.members.admin, event())).toMatch(/ZARU.*Create Events/);
+  });
+
+  it("takes a voice or stage channel the asker can join, or a place, never both", async () => {
+    const stage = w.home.addChannel({ name: "Town Hall", type: ChannelType.GuildStageVoice });
+    await perform(w, "create_event", w.members.admin, event({ channel: "Town Hall", location: "" }));
+    expect(w.rest.find("POST", /scheduled-events/)!.body).toMatchObject({ channel_id: stage.id, entity_type: GuildScheduledEventEntityType.StageInstance });
+    expect(await refusal(w, "create_event", w.members.admin, event({ channel: "Lounge" }))).toMatch(/either/);
+    expect(await refusal(w, "create_event", w.members.admin, event({ location: "" }))).toMatch(/either/);
+    expect(await refusal(w, "create_event", w.members.admin, event({ channel: "general", location: "" }))).toMatch(/can't find|voice/);
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild", "CreateEvents"]);
+    w.home.addChannel({ name: "Closed", type: ChannelType.GuildVoice, overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }] });
+    expect(await refusal(w, "create_event", w.members.admin, event({ channel: "Closed", location: "" }))).toMatch(/can't find|no channel/i);
+  });
+
+  it("wants a real time with its offset, and clean text", async () => {
+    expect(await refusal(w, "create_event", w.members.admin, event({ start: "tomorrow" }))).toMatch(/date and time/);
+    expect(await refusal(w, "create_event", w.members.admin, event({ start: "2030-01-01T18:00:00" }))).toMatch(/offset/);
+    expect(await refusal(w, "create_event", w.members.admin, event({ start: inHours(-1) }))).toMatch(/already past/);
+    expect(await refusal(w, "create_event", w.members.admin, event({ description: "join https://dlscord-gift.com/x" }))).toMatch(/scam/);
+    expect(await refusal(w, "create_event", w.members.admin, event({ minutes: 5 }))).toMatch(/15 minutes/);
+  });
+});
