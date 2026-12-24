@@ -1,9 +1,10 @@
 // What ZARU knows about its own commands and about this server (design.md §2.1): find_command and server_faq. The
 // commands are ZARU's own text. Server knowledge is plain data only when the guild owner or the asker wrote it;
 // everything else (facts by other staff, the rules channel, the welcome and onboarding text) is untrusted.
-import { ApplicationCommandOptionType, ChannelType, type GuildBasedChannel, type GuildTextBasedChannel } from "discord.js";
+import { ApplicationCommandOptionType, ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildTextBasedChannel } from "discord.js";
 import { z } from "zod";
 import { hasMinRank } from "@knox/shared";
+import { overrideDecision } from "../../../../permissions/resolve.js";
 import { COMMAND_ALIASES } from "../../../command-aliases.js";
 import { ToolRefusal } from "../../errors.js";
 import { contextConfig, nonStaffCanView } from "../../gate.js";
@@ -15,13 +16,18 @@ import { BOTH_MODES, Places, count, flat, found, lean, mayRead, openPlace, optio
 // ───────────────────────────────────────────────────────────── words
 
 const STOP_WORDS = new Set(
-  "a an and any are as at be but by can could do does for from get give go had has have he her him his how i if in is it its know let like make me my need no not of on or our please see she should so some someone tell than that the their them then there these they this to up us use using want was way we what when where which who why will with work works would you your".split(" "),
+  "a an and any are as at be but by can could do does for from get give go had has have he her him his how i if in is it its know let like make me my need no not of on or our please see she should so some someone tell than that the their them then there these they this to up us use using want was way we what when where which who why will with work works would you your".split(" ").concat(
+    "है हैं हो का की के को में से पर और या यह वह ये वे मैं हम तुम आप मुझे क्या कब कैसे कहाँ कहां कौन".split(" "),
+  ),
 );
+/** nothing on its own in a question about the server, but what somebody wants to do when they look for a command */
+const DEEDS = new Set(["give"]);
 
 /** the words of a text that can mean something, cut to a rough stem so "warnings" finds "warn" */
-function stems(text: string, keepAll = false): string[] {
-  const words = flat(text, 4_000).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  const meaning = words.filter((word) => word.length > 1 && !STOP_WORDS.has(word));
+function stems(text: string, keepAll = false, alsoMeans?: ReadonlySet<string>): string[] {
+  // a word may hold marks: Hindi vowel signs, accents typed as their own character
+  const words = flat(text, 4_000).toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu) ?? [];
+  const meaning = words.filter((word) => word.length > 1 && (!STOP_WORDS.has(word) || alsoMeans?.has(word)));
   // "how do I work" is only stop words: then every word counts
   const kept = keepAll || meaning.length ? (keepAll ? words : meaning) : words;
   return kept.map((word) => (word.length > 5 ? word.replace(/(?:ings?|ed|ies|es|s)$/, "") : word.length > 3 ? word.replace(/s$/, "") : word));
@@ -36,6 +42,20 @@ type CommandJson = { name: string; description?: string; options?: OptionJson[] 
 type Usage = { path: string; does: string; options: OptionJson[]; moduleId: string; rank: Parameters<typeof hasMinRank>[1] };
 
 const MAX_COMMANDS = 10;
+
+const manages = (ctx: ToolContext) => ctx.member.permissions.has(PermissionFlagsBits.ManageGuild);
+const isAdmin = (ctx: ToolContext) => hasMinRank(ctx.rank, "admin");
+/** the subcommands that ask for more than their command does, as [what they need, who has it, their paths or the start of them] */
+export const STAFF_PARTS: ReadonlyArray<readonly [needs: string, has: (ctx: ToolContext) => boolean, paths: readonly string[]]> = [
+  ["ZARU's admin rank", isAdmin, ["eco manage", "eco salary", "eco config", "eco add-money", "eco remove-money"]],
+  ["Manage Server or ZARU's admin rank", (ctx) => manages(ctx) || isAdmin(ctx), ["shop add", "shop remove", "confess channel", "confess off", "confess lookup"]],
+  ["Manage Server", manages, ["lottery start", "lottery draw", "birthday channel", "case manual", "quarantine setup", "decancer auto", "modmail set", "modmail off", "ticket panel", "ticket topics"]],
+  ["Manage Server and ZARU's admin rank", (ctx) => manages(ctx) && isAdmin(ctx), ["music room", "music stay"]],
+];
+/** what a command's one description leaves out, by path */
+export const COMMAND_NOTES: Record<string, string> = { prefix: "anyone can see it; changing it needs ZARU's admin rank" };
+/** more words people use for what a command does, by path; only searched, never shown as a short form */
+export const ALSO_CALLED: Record<string, string> = { "eco pay": "transfer send coins money" };
 
 /** every command and subcommand ZARU really has */
 function usages(ctx: ToolContext): Usage[] {
@@ -59,8 +79,8 @@ for (const [word, path] of Object.entries(COMMAND_ALIASES)) aliasesOf.set(path, 
 
 function scoreOf(usage: Usage, wanted: readonly string[], asked: string): number {
   const names = stems(usage.path.replace(/-/g, " "), true);
-  const short = (aliasesOf.get(usage.path) ?? []).flatMap((alias) => stems(alias.replace(/-/g, " "), true));
-  const does = stems(usage.does);
+  const short = [...(aliasesOf.get(usage.path) ?? []).map((alias) => alias.replace(/-/g, " ")), ALSO_CALLED[usage.path] ?? ""].flatMap((words) => stems(words, true));
+  const does = stems(usage.does, false, DEEDS);
   const options = usage.options.flatMap((option) => stems(option.name, true));
   let score = 0;
   for (const word of wanted) {
@@ -88,22 +108,26 @@ const findCommand = readTool<{ query: string }>({
   botPerms: [],
   async run(input, ctx) {
     const asked = flat(input.query, 200).toLowerCase().replace(/^[/!?.]+/, "");
-    const wanted = [...new Set(stems(asked))];
+    const wanted = [...new Set(stems(asked, false, DEEDS))];
     if (!wanted.length) throw new ToolRefusal("invalid", "Say what the command should do, in a few words.");
     const prefix = ctx.settings.features.commandPrefix;
     const flags = ctx.settings.moduleFlags as Record<string, boolean | undefined>;
+    const overrides = [...(contextConfig(ctx)?.overrides ?? [])];
     const hits = usages(ctx)
       .map((usage) => {
-        const allowed = hasMinRank(ctx.rank, usage.rank);
+        // as when it is typed: the owner may always, then a /safety rule decides, then the rank; the part's own check comes on top
+        const rule = ctx.member.id === ctx.guild.ownerId ? "allow" : overrideDecision(ctx.member, usage.path.split(" ")[0]!, overrides);
+        const part = STAFF_PARTS.find(([, , paths]) => paths.some((path) => usage.path === path || usage.path.startsWith(`${path} `)));
+        const allowed = (rule ? rule === "allow" : hasMinRank(ctx.rank, usage.rank)) && (!part || part[1](ctx));
         const on = flags[usage.moduleId] !== false;
-        return { usage, allowed, on, score: scoreOf(usage, wanted, asked) * (allowed && on ? 1 : 0.6) };
+        return { usage, allowed, on, needs: part?.[0], score: scoreOf(usage, wanted, asked) * (allowed && on ? 1 : 0.6) };
       })
       .filter((hit) => hit.score > 0)
       .sort((a, b) => b.score - a.score || (a.usage.path < b.usage.path ? -1 : 1));
     // a weak match on one stray word is noise next to a real one
     const best = hits[0]?.score ?? 0;
     const shown = hits.filter((hit) => hit.score >= best * 0.34).slice(0, MAX_COMMANDS);
-    const rows = shown.map(({ usage, allowed, on }) => {
+    const rows = shown.map(({ usage, allowed, on, needs }) => {
       const args = usage.options.map((option) => (option.required ? `<${option.name}>` : `[${option.name}]`)).join(" ");
       const short = (aliasesOf.get(usage.path) ?? []).slice().sort((a, b) => a.length - b.length || (a < b ? -1 : 1));
       return lean({
@@ -111,7 +135,9 @@ const findCommand = readTool<{ query: string }>({
         typed: `${prefix}${usage.path}${args ? ` ${args}` : ""}`,
         shortForms: short.length ? short.slice(0, 3).map((word) => `${prefix}${word}`) : undefined,
         does: usage.does,
-        needsRank: usage.rank === "member" ? undefined : usage.rank,
+        needsRank: usage.rank === "member" || (allowed && !hasMinRank(ctx.rank, usage.rank)) ? undefined : usage.rank,
+        alsoNeeds: needs,
+        note: COMMAND_NOTES[usage.path],
         askerMayUse: allowed ? undefined : false,
         moduleOff: on ? undefined : usage.moduleId,
       });
@@ -147,7 +173,8 @@ type Snippet = {
   factId?: number;
 };
 
-type Kept = { at: number; rules: { channelId: string; posts: Array<{ text: string; authorId: string }> } | null; welcome: Array<{ text: string; channelIds: string[]; about: string }> };
+type Rules = { posts: Array<{ text: string; authorId: string }>; /** there may be more in the channel */ cut: boolean };
+type Kept = { at: number; rules: (Rules & { channelId: string }) | null; welcome: Array<{ text: string; channelIds: string[]; about: string }> };
 const kept = new Map<string, Kept>();
 
 /** tests only */
@@ -159,29 +186,34 @@ function rulesChannelOf(ctx: ToolContext): string | null {
   return ctx.settings.features.rulesChannelId ?? ctx.guild.rulesChannelId ?? null;
 }
 
-/** the rules channel's pins, else its first posts, cut to 1,500 characters in all */
-async function readRules(ctx: ToolContext, channel: GuildTextBasedChannel): Promise<Array<{ text: string; authorId: string }>> {
+/** the rules channel's pins, else its first posts, cut to 1,500 characters in all; null when Discord didn't give them */
+async function readRules(ctx: ToolContext, channel: GuildTextBasedChannel): Promise<Rules | null> {
   const pins = await tryDiscordRead(ctx, "the rules", () => channel.messages.fetchPins({ limit: RULES_MESSAGES }));
   let posts = (pins?.items ?? []).map((pin) => pin.message);
+  let cut = pins?.hasMore ?? false;
   if (!posts.some((message) => message.content || message.embeds.length)) {
     const first = await tryDiscordRead(ctx, "the rules", () => channel.messages.fetch({ limit: RULES_MESSAGES, after: "0", cache: false }));
     posts = [...(first?.values() ?? [])];
+    cut = posts.length >= RULES_MESSAGES;
+    if (!posts.length && !(pins && first)) return null;
   }
   posts.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-  const out: Array<{ text: string; authorId: string }> = [];
+  const out: Rules["posts"] = [];
   let room = RULES_MAX;
   for (const message of posts) {
     const said = [message.content, ...message.embeds.flatMap((embed) => [embed.title, embed.description, ...embed.fields.map((field) => `${field.name}: ${field.value}`)])].filter(Boolean).join("\n");
     // each rule its own line, so a question finds the one it is about
     for (const line of said.split(/\n+/)) {
-      if (room <= 0) return out;
+      const whole = flat(line, 4_000);
+      if (whole.length < 3) continue;
+      if (room <= 0) return { posts: out, cut: true };
       const text = flat(line, Math.min(400, room));
-      if (text.length < 3) continue;
+      if (text.length < whole.length) cut = true;
       room -= text.length;
       out.push({ text, authorId: message.author.id });
     }
   }
-  return out;
+  return { posts: out, cut };
 }
 
 /** the welcome screen and the onboarding questions, when the server has them */
@@ -206,26 +238,40 @@ async function publicText(ctx: ToolContext, rules: GuildBasedChannel | null): Pr
   const fresh = known && Date.now() - known.at < FAQ_TTL_MS ? known : null;
   // the rules are read for the first asker who can open them; the cache never decides who may see them
   if (fresh && (!rules || fresh.rules?.channelId === rules.id)) return fresh;
+  const read = rules?.isTextBased() ? await readRules(ctx, rules) : null;
   const made: Kept = {
     at: fresh?.at ?? Date.now(),
-    rules: rules?.isTextBased() ? { channelId: rules.id, posts: await readRules(ctx, rules) } : (fresh?.rules ?? null),
+    // rules that couldn't be read are asked for again next time
+    rules: rules ? read && { channelId: rules.id, ...read } : (fresh?.rules ?? null),
     welcome: fresh?.welcome ?? (await readWelcome(ctx)),
   };
+  // a stopped turn read nothing: that says nothing about the server
+  if (ctx.signal.aborted) return made;
   if (kept.size >= CACHED_GUILDS) kept.clear();
   kept.set(ctx.guild.id, made);
   return made;
 }
 
-async function snippets(ctx: ToolContext): Promise<Snippet[]> {
+type Known = {
+  known: Snippet[];
+  /** the rules channel, when only the start of it was read */
+  cutRules: GuildBasedChannel | null;
+  /** what couldn't be read just now */
+  unread: string[];
+};
+
+async function snippets(ctx: ToolContext): Promise<Known> {
   const out: Snippet[] = [];
+  const unread: string[] = [];
   const staff = staffTurn(ctx);
   const { guild } = ctx;
   if (staff) {
     // only the guild owner can teach ZARU these, and they may be about the staff
     for (const lesson of ctx.settings.features.staffLessons) out.push({ kind: "lesson", source: "the owner's lessons", text: flat(lesson.text, 400), trusted: true, staffOnly: true });
   }
-  const facts = await optional(ctx, "the server facts", ctx.store.memories.list(guild.id, "server", null, { limit: MAX_FACTS, ...(staff ? {} : { audience: "public" as const }) }), []);
-  for (const fact of facts) {
+  const facts = await optional(ctx, "the server facts", ctx.store.memories.list(guild.id, "server", null, { limit: MAX_FACTS, ...(staff ? {} : { audience: "public" as const }) }), null);
+  if (!facts) unread.push("the saved server facts");
+  for (const fact of facts ?? []) {
     if (fact.guildId !== guild.id || fact.scope !== "server" || (!staff && fact.audience !== "public")) continue;
     const own = !fact.originTainted && (fact.authorId === guild.ownerId || fact.authorId === ctx.member.id);
     out.push({ kind: "fact", factId: fact.id, source: `server fact #${fact.id}`, text: flat(fact.text, 500), trusted: own, staffOnly: fact.audience === "staff", authorId: fact.authorId });
@@ -233,6 +279,7 @@ async function snippets(ctx: ToolContext): Promise<Snippet[]> {
   const place = await openPlace(ctx, rulesChannelOf(ctx));
   const rules = place && place.isTextBased() && place.type !== ChannelType.GuildVoice && (await mayRead(ctx, place)) ? place : null;
   const text = await publicText(ctx, rules);
+  if (rules && !text.rules) unread.push("the rules channel");
   if (rules && text.rules?.channelId === rules.id) {
     for (const post of text.rules.posts) out.push({ kind: "rules", source: `<#${rules.id}>`, text: post.text, trusted: false, staffOnly: false, about: "rule rules allowed", authorId: post.authorId, channel: rules });
   }
@@ -245,7 +292,13 @@ async function snippets(ctx: ToolContext): Promise<Snippet[]> {
     }
     out.push({ kind: "welcome", source: "the welcome and onboarding text", text: line.text, trusted: false, staffOnly: false, about: line.about, channel });
   }
-  return out;
+  return { known: out, cutRules: rules && text.rules?.cut ? rules : null, unread };
+}
+
+/** snippets from one place as one, a line each */
+function oneNote(parts: readonly Snippet[]): Snippet {
+  const [first] = parts as [Snippet];
+  return { ...first, text: parts.map((part) => part.text).join("\n"), authorId: parts.every((part) => part.authorId === first.authorId) ? first.authorId : undefined };
 }
 
 const serverFaq = readTool<{ query: string }>({
@@ -261,24 +314,34 @@ const serverFaq = readTool<{ query: string }>({
   botPerms: [],
   async run(input, ctx) {
     const wanted = [...new Set(stems(input.query))];
-    const all = await snippets(ctx);
-    const ranked = all
+    const { known, cutRules, unread } = await snippets(ctx);
+    const ranked = known
       .map((snippet, order) => {
         const words = stems(snippet.text);
         const about = stems(snippet.about ?? "", true);
         let score = 0;
+        /** it is about one of the words, not only about rules (or welcomes) in general */
+        let said = false;
         for (const word of wanted) {
-          if (words.includes(word)) score += 3;
-          else if (words.some((said) => near(word, said))) score += 2;
-          else if (about.includes(word)) score += 1;
+          const points = words.includes(word) ? 3 : words.some((one) => near(word, one)) ? 2 : 0;
+          if (points && !about.includes(word)) said = true;
+          score += points || (about.includes(word) ? 1 : 0);
         }
-        return { snippet, order, score };
+        return { snippet, order, score, said };
       })
       .filter(({ score }) => score > 0 || !wanted.length)
       .sort((a, b) => b.score - a.score || a.order - b.order);
-    const hits = ranked.slice(0, MAX_SNIPPETS).map(({ snippet }) => snippet);
+    // "what are the rules" is about no single one: then all of them are the answer, in their order, as one note
+    const rules = ranked.filter(({ snippet }) => snippet.kind === "rules");
+    const all = rules.length > 1 && !rules.some((line) => line.said) ? oneNote([...rules].sort((a, b) => a.order - b.order).map(({ snippet }) => snippet)) : null;
+    const fitting = ranked.flatMap((line) => (!all || line.snippet.kind !== "rules" ? [line.snippet] : line === rules[0] ? [all] : []));
+    const hits = fitting.slice(0, MAX_SNIPPETS);
+    const more = fitting.length - hits.length;
     const places = new Places(ctx);
     for (const hit of hits) if (hit.channel) places.add(hit.channel);
+    // where the rest of the rules is, for an answer that draws on them or found nothing
+    const rest = cutRules && (!hits.length || hits.some((hit) => hit.kind === "rules")) ? cutRules : null;
+    if (rest) places.add(rest);
     const used = hits.flatMap((hit) => (hit.factId === undefined ? [] : [hit.factId]));
     if (used.length) await optional(ctx, "when a fact was last used", ctx.store.memories.touch(ctx.guild.id, used), undefined);
 
@@ -296,12 +359,17 @@ const serverFaq = readTool<{ query: string }>({
         });
     }
     const rows = contextConfig(ctx)?.rows;
-    const publicPlaces = hits.every((hit) => !hit.channel || (!!rows && nonStaffCanView(hit.channel, rows)));
+    const publicPlaces = [...hits.map((hit) => hit.channel), rest].every((channel) => !channel || (!!rows && nonStaffCanView(channel, rows)));
+    const notes = [
+      hits.length ? `${count(hits.length, "note")} about that from this server's own knowledge, best match first${more ? `; ${more} more match and are left out, so ask with other words if the answer isn't here` : ""}.` : unread.length ? "Nothing about that in what I could read." : "This server's own knowledge has nothing about that.",
+      untrusted.length && "What others wrote is in the untrusted part.",
+      rest && `There may be more rules than I read: the rest is in <#${rest.id}>.`,
+      unread.length > 0 && `I couldn't read ${unread.join(" and ")} just now: say so.`,
+      !hits.length && "Say you don't know instead of guessing.",
+    ];
     return found({
-      summary: hits.length
-        ? `${count(hits.length, "note")} about that from this server's own knowledge, best match first.${untrusted.length ? " What others wrote is in the untrusted part." : ""}`
-        : "This server's own knowledge has nothing about that. Say you don't know instead of guessing.",
-      data: { found: hits.length, known: plain, sources: [...new Set(hits.map((hit) => hit.source))] },
+      summary: notes.filter(Boolean).join(" "),
+      data: { found: hits.length, ...(more ? { more } : {}), known: plain, sources: [...new Set(hits.map((hit) => hit.source))] },
       untrusted,
       places,
       open: publicPlaces,

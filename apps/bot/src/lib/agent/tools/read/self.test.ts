@@ -337,6 +337,29 @@ describe("server_facts", () => {
     expect((await callAs(world, admin, "server_facts", { ...base, action: "list" })).sensitive).toBe(true);
   });
 
+  it("says in the answer that a public fact names a channel members can't open", async () => {
+    const { admin } = world.members;
+    const say = async (text: string, audience: string) => (await callAs(world, admin, "server_facts", { ...base, text, audience })).summary;
+    expect(await say(`sign up in <#${world.channels.staff.id}>`, "public")).toContain(`It names <#${world.channels.staff.id}>, which members can't open.`);
+    expect(await say(`staff sign up in <#${world.channels.staff.id}>`, "staff")).not.toMatch(/names/);
+    expect(await say(`sign up in <#${world.channels.general.id}>`, "public")).not.toMatch(/names/);
+  });
+
+  it("lists every fact of a full list, long ones shortened, within what Claude gets of a result", async () => {
+    const { admin, owner } = world.members;
+    const ids: number[] = [];
+    for (let n = 0; n < MAX_FACTS; n++) ids.push((await world.store.memories.add({ guildId: world.guild.id, scope: "server", subjectId: null, text: `fact ${n} ${"goes on and on ".repeat(32)}`, authorId: n % 5 ? owner.id : world.members.boss.id, audience: "public", originTainted: false, sourceMessageId: null })).id);
+    const outcome = await callAs(world, admin, "server_facts", { ...base, action: "list" });
+    expect(trustedText(outcome).length).toBeLessThan(24_000);
+    expect(untrustedText(outcome).length).toBeLessThan(24_000);
+    expect((outcome.data as { facts: Array<{ id: number }> }).facts.map((row) => row.id).sort((a, b) => a - b)).toEqual(ids);
+    expect(outcome.summary).toContain("Long ones are shortened here.");
+    for (const id of ids.slice(3)) await world.store.memories.remove(world.guild.id, "server", null, id);
+    const few = await callAs(world, admin, "server_facts", { ...base, action: "list" });
+    expect(few.summary).not.toMatch(/shortened/);
+    expect(trustedText(few)).toContain("goes on and on ".repeat(32).trim());
+  });
+
   it("removes by id in this server only, and undoes both ways", async () => {
     const { admin } = world.members;
     const away = await world.store.memories.add({ guildId: world.away.guild.id, scope: "server", subjectId: null, text: "theirs", authorId: "1", audience: "public", originTainted: false, sourceMessageId: null });

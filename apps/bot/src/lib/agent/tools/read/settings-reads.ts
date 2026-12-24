@@ -270,6 +270,9 @@ const MAX_ROWS = 50;
 /** one more than fits says whether there is more; a few extra make up for rows in channels the asker can't open */
 const FETCH = 200;
 
+/** the kinds that are counted or listed whole, not FETCH rows at a time */
+const WHOLE_LISTS: ReadonlySet<Managed> = new Set(["reminders", "autopublish", "auto_threads"]);
+
 const MANAGED_WORDS: Record<Managed, [string, string]> = {
   feeds: ["feed", "feeds"],
   tags: ["tag", "tags"],
@@ -404,10 +407,12 @@ const listManaged = readTool<{ kind: Managed }>({
       for (const id of item.people ?? []) people.add(id);
     }
     const [one, many] = MANAGED_WORDS[input.kind];
+    // a full page of rows: there may be more that were not read
+    const atLeast = !WHOLE_LISTS.has(input.kind) && items.length >= FETCH;
     const untrusted: UntrustedText[] = [...blocksOf("other", texts), ...names.blocks(), ...peopleBlock(ctx, cachedMembers(ctx, people))];
     return found({
-      summary: `${count(total, one, many)} here${total > rows.length ? `; the first ${rows.length} are listed` : ""}.${notShown ? ` ${notShown} more are in channels the asker can't open.` : ""}`,
-      data: { kind: input.kind, items: rows, more: total - rows.length, ...(notShown ? { notShown } : {}) },
+      summary: `${atLeast ? "at least " : ""}${count(total, one, many)} here${total > rows.length ? `; the first ${rows.length} are listed` : ""}.${notShown ? ` ${notShown} more are in channels the asker can't open.` : ""}`,
+      data: { kind: input.kind, items: rows, more: total - rows.length, ...(atLeast ? { atLeast } : {}), ...(notShown ? { notShown } : {}) },
       untrusted,
       places,
     });

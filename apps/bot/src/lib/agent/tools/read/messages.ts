@@ -1,16 +1,18 @@
 // Message lookups (design.md §2.1): read_messages and search_messages. What people wrote only ever comes back as
 // untrusted text; ids, authors and times are code-built data. Every result says what it covered, so nobody is told a
 // whole channel was read when it was the last fifty messages.
-import { ChannelType, MessageType, PermissionFlagsBits, Routes, type APIMessage, type GuildBasedChannel, type GuildTextBasedChannel, type Message } from "discord.js";
+import { ChannelType, MessageReferenceType, MessageType, PermissionFlagsBits, Routes, type APIMessage, type GuildBasedChannel, type GuildTextBasedChannel, type Message } from "discord.js";
 import { z } from "zod";
 import { ToolRefusal } from "../../errors.js";
 import { AGENT_EXTRA_LIMITS } from "../../flags.js";
 import { commandFamily, missingPermsLine } from "../../gate.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
+import { cut, defangUrls } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, PermissionKey, ToolContext, UntrustedText } from "../../types.js";
 import {
   BOTH_MODES,
   DAY_MS,
+  NO_PLACE,
   NameLines,
   Places,
   STAFF_ONLY,
@@ -39,6 +41,9 @@ import {
 
 const P = PermissionFlagsBits;
 const TEXT_MAX = 400;
+/** the most characters one message gets (its text and its notes), and all messages of a result: the loop passes on 24,000 */
+const LINE_MAX = 1_200;
+const LINES_CHARS = 15_000;
 /** how many messages are looked through when only one person's are wanted, or when Discord's search isn't ready */
 const SCAN = 100;
 const TEXT_KINDS = ["text", "announcement", "thread", "voice", "stage"] as const;
@@ -60,27 +65,37 @@ type Line = {
   has: Set<"image" | "file" | "embed" | "poll" | "link" | "invite">;
   edited: boolean;
   replyTo: string | null;
+  /** somebody else's message, passed on: what it holds counts as this message's */
+  forwarded: boolean;
 };
+
+/** the part of a message a forward carries too */
+type Content = Pick<APIMessage, "content" | "attachments" | "embeds" | "sticker_items">;
 
 const LINKISH = /https?:\/\/\S+/i;
 const INVITE = /(?:discord\.gg|discord(?:app)?\.com\/invite)\/[\w-]{2,}/i;
 
-function apiOf(message: Message): APIMessage {
-  const files = [...message.attachments.values()].map((file) => ({ filename: file.name, content_type: file.contentType ?? undefined }));
+function contentOf(message: Pick<Message, "content" | "attachments" | "embeds" | "stickers">): Content {
   return {
+    content: message.content,
+    attachments: [...message.attachments.values()].map((file) => ({ filename: file.name, content_type: file.contentType ?? undefined })),
+    embeds: message.embeds.map((embed) => ({ title: embed.title ?? undefined, description: embed.description ?? undefined, author: embed.author ? { name: embed.author.name } : undefined })),
+    sticker_items: [...message.stickers.values()].map((sticker) => ({ name: sticker.name })),
+  } as unknown as Content;
+}
+
+function apiOf(message: Message): APIMessage {
+  return {
+    ...contentOf(message),
     id: message.id,
     channel_id: message.channelId,
     author: { id: message.author.id, username: message.author.username, global_name: message.author.globalName, bot: message.author.bot },
-    content: message.content,
-    attachments: files,
-    embeds: message.embeds.map((embed) => ({ title: embed.title ?? undefined, description: embed.description ?? undefined, author: embed.author ? { name: embed.author.name } : undefined })),
     poll: message.poll ? { question: { text: message.poll.question.text } } : undefined,
-    sticker_items: [...message.stickers.values()].map((sticker) => ({ name: sticker.name })),
-    message_snapshots: [...(message.messageSnapshots?.values() ?? [])].map((snapshot) => ({ message: { content: snapshot.content } })),
+    message_snapshots: [...(message.messageSnapshots?.values() ?? [])].map((snapshot) => ({ message: contentOf(snapshot) })),
     webhook_id: message.webhookId ?? undefined,
     application_id: message.applicationId ?? undefined,
     edited_timestamp: message.editedAt?.toISOString() ?? null,
-    message_reference: message.reference?.messageId ? { message_id: message.reference.messageId } : undefined,
+    message_reference: message.reference?.messageId ? { type: message.reference.type, message_id: message.reference.messageId } : undefined,
     type: message.type,
   } as unknown as APIMessage;
 }
@@ -88,15 +103,17 @@ function apiOf(message: Message): APIMessage {
 function lineOf(message: APIMessage): Line {
   const notes: string[] = [];
   const has: Line["has"] = new Set();
-  const forwarded = (message as { message_snapshots?: Array<{ message?: { content?: string } }> }).message_snapshots?.map((snapshot) => snapshot.message?.content ?? "").join(" ") ?? "";
-  const text = message.content || (forwarded ? `[forwarded] ${forwarded}` : "");
-  for (const file of message.attachments ?? []) {
+  const parts = [message, ...((message as { message_snapshots?: Array<{ message?: Partial<Content> }> }).message_snapshots ?? []).map((snapshot) => snapshot.message ?? {})] as Array<Partial<Content>>;
+  const passedOn = parts.slice(1).map((part) => part.content ?? "").join(" ").trim();
+  // a forward has no words of its own
+  const text = message.content || (parts.length > 1 ? `[forwarded] ${passedOn}`.trim() : "");
+  for (const file of parts.flatMap((part) => part.attachments ?? [])) {
     const image = !!file.content_type?.startsWith("image/");
     has.add("file");
     if (image) has.add("image");
     notes.push(`[${image ? "picture" : "file"}: ${flat(file.filename, 60)}]`);
   }
-  for (const embed of (message.embeds ?? []).slice(0, 3)) {
+  for (const embed of parts.flatMap((part) => part.embeds ?? []).slice(0, 3)) {
     has.add("embed");
     const said = [embed.author?.name, embed.title, embed.description].filter(Boolean).join(" - ");
     notes.push(`[embed${said ? `: ${flat(said, 160)}` : ""}]`);
@@ -105,7 +122,7 @@ function lineOf(message: APIMessage): Line {
     has.add("poll");
     notes.push(`[poll: ${flat(message.poll.question?.text, 150)}]`);
   }
-  for (const sticker of message.sticker_items ?? []) notes.push(`[sticker: ${flat(sticker.name, 40)}]`);
+  for (const sticker of parts.flatMap((part) => part.sticker_items ?? [])) notes.push(`[sticker: ${flat(sticker.name, 40)}]`);
   if (LINKISH.test(text)) has.add("link");
   if (INVITE.test(text)) has.add("invite");
   if (!text && !notes.length && message.type !== MessageType.Default && message.type !== MessageType.Reply) notes.push(`[${flat(MessageType[message.type] ?? "system message", 40)}]`);
@@ -121,14 +138,25 @@ function lineOf(message: APIMessage): Line {
     notes,
     has,
     edited: !!message.edited_timestamp,
-    replyTo: message.message_reference?.message_id ?? null,
+    // a forward points at the message it passes on, which nobody answered
+    replyTo: message.message_reference?.type === MessageReferenceType.Forward ? null : (message.message_reference?.message_id ?? null),
+    forwarded: message.message_reference?.type === MessageReferenceType.Forward,
   };
 }
 
-/** what the model reads of one message: one line, whatever it held, so a message can't pass for the next one */
-function rendered(line: Line, n: number, where: string): string {
-  const said = [line.text ? flat(line.text, TEXT_MAX) : "", ...line.notes.slice(0, 6)].filter(Boolean).join(" ");
-  return `[${n}] ${where}<@${line.authorId}> ${iso(madeAt(line.id))?.slice(0, 16).replace("T", " ")}: ${said || "(nothing to read)"}`;
+/**
+ * What the model reads of these messages: one line each, whatever it held, so a message can't pass for the next one.
+ * Many messages get less room each, so that every one of them keeps its line
+ */
+function rendered(lines: readonly Line[], where: (line: Line) => string = () => ""): string[] {
+  const room = Math.min(LINE_MAX, Math.floor(LINES_CHARS / Math.max(1, lines.length)));
+  return lines.map((line, i) => {
+    // links are broken before the text is cut: broken later, they would make the line longer again
+    const said = line.text ? defangUrls(flat(line.text, TEXT_MAX)) : "";
+    const notes = cut(defangUrls(line.notes.slice(0, 6).join(" ")), Math.max(Math.floor(room / 2), room - said.length));
+    const text = cut(said, room - notes.length);
+    return `[${i + 1}] ${where(line)}<@${line.authorId}> ${iso(madeAt(line.id))?.slice(0, 16).replace("T", " ")}: ${[text, notes].filter(Boolean).join(" ") || "(nothing to read)"}`;
+  });
 }
 
 /** the authors: members by the names block, everyone else by the name on the message */
@@ -175,7 +203,7 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
   inputSchema: toolSchema({
     channel: p.str('A channel or thread: <#id>, an id, its name, or "here"'),
     limit: p.int("How many messages (1-50; members get at most 20)"),
-    before: p.str('"" = the newest; else a message id or link: read what came before it'),
+    before: p.str('"" = the newest; a message link: that message and what came before it; a message id: what came before it'),
     author: p.str('"" = anyone; else only this person\'s messages among the last 100'),
   }),
   input: z.object({ channel: z.string().max(200), limit: z.number().int().min(1).max(50), before: z.string().max(200), author: z.string().max(200) }).strict(),
@@ -187,12 +215,13 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
   async run(input, ctx) {
     const link = MESSAGE_LINK.exec(input.before.trim());
     if (link && link[1] !== ctx.guild.id) throw new ToolRefusal("invalid", "That message link is from another server.");
-    const before = link?.[3] ?? input.before.trim();
+    // the message a link points to is the one asked about, so it is read too
+    const before = link ? String(BigInt(link[3]!) + 1n) : input.before.trim();
     if (before && !/^\d{17,20}$/.test(before)) throw new ToolRefusal("invalid", 'Give a message id or a message link in before, or "" for the newest.');
     const channel = await resolvePlace(ctx, input.channel.trim() || (link ? `<#${link[2]}>` : ""), { kinds: TEXT_KINDS });
     if (link && link[2] !== channel.id) throw new ToolRefusal("invalid", "That message link points to another channel than the one you named.");
     requireHistory(ctx, channel);
-    if (!channel.isTextBased() || !(await mayRead(ctx, channel))) throw new ToolRefusal("not_found", "I can't find that channel (or you can't open it).");
+    if (!channel.isTextBased() || !(await mayRead(ctx, channel))) throw new ToolRefusal("not_found", NO_PLACE);
 
     const limit = Math.min(input.limit, AGENT_EXTRA_LIMITS[staffTurn(ctx) ? "agent" : "answer"].readMessagesLimit);
     const author = await resolvePerson(ctx, input.author);
@@ -206,21 +235,27 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
     const truncated = fetched.length >= (author ? SCAN : limit) || mine.length > lines.length;
     const covered = span(lines);
     const scanned = span(fetched);
+    const isLinked = (line: Line) => line.id === link?.[3];
+    const linked = !link ? "" : lines.some(isLinked) ? " The last one is the message the link points to." : fetched.some(isLinked) ? " The message the link points to is by someone else." : " The message the link points to isn't there: it was probably deleted.";
     return found({
-      summary: lines.length
-        ? `${count(lines.length, "message")} in <#${channel.id}>${author ? ` by <@${author}>, out of the last ${fetched.length} there` : ""}, from ${covered.from} to ${covered.to}, oldest first.${truncated ? " There are older ones that were not read." : " That is everything there."}`
-        : author
-          ? `<@${author}> wrote nothing among the last ${count(fetched.length, "message")} in <#${channel.id}>${truncated ? "; older ones were not read" : ""}.`
-          : `There are no messages to read in <#${channel.id}>${before ? " before that one" : ""}.`,
+      summary: `${
+        lines.length
+          ? `${count(lines.length, "message")} in <#${channel.id}>${author ? ` by <@${author}>, out of the last ${fetched.length} there` : ""}, from ${covered.from} to ${covered.to}, oldest first.${truncated ? " There are older ones that were not read." : " That is everything there."}`
+          : author
+            ? `<@${author}> wrote nothing among the last ${count(fetched.length, "message")} in <#${channel.id}>${truncated ? "; older ones were not read" : ""}.`
+            : `There are no messages to read in <#${channel.id}>${before ? " before that one" : ""}.`
+      }${linked}`,
       data: {
         channel: { id: channel.id, ...nameField(names, channel) },
         count: lines.length,
         ...covered,
         truncated,
         ...(author ? { author: `<@${author}>`, lookedThrough: { count: fetched.length, ...scanned } } : {}),
-        messages: lines.map((line, i) => lean({ n: i + 1, id: line.id, by: `<@${line.authorId}>`, at: iso(madeAt(line.id)), bot: line.bot || undefined, edited: line.edited || undefined, replyTo: line.replyTo ?? undefined })),
+        ...(link && !lines.some(isLinked) ? { linkedMessage: fetched.some(isLinked) ? "by someone else" : "not found" } : {}),
+        messages: lines.map((line, i) => lean({ n: i + 1, id: line.id, by: `<@${line.authorId}>`, at: iso(madeAt(line.id)), linked: isLinked(line) || undefined, bot: line.bot || undefined, edited: line.edited || undefined, forwarded: line.forwarded || undefined, replyTo: line.replyTo ?? undefined })),
       },
-      untrusted: [...blocksOf("message", lines.map((line, i) => rendered(line, i + 1, "")), { channelId: channel.id }), ...authorsBlock(ctx, lines), ...names.blocks()],
+      // the names first: they are short, and say who is meant even if a very long result is cut
+      untrusted: [...authorsBlock(ctx, lines), ...names.blocks(), ...blocksOf("message", rendered(lines), { channelId: channel.id })],
       places,
     });
   },
@@ -302,6 +337,8 @@ const searchMessages = readTool<SearchInput>({
     if (input.has === "invite") for (const host of ["discord.gg", "discord.com", "discordapp.com"]) params.append("link_hostname", host);
     else if (input.has !== "any") params.append("has", input.has);
     if (since) params.set("min_id", snowflakeAt(since));
+    // the request itself holds the words it looks for
+    params.set("max_id", snowflakeAt(ctx.askedAt));
     let partial = false;
     if (channel) {
       params.append("channel_id", channel.id);
@@ -379,6 +416,7 @@ const searchMessages = readTool<SearchInput>({
           by: `<@${line.authorId}>`,
           at: iso(madeAt(line.id)),
           daysAgo: daysSince(madeAt(line.id)),
+          forwarded: line.forwarded || undefined,
           link: `https://discord.com/channels/${ctx.guild.id}/${line.channelId}/${line.id}`,
         }),
       );
@@ -400,7 +438,7 @@ const searchMessages = readTool<SearchInput>({
         ...(looked ? { lookedThrough: looked } : {}),
         hits: rows,
       },
-      untrusted: [...blocksOf("search", hits.map((line, i) => rendered(line, i + 1, `<#${line.channelId}> `))), ...authorsBlock(ctx, hits), ...names.blocks()],
+      untrusted: [...authorsBlock(ctx, hits), ...names.blocks(), ...blocksOf("search", rendered(hits, (line) => `<#${line.channelId}> `))],
       places,
     });
   },

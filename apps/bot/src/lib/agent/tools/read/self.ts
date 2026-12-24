@@ -19,6 +19,8 @@ export const MAX_FACTS = 100;
 const REMINDER_TEXT = 500;
 const MEMORY_TEXT = 300;
 const FACT_TEXT = 500;
+/** what a list of facts may hold in all, each with its id, author and date; the loop cuts a result's data at 24,000 characters */
+const FACTS_CHARS = 20_000;
 const MAX_AHEAD_MS = 366 * DAY_MS;
 
 /**
@@ -139,7 +141,7 @@ const myReminders: AgentTool<RemindersInput, RemindersStep> = {
   name: "my_reminders",
   group: "knowledge",
   description:
-    "Reminders for the asker only. create: remind them later in this channel (when = ISO 8601 date-time with offset from zaru_context, or minutes from now). list: show theirs. cancel: remove one by id. What and when may come from the conversation (a time before an event just named). Never use it to message other people.",
+    "Reminders for the asker only. create: remind them later in this channel (when = ISO 8601 date-time with offset from zaru_context, or minutes from now; a length of time in any language, such as \"in half an hour\", is minutes and needs no time zone). list: show theirs. cancel: remove one by id. What and when may come from the conversation (a time before an event just named). Never use it to message other people.",
   inputSchema: toolSchema({
     action: p.str("What to do", ["create", "list", "cancel"]),
     text: p.str('create: what to remind them about, in their words; else ""'),
@@ -447,6 +449,8 @@ function narrowPlaces(ctx: ToolContext, text: string): string[] {
   });
 }
 
+const namedOf = (ids: readonly string[]) => ids.slice(0, 5).map((id) => `<#${id}>`).join(", ");
+
 const serverFacts: AgentTool<FactsInput, FactsStep> = {
   name: "server_facts",
   group: "knowledge",
@@ -477,7 +481,7 @@ const serverFacts: AgentTool<FactsInput, FactsStep> = {
     const twin = (await serverFactRows(ctx)).find((row) => row.audience === input.audience && sameText(row.text, text));
     if (twin) throw new ToolRefusal("invalid", `That is already saved, as server fact #${twin.id}.`);
     await requireFactRoom(ctx);
-    const narrow = input.audience === "public" ? narrowPlaces(ctx, text) : [];
+    const narrow = input.audience === "public" ? namedOf(narrowPlaces(ctx, text)) : "";
     return {
       input: { action: "add", text, audience: input.audience },
       summary: `save a server fact (${FACT_READERS[input.audience]})`,
@@ -485,15 +489,17 @@ const serverFacts: AgentTool<FactsInput, FactsStep> = {
       targets: [factList(ctx)],
       text,
       effect: ONE,
-      ...(narrow.length ? { warnings: [`names ${narrow.slice(0, 5).map((id) => `<#${id}>`).join(", ")}, which members can't open`] } : {}),
+      ...(narrow ? { warnings: [`names ${narrow}, which members can't open`] } : {}),
     };
   },
   async execute({ input }, ctx): Promise<ToolOutcome> {
     if (input.action === "add") {
       const row = await saveFact(ctx, { text: input.text, authorId: ctx.member.id, audience: input.audience, originTainted: ctx.tainted(), sourceMessageId: null });
+      // saving asks for no tap, so nobody saw the step's warning: the answer says it
+      const narrow = input.audience === "public" ? namedOf(narrowPlaces(ctx, input.text)) : "";
       return {
         ok: true,
-        summary: `Saved as server fact #${row.id}; ${FACT_READERS[input.audience]}.`,
+        summary: `Saved as server fact #${row.id}; ${FACT_READERS[input.audience]}.${narrow ? ` It names ${narrow}, which members can't open.` : ""}`,
         data: { id: row.id, audience: input.audience },
         undo: { tool: "server_facts", data: { op: "remove", id: row.id }, summary: `remove server fact #${row.id}`, fidelity: "full" },
       };
@@ -511,11 +517,14 @@ const serverFacts: AgentTool<FactsInput, FactsStep> = {
     const rows = await serverFactRows(ctx);
     const own = (row: MemoryRow) => !row.originTainted && (row.authorId === ctx.guild.ownerId || row.authorId === ctx.member.id);
     const others = rows.filter((row) => !own(row));
-    const untrusted: UntrustedText[] = [...blocksOf("fact", others.map((row) => `fact ${row.id}: ${flat(row.text, FACT_TEXT)}`)), ...peopleBlock(ctx, cachedMembers(ctx, others.map((row) => row.authorId)))];
+    // every fact keeps its line, so a long list shows less of each
+    const size = Math.min(FACT_TEXT, Math.max(60, Math.floor(FACTS_CHARS / Math.max(1, rows.length)) - 120));
+    const short = rows.some((row) => row.text.length > size);
+    const untrusted: UntrustedText[] = [...blocksOf("fact", others.map((row) => `fact ${row.id}: ${flat(row.text, size)}`)), ...peopleBlock(ctx, cachedMembers(ctx, others.map((row) => row.authorId)))];
     return {
       ...found({
-        summary: rows.length ? `${count(rows.length, "server fact")}, newest first (at most ${MAX_FACTS}).` : "No server facts are saved yet.",
-        data: { facts: rows.map((row) => lean({ id: row.id, audience: row.audience, by: `<@${row.authorId}>`, saved: iso(row.createdAt), text: own(row) ? flat(row.text, FACT_TEXT) : undefined, textIn: own(row) ? undefined : "untrusted" })) },
+        summary: rows.length ? `${count(rows.length, "server fact")}, newest first (at most ${MAX_FACTS}).${short ? " Long ones are shortened here." : ""}` : "No server facts are saved yet.",
+        data: { facts: rows.map((row) => lean({ id: row.id, audience: row.audience, by: `<@${row.authorId}>`, saved: iso(row.createdAt), text: own(row) ? flat(row.text, size) : undefined, textIn: own(row) ? undefined : "untrusted" })) },
         untrusted,
       }),
       sensitive: rows.some((row) => row.audience === "staff"),
