@@ -1,14 +1,16 @@
 import { ChannelType } from "discord.js";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tickets } from "@knox/db";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { createdRegistry } from "../../step.js";
 import { ZARU_PERMS, bits, nextId } from "../../testing/fakes.js";
+import { resetTextChangesForTests } from "./channels.js";
 import { PLANTED, toolWorld, type ToolWorld } from "./testing/world.js";
 
 let w: ToolWorld;
 beforeEach(() => {
   w = toolWorld();
+  resetTextChangesForTests();
 });
 afterEach(() => clearAgentRuntimeForTests());
 
@@ -51,6 +53,11 @@ describe("create_channel", () => {
     const made = named("plans");
     w.message(made.id, { authorId: w.members.member.id, content: "hi" });
     expect(await w.undoRefusal(ran, w.members.admin)).toContain("people have written in it");
+    const quiet = await w.run("create_channel", create({ name: "old-threads" }), w.members.admin);
+    for (const [answer, says] of [[() => { throw new Error("no answer"); }, "I couldn't check"], [() => ({ threads: [{ id: nextId(), type: 11, guild_id: w.guild.id, parent_id: named("old-threads").id, name: "t", thread_metadata: { archived: true } }], members: [], has_more: false }), "it has threads now"]] as const) {
+      w.rest.on("GET", /threads\/archived\/private$/, answer);
+      expect(await w.undoRefusal(quiet, w.members.admin)).toContain(says);
+    }
     const other = await w.run("create_channel", create({ name: "second" }), w.members.admin);
     w.home.setOverwrites(named("second").id, [{ id: w.guild.id, deny: ["ViewChannel"] }]);
     expect(await w.undoRefusal(other, w.members.admin)).toContain("Changed since");
@@ -104,6 +111,22 @@ describe("create_channel", () => {
     expect(named("plans")).toBeUndefined();
     // the owner sees everything
     expect((await w.run("create_channel", create({ private_to_role: "VIP" }), w.members.owner)).line).not.toContain("can't see it");
+  });
+
+  it("goes into a category an earlier step made, also one private to a role the asker doesn't have", async () => {
+    const lead = w.home.addRole({ name: "Lead", position: 7, perms: ["ManageChannels", "ManageRoles", "ViewChannel", "SendMessages"] });
+    w.home.mapRank(lead.id, "admin");
+    const person = w.home.addMember({ username: "leader", roles: [lead.id] });
+    const created = createdRegistry();
+    const made = await w.run("create_channel", create({ name: "vip area", kind: "category", private_to_role: "VIP" }), person, { created });
+    expect(made.ok).toBe(true);
+    const area = named("vip area");
+    for (const [name, category] of [["one", "vip area"], ["two", ch(area)]] as const) {
+      expect(await w.run("create_channel", create({ name, category }), person, { created })).toMatchObject({ ok: true });
+      expect(named(name).parentId).toBe(area.id);
+    }
+    // in another request it is a category they can't see
+    expect(await w.refusalCode("create_channel", create({ category: ch(area) }), person)).toBe("not_found");
   });
 
   it("in a category it starts with that category's permissions", async () => {
@@ -224,9 +247,28 @@ describe("edit_channel", () => {
     expect(w.channels.general.name).toBe("lobby");
     expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true, risk: "low" });
     expect(w.channels.general.name).toBe("general");
+    resetTextChangesForTests();
     const again = await w.run("edit_channel", edit(w.channels.general, "topic", "new topic"), w.members.mod);
     await (w.channels.general as any).setTopic("by hand");
     expect(await w.undoRefusal(again, w.members.mod)).toContain("Changed since");
+  });
+
+  it("refuses the third name or topic within 10 minutes at once, also as an Undo: Discord would hold it back", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const first = await w.run("edit_channel", edit(w.channels.general, "name", "lobby"), w.members.admin);
+      const second = await w.run("edit_channel", edit(w.channels.general, "topic", "new topic"), w.members.admin);
+      expect([first.ok, second.ok]).toEqual([true, true]);
+      expect(await w.refusal("edit_channel", edit(w.channels.general, "name", "hall"), w.members.admin)).toMatch(/2 changes .* in 10 minutes.*can be changed again <t:\d+:R>/);
+      expect(await w.undoRefusal(second, w.members.admin)).toContain("can be changed again");
+      // other settings and other channels go on
+      expect((await w.prepare("edit_channel", edit(w.channels.general, "slowmode_seconds", "5"), w.members.admin)).prepared.risk).toBe("low");
+      expect((await w.run("edit_channel", edit(w.channels.staff, "name", "crew"), w.members.admin)).ok).toBe(true);
+      vi.setSystemTime(Date.now() + 10 * 60_000 + 1_000);
+      expect(await w.undo(second, w.members.admin)).toMatchObject({ ok: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("the old name or topic is someone's text: only the person on the card reads it", async () => {

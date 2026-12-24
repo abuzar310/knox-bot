@@ -73,6 +73,7 @@ export function createdRegistry(): CreatedRegistry {
     set: (kind: CreatedKind, name: string, id: string) => {
       ids.set(createdNameKey(kind, name), id);
     },
+    made: (id: string) => id !== "pending" && [...ids.values()].includes(id),
   };
 }
 

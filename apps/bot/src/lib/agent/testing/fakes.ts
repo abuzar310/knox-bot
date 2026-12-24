@@ -545,6 +545,8 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     server.raw.channels.set(raw.id!, raw);
     return raw;
   });
+  // threads that went quiet; a test adds its own
+  def("GET", /^\/channels\/\d+\/threads\/archived\/(?:public|private)$/, () => ({ threads: [], members: [], has_more: false }));
   def("POST", /^\/channels\/(\d+)\/invites$/, (c, m) => {
     const { server, raw } = channelOf(m[1]!);
     mustHold({ server, raw }, "CreateInstantInvite");

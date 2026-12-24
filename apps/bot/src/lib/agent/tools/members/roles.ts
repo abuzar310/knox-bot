@@ -121,7 +121,10 @@ const createRole: AgentTool<z.infer<typeof createInput>, { name: string; color: 
     requireRoleInReach(ctx, role);
     const same = role.name === plan.name && role.colors.primaryColor === plan.color && role.hoist === plan.hoist && role.mentionable === plan.mentionable && role.permissions.bitfield.toString() === plan.permissions;
     if (!same) throw new ToolRefusal("drift", `Changed since: <@&${role.id}> isn't the way ZARU made it any more.`);
-    const held = await holderCount(ctx, role);
+    // members ZARU hasn't loaded may have it, so only Discord's own count will do
+    const counts = await ctx.guild.roles.fetchMemberCounts().catch(() => null);
+    if (!counts) throw new ToolRefusal("unsupported", `I couldn't check who has <@&${role.id}>, so I left it alone.`);
+    const held = counts.get(role.id) ?? role.members.size;
     if (held) throw new ToolRefusal("drift", `I left <@&${role.id}> alone: ${plural(held, "member")} ${held === 1 ? "has" : "have"} it now.`);
     const named = ctx.guild.channels.cache.some((channel) => !channel.isThread() && channel.permissionOverwrites.cache.has(role.id));
     if (named || mappedRank(ctx, role.id) || settingsKeysFor(ctx.settings, role.id).length) throw new ToolRefusal("drift", `I left <@&${role.id}> alone: channels or ZARU's settings use it now.`);
@@ -334,7 +337,7 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
   name: "set_role_permissions",
   group: "roles",
   description:
-    "Add or remove permissions on a role (permission words). Adding any permission, or taking permissions from a role several members hold, goes on the approval card with who gains or loses what and how many members hold the role; taking permissions from @everyone runs at once.",
+    "Add or remove permissions on a role (permission words). Adding any permission, or taking permissions from a role several members hold, goes on the approval card with who gains or loses what and how many members hold the role; taking permissions from @everyone runs at once. To make a role with powers for someone, give them the role first (member_role), then add the permissions.",
   inputSchema: toolSchema({ role: p.str(`${ROLE_REF}, or "everyone"`), add: p.strs("Permission words to add; an empty list for none"), remove: p.strs("Permission words to remove; an empty list for none") }),
   input: permsInput,
   strict: true,

@@ -280,6 +280,8 @@ export type AttachmentRef = {
 export interface CreatedRegistry {
   get(kind: CreatedKind, name: string): string | "pending" | undefined;
   set(kind: CreatedKind, name: string, id: string | "pending"): void;
+  /** an earlier step of this turn or card made the thing with this id */
+  made(id: string): boolean;
 }
 
 /** the parts of a ToolContext that are fixed for a whole turn (built by wiring, rebuilt from the plan for Approve) */
@@ -586,7 +588,7 @@ export type MemoryRow = {
   authorId: string;
   /** server facts: who may be told (answer mode reads "public" only); ignored for self memories, which only their subject's turns see */
   audience: MemoryAudience;
-  /** saved by a turn that had read others' text: always shown as untrusted, and taints agent turns */
+  /** saved by a turn that had read others' text: shown as untrusted in answers, left out of agent turns */
   originTainted: boolean;
   sourceMessageId: string | null;
   createdAt: Date;

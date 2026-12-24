@@ -46,12 +46,16 @@ const TOPIC_KINDS: readonly Kind[] = ["text", "announcement", "forum"];
 const createInput = z.object({ name: z.string(), kind: lowerEnum(KINDS), category: z.string(), private_to_role: z.string(), topic: z.string() }).strict();
 type Create = { name: string; kind: Kind; category: string | null; role: string | null; topic: string };
 
-/** a category by reference, or its name when an earlier step on the same card creates it */
+/** a category by reference, or its name when an earlier step on the same card creates it. One that step made is found also when it is private to a role the asker doesn't have */
 async function categoryOrPending(ctx: ToolContext, ref: string): Promise<GuildBasedChannel | { pending: string }> {
   try {
     return await resolveChannel(ctx, ref, { kinds: ["category"], exact: true });
   } catch (err) {
-    if (err instanceof ToolRefusal && err.code === "not_found" && ctx.created.get("category", ref) === "pending") return { pending: ref.trim() };
+    if (!(err instanceof ToolRefusal) || err.code !== "not_found") throw err;
+    const made = ctx.created.get("category", ref) ?? /^(?:<#)?(\d{17,20})>?$/.exec(ref.trim())?.[1];
+    if (made === "pending") return { pending: ref.trim() };
+    const category = made && ctx.created.made(made) ? ctx.guild.channels.cache.get(made) : undefined;
+    if (category?.type === ChannelType.GuildCategory) return category;
     throw err;
   }
 }
@@ -60,7 +64,8 @@ async function categoryOrPending(ctx: ToolContext, ref: string): Promise<GuildBa
 async function requireCategory(ctx: ToolContext, id: string): Promise<void> {
   const category = ctx.guild.channels.cache.get(id);
   if (!category) throw new ToolRefusal("not_found", "That category is gone.");
-  await requireChannelPerms(ctx, category, ["ManageChannels"]);
+  // one made for them a moment ago may be private to a role they don't have; that they manage channels here was checked
+  await requireChannelPerms(ctx, category, ["ManageChannels"], ctx.created.made(id) ? "bot" : "both");
   if ("children" in category && category.children.cache.size >= CATEGORY_MAX) throw new ToolRefusal("limit", `<#${id}> already has ${CATEGORY_MAX} channels, Discord's limit for a category.`);
 }
 
@@ -379,6 +384,41 @@ function settingEffect(setting: Setting, before: Scalar, after: Scalar): StepEff
   return stepEffect({});
 }
 
+// Discord takes about two new names or topics per channel in 10 minutes. discord.js would hold the next one back until
+// it may go, minutes after ZARU said that it hadn't worked: ZARU counts its own and says when to ask again
+const TEXTS_PER_WINDOW = 2;
+const TEXT_WINDOW_MS = 10 * 60_000;
+const textChanges = new Map<string, number[]>();
+
+/** refuses a new name or topic that Discord wouldn't take now */
+function requireTextRoom(channelId: string, setting: Setting): void {
+  if (!TEXT_SETTINGS.includes(setting)) return;
+  const recent = recentTexts(channelId);
+  if (recent.length < TEXTS_PER_WINDOW) return;
+  const again = Math.ceil((recent[recent.length - TEXTS_PER_WINDOW]! + TEXT_WINDOW_MS) / 1000);
+  throw new ToolRefusal("limit", `Discord takes only ${TEXTS_PER_WINDOW} changes of a channel's name or topic in 10 minutes; <#${channelId}> can be changed again <t:${again}:R>.`);
+}
+
+function recentTexts(channelId: string): number[] {
+  const now = Date.now();
+  for (const [id, times] of textChanges) {
+    // a time still to come is from before the PC's clock was set back
+    const kept = times.filter((at) => at <= now && now - at < TEXT_WINDOW_MS);
+    if (kept.length) textChanges.set(id, kept);
+    else textChanges.delete(id);
+  }
+  return textChanges.get(channelId) ?? [];
+}
+
+/** counted before it is sent: one that Discord is slow to answer counts too */
+function countText(channelId: string, setting: Setting): void {
+  if (TEXT_SETTINGS.includes(setting)) textChanges.set(channelId, [...recentTexts(channelId), Date.now()]);
+}
+
+export function resetTextChangesForTests(): void {
+  textChanges.clear();
+}
+
 const editUndo = z.object({
   target: z.object({ kind: z.enum(["channel", "category", "thread"]), id: z.string(), label: z.string() }),
   before: z.record(z.enum(SETTINGS), z.union([z.string(), z.number(), z.boolean(), z.null()])),
@@ -428,6 +468,7 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     }
     const value = await parseSetting(ctx, channel, setting, input.value);
     if (value === before) throw new ToolRefusal("invalid", `Nothing to change: the ${WORDS[setting]} of <#${channel.id}> is already that.`);
+    requireTextRoom(channel.id, setting);
     const targets = [targetOf(channel)];
     let apart = false;
     if (setting === "category" && value !== "none") {
@@ -450,6 +491,7 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     const { setting, value, before, apart } = input;
     const channel = channelStillHere(ctx, input.channel);
     const action = executorFor(channel, setting, value);
+    countText(channel.id, setting);
     const line = action ? (await legacy(ctx, action)).line : undefined;
     if (!action) await writeSetting(channel, setting, value, auditReason(ctx.auditReason));
     // read back: Discord settles where a channel ends up and how its name is written
@@ -479,6 +521,7 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
       await requireCategory(ctx, String(back));
     }
     await requireNoNewerAction(ctx, row, [channel.id]);
+    requireTextRoom(channel.id, setting);
     const isText = TEXT_SETTINGS.includes(setting);
     return {
       input: data,
@@ -493,7 +536,9 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
   async undo(prepared, ctx) {
     const plan = undoData(editUndo, prepared.input);
     const setting = settingOf(plan);
-    await writeSetting(channelStillHere(ctx, plan.target.id), setting, plan.before[setting] ?? null, auditReason(ctx.auditReason, "undo"));
+    const channel = channelStillHere(ctx, plan.target.id);
+    countText(channel.id, setting);
+    await writeSetting(channel, setting, plan.before[setting] ?? null, auditReason(ctx.auditReason, "undo"));
     return { ok: true, summary: `put the ${WORDS[setting]} of <#${plan.target.id}> back` };
   },
 };
