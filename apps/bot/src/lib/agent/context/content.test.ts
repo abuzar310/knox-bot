@@ -430,7 +430,8 @@ describe("a database that doesn't answer", () => {
     const to = await post({ authorId: w.discord.botId, content: "It opens at ten." });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const built = build("and when does it close?", { answerMode, to });
-    for (let s = 0; s < 16; s++) {
+    // the reply, the places, the ledger and the earlier requests, one after the other: 5 s each
+    for (let s = 0; s < 21; s++) {
       await vi.advanceTimersByTimeAsync(1_000);
       await new Promise((resolve) => setImmediate(resolve));
     }
