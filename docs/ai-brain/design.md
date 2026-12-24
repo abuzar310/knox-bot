@@ -2478,7 +2478,7 @@ What they can't do is change the server. Asked to ban someone or create a channe
 1. Trigger (§1.1). For `/ask` and `/zaru`, `deferReply` is the first await, before any database call: Discord drops an interaction that isn't acknowledged within 3 seconds, and the Postgres link is sometimes slow. Ephemeral uses `flags: MessageFlags.Ephemeral`.
 2. Module checks as today; `/safety` deny on `ask` stops here.
 3. Ignore bots and webhooks, and replies to ZARU that aren't meant for it (§1.1: someone else's reply after 10 minutes, or without ZARU's name or a question; a bare "thanks" or "ok").
-4. **No answer mode** for a member who joined less than 10 minutes ago (`AI_NEW_MEMBER_MINUTES`), an account younger than 7 days (`AI_NEW_ACCOUNT_DAYS`), or anyone below staff while raid mode or a lockdown is on. A message trigger stays silent; `/ask` gets one ephemeral line.
+4. **No answer mode** for a member who joined less than 10 minutes ago (`AI_NEW_MEMBER_MINUTES`), an account younger than 7 days (`AI_NEW_ACCOUNT_DAYS`), or anyone below staff while raid mode or a lockdown is on (a lockdown is on while at least one of the channels on its record is closed to everyone). A message trigger stays silent; `/ask` gets one ephemeral line.
 5. Deterministic fast paths: greeting, maker, ownership refusal. Cheap and free.
 6. `checkTurnCaps` (§3.6): the caps, a concurrency slot (released when the turn ends) and the channel rate. Over a cap → one notice per hour with `<t:…:R>`, else silence. `/ask` obeys every cap; it only differs in always telling the asker why (ephemerally).
 7. In-flight lock: one running turn per member per guild ("Still answering your last one…").
@@ -2577,7 +2577,7 @@ A lively day (1,000 answers, 100 with search, 30 staff turns, moderation) comes 
 ### 3.7 Streaming and output
 
 - **First message:** typing until the first text or status, then one reply message.
-- **Edits:** one scheduler per channel shared by every streamer and card in it: at most 4 edits per 5 seconds per channel, each message showing its latest snapshot (older pending snapshots are dropped). When more than 2 turns stream in one channel, the extra ones show typing and post once at the end. Status lines (`-# 🔎 Searching the web…`) show until text arrives.
+- **Edits:** one scheduler per channel shared by every streamer and card in it: at most 4 edits per 5 seconds per channel, each message showing its latest snapshot (older pending snapshots are dropped). A final edit is tried again after 2, 8 and 20 seconds when Discord itself fails (5xx or no connection). When more than 2 turns stream in one channel, the extra ones show typing and post once at the end. Status lines (`-# 🔎 Searching the web…`) show until text arrives.
 - **Where non-staff can read an agent turn's reply,** no model text streams: status lines only, then the final text through the leak guard. Answer turns stream until the turn becomes sensitive.
 - **Every flush is checked:**
   - `postable()` takes out invite links, @everyone/@here and role mentions;

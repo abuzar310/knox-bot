@@ -24,13 +24,13 @@ In the music request channel every message is a song to play, replies and @menti
 
 A command with its values stays a command: `zaru unlock #announcements` or `zaru kick @someone` do exactly what the slash command does. Anything said as a sentence ("zaru pls unlock #announcements") goes to the AI.
 
-"stop" while ZARU is still working on your request stops it.
+"stop" while ZARU is still working on your request stops it, also when it is carrying out a card you approved. What is already done stays, with its Undo button.
 
 When a slash command gets no answer (a limit, a lockdown, a `/safety` deny), only the person who used it sees why.
 
 After a restart ZARU looks at the last 20 messages of each channel (not threads) and answers those from the last 15 minutes that start with the prefix, `?` or its name. A command (`?lock`, `zaru lock #general`) runs as that command. A sentence goes to the AI, and changes asked for that way wait for a tap, because they are late. @mentions and replies from that time stay unanswered; ask again.
 
-An answer that a restart cut off says so. The steps that had already run are listed under it with their Undo button; ask again for the rest.
+An answer that a restart cut off says so. The steps that had already run are listed under it with their Undo button; ask again for the rest. A card that was being carried out stops at the next step and shows how far it got.
 
 ## What runs at once, and what asks first
 
@@ -56,7 +56,7 @@ ZARU works best with anti-nuke on: it then counts what staff do through the AI i
 | turn the AI off in the server | switch the Admin module off (the AI channel follows the Community module) |
 | tell ZARU about the server | "zaru, remember for members: the tournament is on Sunday". Facts are for members or for staff only |
 
-Members who joined under 10 minutes ago, accounts younger than 7 days, and everyone but staff during raid mode or a lockdown get no answers.
+Members who joined under 10 minutes ago, accounts younger than 7 days, and everyone but staff during raid mode or a lockdown get no answers. A lockdown counts as over when its channels are open again, also when they were opened by hand.
 
 To have a link checked without posting it live, members can use `/ask private:True` or write it as `example[.]com`.
 
