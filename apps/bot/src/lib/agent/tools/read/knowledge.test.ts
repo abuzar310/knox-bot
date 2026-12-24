@@ -1,3 +1,4 @@
+import { resetReachForTests, setReach } from "../../reach.js";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApplicationCommandOptionType, SlashCommandBuilder, type GuildTextBasedChannel } from "discord.js";
@@ -159,6 +160,16 @@ describe("server_faq", () => {
     const asked = world.rest.calls.length;
     await ask("turtles");
     expect(world.rest.calls.slice(asked).filter((call) => call.route.includes(rules.id))).toEqual([]);
+  });
+
+  it("leaves the rules out, cached ones too, once the AI stays out of their channel", async () => {
+    await ask("turtles");
+    setReach({ aiAllowed: async () => true, aiStaysOut: async (channel) => channel.id === rules.id, hiddenAuthors: async () => new Set<string>() });
+    try {
+      expect(everything(await ask("turtles"))).not.toContain("Be kind");
+    } finally {
+      resetReachForTests();
+    }
   });
 
   it("doesn't hand cached rules to someone who can't open the channel", async () => {

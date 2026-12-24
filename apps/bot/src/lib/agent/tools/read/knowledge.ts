@@ -12,7 +12,7 @@ import { coverage, fold } from "../../kb/fold.js";
 import { addressesIn } from "../../kb/marks.js";
 import { kbRuntime, noteForTurn } from "../../kb/runtime.js";
 import { CANDIDATE, searchKb, sourceLink, titleOf, titlesHere, type KbHit } from "../../kb/search.js";
-import { hiddenAuthors } from "../../reach.js";
+import { aiStaysOut, hiddenAuthors } from "../../reach.js";
 import { p, readTool, toolSchema } from "../../registry.js";
 import { cleanText, quoted, stripTrustedTags } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, ToolContext, UntrustedText } from "../../types.js";
@@ -274,7 +274,7 @@ async function snippets(ctx: ToolContext): Promise<Known> {
     for (const lesson of ctx.settings.features.staffLessons) out.push({ kind: "lesson", source: "the owner's lessons", text: flat(lesson.text, 400), trusted: true, staffOnly: true });
   }
   const place = await openPlace(ctx, rulesChannelOf(ctx));
-  const rules = place && place.isTextBased() && place.type !== ChannelType.GuildVoice && (await mayRead(ctx, place)) ? place : null;
+  const rules = place && place.isTextBased() && place.type !== ChannelType.GuildVoice && (await mayRead(ctx, place)) && !(await aiStaysOut(place)) ? place : null;
   const text = await publicText(ctx, rules);
   if (rules && !text.rules) unread.push("the rules channel");
   if (rules && text.rules?.channelId === rules.id) {

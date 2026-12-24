@@ -10,6 +10,7 @@ import { postAuditLog } from "../audit.js";
 import { ToolRefusal } from "../errors.js";
 import { AGENT_LIMITS, agentCaps } from "../flags.js";
 import { agentRankOf, outranksRank } from "../gate.js";
+import { loadGovernance } from "../governance/policy-cache.js";
 import { discordCode } from "../resolve.js";
 import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
@@ -281,7 +282,8 @@ export function reportLines(report: UndoReport, room = 900, words: (summary: str
 export async function mayActFor(guild: Guild, client: KnoxClient, presserId: string, requesterId: string): Promise<boolean | "unknown"> {
   if (presserId === requesterId || presserId === guild.ownerId) return true;
   try {
-    const { permissionRows } = await client.guildConfig.get(guild.id);
+    // a co-owner's rank stands in the server's own AI settings; without them it counts as the rank below
+    const [{ permissionRows }] = await Promise.all([client.guildConfig.get(guild.id), loadGovernance(client, guild.id)]);
     const presser = agentRankOf(await guild.members.fetch({ user: presserId, force: true }), permissionRows);
     const requester = await guild.members.fetch({ user: requesterId, force: true }).then(
       (member) => agentRankOf(member, permissionRows),

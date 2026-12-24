@@ -67,6 +67,12 @@ async function waitingPlan(guildId: string, planId: string, messageId: string): 
   }
 }
 
+async function repliesRest({ guild, channelId }: Message<true>, client: KnoxClient): Promise<boolean> {
+  const { loadGovernance, onList } = await import("../../../lib/agent/governance/policy-cache.js");
+  const governance = await loadGovernance(client, guild.id);
+  return !governance || onList(governance.policy.noFollowUpChannelIds, guild, channelId);
+}
+
 const onlyGif = (text: string): boolean => /^https?:\/\/(?:(?:www\.)?tenor\.com|(?:media\.)?giphy\.com|klipy\.com)\/\S+$/i.test(text);
 
 export const agentContinueEvent: KnoxBoundEvent = {
@@ -115,6 +121,9 @@ export const agentContinueEvent: KnoxBoundEvent = {
         if (await replyToCard({ client, store: agentRuntime()!.store, plan, card: replied, message: message as Message<true>, words })) return;
       }
     }
+
+    // a reply without ZARU's name gets no answer where an admin said so (/ai channels), or while nobody knows
+    if (repliedId && !mentioned && !/\bzaru\b/i.test(words) && (await repliesRest(message as Message<true>, client))) return;
 
     const answer = repliedId ? await answerIn(guild.id, repliedId).catch((err: unknown) => void logger.warn({ err, guildId: guild.id }, "could not look up which answer a reply belongs to")) : null;
     if (answer) {

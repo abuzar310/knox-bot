@@ -17,6 +17,9 @@ export const control: AgentArea = {
       hiddenAuthors: async (guild, mode) => (mode === "agent" ? new Set<string>() : aiHidden(client.db, guild.id)),
     };
   },
+  presses: {
+    pol: { run: async (press, rest, client) => (await import("../governance/panel.js")).pressPolicy(press, rest, client) },
+  },
   async header({ guild, asker }) {
     const { peekPolicy } = await cache();
     const policy = peekPolicy(guild);

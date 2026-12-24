@@ -13,6 +13,8 @@ vi.mock("../../../lib/agent/entry.js", async (original) => ({ ...(await original
 
 import { forgetAnswersForTests, rememberAnswer } from "../../../lib/agent/entry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../../../lib/agent/runtime.js";
+import { aiPolicies } from "@knox/db";
+import { forgetGovernance } from "../../../lib/agent/governance/policy-cache.js";
 import { createWorld, nextId, plannedStep, waitingPlan, type World } from "../../../lib/agent/testing/fakes.js";
 import { logger } from "../../../logger.js";
 import { musicRequestEvent } from "../../music/events/requests.js";
@@ -394,6 +396,35 @@ describe("what never starts a turn", () => {
     w.settings.moduleFlags.admin = true;
     ai.ready.mockReturnValue(false);
     await say(asker, "and white holes?", { to: answer });
+    expect(started()).toBeNull();
+  });
+});
+
+describe("a channel where plain replies get no answer", () => {
+  const set = (policy: object): void => {
+    w.db.rows.set(aiPolicies, [{ guildId: w.guild.id, policy, version: 1, ownerId: null, ownerTold: null, updatedBy: "1", updatedAt: new Date() }]);
+    forgetGovernance(w.client, w.guild.id);
+  };
+
+  it("still answers whoever names ZARU, and every other channel", async () => {
+    const answer = zaruSaid("Friday at nine.", { answers: asker });
+    set({ noFollowUpChannelIds: [w.channels.category.id] });
+    await say(asker, "and where?", { to: answer });
+    expect([started(), reacted()]).toEqual([null, false]);
+    await say(asker, "and where, zaru?", { to: answer });
+    expect(started()).toBe("reply: and where, zaru?");
+    await say(asker, `and where ${at()}?`, { to: answer });
+    expect(started()).toMatch(/^reply: and where/);
+    set({ noFollowUpChannelIds: [w.channels.staff.id] });
+    await say(asker, "and where?", { to: answer });
+    expect(started()).toBe("reply: and where?");
+  });
+
+  it("stays quiet too while nobody can read what is set", async () => {
+    vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const answer = zaruSaid("Friday at nine.", { answers: asker });
+    w.db.failing.on = true;
+    await say(asker, "and where?", { to: answer });
     expect(started()).toBeNull();
   });
 });

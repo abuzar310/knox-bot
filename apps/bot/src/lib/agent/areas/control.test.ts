@@ -1,5 +1,7 @@
 // What the area gives the core: the rules of reach.ts, its line for the model, and its job. The rules that forbid
 // something hold without it (governance/*.test.ts, entry.test.ts).
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { aiMemberPrefs, aiPolicies } from "@knox/db";
 import { logger } from "../../../logger.js";
@@ -68,6 +70,20 @@ it("the model hears that the server switched the work off, in staff's turns only
   await loadGovernance(w.client, w.guild.id);
   expect(await header()).toEqual([expect.stringContaining("(/ai mode)")]);
   expect(await header(w.members.member, "member")).toEqual([]);
+});
+
+it("no tool of the AI reaches what saves these settings", () => {
+  const AGENT = path.join(import.meta.dirname, "..");
+  const reaching = fs
+    .readdirSync(path.join(AGENT, "../.."), { recursive: true, encoding: "utf8" })
+    .map((name) => name.replaceAll(path.sep, "/"))
+    .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
+    .filter((name) => {
+      const code = fs.readFileSync(path.join(AGENT, "../..", name), "utf8");
+      const here = name.startsWith("lib/agent/governance/") && /["']\.\/(?:access|panel)\.js["']/.test(code);
+      return here || /\bsaveAiPolicy\b|governance\/(?:access|panel)\.js/.test(code);
+    });
+  expect(reaching.sort()).toEqual(["lib/agent/areas/control.ts", "lib/agent/governance/access.ts", "lib/agent/governance/panel.ts", "modules/admin/commands/ai.ts"]);
 });
 
 it("its job keeps every server's settings in memory", async () => {

@@ -2,15 +2,16 @@
 // Everyone is looked up afresh at the press; a save names the version it was made to; each one leaves a line in the mod
 // log. No tool of the AI comes here.
 import { PermissionFlagsBits, type Guild, type GuildMember } from "discord.js";
-import { modeFits, trimPolicy, type AiPolicy, type AiServerMode } from "@knox/config";
-import { claimOwnerNotice, saveAiPolicy } from "@knox/db";
+import { eq } from "drizzle-orm";
+import { modeFits, trimPolicy, type AiPolicy, type AiServerMode, type GuildSettings } from "@knox/config";
+import { applicationForms, claimOwnerNotice, levelRewards, reactionPanels, saveAiPolicy, shopItems } from "@knox/db";
 import { hasMinRank } from "@knox/shared";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import { logLine } from "../../../modules/moderation/lib/modlog.js";
 import { isConfigUnknown, overrideDecision } from "../../../permissions/resolve.js";
 import { ownsPolicy } from "../flags.js";
-import { agentRankOf } from "../gate.js";
+import { agentRankOf, isStaffMember, isStaffRole } from "../gate.js";
 import { forgetGovernance, listsPaused, loadGovernance, refreshGovernance, unknownLine, type Governance } from "./policy-cache.js";
 
 const P = PermissionFlagsBits;
@@ -43,7 +44,7 @@ export async function editorOf(client: KnoxClient, guild: Guild, userId: string)
   return { member, staff, admin: owner || (hasMinRank(rank, "admin") && member.permissions.has(P.ManageGuild)), owner };
 }
 
-export type Change = Partial<Pick<AiPolicy, "mode" | "aiFreeChannelIds" | "noFollowUpChannelIds">>;
+export type Change = Partial<Omit<AiPolicy, "ownerMode">>;
 export type Saved = { ok: true; governance: Governance } | { ok: false; line: string; /** somebody else saved meanwhile */ conflict?: true };
 
 const no = (line: string): Saved => ({ ok: false, line });
@@ -51,6 +52,7 @@ const no = (line: string): Saved => ({ ok: false, line });
 /** why this person may not make this change; null when they may */
 function refusal(editor: Editor, now: AiPolicy, change: Change): string | null {
   if (!editor.admin) return ADMINS_ONLY;
+  if (!editor.owner && (change.coOwnerIds || change.mfaTrustedRoleIds !== undefined)) return OWNER_ONLY;
   if (editor.owner || change.mode === undefined || modeFits(change.mode, now.ownerMode ?? "on")) return null;
   return `The server owner set this to **${now.ownerMode}**, so only they can allow more than that.`;
 }
@@ -66,13 +68,15 @@ export async function changePolicy(client: KnoxClient, guild: Guild, editor: Edi
   if (now.version !== readVersion) return conflict;
   const next: AiPolicy = { ...now.policy, ...change, ...(change.mode && editor.owner ? { ownerMode: change.mode } : {}) };
   const [before, after] = [trimPolicy(now.policy), trimPolicy(next)];
-  if (JSON.stringify(before) === JSON.stringify(after)) return { ok: true, governance: now };
+  // these two count for the owner they were saved under, so saving them unchanged is a change after the server went to somebody else
+  const crown = change.coOwnerIds ? guild.ownerId : undefined;
+  if (JSON.stringify(before) === JSON.stringify(after) && (!crown || crown === now.ownerId)) return { ok: true, governance: now };
   try {
-    const version = await saveAiPolicy(client.db, { guild: { id: guild.id, name: guild.name, ownerId: guild.ownerId }, readVersion, policy: after, before, by: editor.member.id });
+    const version = await saveAiPolicy(client.db, { guild: { id: guild.id, name: guild.name, ownerId: guild.ownerId }, readVersion, policy: after, before, by: editor.member.id, crown });
     if (version === null) return conflict;
     forgetGovernance(client, guild.id);
     await tell(client, guild, editor, said);
-    return { ok: true, governance: { policy: next, version, ownerId: now.ownerId, updatedBy: editor.member.id, updatedAt: new Date() } };
+    return { ok: true, governance: { policy: next, version, ownerId: crown ?? now.ownerId, updatedBy: editor.member.id, updatedAt: new Date() } };
   } catch (err) {
     logger.error({ err, guildId: guild.id }, "a change to this server's AI settings could not be saved");
     return no(NOT_SAVED);
@@ -111,6 +115,54 @@ export async function lookAgain(client: KnoxClient): Promise<void> {
     if (!(await claimOwnerNotice(client.db, guild.id, guild.ownerId))) continue;
     await dmOwner(client, guild, `**${guild.name}** has a new owner: you. The co-owners and 2FA-trusted roles of ZARU's AI are paused until you save them with \`/ai trust\`.`);
   }
+}
+
+// ───────────────────────────────────────────────────────────── who may stand on the two lists
+
+/** the roles ZARU gives people by itself: anybody could come to hold one */
+async function handedOut(client: KnoxClient, guild: Guild, { community, features }: GuildSettings): Promise<ReadonlySet<string>> {
+  const { db } = client;
+  const [panels, levels, shop, forms] = await Promise.all([
+    db.select({ mapping: reactionPanels.mapping }).from(reactionPanels).where(eq(reactionPanels.guildId, guild.id)),
+    db.select({ roleId: levelRewards.roleId }).from(levelRewards).where(eq(levelRewards.guildId, guild.id)),
+    db.select({ roleId: shopItems.roleId }).from(shopItems).where(eq(shopItems.guildId, guild.id)),
+    db.select({ roleId: applicationForms.roleId }).from(applicationForms).where(eq(applicationForms.guildId, guild.id)),
+  ]);
+  const ids = [community.autoRoleId, features.verifyRoleId, ...(features.delayedRoles ?? []).map((one) => one.roleId), ...[...panels.map((panel) => panel.mapping), ...(features.emojiRolePanels ?? []).map((panel) => panel.pairs)].flatMap((pairs) => (pairs ?? []).map((pair) => pair.roleId)), ...[...levels, ...shop, ...forms].map((row) => row.roleId)];
+  return new Set(ids.filter((id): id is string => !!id));
+}
+
+/** those of these roles that may be trusted without a 2FA check, and why the others may not */
+export async function trustable(client: KnoxClient, guild: Guild, roleIds: readonly string[]): Promise<{ ids: string[]; notes: string[] }> {
+  if (!roleIds.length) return { ids: [], notes: [] };
+  const { settings, permissionRows } = await client.guildConfig.get(guild.id);
+  const given = await handedOut(client, guild, settings);
+  const ids: string[] = [];
+  const notes: string[] = [];
+  for (const id of new Set(roleIds)) {
+    const role = guild.roles.cache.get(id);
+    const why = !role ? "is gone" : id === guild.id || role.managed ? "isn't a role that people are given" : !isStaffRole(role, permissionRows) ? "isn't a staff role" : given.has(id) ? "is one ZARU gives out by itself" : null;
+    if (why) notes.push(`<@&${id}> ${why}, so I left it out.`);
+    else ids.push(id);
+  }
+  return { ids, notes };
+}
+
+/** the same for co-owners. Someone who isn't staff may stand there, and it does nothing until they are */
+export async function coOwnersFrom(client: KnoxClient, guild: Guild, userIds: readonly string[]): Promise<{ ids: string[]; notes: string[] }> {
+  const { permissionRows } = await client.guildConfig.get(guild.id);
+  const ids: string[] = [];
+  const notes: string[] = [];
+  for (const id of new Set(userIds)) {
+    const member = id === guild.ownerId ? null : await guild.members.fetch(id).catch(() => undefined);
+    if (member === null) notes.push(`<@${id}> owns the server, and needs no place here.`);
+    else if (!member || member.user.bot) notes.push(`<@${id}> ${member ? "is a bot" : "isn't on this server"}, so I left them out.`);
+    else {
+      ids.push(id);
+      if (!isStaffMember(member, permissionRows)) notes.push(`<@${id}> has no staff role, so this does nothing for them until they have one.`);
+    }
+  }
+  return { ids, notes };
 }
 
 export const MODE_WORDS: Record<AiServerMode, string> = {
