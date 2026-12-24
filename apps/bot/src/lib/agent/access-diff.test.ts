@@ -246,6 +246,18 @@ describe("sync, role permissions and member roles", () => {
     expect(give(w.roles.vip).grants).toBe(true);
   });
 
+  it("sight of a channel is a grant for someone whose server-wide powers then work there", () => {
+    w.home.addChannel({ name: "club", overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.vip.id, allow: ["ViewChannel"] }] });
+    const helper = w.home.addRole({ name: "Helper", position: 1 });
+    w.home.setRoles(w.members.member.id, [helper.id]);
+    const grants = () => accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add: [w.roles.vip.id], remove: [] }, rows).grants;
+    expect(grants()).toBe(false);
+    w.home.setPerms(helper.id, ["KickMembers"]);
+    expect(grants()).toBe(false);
+    w.home.setPerms(helper.id, ["ManageMessages"]);
+    expect(grants()).toBe(true);
+  });
+
   it("names every moderator power and puts staff-only channels first", () => {
     const strong = w.home.addRole({ name: "Strong", position: 1 });
     const many: PermissionKey[] = ["CreateInstantInvite", "AddReactions", "Stream", "SendTTSMessages", "KickMembers", "ManageMessages", "MentionEveryone", "ManageNicknames", "ManageWebhooks", "MoveMembers"];

@@ -13,6 +13,8 @@ const P = PermissionFlagsBits;
 const ALL = PermissionsBitField.All;
 const DANGER_BITS = bitsOf(DANGEROUS_PERMS);
 const POWER_BITS = bitsOf(MODERATION_POWERS);
+/** the powers that work channel by channel: held on the server, they start to work in a channel once someone sees it */
+const CHANNEL_POWERS = bitsOf(["ManageThreads", "ManageMessages", "ManageChannels", "ManageRoles", "ManageWebhooks", "MentionEveryone", "MoveMembers", "MuteMembers", "DeafenMembers"]);
 const MAX_LINES = 8;
 /** how many permissions a line names; moderator powers are always all named */
 const MAX_NAMED = 4;
@@ -445,8 +447,8 @@ export function accessDiff(guild: Guild, change: AccessChange, rows: readonly Pe
         if (subject.type === "role") result.lowers = true;
         if ((gained & DANGER_BITS) !== 0n) result.grants = true;
         if (channelId !== null && sees(gained)) {
-          // Manage Threads opens the private threads of every channel they can see
-          if (roles || isStaffOnly(channelId) || (holds & P.ManageThreads) !== 0n) result.grants = true;
+          // without View Channel none of their powers worked there; Manage Threads opens its private threads too
+          if (roles || isStaffOnly(channelId) || (holds & CHANNEL_POWERS) !== 0n) result.grants = true;
         }
       }
       if (lost) {
