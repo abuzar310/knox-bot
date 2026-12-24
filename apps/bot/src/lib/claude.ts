@@ -237,8 +237,16 @@ const schemaText = (schema: JsonSchema) => JSON.stringify(schema, (key, value: u
 /** schemas the API would not compile: from then on they go into the prompt as text instead */
 const schemaRefused = new WeakSet<object>();
 
-/** false once the API has rejected the server-side fallback option (e.g. an account without that beta) */
-let fallbacksAccepted = true;
+/**
+ * models with a server-side fallback for declined requests. Claude Haiku 5.5 has none (the docs say not to send the
+ * option: with "default" a decline just stays a decline), and older models predate it.
+ */
+export function offersFallbacks(model: string): boolean {
+  return /^claude-(opus-5(-5)?|sonnet-5-5|fable-5(-\d+)?|mythos-5(-\d+)?)$/.test(model);
+}
+
+/** models whose requests the API rejected with the fallback option (e.g. an account without that beta) */
+const fallbacksRefused = new Set<string>();
 
 // ---------------------------------------------------------------- the call
 
@@ -351,6 +359,7 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
 
   let res: Awaited<ReturnType<typeof send>> | undefined;
   const wantStructured = Boolean(req.schema && !schemaRefused.has(req.schema));
+  const fallbacksAccepted = offersFallbacks(model) && !fallbacksRefused.has(model);
   // A 400 is not billed. When one comes back, the optional parts most likely to be refused (the fallback option and
   // the schema) are dropped one at a time, then together; whichever drop made the call work is remembered, so the
   // next call does not pay for the same 400.
@@ -371,8 +380,8 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
         continue;
       }
       if (fallbacks !== fallbacksAccepted) {
-        fallbacksAccepted = false;
-        logger.warn({ job: req.job, err: (firstError as Error).message }, "Claude refused the server-side fallback option; declined requests now come back as refusals");
+        fallbacksRefused.add(model);
+        logger.warn({ job: req.job, model, err: (firstError as Error).message }, "Claude refused the server-side fallback option for this model; its declined requests now come back as refusals");
       }
       if (req.schema && structured !== wantStructured) {
         schemaRefused.add(req.schema);

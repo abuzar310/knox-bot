@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_MODEL, SpendLedger, acceptsEffort, budgetBlock, callCostUsd, costUsd, dailyBudgetUsd, effortFor, moderationShare, modelFor, toClaudeSchema } from "./claude.js";
+import { DEFAULT_MODEL, SpendLedger, acceptsEffort, budgetBlock, callCostUsd, costUsd, dailyBudgetUsd, effortFor, moderationShare, modelFor, offersFallbacks, toClaudeSchema } from "./claude.js";
 import { aiProvider } from "./ai-moderation.js";
 import { PLAN_SCHEMA } from "./assistant/actions.js";
 
@@ -99,6 +99,14 @@ describe("effort", () => {
   it("is sent only to models that accept it", () => {
     for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-sonnet-4-6", "claude-opus-4-5"]) expect(acceptsEffort(model)).toBe(true);
     for (const model of ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-3-7-sonnet-latest"]) expect(acceptsEffort(model)).toBe(false);
+  });
+});
+
+describe("server-side fallbacks", () => {
+  it("are sent only to models that have them", () => {
+    for (const model of ["claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-mythos-5-1"]) expect(offersFallbacks(model)).toBe(true);
+    // Haiku 5.5 has no server-side fallback; older models predate the option
+    for (const model of ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-4-6", "claude-opus-4-8", "claude-haiku-4-5"]) expect(offersFallbacks(model)).toBe(false);
   });
 });
 
