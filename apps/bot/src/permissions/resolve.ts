@@ -84,6 +84,11 @@ function roleList(member: GuildMember): Role[] {
 export function resolveKnoxRank(
   member: GuildMember,
   permissionRows: PermissionRoleRow[],
+  /**
+   * guessFromNames (default true): in a server without a staff mapping, a role called "Mod" or "Staff" counts. The
+   * AI agent passes false (lib/agent/gate.ts agentRankOf): there, only real Discord powers count.
+   */
+  options: { guessFromNames?: boolean } = {},
 ): KnoxRank {
   if (member.id === member.guild.ownerId) {
     return "owner";
@@ -98,10 +103,12 @@ export function resolveKnoxRank(
   let best: KnoxRank = "member";
   if (!staffMapped) {
     best = rankFromPermissions(member);
-    for (const role of roleList(member)) {
-      if (role.id === member.guild.id || role.managed) continue;
-      const guessed = guessRankFromRoleName(role.name);
-      if (guessed) best = betterRank(best, guessed);
+    if (options.guessFromNames !== false) {
+      for (const role of roleList(member)) {
+        if (role.id === member.guild.id || role.managed) continue;
+        const guessed = guessRankFromRoleName(role.name);
+        if (guessed) best = betterRank(best, guessed);
+      }
     }
   } else if (member.permissions.has(P.Administrator)) {
     best = "admin";

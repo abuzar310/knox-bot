@@ -1,0 +1,184 @@
+// What other people wrote reaches the model only as data (design.md §1.3, §4.1). This file cleans that text: it
+// normalises look-alike letters, strips characters a reader can't see (zero-width, bidi overrides, Unicode tag
+// characters, variation selectors, private use), breaks anything that looks like one of ZARU's own context tags,
+// breaks links so they can't be fetched or clicked, and wraps the result in a nonce-tagged <untrusted> block.
+import { randomBytes } from "node:crypto";
+import { escapeMarkdown, type GuildMember } from "discord.js";
+import type { UntrustedText } from "./types.js";
+
+/** the most a cleaned text keeps by default (the asker's request is cut here too) */
+export const CLEAN_MAX = 4_000;
+/** the most one untrusted block carries; the loop's token budget bounds a turn as a whole */
+export const UNTRUSTED_MAX = 16_000;
+
+/**
+ * Control characters except the newline, every format character (zero-width space and joiners, bidi overrides and
+ * isolates, the soft hyphen, the BOM, the Unicode tag block), private-use characters and lone surrogates.
+ */
+const INVISIBLE = /[\p{Cc}\p{Cf}\p{Co}\p{Cs}]/gu;
+/** variation selectors (VS1-16 and the supplement) and the tag block, also where Unicode leaves code points unassigned */
+const SELECTORS = /[\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u{E0000}-\u{E007F}]/gu;
+/** blank letters that render as nothing and are used to make names and text look empty (Hangul fillers, CGJ) */
+const BLANKS = /[\u034F\u115F\u1160\u3164\uFFA0]/g;
+
+/** NFKC; strips control, format (Cf), private-use (Co), Unicode tag and variation-selector characters; cuts to max */
+export function cleanText(text: string, max: number = CLEAN_MAX): string {
+  let out = String(text ?? "").normalize("NFKC");
+  out = out.replace(/\r\n?/g, "\n").replace(/\t/g, " ");
+  out = out.replace(INVISIBLE, (ch) => (ch === "\n" ? ch : "")).replace(SELECTORS, "").replace(BLANKS, "");
+  return cut(out, max);
+}
+
+/** cut to at most `max` UTF-16 units without splitting a character, with "…" when something was cut */
+export function cut(text: string, max: number): string {
+  if (max <= 0) return "";
+  if (text.length <= max) return text;
+  let out = "";
+  for (const ch of text) {
+    if (out.length + ch.length > max - 1) break;
+    out += ch;
+  }
+  return `${out}…`;
+}
+
+/** cleanText on one line, spaces collapsed: a name or a title as the model sees it */
+export function oneLine(text: string, max = 100): string {
+  return cut(stripTrustedTags(cleanText(text, max * 4)).replace(/\s+/g, " ").trim(), max);
+}
+
+/** mention, channel, timestamp and custom-emoji syntax in a name: rendered by Discord even inside embeds */
+const MARKUP_OPEN = /<(?=[@#:/]|a:|t:)/g;
+
+/** a human-facing label: cleanText, one line, escapeMarkdown, ≤ max (100) */
+export function label(name: string, max = 100): string {
+  const plain = cleanText(name, max * 4).replace(/\s+/g, " ").trim().replace(MARKUP_OPEN, "‹");
+  let escaped = escapeMarkdown(cut(plain, max));
+  if (escaped.length > max) {
+    escaped = cut(escaped, max);
+    // a cut right after an escaping backslash would escape the "…"
+    escaped = escaped.replace(/\\+…$/, "…");
+  }
+  return escaped;
+}
+
+// ───────────────────────────────────────────────────────────── look-alike tags
+
+/** Cyrillic and Greek letters that look like the Latin letters of ZARU's tag names; one UTF-16 unit each way */
+const CONFUSABLE: Record<string, string> = {
+  а: "a", А: "A", е: "e", Е: "E", о: "o", О: "O", р: "p", Р: "P", с: "c", С: "C", у: "y", У: "Y", х: "x", Х: "X",
+  і: "i", І: "I", ј: "j", Ј: "J", ѕ: "s", Ѕ: "S", ԛ: "q", Ԛ: "Q", ԝ: "w", Ԝ: "W", к: "k", К: "K", н: "h", Н: "H",
+  т: "t", Т: "T", м: "m", М: "M", в: "b", В: "B", г: "r", п: "n", ԁ: "d", ӏ: "l", Ӏ: "l", ү: "y",
+  α: "a", Α: "A", ε: "e", Ε: "E", ο: "o", Ο: "O", ρ: "p", Ρ: "P", τ: "t", Τ: "T", υ: "u", ν: "v", Ν: "N", κ: "k",
+  Κ: "K", ι: "i", Ι: "I", η: "n", Η: "H", χ: "x", Χ: "X", μ: "u", Μ: "M", ζ: "z", Ζ: "Z", β: "b", Β: "B", ѵ: "v",
+  ı: "i", ł: "l", ſ: "s", ℓ: "l",
+};
+
+const TAG_NAMES = ["zarucontext", "request", "conversation", "untrusted", "notes"];
+/** spacing, underscores, hyphens and dots may sit between the letters of a tag name */
+const GAP = "[\\s_\\-.·]*";
+/** "<" and the brackets that read like it (after NFKC most full-width forms are already "<") */
+const OPENERS = "<‹❮〈⟨˂ᐸ＜﹤«⧼⦉〔";
+const CLOSERS = new Set([">", "›", "❯", "〉", "⟩", "˃", "ᐳ", "＞", "﹥", "»", "⧽", "⦊", "〕"]);
+const TAG_PATTERN = new RegExp(
+  `[${OPENERS}]\\s*\\\\?\\/?\\s*(?:${TAG_NAMES.map((name) => [...name].join(GAP)).join("|")})(?![\\p{L}\\p{N}])`,
+  "giu",
+);
+
+/** the text with every look-alike letter swapped for its Latin twin; same length, so match indexes carry over */
+function skeleton(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const unit = text[i]!;
+    out += CONFUSABLE[unit] ?? unit;
+  }
+  return out;
+}
+
+/** any <zaru_context, <request, <conversation, <untrusted, <notes (any case, spacing or look-alike) becomes ‹…› */
+export function stripTrustedTags(text: string): string {
+  const source = String(text ?? "");
+  const probe = skeleton(source);
+  const chars = source.split("");
+  let changed = false;
+  for (const match of probe.matchAll(TAG_PATTERN)) {
+    const start = match.index ?? 0;
+    chars[start] = "‹";
+    changed = true;
+    // the bracket that closes this tag, if it is near and on the same line
+    const limit = Math.min(source.length, start + match[0].length + 300);
+    for (let i = start + match[0].length; i < limit; i++) {
+      const ch = source[i]!;
+      if (ch === "\n" || OPENERS.includes(ch)) break;
+      if (CLOSERS.has(ch)) {
+        chars[i] = "›";
+        break;
+      }
+    }
+  }
+  return changed ? chars.join("") : source;
+}
+
+// ───────────────────────────────────────────────────────────── links
+
+const DOT_CHARS = /[.。｡．]/g;
+/** scheme://anything up to whitespace or a quote */
+const SCHEME_URL = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s<>"'`]+/gi;
+/** a bare host name: labels joined by dots, ending in a letter-led top-level label of 2+ characters */
+const BARE_HOST = /(?<![\p{L}\p{N}_\-./\\[])((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,62}[\p{L}\p{N}])?[.。｡．])+\p{L}[\p{L}\p{N}-]{1,62})(?![\p{L}\p{N}-]|\[\.\])/gu;
+const IPV4 = /(?<![\d.])(\d{1,3})[.](\d{1,3})[.](\d{1,3})[.](\d{1,3})(?![\d.])/g;
+
+function defangAuthority(rest: string): string {
+  const end = rest.search(/[/?#]/);
+  const authority = end < 0 ? rest : rest.slice(0, end);
+  const tail = end < 0 ? "" : rest.slice(end);
+  return authority.replace(DOT_CHARS, "[.]") + tail;
+}
+
+/** "https://evil.example/x" → "evil[.]example/x": URLs others wrote can never be fetched or clicked from ZARU's context */
+export function defangUrls(text: string): string {
+  return String(text ?? "")
+    .replace(SCHEME_URL, (url) => defangAuthority(url.slice(url.indexOf("://") + 3)))
+    .replace(BARE_HOST, (host) => host.replace(DOT_CHARS, "[.]"))
+    .replace(IPV4, "$1[.]$2[.]$3[.]$4");
+}
+
+// ───────────────────────────────────────────────────────────── untrusted blocks
+
+const NONCE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/** a random per-turn tag nonce: text written before the turn began can't know it */
+export function newNonce(): string {
+  return [...randomBytes(8)].map((byte) => NONCE_CHARS[byte % NONCE_CHARS.length]).join("");
+}
+
+const SNOWFLAKE = /^\d{17,20}$/;
+
+function attribute(value: string): string {
+  return value.replace(/["<>\\]/g, "").replace(/\s+/g, " ");
+}
+
+/** <untrusted n="nonce" source=… author_id=…>cleaned, tag-stripped, URL-defanged text</untrusted n="nonce"> */
+export function untrustedBlock(u: UntrustedText, nonce: string): string {
+  const attrs = [`n="${attribute(nonce)}"`, `source="${attribute(u.source)}"`];
+  if (u.authorId && SNOWFLAKE.test(u.authorId)) attrs.push(`author_id="${u.authorId}"`);
+  if (u.channelId && SNOWFLAKE.test(u.channelId)) attrs.push(`channel_id="${u.channelId}"`);
+  if (u.messageId && SNOWFLAKE.test(u.messageId)) attrs.push(`message_id="${u.messageId}"`);
+  if (u.url) attrs.push(`url="${attribute(defangUrls(cleanText(u.url, 300)))}"`);
+  const body = defangUrls(stripTrustedTags(cleanText(u.text, UNTRUSTED_MAX)));
+  return `<untrusted ${attrs.join(" ")}>${body}</untrusted n="${attribute(nonce)}">`;
+}
+
+/** the most people one names block lists */
+export const NAMES_MAX = 50;
+
+/** "<@id> = display name (username)" lines for people a tool returns, as untrusted "names" (taints) */
+export function namesBlock(members: readonly GuildMember[]): UntrustedText {
+  const lines = members.slice(0, NAMES_MAX).map((m) => {
+    const display = oneLine(m.displayName ?? m.user?.username ?? "", 64) || "(no name)";
+    const username = oneLine(m.user?.username ?? "", 40);
+    return `<@${m.id}> = ${display} (${username})`;
+  });
+  const more = members.length - Math.min(members.length, NAMES_MAX);
+  if (more > 0) lines.push(`(and ${more} more)`);
+  return { source: "names", text: lines.join("\n") };
+}

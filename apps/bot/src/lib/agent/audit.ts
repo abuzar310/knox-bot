@@ -1,0 +1,101 @@
+// Every Discord write ZARU's AI makes carries a reason that starts with the agent tag, so Discord's audit log, the
+// mod log and anti-nuke can see whose authority ran it (design.md §1.9 "Audit", §4.3). Also the mod-log embed for a
+// batch of AI steps and the owner alert after an alarm change.
+import { EmbedBuilder, type Guild } from "discord.js";
+import type { GuildSettings } from "@knox/config";
+import { postLog } from "../log-target.js";
+import { logger } from "../../logger.js";
+import { cut } from "./sanitize.js";
+
+/** Discord's own limit on an audit-log reason */
+export const AUDIT_REASON_MAX = 512;
+/** the tag never takes more than this, so a step's own reason always fits after it */
+export const AGENT_TAG_MAX = 80;
+/** how much of a step's own reason follows the tag */
+export const STEP_REASON_MAX = 200;
+export const AGENT_TAG_PREFIX = "ZARU AI · ";
+
+const ID = /^\d{17,20}$/;
+
+/** "ZARU AI · <askerId>[ · ok <approverId>][ · p:<plan>] · t:<turn>" (≤ 80 chars); always the start of a Discord reason */
+export function agentTag(input: { askerId: string; approverId?: string | null; planId?: string | null; turnId: string }): string {
+  const asker = ID.test(input.askerId) ? input.askerId : "0";
+  let tag = `${AGENT_TAG_PREFIX}${asker}`;
+  if (input.approverId && input.approverId !== input.askerId && ID.test(input.approverId)) tag += ` · ok ${input.approverId}`;
+  const plan = input.planId?.replace(/[^a-z0-9]/gi, "").slice(0, 16);
+  if (plan) tag += ` · p:${plan}`;
+  const turn = input.turnId.replace(/[^a-z0-9]/gi, "");
+  // the turn id is the least needed part: it is shortened, then left out, before anything else
+  const room = AGENT_TAG_MAX - tag.length - " · t:".length;
+  if (turn && room >= 4) tag += ` · t:${turn.slice(0, room)}`;
+  return tag.slice(0, AGENT_TAG_MAX);
+}
+
+/** tag + " · " + the reason with newlines removed, cut to 200 characters; ≤ 512 in all */
+export function auditReason(tag: string, reason?: string | null): string {
+  const head = tag.slice(0, AGENT_TAG_MAX);
+  const own = (reason ?? "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!own) return head;
+  return `${head} · ${cut(own, STEP_REASON_MAX)}`.slice(0, AUDIT_REASON_MAX);
+}
+
+const TAG_AT_START = /^ZARU AI · (\d{17,20})(?=$| )/;
+
+/** the asker id when a Discord audit reason starts with agentTag(); anti-nuke counts and punishes that person */
+export function requesterFromAuditReason(reason: string | null): string | null {
+  if (!reason) return null;
+  return TAG_AT_START.exec(reason)?.[1] ?? null;
+}
+
+/** the agent tag a reason starts with (everything before the step's own " · reason"), or null */
+export function tagOfAuditReason(reason: string | null): string | null {
+  if (!reason || !TAG_AT_START.test(reason)) return null;
+  // the tag is built from ids and short base36 ids only, so its parts are easy to tell from a free-text reason
+  const parts = reason.split(" · ");
+  const kept: string[] = [parts[0]!, parts[1]!];
+  for (const part of parts.slice(2)) {
+    if (/^(ok \d{17,20}|p:[a-z0-9]{1,16}|t:[a-z0-9]{1,40})$/i.test(part)) kept.push(part);
+    else break;
+  }
+  return kept.join(" · ");
+}
+
+/** one embed in the mod-log stream for a batch of AI steps: a turn's immediate writes, a plan run, an undo */
+export async function postAuditLog(
+  guild: Guild,
+  settings: GuildSettings,
+  input: { title: string; askerId: string; approverId?: string | null; planId?: string | null; turnId: string; lines: string[] },
+): Promise<void> {
+  const body = input.lines.length ? input.lines.join("\n") : "(nothing ran)";
+  const footer = [
+    `asked by ${input.askerId}`,
+    input.approverId && input.approverId !== input.askerId ? `approved by ${input.approverId}` : null,
+    input.planId ? `plan ${input.planId}` : null,
+    `turn ${input.turnId}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle(cut(`ZARU AI · ${input.title}`, 256))
+    .setDescription(cut(`<@${input.askerId}> asked ZARU:\n${body}`, 4000))
+    .setFooter({ text: cut(footer, 2048) })
+    .setTimestamp(new Date());
+  await postLog(guild, settings, "mod", { embeds: [embed] }).catch((err: unknown) => logger.debug({ err, guildId: guild.id }, "AI audit log post failed"));
+}
+
+/** an alarm change ran (a log, log channel, modmail, protection or the moderation or community module switched off or moved): DM the guild owner and post to the mod log, naming who asked and the action id */
+export async function alertOwner(guild: Guild, settings: GuildSettings, input: { title: string; askerId: string; lines: string[]; actionId: number | null }): Promise<void> {
+  const action = input.actionId === null ? "" : ` (action #${input.actionId})`;
+  // the title is code-built: what was switched off or moved ("anti-phishing off", "the mod log moved to <#1>")
+  const head = `ZARU switched off or moved an alarm for <@${input.askerId}>${action}: ${input.title}.`;
+  const text = cut([head, ...input.lines].join("\n"), 1900);
+  const embed = new EmbedBuilder().setColor(0xff3b30).setTitle("⚠️ ZARU AI changed an alarm").setDescription(text).setTimestamp(new Date());
+  await postLog(guild, settings, "mod", { embeds: [embed] }).catch((err: unknown) => logger.debug({ err, guildId: guild.id }, "alarm mod-log post failed"));
+  // the owner asked for it themselves: no DM about their own change
+  if (input.askerId === guild.ownerId) return;
+  const owner = await guild.fetchOwner().catch(() => null);
+  await owner
+    ?.send({ content: cut(`⚠️ **${guild.name}:** ${text}`, 1900), allowedMentions: { parse: [] } })
+    .catch((err: unknown) => logger.debug({ err, guildId: guild.id }, "alarm owner DM failed"));
+}
