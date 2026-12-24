@@ -6,6 +6,7 @@ import { z } from "zod";
 import { ToolRefusal } from "../../errors.js";
 import { AGENT_EXTRA_LIMITS } from "../../flags.js";
 import { commandFamily, missingPermsLine, noSuchChannel } from "../../gate.js";
+import { aiStaysOut, hiddenAuthors, type HiddenAuthors } from "../../reach.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import { cut, defangUrls } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, PermissionKey, ToolContext, UntrustedText } from "../../types.js";
@@ -194,6 +195,22 @@ async function recentLines(ctx: ToolContext, channel: GuildTextBasedChannel, lim
   return [...batch.values()].map((message) => lineOf(apiOf(message))).sort(byAge);
 }
 
+// ───────────────────────────────────────────────────────────── what the AI may read (reach.ts)
+
+/** after the checks of who may read there, so the line says nothing about a place the asker can't open */
+async function requireReach(channel: GuildBasedChannel): Promise<void> {
+  if (await aiStaysOut(channel)) throw new ToolRefusal("disabled", `ZARU's AI stays out of <#${channel.id}>, so I don't read what is written there.`);
+}
+
+/** whose messages an answer leaves out. Asked for one such person's messages, it says so instead of "nothing found" */
+async function hiddenFrom(ctx: ToolContext, author: string | null): Promise<HiddenAuthors> {
+  const hidden = await hiddenAuthors(ctx.guild, staffTurn(ctx) ? "agent" : "answer", ctx.asker.userId);
+  if (author && hidden.has(author)) throw new ToolRefusal("disabled", `What <@${author}> writes isn't shared with ZARU's AI, so I can't look it up.`);
+  return hidden;
+}
+
+const leftOutLine = (left: number): string => (left ? ` ${count(left, "message")} left out: not shared with ZARU's AI.` : "");
+
 // ───────────────────────────────────────────────────────────── read_messages
 
 const readMessages = readTool<{ channel: string; limit: number; before: string; author: string }>({
@@ -225,11 +242,15 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
     if (!staffTurn(ctx) && isNsfw(channel) && !isNsfw(ctx.channel as GuildBasedChannel)) throw new ToolRefusal("asker_permission", `<#${channel.id}> is age-restricted, so I only talk about what was written there in an age-restricted channel.`);
     requireHistory(ctx, channel);
     if (!channel.isTextBased() || !(await mayRead(ctx, channel))) throw new ToolRefusal("not_found", noSuchChannel(ctx));
+    await requireReach(channel);
 
     const limit = Math.min(input.limit, AGENT_EXTRA_LIMITS[staffTurn(ctx) ? "agent" : "answer"].readMessagesLimit);
     const author = await resolvePerson(ctx, input.author);
+    const hidden = await hiddenFrom(ctx, author);
     const fetched = await recentLines(ctx, channel, author ? SCAN : limit, before || null);
-    const mine = author ? fetched.filter((line) => line.authorId === author) : fetched;
+    const shared = fetched.filter((line) => !hidden.has(line.authorId));
+    const leftOut = fetched.length - shared.length;
+    const mine = author ? shared.filter((line) => line.authorId === author) : shared;
     const lines = mine.slice(-limit);
     const places = new Places(ctx);
     places.add(channel);
@@ -239,22 +260,24 @@ const readMessages = readTool<{ channel: string; limit: number; before: string; 
     const covered = span(lines);
     const scanned = span(fetched);
     const isLinked = (line: Line) => line.id === link?.[3];
-    const linked = !link ? "" : lines.some(isLinked) ? " The last one is the message the link points to." : fetched.some(isLinked) ? " The message the link points to is by someone else." : " The message the link points to isn't there: it was probably deleted.";
+    const unshared = fetched.some((line) => isLinked(line) && hidden.has(line.authorId));
+    const linked = !link ? "" : lines.some(isLinked) ? " The last one is the message the link points to." : unshared ? " The message the link points to isn't shared with ZARU's AI." : fetched.some(isLinked) ? " The message the link points to is by someone else." : " The message the link points to isn't there: it was probably deleted.";
     return found({
       summary: `${
         lines.length
-          ? `${count(lines.length, "message")} in <#${channel.id}>${author ? ` by <@${author}>, out of the last ${fetched.length} there` : ""}, from ${shortStamp(madeAt(lines[0]!.id))} to ${shortStamp(madeAt(lines[lines.length - 1]!.id))}, oldest first.${truncated ? " There are older ones that were not read." : " That is everything there."}`
+          ? `${count(lines.length, "message")} in <#${channel.id}>${author ? ` by <@${author}>, out of the last ${fetched.length} there` : ""}, from ${shortStamp(madeAt(lines[0]!.id))} to ${shortStamp(madeAt(lines[lines.length - 1]!.id))}, oldest first.${truncated ? " There are older ones that were not read." : leftOut ? "" : " That is everything there."}`
           : author
             ? `<@${author}> wrote nothing among the last ${count(fetched.length, "message")} in <#${channel.id}>${truncated ? "; older ones were not read" : ""}.`
             : `There are no messages to read in <#${channel.id}>${before ? " before that one" : ""}.`
-      }${linked}`,
+      }${leftOutLine(leftOut)}${linked}`,
       data: {
         channel: { id: channel.id, ...nameField(names, channel) },
         count: lines.length,
         ...covered,
         truncated,
+        ...(leftOut ? { leftOut } : {}),
         ...(author ? { author: `<@${author}>`, lookedThrough: { count: fetched.length, ...scanned } } : {}),
-        ...(link && !lines.some(isLinked) ? { linkedMessage: fetched.some(isLinked) ? "by someone else" : "not found" } : {}),
+        ...(link && !lines.some(isLinked) ? { linkedMessage: unshared ? "not shared" : fetched.some(isLinked) ? "by someone else" : "not found" } : {}),
         messages: lines.map((line, i) => lean({ n: i + 1, id: line.id, by: `<@${line.authorId}>`, at: iso(madeAt(line.id)), linked: isLinked(line) || undefined, bot: line.bot || undefined, edited: line.edited || undefined, forwarded: line.forwarded || undefined, replyTo: line.replyTo ?? undefined })),
       },
       // the names first: they are short, and say who is meant even if a very long result is cut
@@ -298,6 +321,12 @@ async function searchDiscord(ctx: ToolContext, params: URLSearchParams): Promise
   return null;
 }
 
+/** those of these places the AI stays out of; asked all at once, so that a slow rule costs its time only once */
+async function staysOutOf(places: readonly GuildBasedChannel[]): Promise<Set<string>> {
+  const closed = await Promise.all(places.map((place) => aiStaysOut(place)));
+  return new Set(places.filter((_, i) => closed[i]).map((place) => place.id));
+}
+
 function wanted(line: Line, input: SearchInput, words: readonly string[], authorId: string | null, since: number | null): boolean {
   if (authorId && line.authorId !== authorId) return false;
   if (since && madeAt(line.id) < since) return false;
@@ -330,7 +359,9 @@ const searchMessages = readTool<SearchInput>({
     const channel = input.channel.trim() ? await resolvePlace(ctx, input.channel) : null;
     if (channel?.type === ChannelType.GuildCategory) throw new ToolRefusal("invalid", "Name a channel, not a category.");
     if (channel?.isTextBased()) requireHistory(ctx, channel);
+    if (channel) await requireReach(channel);
     const authorId = await resolvePerson(ctx, input.author);
+    const hidden = await hiddenFrom(ctx, authorId);
     if (!query && !authorId && input.has === "any" && !channel) throw new ToolRefusal("invalid", "Say what to look for: words, an author, a channel or what the message contains.");
     const since = input.days > 0 ? Date.now() - input.days * DAY_MS : null;
 
@@ -343,14 +374,20 @@ const searchMessages = readTool<SearchInput>({
     // the request itself holds the words it looks for
     params.set("max_id", snowflakeAt(ctx.askedAt));
     let partial = false;
+    /** some of the places in reach of the asker are closed to the AI */
+    let closed = false;
     if (channel) {
       params.append("channel_id", channel.id);
       if (isNsfw(channel)) params.set("include_nsfw", "true");
     } else if (!seesEverything(ctx)) {
       // naming the readable channels keeps the total from counting what the asker can't read
-      const readable: string[] = [];
-      for (const place of await openPlaces(ctx)) if (place.type !== ChannelType.GuildCategory && (await mayRead(ctx, place))) readable.push(place.id);
-      if (!readable.length) throw new ToolRefusal("not_found", "There's no channel here whose history you and ZARU can both read.");
+      const all: GuildBasedChannel[] = [];
+      for (const place of await openPlaces(ctx)) if (place.type !== ChannelType.GuildCategory && (await mayRead(ctx, place))) all.push(place);
+      if (!all.length) throw new ToolRefusal("not_found", "There's no channel here whose history you and ZARU can both read.");
+      const stays = await staysOutOf(all);
+      const readable = all.filter((place) => !stays.has(place.id)).map((place) => place.id);
+      if (!readable.length) throw new ToolRefusal("disabled", "ZARU's AI stays out of every channel here whose history you can read.");
+      closed = stays.size > 0;
       partial = readable.length > MAX_SEARCH_CHANNELS;
       for (const id of readable.slice(0, MAX_SEARCH_CHANNELS)) params.append("channel_id", id);
     }
@@ -375,6 +412,7 @@ const searchMessages = readTool<SearchInput>({
     let total: number | null = null;
     /** Discord has more than this page, whatever could be shown of it */
     let more = false;
+    let leftOut = 0;
     let looked: JsonObject | null = null;
     if (answer) {
       const seen = new Set<string>();
@@ -392,17 +430,26 @@ const searchMessages = readTool<SearchInput>({
         if (input.has === "invite" && !line.has.has("invite")) continue;
         kept.push(line);
       }
-      hits = kept.sort((a, b) => byAge(b, a)).slice(0, MAX_HITS);
+      const stays = channel ? new Set<string>() : await staysOutOf([...rooms.values()].filter((place) => place !== null));
+      const reached = kept.filter((line) => !stays.has(line.channelId));
+      closed ||= stays.size > 0;
+      const shared = reached.filter((line) => !hidden.has(line.authorId));
+      leftOut = reached.length - shared.length;
+      dropped += kept.length - shared.length;
+      hits = shared.sort((a, b) => byAge(b, a)).slice(0, MAX_HITS);
       // the number Discord reports is only passed on when everything it counted could be shown to the asker
       if (!dropped && input.has !== "invite" && typeof answer.total_results === "number") total = Math.max(answer.total_results, hits.length);
     } else {
       const place = channel ?? (ctx.channel as GuildBasedChannel);
       if (!place.isTextBased() || !(await mayRead(ctx, place))) throw new ToolRefusal("not_found", "Discord's search isn't ready for this server yet; name one text channel and I'll look through its latest messages.");
-      const lines = await recentLines(ctx, place, SCAN, null);
+      await requireReach(place);
+      const all = await recentLines(ctx, place, SCAN, null);
+      const lines = all.filter((line) => !hidden.has(line.authorId));
+      leftOut = all.length - lines.length;
       const words = query.toLowerCase().split(" ").filter(Boolean);
       hits = lines.filter((line) => wanted(line, input, words, authorId, since)).sort((a, b) => byAge(b, a)).slice(0, MAX_HITS);
       rooms.set(place.id, place);
-      looked = { channelId: place.id, count: lines.length, ...span(lines) };
+      looked = { channelId: place.id, count: all.length, ...span(all) };
       places.add(place);
     }
 
@@ -429,8 +476,8 @@ const searchMessages = readTool<SearchInput>({
     const scope = channel ? `<#${channel.id}>` : "the channels the asker can read";
     return found({
       summary: looked
-        ? `Discord's search isn't ready for this server, so only the last ${count(Number(looked.count), "message")} in <#${String(looked.channelId)}> were looked through: ${count(hits.length, "match", "matches")}.`
-        : `${count(hits.length, "message")} found in ${scope}${total !== null && total > hits.length ? ` (Discord counts ${total} in all)` : ""}${input.days ? `, looking ${count(input.days, "day")} back` : ""}, newest first.${more && total === null ? " There may be older ones." : ""}${channel ? "" : " Age-restricted channels are only searched when named."}`,
+        ? `Discord's search isn't ready for this server, so only the last ${count(Number(looked.count), "message")} in <#${String(looked.channelId)}> were looked through: ${count(hits.length, "match", "matches")}.${leftOutLine(leftOut)}`
+        : `${count(hits.length, "message")} found in ${scope}${total !== null && total > hits.length ? ` (Discord counts ${total} in all)` : ""}${input.days ? `, looking ${count(input.days, "day")} back` : ""}, newest first.${more && total === null ? " There may be older ones." : ""}${channel ? "" : " Age-restricted channels are only searched when named."}${closed ? " Channels that ZARU's AI stays out of were left out." : ""}${leftOutLine(leftOut)}`,
       data: {
         count: rows.length,
         ...covered,
@@ -438,6 +485,7 @@ const searchMessages = readTool<SearchInput>({
         total,
         days: input.days,
         fallbackScan: looked !== null,
+        ...(leftOut ? { leftOut } : {}),
         ...(looked ? { lookedThrough: looked } : {}),
         hits: rows,
       },

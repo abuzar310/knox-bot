@@ -265,8 +265,8 @@ export const approveButtons = (planId: string): ButtonBuilder[] => [button(planB
 export const stopButton = (kind: "t" | "p", id: string): ButtonBuilder => button(stopButtonId(kind, id), "Stop", ButtonStyle.Secondary);
 export const undoButton = (kind: "a" | "p" | "t", id: string | number): ButtonBuilder => button(undoButtonId(kind, id), kind === "p" ? "Undo all" : "Undo", ButtonStyle.Secondary);
 export const showButton = (turnId: string): ButtonBuilder => button(showButtonId(turnId), "Show me", ButtonStyle.Primary);
-/** opens the server's normal ticket form for whoever presses it */
-export const ticketButton = (): ButtonBuilder => button(TICKET_OPEN_ID, "Talk to staff", ButtonStyle.Secondary).setEmoji("🎫");
+/** opens the server's normal ticket form for whoever presses it; with another id, what that id's handler opens */
+export const ticketButton = (id: string = TICKET_OPEN_ID): ButtonBuilder => button(id, "Talk to staff", ButtonStyle.Secondary).setEmoji("🎫");
 
 export function rowsOf(buttons: readonly ButtonBuilder[]): ActionRowBuilder<ButtonBuilder>[] {
   const rows: ActionRowBuilder<ButtonBuilder>[] = [];

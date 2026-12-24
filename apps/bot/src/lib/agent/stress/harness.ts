@@ -149,7 +149,7 @@ export async function askZaru(input: {
   try {
     await store.turns.start({ id: turnId, guildId: guild.id, channelId: channel.id, userId: member.id, mode, entry: "mention", parentTurnId: null, question: input.words });
     const question = askedIn(discord, channel, member, input.words);
-    const ui = createStreamer({ kind: "reply", message: question }, { turnId, askerId: member.id, mode, publicReply: true, showStop: true, blockedWords: [] });
+    const ui = createStreamer({ kind: "reply", message: question }, { turnId, askerId: member.id, question: input.words, mode, deep: false, publicReply: true, showStop: true, blockedWords: [] });
     input.onStart?.(turnId, stop);
     const flags = { strict: true, web: true, fallbacks: false };
     const base = await contextBaseFor({ client: discord.client, guild, channel, member, turnId, instruction: input.words, replyVisibility: "public" });

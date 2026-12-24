@@ -101,7 +101,7 @@ export const SYSTEM = [
 ].join(" ");
 
 /** JSON mode without constrained decoding: the lite model mirrors the examples above far better than it fills a fixed schema */
-export const PLANNER_ASK: AskOptions = { enforceSchema: false };
+export const PLANNER_ASK: Omit<AskOptions, "guildId"> = { enforceSchema: false };
 
 /** local date-time with its offset, e.g. 2026-10-26T21:00:00+05:30, so the model can place "tomorrow 8pm" */
 export function isoWithOffset(d: Date) {
@@ -354,7 +354,7 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
   const asker = describeAsker(member, rank);
   const context = await serverContext(client, guild, cached.settings);
   const history = historyOf(client, guild.id, channel.id);
-  const chat = await loadRecentChat(client, channel, excludeMessageId);
+  const chat = await loadRecentChat(client, channel, { skipIds: excludeMessageId ? [excludeMessageId] : [] });
   const conversation = chat.text;
   const duplicate = duplicateReply(chat.window, instruction);
   if (duplicate) {

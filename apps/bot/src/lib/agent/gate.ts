@@ -110,6 +110,8 @@ export const COMMAND_FAMILIES = {
   autoresponse: ["autoresponse"],
   feed: ["feed"],
   automod: ["automod"],
+  case: ["case"],
+  modmail: ["modmail"],
   zaru: ["zaru"],
   ask: ["ask"],
 } as const satisfies Record<string, readonly string[]>;
@@ -236,6 +238,21 @@ export function requireNotTimedOut(ctx: ToolContext): void {
   throw new ToolRefusal("asker_permission", "You're timed out on this server, so I can't do that for you.");
 }
 
+const deniedLine = (command: string): string => `You're blocked from /${command} on this server, so I can't do that for you.`;
+
+/**
+ * Check 3 for one action of a tool that has several, each with its own commands (one tool that bans, kicks or times
+ * out): a /safety deny on any of them refuses, except for the guild owner. An allow lifts nothing here. Like a write in
+ * gateTool, it refuses on stand-in settings and unknown overrides
+ */
+export function requireCommands(ctx: ToolContext, commands: readonly string[]): void {
+  const overrides = contextConfig(ctx)?.overrides;
+  if (ctx.degraded || !overrides || isConfigUnknown(overrides)) throw new ToolRefusal("settings_loading", SETTINGS_LOADING_REASON);
+  if (ctx.member.id === ctx.guild.ownerId) return;
+  const denied = commands.find((name) => overrideDecision(ctx.member, name, overrides as CommandOverrideRow[]) === "deny");
+  if (denied) throw new ToolRefusal("rank", deniedLine(denied));
+}
+
 /** checks 1-7 of §1.2 with ctx.rank and ctx.mode (live); throws ToolRefusal */
 export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readonly CommandOverrideRow[]): void {
   const write = tool.risk !== "read";
@@ -255,7 +272,7 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
   if (!isOwner && tool.commands.length) {
     const decisions = tool.commands.map((name) => overrideDecision(ctx.member, name, overrides as CommandOverrideRow[]));
     const denied = tool.commands.find((_, i) => decisions[i] === "deny");
-    if (denied) throw new ToolRefusal("rank", `You're blocked from /${denied} on this server, so I can't do that for you.`);
+    if (denied) throw new ToolRefusal("rank", deniedLine(denied));
     const own = decisions.filter((_, i) => !TALKING.has(tool.commands[i]!));
     lifted = own.length > 0 && own.every((decision) => decision === "allow");
   }
@@ -578,6 +595,12 @@ function holds(channel: GuildBasedChannel, who: Role | GuildMember, needs: bigin
   return perms ? perms.has(needs) : fallback;
 }
 
+/** what someone needs to read what was written in a channel: its history, and Connect in a voice or stage channel */
+const readNeeds = (channel: GuildBasedChannel): bigint => P.ViewChannel | P.ReadMessageHistory | (channel.isVoiceBased() ? P.Connect : 0n);
+
+/** ZARU has every member of the server in its cache */
+const knowsEveryone = (guild: Guild): boolean => guild.memberCount > 0 && guild.members.cache.size >= guild.memberCount;
+
 /**
  * Every role that can view `reply` can also view `source` (starboard's boardMayShow rule); a private thread is never
  * covered; false whenever it can't decide. `what`: only that the place exists (its name), or what was written in it,
@@ -593,7 +616,7 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
     if (!from || !to) return false;
     if (from.id === to.id) return true;
     const guild = source.guild;
-    const needs = what === "place" ? P.ViewChannel : P.ViewChannel | P.ReadMessageHistory | (from.isVoiceBased() ? P.Connect : 0n);
+    const needs = what === "place" ? P.ViewChannel : readNeeds(from);
     const outside = (who: Role | GuildMember): boolean => holds(to, who, P.ViewChannel, true) && !holds(from, who, needs, false);
     for (const role of guild.roles.cache.values()) {
       // unknown → assume the role reads the reply and can't read the source. A bot's own role is held by that bot alone
@@ -613,8 +636,7 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
       (o) => o.type === OverwriteType.Role && o.id !== guild.id && (o.deny.bitfield & ~o.allow.bitfield & needs) !== 0n,
     );
     if (denying.length) {
-      const complete = guild.memberCount > 0 && guild.members.cache.size >= guild.memberCount;
-      if (!complete) return false;
+      if (!knowsEveryone(guild)) return false;
       for (const overwrite of denying) {
         const role = guild.roles.cache.get(overwrite.id);
         if (!role) return false;
@@ -622,6 +644,33 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
       }
     }
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/** everyone but bots who can open `reply`, or null while ZARU doesn't know every member. It looks at all of them, so ask once for a whole turn */
+export function readersOf(reply: GuildBasedChannel): readonly GuildMember[] | null {
+  try {
+    if (!knowsEveryone(reply.guild)) return null;
+    // someone it can't decide about counts as a reader; in a private thread, everyone who can open its channel does
+    return [...reply.guild.members.cache.values()].filter((member) => !member.user.bot && holds(reply, member, P.ViewChannel, true));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every single person who can open `reply` can also read what was written in `told`. audienceCovers goes role by role,
+ * so it says no where everyone in a small room happens to hold the right roles; this one asks about each of them. It
+ * knows only the people who are here now, so use it together with !nonStaffCanView(reply, rows): in a room that members
+ * can open, audienceCovers decides. A private thread is never covered; false whenever it can't decide
+ */
+export function everyReaderCanRead(told: GuildBasedChannel, reply: GuildBasedChannel, readers: readonly GuildMember[] | null = readersOf(reply)): boolean {
+  try {
+    if (!readers || told.guild.id !== reply.guild.id || told.type === ChannelType.PrivateThread) return false;
+    const needs = readNeeds(told);
+    return readers.every((member) => holds(told, member, needs, false));
   } catch {
     return false;
   }

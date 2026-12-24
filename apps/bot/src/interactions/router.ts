@@ -7,7 +7,7 @@ import { executeChatCommand } from "./command-dispatch.js";
 import { TEMPLATE_APPLY_ID, installBlueprint, resultEmbed } from "../modules/community/lib/server-template-ui.js";
 import { takePendingTemplate } from "../modules/community/lib/server-template-pending.js";
 import { knoxEmbed } from "./embed.js";
-import { handleKnoxButton } from "./components.js";
+import { AI_PREFIX, handleAiPress, handleKnoxButton } from "./components.js";
 import { handleMusicButton, MUSIC_PREFIX } from "../lib/music-panel.js";
 import { handleSearchButton, SEARCH_PREFIX } from "../modules/music/commands/search.js";
 import { ABOUT_TOPIC_ID, handleAboutSelect } from "../lib/about.js";
@@ -82,6 +82,18 @@ export function registerInteractionRouter(client: KnoxClient) {
         await handleRankPick(interaction, client);
       } catch (error) {
         logger.error({ err: error }, "rank pick failed");
+        if (!interaction.replied && !interaction.deferred) {
+          await interaction.reply({ content: "That menu failed.", ephemeral: true }).catch(() => undefined);
+        }
+      }
+      return;
+    }
+
+    if (interaction.isAnySelectMenu() && interaction.customId.startsWith(AI_PREFIX)) {
+      try {
+        await handleAiPress(interaction, client);
+      } catch (error) {
+        logger.error({ err: error }, "AI menu failed");
         if (!interaction.replied && !interaction.deferred) {
           await interaction.reply({ content: "That menu failed.", ephemeral: true }).catch(() => undefined);
         }

@@ -3,6 +3,7 @@
 import { AuditLogEvent, PermissionFlagsBits, PermissionsBitField, type Guild, type GuildAuditLogsEntry, type GuildBasedChannel, type GuildMember } from "discord.js";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
+import { PERSONAL_TOOLS } from "@knox/config";
 import { modCases } from "@knox/db";
 import { ToolRefusal } from "../../errors.js";
 import { commandFamily } from "../../gate.js";
@@ -413,8 +414,6 @@ const MAX_ACTIONS = 25;
 const ACTION_SCAN = 100;
 const ACTION_SCAN_MAX = 1_600;
 const CHANNEL_IDS = /<#(\d{17,20})>/g;
-/** a member's own reminders and notes change nothing here and are nobody else's business, staff included */
-export const PERSONAL: ReadonlySet<string> = new Set(["my_reminders", "my_memory"]);
 
 /** the newest actions that belong in the answer. Rows that don't (see `keep`) never push the ones that do out of it */
 async function newestActions(ctx: ToolContext, filter: { requesterId?: string; channelId?: string; sinceHours: number }, keep: (row: ActionRow) => boolean): Promise<{ rows: ActionRow[]; mayBeMore: boolean }> {
@@ -481,7 +480,8 @@ const recentActions = readTool<{ scope: Scope; hours: number; requester: string 
       (row) =>
         row.guildId === ctx.guild.id &&
         row.status !== "running" &&
-        (row.requesterId === ctx.member.id || !PERSONAL.has(row.tool)) &&
+        // a member's own reminders and notes change nothing here and are nobody else's business, staff included
+        (row.requesterId === ctx.member.id || !PERSONAL_TOOLS.has(row.tool)) &&
         (!requesterId || row.requesterId === requesterId) &&
         (input.scope !== "here" || row.channelId === ctx.channel.id),
     );

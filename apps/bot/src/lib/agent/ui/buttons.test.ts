@@ -1,9 +1,11 @@
 import type { ButtonInteraction, GuildMember, Message } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { moduleOffMessage } from "../../../permissions/resolve.js";
+import { hands } from "../areas/hands.js";
 import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, fakeTool, type World } from "../testing/fakes.js";
-import { handleAgentButton, parseAgentButton } from "./buttons.js";
+import { handleAgentButton, handleAgentPress, parseAgentButton } from "./buttons.js";
 import { approvalCard, rowsOf, showButton, stopButton } from "./cards.js";
 import { HOLD_EXPIRED, HOLD_GONE, HOLD_MS, holdAnswer, resetLeakGuardForTests } from "./leak-guard.js";
 import { registerRunningPlan, registerRunningTurn, resetRunningForTests } from "./running.js";
@@ -73,6 +75,45 @@ describe("button ids", () => {
     expect(parseAgentButton("knox:ai:stop:p:abc")).toEqual({ kind: "stop", what: "p", id: "abc" });
     expect(parseAgentButton("knox:ai:lift:7:123456789012345678")).toEqual({ kind: "lift", holdId: 7, guildId: "123456789012345678" });
     for (const id of ["knox:ticket:open", "knox:agent:yes", "knox:ai:", "knox:ai:ok:", "knox:ai:undo:a:x", "knox:ai:ok:a:b", "knox:ai:lift:1:2", "knox:ai:drop:1"]) expect(parseAgentButton(id)).toBeNull();
+  });
+});
+
+describe("an area's button, menu or form", () => {
+  const run = vi.fn(async (..._given: unknown[]) => undefined);
+  const own = hands.presses;
+  beforeEach(() => {
+    run.mockReset();
+    hands.presses = { zz: { run }, zy: { run, always: true } };
+  });
+  afterEach(() => void (hands.presses = own));
+  const by = (customId: string) => ({ member: w.members.member, channel: w.channels.general, customId });
+
+  it("goes to the area that claimed its word", async () => {
+    expect(await press(w.members.member, "knox:ai:zz:1:two")).toEqual([]);
+    expect(run.mock.calls[0]).toMatchObject([{ customId: "knox:ai:zz:1:two" }, ["1", "two"], w.client]);
+    const menu = w.discord.pickFromMenu({ ...by("knox:ai:zz:m"), values: ["a"] });
+    await handleAgentPress(menu.interaction, w.client);
+    expect(run).toHaveBeenLastCalledWith(menu.interaction, ["m"], w.client);
+    const form = w.discord.sendForm({ ...by("knox:ai:zz:f"), fields: { words: "x" } });
+    await handleAgentPress(form.interaction, w.client);
+    expect(run).toHaveBeenLastCalledWith(form.interaction, ["f"], w.client);
+  });
+
+  it("is checked like the core's own: in a server, with the Admin module on, and by a word somebody knows", async () => {
+    expect(texts(await press(w.members.member, "knox:ai:zz:1", { guild: null, guildId: null }))).toEqual(["This button only works in the server it was posted in."]);
+    expect(texts(await press(w.members.member, "knox:ai:nobody:1"))).toEqual([HOLD_GONE]);
+    w.settings.moduleFlags.admin = false;
+    expect(texts(await press(w.members.member, "knox:ai:zz:1"))).toEqual([moduleOffMessage(w.settings, "admin")]);
+    expect(run).not.toHaveBeenCalled();
+    await press(w.members.member, "knox:ai:zy:1");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers when something breaks", async () => {
+    run.mockRejectedValue(new Error("broken"));
+    const menu = w.discord.pickFromMenu({ ...by("knox:ai:zz:m"), values: ["a"] });
+    await handleAgentPress(menu.interaction, w.client);
+    expect(menu.seen()).toMatchObject([{ content: "Something went wrong on my side. Try again in a moment.", alone: true }]);
   });
 });
 

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { AuditLogEvent } from "discord.js";
+import { PERSONAL_TOOLS, PRIVATE_TEXT_TOOLS } from "@knox/config";
 import type { NewActionRow } from "../../types.js";
 import { quoted } from "../../sanitize.js";
 import { snowflake } from "../../testing/fakes.js";
@@ -231,7 +232,8 @@ describe("recent_actions", () => {
 
   it("keeps another person's own reminders and notes out, also from the guild owner", async () => {
     const { member, mod, owner } = world.members;
-    await record({ tool: "my_reminders", requesterId: member.id, summary: "remind them tomorrow", targetIds: [] });
+    expect([...PERSONAL_TOOLS]).toEqual(expect.arrayContaining(["my_memory", "my_reminders", ...PRIVATE_TEXT_TOOLS]));
+    for (const tool of PERSONAL_TOOLS) await record({ tool, requesterId: member.id, summary: "remind them tomorrow", targetIds: [] });
     const own = await record({ tool: "my_memory", requesterId: mod.id, summary: "remember a note", targetIds: [] });
     expect((await callAs(world, owner, "recent_actions", all)).data).toMatchObject({ total: 0, actions: [] });
     expect(actions((await callAs(world, mod, "recent_actions", all)).data).map((row) => row.id)).toEqual([own]);

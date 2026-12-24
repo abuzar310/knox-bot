@@ -16,6 +16,9 @@ const PROBE_AGAIN_MS = [2_000, 10_000, 30_000, 60_000, 300_000];
 /** Postgres's "undefined_table" */
 const NO_TABLE = "42P01";
 
+/** one table of each migration the AI needs, oldest first */
+const PROBED = ["ai_turns", "ai_policies"] as const;
+
 class TablesMissing extends Error {}
 
 /** the AI's tables are there and the database answers; throws a line that says what to do */
@@ -24,11 +27,18 @@ async function probeTables(client: KnoxClient): Promise<void> {
   const silent = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`no answer in ${PROBE_MS / 1000} s`)), PROBE_MS);
   });
+  let asked: string | undefined;
+  const ask = async () => {
+    for (const table of PROBED) {
+      asked = table;
+      await client.db.execute(sql`select 1 from ${sql.identifier(table)} limit 0`);
+    }
+  };
   try {
-    await Promise.race([client.db.execute(sql`select 1 from ai_turns limit 0`), silent]);
+    await Promise.race([ask(), silent]);
   } catch (err) {
     const codes = [err, (err as Error).cause].map((e) => (e as { code?: unknown } | undefined)?.code);
-    if (codes.includes(NO_TABLE)) throw new TablesMissing("AI tables missing: run pnpm db:migrate", { cause: err });
+    if (codes.includes(NO_TABLE)) throw new TablesMissing(`the AI's table ${asked} is missing: run pnpm db:migrate`, { cause: err });
     throw new Error("the database did not answer, so the AI could not check its tables", { cause: err });
   } finally {
     clearTimeout(timer);
@@ -68,6 +78,8 @@ export async function initAgentRuntime(client: KnoxClient, waits: readonly numbe
     watchInvalidRequests(client);
     setAgentRuntime({ registry, store });
     logger.info({ mode: agentFlag(), tools: registry.all().length }, "ZARU's AI is ready");
+    const { initAreas } = await import("./areas/index.js");
+    await initAreas(client);
     return true;
   } catch (err) {
     logger.error({ err }, "ZARU's AI could not start: the assistant and chat work as they did before it");
@@ -75,9 +87,14 @@ export async function initAgentRuntime(client: KnoxClient, waits: readonly numbe
   }
 }
 
-/** once, when the AI is ready: whatever was running before `startedAt` was cut off by a restart, and says so */
+/** once, when the AI is ready: whatever was running before `startedAt` was cut off by a restart, and says so. Then the areas start */
 export async function recoverAgent(client: KnoxClient, startedAt: Date): Promise<void> {
   if (!agentRuntime()) return;
-  const { recoverAfterRestart } = await import("./ui/recover.js");
-  await recoverAfterRestart(client, startedAt);
+  try {
+    const { recoverAfterRestart } = await import("./ui/recover.js");
+    await recoverAfterRestart(client, startedAt);
+  } finally {
+    const { startAreas } = await import("./areas/index.js");
+    await startAreas(client);
+  }
 }

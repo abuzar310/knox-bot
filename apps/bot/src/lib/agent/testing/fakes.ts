@@ -2,12 +2,19 @@
 // permissionsIn, role hierarchy and thread permissions are discord.js's own math, plus a recording REST that answers
 // like Discord and moves the caches the way the gateway would. Nothing here ever touches the network. Tests only.
 import {
+  ButtonInteraction,
   ChannelType,
   ClientUser,
+  ComponentType,
   DiscordAPIError,
   GuildMFALevel,
+  InteractionResponseType,
+  InteractionType,
+  MessageFlags,
+  ModalSubmitInteraction,
   OverwriteType,
   PermissionFlagsBits,
+  StringSelectMenuInteraction,
   type Guild,
   type GuildBasedChannel,
   type GuildMember,
@@ -169,6 +176,25 @@ export type FakeServer = {
   override(command: string, effect: "allow" | "deny", target: { roleId?: string; userId?: string }): void;
 };
 
+export type PressSpec = {
+  member: GuildMember;
+  customId: string;
+  /** what the button or menu sits on; a private panel when left out. A form may come without one */
+  message?: Message;
+  /** where it is pressed, when no message says so */
+  channel?: GuildTextBasedChannel;
+};
+/** a real discord.js interaction, answered by the fake REST as Discord does it */
+export type FakePress<T> = {
+  interaction: T;
+  /** what Discord was told, in order: "deferReply", "edit", … */
+  steps: string[];
+  /** the messages that stand because of it, without the one it sits on. content null: "thinking…"; alone: only the presser sees it */
+  seen(): Array<{ id: string; content: string | null; alone: boolean }>;
+  /** the form it opened */
+  form(): any;
+};
+
 export type FakeDiscord = {
   client: KnoxClient;
   rest: FakeRest;
@@ -181,6 +207,10 @@ export type FakeDiscord = {
   dmsTo(userId: string): Array<{ content: string; body: any }>;
   /** what ZARU posted in a channel */
   postsIn(channelId: string): any[];
+  pressButton(spec: PressSpec): FakePress<ButtonInteraction<"cached">>;
+  pickFromMenu(spec: PressSpec & { values: string[] }): FakePress<StringSelectMenuInteraction<"cached">>;
+  /** fields: what was typed, or what was ticked or picked in a field of that kind */
+  sendForm(spec: PressSpec & { fields: Record<string, string | { type: ComponentType; values: string[] }> }): FakePress<ModalSubmitInteraction<"cached">>;
 };
 
 function rawUser(id: string, username: string, bot = false, globalName: string | null = null): Raw {
@@ -554,6 +584,115 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
   });
   def("POST", /^\/channels\/\d+\/typing$/, () => undefined);
 
+  // ── buttons, menus and forms: one answer first, then edits and more messages through the interaction's own token
+  type Pressed = { channelId: string; steps: string[]; sitsOn: Raw | null; /** how it was answered first */ ack: InteractionResponseType | null; first: Raw | null; answers: Raw[]; form: any };
+  const pressed = new Map<string, Pressed>();
+  const isAlone = (raw: Raw): boolean => (raw.flags & MessageFlags.Ephemeral) !== 0;
+  const isWaiting = (raw: Raw | null): boolean => !!raw && (raw.flags & MessageFlags.Loading) !== 0;
+  const takeOut = (raw: Raw) => messages.set(raw.channel_id, (messages.get(raw.channel_id) ?? []).filter((r) => r.id !== raw.id));
+  /** a private one is in nobody else's channel */
+  const answerWith = (press: Pressed, body: Raw, waiting = false): Raw => {
+    if (!waiting) checkMessage(body);
+    const raw = newMessage(press.channelId, body, { flags: (Number(body.flags ?? 0) & MessageFlags.Ephemeral) | (waiting ? MessageFlags.Loading : 0) });
+    if (isAlone(raw)) takeOut(raw);
+    press.answers.push(raw);
+    return raw;
+  };
+  const fill = (raw: Raw, body: Raw): Raw => {
+    checkMessage(body, isWaiting(raw));
+    for (const key of ["content", "embeds", "components"]) if (body?.[key] !== undefined) raw[key] = body[key];
+    raw.flags &= ~MessageFlags.Loading;
+    return raw;
+  };
+  const pressOf = (token: string): Pressed => pressed.get(token) ?? raise(10015, "Unknown Webhook");
+  /** "@original" is the first answer; after an update or a silent one it is the message the button sits on */
+  const answerOf = (press: Pressed, id: string): Raw => {
+    const { ack, first, sitsOn, answers } = press;
+    const original = ack === InteractionResponseType.UpdateMessage || ack === InteractionResponseType.DeferredMessageUpdate ? sitsOn : first;
+    return (id.endsWith("original") ? original : [...answers, sitsOn].find((raw) => raw?.id === id)) ?? raise(10008, "Unknown Message");
+  };
+  def("POST", /^\/interactions\/\d+\/(\w+)\/callback$/, (c, m) => {
+    const press = pressOf(m[1]!);
+    const { type, data = {} } = c.body;
+    if (press.ack !== null) raise(40060, "Interaction has already been acknowledged");
+    switch (type) {
+      case InteractionResponseType.ChannelMessageWithSource:
+        press.first = answerWith(press, data);
+        break;
+      case InteractionResponseType.DeferredChannelMessageWithSource:
+        press.first = answerWith(press, data, true);
+        break;
+      case InteractionResponseType.UpdateMessage:
+      case InteractionResponseType.DeferredMessageUpdate:
+        if (!press.sitsOn) raise(50035, "Invalid Form Body: there is no message to update");
+        if (type === InteractionResponseType.UpdateMessage) fill(press.sitsOn!, data);
+        break;
+      default:
+        press.form = data;
+    }
+    press.ack = type;
+    press.steps.push({ [InteractionResponseType.ChannelMessageWithSource]: "reply", [InteractionResponseType.DeferredChannelMessageWithSource]: "deferReply", [InteractionResponseType.UpdateMessage]: "update", [InteractionResponseType.DeferredMessageUpdate]: "deferUpdate" }[type as number] ?? "form");
+    return undefined;
+  });
+  def("POST", /^\/webhooks\/\d+\/(\w+)$/, (c, m) => {
+    const press = pressOf(m[1]!);
+    press.steps.push("followUp");
+    // while the first one is still "thinking…", this takes its place, as private or public as that was
+    return isWaiting(press.first) ? fill(press.first!, c.body) : answerWith(press, c.body);
+  });
+  def("GET", /^\/webhooks\/\d+\/(\w+)\/messages\/((?:@|%40)original|\d+)$/, (_c, m) => answerOf(pressOf(m[1]!), m[2]!));
+  def("PATCH", /^\/webhooks\/\d+\/(\w+)\/messages\/((?:@|%40)original|\d+)$/, (c, m) => {
+    const press = pressOf(m[1]!);
+    press.steps.push("edit");
+    return fill(answerOf(press, m[2]!), c.body);
+  });
+  def("DELETE", /^\/webhooks\/\d+\/(\w+)\/messages\/((?:@|%40)original|\d+)$/, (_c, m) => {
+    const press = pressOf(m[1]!);
+    const raw = answerOf(press, m[2]!);
+    press.steps.push("delete");
+    press.answers = press.answers.filter((r) => r !== raw);
+    if (press.first === raw) press.first = null;
+    takeOut(raw);
+  });
+  function pressing<T>(kind: { new (...args: never[]): unknown }, type: InteractionType, spec: PressSpec, data: Raw): FakePress<T> {
+    const { member, customId, message } = spec;
+    const server = servers.get(member.guild.id)!;
+    const where = (message?.channel ?? spec.channel) as GuildTextBasedChannel | undefined;
+    if (!where) throw new Error("say where this is pressed: a message or a channel");
+    const press: Pressed = { channelId: where.id, steps: [], sitsOn: message ? messageOf(where.id, message.id) : null, ack: null, first: null, answers: [], form: null };
+    if (!press.sitsOn && type === InteractionType.MessageComponent) {
+      press.sitsOn = newMessage(where.id, { content: "a private panel" }, { flags: MessageFlags.Ephemeral });
+      takeOut(press.sitsOn);
+    }
+    const token = `t${nextId()}`;
+    pressed.set(token, press);
+    const raw = {
+      id: nextId(),
+      token,
+      application_id: botId,
+      type,
+      version: 1,
+      guild_id: server.guild.id,
+      channel: { id: where.id },
+      member: { ...server.raw.members.get(member.id), permissions: String(member.permissionsIn(where as never).bitfield) },
+      app_permissions: String(botPerms(server, server.raw.channels.get(where.id))),
+      entitlements: [],
+      authorizing_integration_owners: {},
+      locale: "en-US",
+      guild_locale: "en-US",
+      attachment_size_limit: 10 * 1024 * 1024,
+      ...(press.sitsOn ? { message: press.sitsOn } : {}),
+      data: { custom_id: customId, ...data },
+    };
+    const interaction = Reflect.construct(kind, [client, plainJson(raw)]) as T;
+    return {
+      interaction,
+      steps: press.steps,
+      seen: () => press.answers.map((r) => ({ id: r.id, content: isWaiting(r) ? null : r.content, alone: isAlone(r) })),
+      form: () => press.form,
+    };
+  }
+
   internals.rest.request = async (options: Raw) => {
     const call: RestCall = { method: options.method, route: options.fullRoute, body: plainJson(options.body), reason: options.reason ?? null, query: options.query ?? null };
     calls.push(call);
@@ -770,6 +909,12 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
       const channelId = dms.get(userId);
       return calls.filter((c) => c.method === "POST" && channelId && c.route === `/channels/${channelId}/messages`).map((c) => ({ content: c.body.content ?? "", body: c.body }));
     },
+    pressButton: (spec) => pressing(ButtonInteraction as never, InteractionType.MessageComponent, spec, { component_type: ComponentType.Button }),
+    pickFromMenu: ({ values, ...spec }) => pressing(StringSelectMenuInteraction as never, InteractionType.MessageComponent, spec, { component_type: ComponentType.StringSelect, values }),
+    sendForm: ({ fields, ...spec }) =>
+      pressing(ModalSubmitInteraction as never, InteractionType.ModalSubmit, spec, {
+        components: Object.entries(fields).map(([id, value]) => ({ type: ComponentType.Label, component: { custom_id: id, ...(typeof value === "string" ? { type: ComponentType.TextInput, value } : value) } })),
+      }),
     postsIn: (channelId) => calls.filter((c) => c.method === "POST" && c.route === `/channels/${channelId}/messages`).map((c) => c.body),
   };
 }

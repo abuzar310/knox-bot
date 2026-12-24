@@ -20,14 +20,14 @@ describe("askJson uses the configured fast model (ai-chat-18)", () => {
   it("Gemini: GEMINI_FAST_MODEL, not a hard-coded id", async () => {
     const askJson = await load({ GEMINI_API_KEY: "k", GEMINI_FAST_MODEL: "gemini-test-fast" });
     fetchJson.mockResolvedValue({ candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }] });
-    expect(await askJson("sys", "user", { type: "object" })).toEqual({ ok: true });
+    expect(await askJson("sys", "user", { type: "object" }, 2000, { guildId: null })).toEqual({ ok: true });
     expect(fetchJson.mock.calls[0]![0]).toContain("/models/gemini-test-fast:generateContent");
   });
 
   it("OpenAI: OPENAI_FAST_MODEL, not a hard-coded id", async () => {
     const askJson = await load({ OPENAI_API_KEY: "k", OPENAI_FAST_MODEL: "gpt-test-mini" });
     fetchJson.mockResolvedValue({ choices: [{ message: { content: '{"ok":true}' } }] });
-    expect(await askJson("sys", "user", { type: "object" })).toEqual({ ok: true });
+    expect(await askJson("sys", "user", { type: "object" }, 2000, { guildId: null })).toEqual({ ok: true });
     expect(JSON.parse(fetchJson.mock.calls[0]![1].body).model).toBe("gpt-test-mini");
   });
 });

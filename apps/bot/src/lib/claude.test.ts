@@ -8,7 +8,7 @@ import { PLAN_SCHEMA } from "./assistant/actions.js";
 
 describe("model and effort per job", () => {
   it("uses Claude Opus 5.5 for every job by default", () => {
-    for (const job of ["chat", "plan", "scan", "moderation"] as const) expect(modelFor(job, {})).toBe(DEFAULT_MODEL);
+    for (const job of ["chat", "plan", "scan", "moderation", "agent", "answer", "deep"] as const) expect(modelFor(job, {})).toBe(DEFAULT_MODEL);
     expect(DEFAULT_MODEL).toBe("claude-opus-5-5");
   });
 
@@ -64,7 +64,7 @@ describe("daily budget", () => {
     const file = path.join(mkdtempSync(path.join(tmpdir(), "zaru-spend-")), "spend.json");
     let now = new Date("2026-12-14T10:00:00Z");
     const ledger = new SpendLedger(file, () => now);
-    ledger.add(0.25, "moderation");
+    expect(ledger.add(0.25, "moderation")).toBe("2026-12-14");
     ledger.add(0.5, "plan");
     expect(ledger.current()).toMatchObject({ day: "2026-12-14", usd: 0.75, calls: 2, byJob: { moderation: 0.25, plan: 0.5 } });
     expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ usd: 0.75, byJob: { moderation: 0.25 } });
@@ -75,6 +75,8 @@ describe("daily budget", () => {
 
     now = new Date("2026-12-15T00:00:01Z");
     expect(restarted.current()).toMatchObject({ day: "2026-12-15", usd: 0, calls: 0, byJob: {} });
+    expect(restarted.add(0.1, "deep")).toBe("2026-12-15");
+    expect(new SpendLedger(null, () => now).add(0.1, "deep")).toBe("2026-12-15");
   });
 
   it("finds a day again after the clock was on another one, also from the file", () => {

@@ -1,16 +1,53 @@
 // The AgentStore on Postgres (design.md §1.6, §1.10). Every read and claim is bound to a guild, a claim is one
 // UPDATE … RETURNING so two taps can never both win, and all stored times come from the database's clock.
-// Only this file takes the ai_* tables from @knox/db, and it is loaded dynamically: a stale @knox/db build must not
-// stop the bot from starting (§4.6).
-import { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity, type KnoxDb } from "@knox/db";
+// The AI's tables come from @knox/db only in files like this one, which are loaded dynamically: a stale @knox/db build
+// must not stop the bot from starting (§4.6).
+import {
+  aiActions,
+  aiBackups,
+  aiBlobs,
+  aiForwards,
+  aiHolds,
+  aiMemberPrefs,
+  aiMemories,
+  aiPlans,
+  aiPolicies,
+  aiTurnMessages,
+  aiTurns,
+  aiUsage,
+  aiVelocity,
+  aiWebRequests,
+  kbEntries,
+  kbQuestions,
+  kbSettings,
+  type KnoxDb,
+} from "@knox/db";
 import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, sum, type SQL } from "drizzle-orm";
 import { logger } from "../../logger.js";
 import { agentCaps } from "./flags.js";
 import { cut } from "./sanitize.js";
 import type { ActionRow, AgentMode, AgentStore, CutOffTurn, HoldRow, MemoryRow, MemoryScope, PlanRecord, StepResult, TurnRow, UndoPlan, VelocityKind } from "./types.js";
 
-/** the tables, for retention.ts */
-export const agentTables = { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity };
+/** everything the AI stores, for retention.ts: each table has a guild_id and a created_at, and goes when ZARU has left the server */
+export const agentTables = {
+  aiActions,
+  aiBackups,
+  aiBlobs,
+  aiForwards,
+  aiHolds,
+  aiMemberPrefs,
+  aiMemories,
+  aiPlans,
+  aiPolicies,
+  aiTurnMessages,
+  aiTurns,
+  aiUsage,
+  aiVelocity,
+  aiWebRequests,
+  kbEntries,
+  kbQuestions,
+  kbSettings,
+};
 
 const INTERRUPTED = "interrupted by a restart";
 const QUESTION_MAX = 300;
@@ -180,10 +217,14 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
     },
 
     plans: {
-      async create({ ttlMinutes, ...plan }) {
+      async create({ ttlMinutes, notAfter, ...plan }) {
+        const own = fromNow(ttlMinutes, "minute");
         const [row] = await db
           .insert(aiPlans)
-          .values({ ...storable({ ...plan, instruction: cut(plan.instruction, INSTRUCTION_MAX) }), expiresAt: fromNow(ttlMinutes, "minute") })
+          .values({
+            ...storable({ ...plan, instruction: cut(plan.instruction, INSTRUCTION_MAX) }),
+            expiresAt: notAfter ? sql`least(${own}, ${notAfter.toISOString()}::timestamptz)` : own,
+          })
           .returning();
         return planRecord(row!);
       },

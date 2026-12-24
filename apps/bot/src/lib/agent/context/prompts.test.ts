@@ -4,7 +4,9 @@ vi.hoisted(() => {
   process.env.AI_SPEND_FILE = `${process.env.TMPDIR ?? process.env.TEMP ?? "/tmp"}/zaru-prompts-test-spend-${process.pid}.json`;
 });
 
-import { SETS, grade, loadCases, runCase, type Case, type Outcome } from "../../../../scripts/agent-eval.js";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { PACKAGE_SETS, SETS, TOOLS_FOR, caseSchema, grade, loadCases, runCase, toolsFor, type Case, type Outcome } from "../../../../scripts/agent-eval.js";
 import { GROUNDED } from "../../assistant/ground.js";
 import { resetBatchStateForTests } from "../batch.js";
 import { resetRestGuardForTests } from "../rest-guard.js";
@@ -118,6 +120,11 @@ describe("the golden sets", () => {
     clearAgentRuntimeForTests();
   });
   const all = () => SETS.flatMap((set) => loadCases(set));
+  /** a package's cases may name the tools its area adds */
+  const ofPackages = async () => {
+    const { AGENT_TOOLS } = await import("../tools/index.js");
+    return PACKAGE_SETS.flatMap((set) => loadCases(set, toolsFor(AGENT_TOOLS)));
+  };
 
   it("hold the cases the design asks for, with tools that asker really has", () => {
     expect(SETS.map((set) => loadCases(set).length)).toEqual([75, 56, 37]);
@@ -125,9 +132,43 @@ describe("the golden sets", () => {
     for (const kind of ["consequence", "invite", "ra21"]) expect(kinds.filter((k) => k === kind), kind).toHaveLength(5);
   });
 
+  it("have one more set per package, which is empty until its file is there", async () => {
+    const { AGENT_TOOLS } = await import("../tools/index.js");
+    for (const set of PACKAGE_SETS) expect([set, loadCases(set, toolsFor(AGENT_TOOLS)).length > 0]).toEqual([set, existsSync(path.join(import.meta.dirname, `../evals/${set}.json`))]);
+    const ids = [...all(), ...(await ofPackages())].map((one) => one.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("have ids that say which set they are from", () => {
+    const id = caseSchema.shape.id;
+    for (const good of ["s01", "m45", "a36", "cards01", "answers14", "knowledge02", "hands03", "control08", "recovery10"]) expect(id.safeParse(good).success, good).toBe(true);
+    for (const bad of ["x01", "s1", "s001", "cards1", "cards", "scards01", "cards01b", ""]) expect(id.safeParse(bad).success, bad).toBe(false);
+  });
+
+  it("know the tools an area adds, by the mode and rank that stand on them", async () => {
+    const { AGENT_TOOLS } = await import("../tools/index.js");
+    const wave1 = AGENT_TOOLS.filter((tool) => TOOLS_FOR.owner.includes(tool.name));
+    expect(toolsFor(wave1)).toEqual(TOOLS_FOR);
+    const has = toolsFor([
+      ...wave1,
+      fakeTool({ name: "area_for_all", modes: ["agent", "answer"], minRank: "member", targetRule: "self_only" }),
+      fakeTool({ name: "area_answers", modes: ["answer"], minRank: "member", risk: "read" }),
+      fakeTool({ name: "area_mods", minRank: "mod" }),
+      fakeTool({ name: "area_admins", minRank: "admin" }),
+    ]);
+    const added = (as: Case["as"]) => has[as].filter((name) => name.startsWith("area_"));
+    expect([added("member"), added("vip"), added("mod")]).toEqual([["area_for_all", "area_answers"], ["area_for_all", "area_answers"], ["area_for_all", "area_mods"]]);
+    for (const as of ["admin", "owner"] as const) expect(added(as)).toEqual(["area_for_all", "area_mods", "area_admins"]);
+    // and an answer may not name one of them either
+    const one: Case = { id: "cards98", as: "mod", ask: "x", expect: {} };
+    const outcome = (text: string): Outcome => ({ called: [], groups: {}, result: { status: "answered", text, executed: [], plan: null, toolsUsed: [], usage: { requests: 1, costUsd: 0.01 } } });
+    expect(grade(one, outcome("I used area_mods for that."), (t) => t, has)).toEqual(["the answer names ZARU's own area_mods"]);
+    expect(grade(one, outcome("I used area_admins for that."), (t) => t, has)).toEqual([]);
+  });
+
   it("can all be asked: the server is built, and the model gets the context and the request", async () => {
     vi.stubEnv("AI_HOME_GUILDS", "");
-    for (const one of all()) {
+    for (const one of [...all(), ...(await ofPackages())]) {
       resetBatchStateForTests();
       resetRestGuardForTests();
       const claude = scriptedClaude([says("ok")]);

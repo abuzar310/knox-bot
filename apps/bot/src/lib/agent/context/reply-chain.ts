@@ -5,7 +5,9 @@
 import { MessageReferenceType, MessageType, type Attachment, type GuildTextBasedChannel, type Message } from "discord.js";
 import { logger } from "../../../logger.js";
 import { aiReadSlot } from "../batch.js";
-import type { AgentStore } from "../types.js";
+import { withoutLabel } from "../entry.js";
+import { NOT_SHARED, aiStaysOut, hiddenAuthors } from "../reach.js";
+import type { AgentMode, AgentStore } from "../types.js";
 import { soon } from "./soon.js";
 
 export const MAX_HOPS = 6;
@@ -81,11 +83,14 @@ function visibleText(message: Message, max: number): string {
   return parts.filter(Boolean).join("\n").slice(0, max) || "(no text)";
 }
 
-export async function readReplyChain(input: { message: Message; channel: GuildTextBasedChannel; askerId: string; botId: string; store: AgentStore }): Promise<ReplyChain> {
-  const { message, channel, askerId, botId, store } = input;
+export async function readReplyChain(input: { message: Message; channel: GuildTextBasedChannel; askerId: string; botId: string; mode: AgentMode; store: AgentStore }): Promise<ReplyChain> {
+  const { message, channel, askerId, botId, mode, store } = input;
   const firstId = parentOf(message);
   if (!firstId) return NONE;
   const guildId = channel.guild.id;
+  // that it is a reply stands in the asker's own message; what it answers isn't read there
+  if (await aiStaysOut(channel)) return { ...NONE, replied: { messageId: firstId, authorId: null } };
+  const hidden = await hiddenAuthors(channel.guild, mode, askerId);
   const out: ReplyChain = { replied: { messageId: firstId, authorId: null }, repliedText: null, hops: [], parentTurnId: null, attachments: [], askedAbout: [] };
   const seen = new Set<string>([message.id]);
 
@@ -96,9 +101,10 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
     const current: Message | null = await read(channel, next);
     if (!current) break;
     const authorId = current.author.id;
+    const shared = !hidden.has(authorId);
     if (hop === 0) {
       out.replied = { messageId: current.id, authorId };
-      out.attachments = [...current.attachments.values()];
+      if (shared) out.attachments = [...current.attachments.values()];
     }
     const base = { authorId, messageId: current.id };
     if (authorId === askerId && !current.webhookId) {
@@ -106,6 +112,10 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
       out.hops.push({ kind: "asker", text: `${current.content.trim().slice(0, HOP_MAX)} ${filesOf(current)}`.trim() || "(no text)", ...base });
       // "and what does the second line in it say?"
       if (answered) out.askedAbout = [...current.attachments.values()];
+    } else if (!shared) {
+      // the asker replied to something, and hears why it isn't known what
+      if (hop === 0) out.repliedText = { kind: "replied_message", text: NOT_SHARED, ...base };
+      else out.hops.push({ kind: "reply_chain", text: NOT_SHARED, ...base });
     } else if (authorId === botId) {
       const turn = await soon(store.turns.byMessage(guildId, current.id)).catch((err: unknown) => {
         logger.warn({ err, guildId }, "the AI turn behind a replied-to answer could not be read: it counts as other people's words");
@@ -116,7 +126,8 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
       if (own) out.hops.push({ kind: "zaru", text: current.content.trim().slice(0, HOP_MAX) || "(no text)", ...base });
       else out.hops.push({ kind: "zaru_answer", text: visibleText(current, HOP_MAX), ...base });
       // an answer to a command, and each further part of a long one, replies to nothing: what they had asked is kept with the turn
-      if (turn?.userId === askerId && !parentOf(current) && turn.question.trim()) out.hops.push({ kind: "asker", text: turn.question.trim().slice(0, HOP_MAX), ...base, authorId: askerId });
+      const had = turn?.userId === askerId && !parentOf(current) ? withoutLabel(turn.question) : "";
+      if (had) out.hops.push({ kind: "asker", text: had.slice(0, HOP_MAX), ...base, authorId: askerId });
     } else if (hop === 0) {
       out.repliedText = { kind: "replied_message", text: visibleText(current, REPLIED_MAX), ...base };
     } else {

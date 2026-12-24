@@ -1,9 +1,11 @@
-// Every knox:ai: button (design.md §1.9). The server always comes from Discord's own data about the press, never from
-// the button, and every stored thing is looked up with it; a press by the wrong person gets a private refusal.
-import { AttachmentBuilder, MessageFlags, type ButtonInteraction } from "discord.js";
+// Every knox:ai: button, and the menus and forms of the areas (design.md §1.9, design-wave2.md §3.1). The server always
+// comes from Discord's own data about the press, never from the button, and every stored thing is looked up with it; a
+// press by the wrong person gets a private refusal.
+import { AttachmentBuilder, MessageFlags, type AnySelectMenuInteraction, type ButtonInteraction, type ModalSubmitInteraction } from "discord.js";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import { moduleOffMessage } from "../../../permissions/resolve.js";
+import { pressOf } from "../areas/index.js";
 import { AI_BUTTON_PREFIX } from "../resolve.js";
 import { agentRuntime } from "../runtime.js";
 import { NO_PINGS, editMessage, tell, withNote, withoutButtons } from "./cards.js";
@@ -55,8 +57,8 @@ export function parseAgentButton(customId: string): AgentButton | null {
 
 export async function handleAgentButton(interaction: ButtonInteraction, client: KnoxClient): Promise<void> {
   const button = parseAgentButton(interaction.customId);
+  if (!button) return handleAgentPress(interaction, client);
   try {
-    if (!button) return await tell(interaction, HOLD_GONE);
     // the owner's alert is also a DM, so its button names the server and is checked against that server's owner
     if (button.kind === "lift") return await liftHold(interaction, client, button);
     if (!interaction.inCachedGuild()) return await tell(interaction, SERVER_ONLY);
@@ -80,6 +82,25 @@ export async function handleAgentButton(interaction: ButtonInteraction, client: 
   } catch (err) {
     logger.error({ err, customId: interaction.customId, guildId: interaction.guildId }, "an AI button failed");
     await tell(interaction, FAILED);
+  }
+}
+
+/** what the core has no word of its own for: an area's button, menu or form, with the same checks as the core's buttons */
+export async function handleAgentPress(interaction: ButtonInteraction | AnySelectMenuInteraction | ModalSubmitInteraction, client: KnoxClient): Promise<void> {
+  // tell() needs only what all three have
+  const say = (line: string): Promise<void> => tell(interaction as ButtonInteraction, line);
+  try {
+    const action = pressOf(interaction.customId);
+    if (!action) return await say(HOLD_GONE);
+    if (!interaction.inCachedGuild()) return await say(SERVER_ONLY);
+    if (!action.always) {
+      const { settings } = await client.guildConfig.get(interaction.guildId);
+      if (!settings.moduleFlags.admin) return await say(moduleOffMessage(settings, "admin"));
+    }
+    await action.run(interaction, client);
+  } catch (err) {
+    logger.error({ err, customId: interaction.customId, guildId: interaction.guildId }, "a button, menu or form of an AI area failed");
+    await say(FAILED);
   }
 }
 

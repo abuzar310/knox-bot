@@ -10,17 +10,22 @@ import { logger } from "../logger.js";
 import type { ApiFlags } from "./agent/types.js";
 
 /** what the call is for: each job has its own model (default Claude Opus 5.5), effort and time limit */
-export type ClaudeJob = "chat" | "plan" | "scan" | "moderation" | "agent" | "answer";
+export type ClaudeJob = "chat" | "plan" | "scan" | "moderation" | "agent" | "answer" | "deep";
+/** the jobs of the AI brain, which run a tool loop: a staff turn, a member's answer, and a member's answer on the stronger model */
+export type ToolJob = "agent" | "answer" | "deep";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export type JsonSchema = Record<string, unknown>;
 
 export const DEFAULT_MODEL = "claude-opus-5-5";
 
 /** chat and moderation want a fast answer; planning server changes and reading a whole server want more thought */
-const DEFAULT_EFFORT: Record<ClaudeJob, Effort> = { chat: "low", plan: "medium", scan: "medium", moderation: "low", agent: "medium", answer: "medium" };
+const DEFAULT_EFFORT: Record<ClaudeJob, Effort> = { chat: "low", plan: "medium", scan: "medium", moderation: "low", agent: "medium", answer: "medium", deep: "medium" };
 
-/** the AI brain's jobs use the settings of the job they replace until they get their own: staff turns those of plan, member answers those of chat */
-const INHERITS: Partial<Record<ClaudeJob, ClaudeJob>> = { agent: "plan", answer: "chat" };
+/**
+ * the AI brain's jobs use the settings of another job until they get their own: staff turns those of plan, member
+ * answers those of chat, and deep those of staff turns, so without a setting of its own it runs on the staff's model
+ */
+const INHERITS: Partial<Record<ClaudeJob, ClaudeJob>> = { agent: "plan", answer: "chat", deep: "agent" };
 
 /** thinking is always on and counts toward max_tokens, so each call gets room for it on top of the answer */
 const THINKING_ROOM: Record<Effort, number> = { low: 2_000, medium: 8_000, high: 16_000, xhigh: 24_000, max: 32_000 };
@@ -38,6 +43,7 @@ const CALL: Record<ClaudeJob, { timeoutMs: number; maxRetries: number; stream: b
   moderation: { timeoutMs: 10_000, maxRetries: 0, stream: false },
   agent: { timeoutMs: 120_000, maxRetries: 1, stream: true },
   answer: { timeoutMs: 45_000, maxRetries: 1, stream: true },
+  deep: { timeoutMs: 120_000, maxRetries: 1, stream: true },
 };
 
 /** models older than the effort parameter reject it (Claude Haiku 4.5, Sonnet 4.5 and earlier) */
@@ -51,18 +57,16 @@ type Env = Record<string, string | undefined>;
 
 let warnedOldChatModel = false;
 
-/** the job's own env value, then the one of the job it inherits from, then the one for every job */
+/** the job's own env value, then those of the jobs it inherits from, nearest first, then the one for every job */
 function jobSetting(job: ClaudeJob, name: "MODEL" | "EFFORT", env: Env): string {
-  const parent = INHERITS[job];
-  return (
-    env[`CLAUDE_${job.toUpperCase()}_${name}`]?.trim() ||
-    (parent && env[`CLAUDE_${parent.toUpperCase()}_${name}`]?.trim()) ||
-    env[`CLAUDE_${name}`]?.trim() ||
-    ""
-  );
+  for (let from: ClaudeJob | undefined = job; from; from = INHERITS[from]) {
+    const value = env[`CLAUDE_${from.toUpperCase()}_${name}`]?.trim();
+    if (value) return value;
+  }
+  return env[`CLAUDE_${name}`]?.trim() || "";
 }
 
-/** CLAUDE_<JOB>_MODEL (agent then reads PLAN's, answer CHAT's), then CLAUDE_MODEL, then Claude Opus 5.5 */
+/** CLAUDE_<JOB>_MODEL (agent then reads PLAN's, answer CHAT's, deep AGENT's and then PLAN's), then CLAUDE_MODEL, then Claude Opus 5.5 */
 export function modelFor(job: ClaudeJob, env: Env = process.env): string {
   if (env.ANTHROPIC_CHAT_MODEL && !warnedOldChatModel && env === process.env) {
     warnedOldChatModel = true;
@@ -75,6 +79,11 @@ export function modelFor(job: ClaudeJob, env: Env = process.env): string {
 export function effortFor(job: ClaudeJob, env: Env = process.env): Effort {
   const raw = jobSetting(job, "EFFORT", env).toLowerCase();
   return EFFORTS.has(raw) ? (raw as Effort) : DEFAULT_EFFORT[job];
+}
+
+/** thinking harder means another model than an ordinary answer's; when one model does both jobs there is nothing to offer */
+export function deepHelps(env: Env = process.env): boolean {
+  return modelFor("deep", env) !== modelFor("answer", env);
 }
 
 // ---------------------------------------------------------------- cost
@@ -260,12 +269,13 @@ export class SpendLedger {
     return this.state;
   }
 
-  add(usd: number, job: ClaudeJob) {
+  /** returns the day it was put on */
+  add(usd: number, job: ClaudeJob): string {
     const day = this.current();
     day.usd += usd;
     day.calls += 1;
     day.byJob[job] = (day.byJob[job] ?? 0) + usd;
-    if (!this.file) return;
+    if (!this.file) return day.day;
     try {
       replaceFile(this.file, JSON.stringify({ ...day, ...(this.others.length ? { others: this.others } : {}) }));
     } catch (err) {
@@ -274,6 +284,7 @@ export class SpendLedger {
         logger.warn({ err, file: this.file }, "could not save the AI spend file: the daily total will restart at zero if ZARU restarts");
       }
     }
+    return day.day;
   }
 }
 
@@ -326,14 +337,19 @@ function inFlightUsd(): number {
   return sum;
 }
 
+const isToolJob = (job: ClaudeJob): job is ToolJob => job === "agent" || job === "answer" || job === "deep";
+
+/** deep stops this much of the day before ordinary answers do (at 50 % by default), so they go on when it rests */
+const DEEP_RESERVE = 0.15;
+
 /** the older jobs keep budgetBlock's rule; the AI brain's jobs stop earlier, and count what is still running */
 function stopFor(job: ClaudeJob, running: number): BudgetStop | null {
   const budget = dailyBudgetUsd();
   const day = ledger.current();
   if (budget === null) return null;
-  if (job !== "agent" && job !== "answer") return budgetBlock(job, day, budget, moderationShare());
+  if (!isToolJob(job)) return budgetBlock(job, day, budget, moderationShare());
   const { staffReserve, moderationReserve } = budgetShares();
-  const usable = Math.max(0, 1 - moderationReserve - (job === "answer" ? staffReserve : 0));
+  const usable = Math.max(0, 1 - moderationReserve - (job === "agent" ? 0 : staffReserve) - (job === "deep" ? DEEP_RESERVE : 0));
   // rounded, so 65 % of $5 is 3.25 and not 3.2500000000000004
   const limit = Math.round(budget * usable * 1e6) / 1e6;
   const usd = day.usd + running;
@@ -362,6 +378,96 @@ export function claudeOnlyBusy(job: ClaudeJob): boolean {
 export function claudeSpendToday() {
   const day = ledger.current();
   return { day: day.day, usd: day.usd, calls: day.calls, byJob: { ...day.byJob }, budgetUsd: dailyBudgetUsd(), moderationShare: moderationShare() };
+}
+
+// ---------------------------------------------------------------- who the calls were for
+
+type Tokens = { input: number; cacheRead: number; cacheWrite: number; output: number };
+
+/** what one call used, or several of the same day, server, job and model added up */
+export type ClaudeUse = Tokens & {
+  /** UTC, YYYY-MM-DD: the day it went on in the spend file */
+  day: string;
+  /** null: the call belongs to no server */
+  guildId: string | null;
+  job: ClaudeJob;
+  /** the one that answered */
+  model: string;
+  calls: number;
+  webSearches: number;
+  /** all of it: also what an attempt cost that broke off, and each model's share after a fallback */
+  costUsd: number;
+};
+
+/** sums nobody has taken yet; the oldest makes room when there are too many */
+const waiting = new Map<string, ClaudeUse>();
+const MAX_WAITING = 1_000;
+
+let usageHook: ((use: ClaudeUse) => void) | null = null;
+let warnedUsage = false;
+
+function keepWaiting(use: ClaudeUse) {
+  const key = [use.day, use.guildId ?? "", use.job, use.model].join("|");
+  const sum = waiting.get(key);
+  if (sum) {
+    for (const part of ["calls", "input", "cacheRead", "cacheWrite", "output", "webSearches", "costUsd"] as const) sum[part] += use[part];
+    return;
+  }
+  if (waiting.size >= MAX_WAITING) waiting.delete(waiting.keys().next().value!);
+  waiting.set(key, { ...use });
+}
+
+/** counting must never stop or fail a call: what the hook doesn't take waits here instead */
+function tellUsage(use: ClaudeUse) {
+  if (usageHook) {
+    try {
+      usageHook({ ...use });
+      return;
+    } catch (err) {
+      if (!warnedUsage) logger.warn({ err }, "could not count what a Claude call used: the sums wait in memory");
+      warnedUsage = true;
+    }
+  }
+  keepWaiting(use);
+}
+
+/**
+ * `record` hears of every call right after it was counted, a failed one that had cost something included, and first of
+ * all of the sums from before it was set (`calls` says how many). It only adds up in memory and returns at once, because
+ * the call is still running. null: the sums wait here again.
+ */
+export function setClaudeUsage(record: ((use: ClaudeUse) => void) | null): void {
+  usageHook = record;
+  warnedUsage = false;
+  if (!record) return;
+  const before = [...waiting.values()];
+  waiting.clear();
+  for (const use of before) tellUsage(use);
+}
+
+const tokensOf = (usage: TokenUsage): Tokens => ({
+  input: usage.input_tokens,
+  cacheRead: usage.cache_read_input_tokens ?? 0,
+  cacheWrite: usage.cache_creation_input_tokens ?? 0,
+  output: usage.output_tokens,
+});
+
+const addTokens = (a: Tokens, b: Tokens): Tokens => ({ input: a.input + b.input, cacheRead: a.cacheRead + b.cacheRead, cacheWrite: a.cacheWrite + b.cacheWrite, output: a.output + b.output });
+
+/** the one place where a call is counted: on the day's ledger and for the usage hook */
+function countCost(req: { job: ClaudeJob; guildId: string | null }, model: string, used: Tokens & { webSearches: number; costUsd: number }) {
+  const day = ledger.add(used.costUsd, req.job);
+  tellUsage({ day, guildId: req.guildId ?? null, job: req.job, model, calls: 1, ...used });
+}
+
+/** what an answer that broke off had cost: what Claude wrote so far is billed, and its own count of that comes only at the end. null: nothing was */
+function costSoFar(partial: Anthropic.Beta.BetaMessage | undefined, written: number, asked: string): { model: string; used: Tokens & Spent } | null {
+  if (!partial?.usage) return null;
+  const model = partial.model || asked;
+  const usage = { ...partial.usage, output_tokens: Math.max(partial.usage.output_tokens, Math.ceil(written / 4)) };
+  // the count of searches comes at the end too; until then their results tell
+  const webSearches = Math.max(usage.server_tool_use?.web_search_requests ?? 0, partial.content.filter((block) => block.type === "web_search_tool_result" && Array.isArray(block.content)).length);
+  return { model, used: { ...tokensOf(usage), webSearches, costUsd: costUsd(model, usage) + webSearchCostUsd(webSearches) } };
 }
 
 // ---------------------------------------------------------------- structured outputs
@@ -438,8 +544,8 @@ export type ClaudeRequest = {
   answerTokens: number;
   /** ask for one JSON object matching this schema (structured outputs) */
   schema?: JsonSchema;
-  /** for the logs */
-  guildId?: string;
+  /** the server the call is for; null only when it belongs to none */
+  guildId: string | null;
 };
 
 export type ClaudeAnswer = { text: string; model: string; costUsd: number; ms: number; stopReason: string | null };
@@ -537,7 +643,16 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
       ...(fallbacks ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
     };
     const options = { timeout: call.timeoutMs, maxRetries: call.maxRetries };
-    return call.stream ? api.beta.messages.stream(params, options).finalMessage() : api.beta.messages.create(params, options);
+    if (!call.stream) return api.beta.messages.create(params, options);
+    const stream = api.beta.messages.stream(params, options);
+    let written = 0;
+    stream.on("text", (delta) => void (written += delta.length));
+    stream.on("thinking", (delta) => void (written += delta.length));
+    return stream.finalMessage().catch((err: unknown) => {
+      const cost = costSoFar(stream.currentMessage, written, model);
+      if (cost) countCost(req, cost.model, cost.used);
+      throw err;
+    });
   };
 
   let res: Awaited<ReturnType<typeof send>> | undefined;
@@ -584,7 +699,7 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
 
   const ms = Date.now() - started;
   const cost = callCostUsd(model, res.model, res.usage as TokenUsage & { iterations?: Iteration[] | null });
-  ledger.add(cost, req.job);
+  countCost(req, res.model || model, { ...tokensOf(res.usage as TokenUsage), webSearches: 0, costUsd: cost });
   const today = ledger.current();
   const fellBack = (res.usage.iterations ?? []).some((it) => it.type === "fallback_message");
   logger.info(
@@ -622,7 +737,7 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
 // ---------------------------------------------------------------- one request of a tool loop (the AI brain)
 
 export type ClaudeToolRequest = {
-  job: "agent" | "answer";
+  job: ToolJob;
   /** [0] frozen and cached, [1] the turn's <zaru_context> */
   system: Anthropic.Beta.BetaTextBlockParam[];
   tools: Anthropic.Beta.BetaToolUnion[];
@@ -637,7 +752,8 @@ export type ClaudeToolRequest = {
   /** the SDK's per-request streamIdleTimeout */
   streamIdleMs: number;
   container?: string;
-  guildId?: string;
+  /** the server the turn runs in; null only when it belongs to none */
+  guildId: string | null;
   turnId?: string;
   /** soFar = every text block of this request so far, joined */
   onText?: (delta: string, soFar: string) => void;
@@ -688,7 +804,7 @@ let strictRefused = false;
 let webRefused = false;
 
 /** the flags a new turn should snapshot: strict, web and fallbacks unless switched off or refused before */
-export function currentApiFlags(job: "agent" | "answer"): ApiFlags {
+export function currentApiFlags(job: ToolJob): ApiFlags {
   const model = modelFor(job);
   return {
     strict: !strictRefused && !OFF.test(process.env.AI_STRICT_TOOLS?.trim() ?? ""),
@@ -701,7 +817,7 @@ export function currentApiFlags(job: "agent" | "answer"): ApiFlags {
  * How many input tokens these tools and this system prompt are for the job's model, counted by Anthropic (free, but one
  * API request). The counting endpoint takes no server tools, so web search and fetch are left out. For scripts/agent-eval.ts.
  */
-export async function countToolTokens(job: "agent" | "answer", system: Anthropic.Beta.BetaTextBlockParam[], tools: Anthropic.Beta.BetaToolUnion[]): Promise<number> {
+export async function countToolTokens(job: ToolJob, system: Anthropic.Beta.BetaTextBlockParam[], tools: Anthropic.Beta.BetaToolUnion[]): Promise<number> {
   try {
     const counted = await anthropic().beta.messages.countTokens({ model: modelFor(job), system, tools: tools.filter((tool) => !isWebTool(tool)) as Anthropic.Beta.BetaTool[], messages: [{ role: "user", content: "hi" }] });
     return counted.input_tokens;
@@ -711,7 +827,7 @@ export async function countToolTokens(job: "agent" | "answer", system: Anthropic
 }
 
 /** AI_CACHE_TTL=1h keeps the staff prompt cached for an hour, for servers whose staff turns are usually more than five minutes apart */
-function promptCache(job: "agent" | "answer"): Anthropic.Beta.BetaCacheControlEphemeral {
+function promptCache(job: ToolJob): Anthropic.Beta.BetaCacheControlEphemeral {
   return job === "agent" && process.env.AI_CACHE_TTL?.trim().toLowerCase() === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
 }
 
@@ -794,6 +910,8 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
   const flags: ApiFlags = { ...req.flags, fallbacks: req.flags.fallbacks && offersFallbacks(model) };
   /** what an attempt cost that broke off or came back unreadable */
   const lost: Spent = { costUsd: 0, webSearches: 0 };
+  let lostTokens: Tokens = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+  let lostModel = model;
 
   const attempt = async (): Promise<Anthropic.Beta.BetaMessage> => {
     const { tools, system } = toolPrefix(req, flags);
@@ -841,13 +959,13 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
     try {
       return await stream.finalMessage();
     } catch (err) {
-      // Stop, the deadline or a broken stream: what Claude wrote so far is billed, so it counts here too
-      const partial = stream.currentMessage;
-      if (partial?.usage) {
-        // the count of searches comes at the end of an answer; until then their results tell
-        const searches = Math.max(partial.usage.server_tool_use?.web_search_requests ?? 0, partial.content.filter((block) => block.type === "web_search_tool_result" && Array.isArray(block.content)).length);
-        lost.webSearches += searches;
-        lost.costUsd += costUsd(partial.model || model, { ...partial.usage, output_tokens: Math.max(partial.usage.output_tokens, Math.ceil(written / 4)) }) + webSearchCostUsd(searches);
+      // Stop, the deadline or a broken stream
+      const cost = costSoFar(stream.currentMessage, written, model);
+      if (cost) {
+        lostModel = cost.model;
+        lostTokens = addTokens(lostTokens, cost.used);
+        lost.webSearches += cost.used.webSearches;
+        lost.costUsd += cost.used.costUsd;
       }
       throw err;
     }
@@ -882,7 +1000,7 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
       }
     }
   } catch (err) {
-    if (lost.costUsd) ledger.add(lost.costUsd, req.job);
+    if (lost.costUsd) countCost(req, lostModel, { ...lostTokens, ...lost });
     const stopped = req.signal.aborted;
     const failure = stopped ? new ClaudeError("error", "the request was stopped", err) : requestFailure(err);
     if (lost.costUsd) failure.spent = lost;
@@ -899,7 +1017,7 @@ export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeT
   const answeredWith = message.usage.server_tool_use?.web_search_requests ?? 0;
   const webSearches = lost.webSearches + answeredWith;
   const cost = lost.costUsd + callCostUsd(model, message.model, message.usage as TokenUsage & { iterations?: Iteration[] | null }) + webSearchCostUsd(answeredWith);
-  ledger.add(cost, req.job);
+  countCost(req, message.model || model, { ...addTokens(tokensOf(message.usage), lostTokens), webSearches, costUsd: cost });
   const fellBack = (message.usage.iterations ?? []).some((it) => it.type === "fallback_message");
   logger.info(
     {

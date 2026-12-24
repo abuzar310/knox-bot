@@ -1,4 +1,4 @@
-import { ChannelType, type ChatInputCommandInteraction, type Message, type TextChannel } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, type ChatInputCommandInteraction, type Message, type TextChannel } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HELD_BACK } from "../../assistant/chat.js";
 import { stepEffect } from "../policy.js";
@@ -6,6 +6,7 @@ import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, discordError, fakeTool, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlanRecord, TurnResult } from "../types.js";
+import { ticketButton } from "./cards.js";
 import { HELD_NOTICE, SENT_PRIVATELY, heldAnswer, resetLeakGuardForTests, type HeldAnswer } from "./leak-guard.js";
 import { EDIT_LIMIT, EDIT_WINDOW_MS, resetSchedulerForTests } from "./scheduler.js";
 import { CUT_SHORT, PAGE_MAX, createStreamer, splitAnswer } from "./streamer.js";
@@ -32,7 +33,7 @@ afterEach(() => {
 });
 
 type Opts = Partial<Parameters<typeof createStreamer>[1]>;
-const streamer = (opts: Opts = {}, message = question) => createStreamer({ kind: "reply", message }, { turnId: TURN, askerId: w.members.member.id, mode: "answer", publicReply: true, showStop: false, blockedWords: [], ...opts });
+const streamer = (opts: Opts = {}, message = question) => createStreamer({ kind: "reply", message }, { turnId: TURN, askerId: w.members.member.id, question: "hi", mode: "answer", deep: false, publicReply: true, showStop: false, blockedWords: [], ...opts });
 const settle = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 /** finishing may wait for a free edit: time passes while it does */
 async function done<T>(work: Promise<T>): Promise<T> {
@@ -59,6 +60,9 @@ const result = (over: Partial<TurnResult> = {}): TurnResult => ({
 const bodies = (channelId = w.channels.general.id) => w.rest.calls.filter((c) => (c.method === "POST" || c.method === "PATCH") && c.route.startsWith(`/channels/${channelId}/messages`)).map((c) => c.body);
 const contents = () => bodies().map((b) => b.content);
 const buttonIds = (body: any): string[] => (body.components ?? []).flatMap((row: any) => row.components.map((c: any) => c.custom_id));
+/** a row of buttons that others put under an answer */
+const row = (...ids: string[]) => new ActionRowBuilder<ButtonBuilder>().addComponents(ids.map((id) => new ButtonBuilder().setCustomId(id).setLabel(id).setStyle(ButtonStyle.Secondary)));
+const idsByRow = (body: any): string[][] => (body.components ?? []).map((r: any) => r.components.map((c: any) => c.custom_id));
 const step = (over: Partial<ExecutedStep> = {}): ExecutedStep => ({ step: 1, tool: "t", summary: "s", ok: true, line: `✅ locked <#${w.channels.general.id}>`, actionId: 4, undoable: true, ...over });
 async function planned(over: Partial<PlanRecord> = {}): Promise<PlanRecord> {
   return w.store.plans.create({
@@ -286,11 +290,114 @@ describe("the finished answer", () => {
   });
 
   it("offers a ticket only when asked to", async () => {
-    await done(streamer().finish(result(), { color: "#112233", staffButton: true }));
+    await done(streamer().finish(result(), { color: "#112233", extras: { rows: [new ActionRowBuilder<ButtonBuilder>().addComponents(ticketButton())] } }));
     await done(streamer({ turnId: "turn2" }).finish(result(), { color: "#112233" }));
     expect(buttonIds(bodies()[0])).toEqual(["knox:ticket:open"]);
     expect(bodies()[0].components[0].components[0]).toMatchObject({ label: "Talk to staff", emoji: { name: "🎫" } });
     expect(buttonIds(bodies()[1])).toEqual([]);
+  });
+
+  describe("with rows and a line of others", () => {
+    it("puts them under the last message, beside its own buttons when they fit", async () => {
+      const extras = { rows: [row("a", "b"), row("c", "d", "e"), row()], line: "Think harder rests today." };
+      await done(streamer().finish(result({ executed: [step()] }), { color: "#112233", extras }));
+      expect(idsByRow(bodies()[0])).toEqual([[`knox:ai:undo:t:${TURN}`, "a", "b"], ["c", "d", "e"]]);
+      expect(contents()[0]).toBe("Hello there.\n-# Think harder rests today.");
+    });
+
+    it("keeps to five rows, the first ones", async () => {
+      const five = (name: string) => row(...[1, 2, 3, 4, 5].map((n) => `${name}${n}`));
+      await done(streamer().finish(result({ executed: [step()] }), { color: "#112233", extras: { rows: ["a", "b", "c", "d", "e"].map(five) } }));
+      expect(idsByRow(bodies()[0]).map((ids) => ids[0])).toEqual([`knox:ai:undo:t:${TURN}`, "a1", "b1", "c1", "d1"]);
+    });
+
+    it("shows them beside [Show me], and the line only with the answer", async () => {
+      await done(streamer().finish(result({ sensitive: true }), { color: "#112233", extras: { rows: [row("a")], line: "small" } }));
+      expect(contents()).toEqual([HELD_NOTICE]);
+      expect(buttonIds(bodies()[0])).toEqual([`knox:ai:show:${TURN}`, "a"]);
+      expect((heldAnswer(TURN, w.guild.id) as HeldAnswer).pages).toEqual(["Hello there.\n-# small"]);
+    });
+
+    it("says nothing under an answer that isn't there", async () => {
+      await done(streamer().finish(result({ text: "", executed: [step()] }), { color: "#112233", extras: { rows: [], line: "small" } }));
+      expect(contents()).toEqual([""]);
+    });
+  });
+
+  it("ends without a word when the reason is said elsewhere, unless something of it can be seen", async () => {
+    const silent = streamer();
+    expect(await done(silent.leave())).toBe(true);
+    silent.text("Too late now. ");
+    await settle(30_000);
+    expect(bodies()).toEqual([]);
+    const typing = w.rest.calls.length;
+    await settle(30_000);
+    expect(w.rest.calls).toHaveLength(typing);
+    const begun = streamer({ turnId: "turn2" });
+    begun.text("It is about ");
+    expect(await done(begun.leave())).toBe(false);
+    await done(begun.fail("That went wrong."));
+    expect(contents()).toEqual(["It is about", "That went wrong."]);
+  });
+
+  it("takes a status line away when it ends without a word, but not once the answer has begun", async () => {
+    const s = streamer({ mode: "answer" });
+    s.status("Searching the web…");
+    await settle();
+    expect(contents()).toEqual(["-# Searching the web…"]);
+    s.status("Reading a page…");
+    await settle();
+    // an edit that still waits for its turn is dropped with the message
+    s.status("Reading another page…");
+    expect(await done(s.leave())).toBe(true);
+    await settle(10_000);
+    expect(contents()).toEqual(["-# Searching the web…", "-# Reading a page…"]);
+    expect(w.rest.writes(/\/messages\/\d+$/).map((c) => c.method)).toEqual(["PATCH", "DELETE"]);
+
+    const gone = streamer({ turnId: "turn2" });
+    gone.status("Searching the web…");
+    await settle();
+    w.rest.fail("DELETE", /\/messages\/\d+$/, 10008);
+    expect(await done(gone.leave())).toBe(true);
+
+    const stuck = streamer({ turnId: "turn3" });
+    stuck.status("Searching the web…");
+    await settle();
+    w.rest.fail("DELETE", /\/messages\/\d+$/, 50013);
+    expect(await done(stuck.leave())).toBe(false);
+    await done(stuck.fail("That went wrong."));
+    expect(contents().at(-1)).toBe("That went wrong.");
+  });
+
+  it("puts a refusal over the words of an answer at once, and leaves the rest to the turn's end", async () => {
+    const s = streamer();
+    s.status("Searching the web…");
+    await settle();
+    await done(s.replace("I can't help with that one."));
+    expect(contents()).toEqual(["-# Searching the web…"]);
+    await done(s.finish(result({ status: "refused", text: "I can't help with that one." }), { color: "#112233" }));
+    expect(contents()).toEqual(["-# Searching the web…", "I can't help with that one."]);
+
+    const begun = streamer({ turnId: "turn2" });
+    begun.text("It is about ");
+    await settle();
+    await done(begun.replace("I can't help with that one."));
+    expect(contents().slice(2)).toEqual(["It is about", "I can't help with that one."]);
+    expect(await done(begun.leave())).toBe(false);
+    expect(w.rest.writes(/\/messages\/\d+$/).map((c) => c.method)).not.toContain("DELETE");
+    // unless even those must go
+    expect(await done(begun.leave(true))).toBe(true);
+    expect(w.rest.writes(/\/messages\/\d+$/).at(-1)!.method).toBe("DELETE");
+  });
+
+  it("counts words that turned out to be a line before a look-up as a status line", async () => {
+    const s = streamer();
+    s.text("Let me look. ");
+    await settle();
+    s.demoteText();
+    await settle(5_000);
+    expect(contents()).toEqual(["Let me look.", "-# Let me look."]);
+    expect(await done(s.leave())).toBe(true);
   });
 
   it("says when queued steps were dropped", async () => {
@@ -445,6 +552,42 @@ describe("the approval card", () => {
     expect(buttonIds(bodies().at(-1))).toEqual([`knox:ai:undo:t:${TURN}`]);
   });
 
+  describe("that takes another card's place", () => {
+    it("is asked about once it is posted, and before anyone can approve it", async () => {
+      const plan = await planned();
+      const before: unknown[] = [];
+      const beforeBind = vi.fn(async () => {
+        before.push(buttonIds(bodies().at(-1)), (await w.store.plans.get(w.guild.id, plan.id))?.cardMessageId);
+        return null;
+      });
+      const out = await done(streamer({ mode: "agent" }).finish(result({ status: "queued", plan }), { color: "#112233", beforeBind }));
+      expect(before).toEqual([[`knox:ai:ok:${plan.id}`, `knox:ai:no:${plan.id}`], null]);
+      expect(beforeBind).toHaveBeenCalledTimes(1);
+      expect(await w.store.plans.get(w.guild.id, plan.id)).toMatchObject({ status: "pending", cardMessageId: out.cardMessageId });
+    });
+
+    it.each([
+      ["a line", async () => "That card already ran, so I dropped the change.", "That card already ran, so I dropped the change."],
+      ["a fault", async () => Promise.reject(new Error("db down")), "I couldn't save the approval card, so nothing was queued. Ask me again in a minute."],
+    ])("goes when the answer is %s, and that stands there instead", async (_name, beforeBind, line) => {
+      const plan = await planned();
+      const out = await done(streamer({ mode: "agent" }).finish(result({ status: "queued", text: "Changed.", plan, executed: [step()] }), { color: "#112233", beforeBind }));
+      expect(out).toEqual({ messageIds: [expect.any(String)], cardChannelId: null, cardMessageId: null });
+      expect(await w.store.plans.get(w.guild.id, plan.id)).toMatchObject({ status: "cancelled", cardMessageId: null });
+      expect(bodies().at(-1).content).toBe(line);
+      expect(buttonIds(bodies().at(-1))).toEqual([`knox:ai:undo:t:${TURN}`]);
+      expect(w.discord.postsIn(w.channels.general.id)).toHaveLength(1);
+    });
+
+    it("is not asked about when it couldn't be posted, or when there is none", async () => {
+      const beforeBind = vi.fn(async () => null);
+      await done(streamer({ mode: "agent" }).finish(result(), { color: "#112233", beforeBind }));
+      w.rest.fail("POST", /\/messages$/, 50013);
+      await done(streamer({ mode: "agent", turnId: "turn2" }).finish(result({ status: "queued", plan: await planned() }), { color: "#112233", beforeBind }));
+      expect(beforeBind).not.toHaveBeenCalled();
+    });
+  });
+
   it("does the same when the AI was switched off before the card went out", async () => {
     const plan = await planned();
     clearAgentRuntimeForTests();
@@ -462,7 +605,7 @@ describe("slash commands", () => {
       return { id: `reply${said.length}`, channelId: w.channels.general.id };
     };
     const interaction = { deferred: true, replied: false, channelId: w.channels.general.id, guildId: w.guild.id, channel: w.channels.general, client: w.client, editReply: answer("edit"), followUp: answer("followUp"), ...over };
-    const s = createStreamer({ kind: "interaction", interaction: interaction as unknown as ChatInputCommandInteraction, ephemeral }, { turnId: TURN, askerId: w.members.mod.id, mode: "agent", publicReply: true, showStop: false, blockedWords: [] });
+    const s = createStreamer({ kind: "interaction", interaction: interaction as unknown as ChatInputCommandInteraction, ephemeral }, { turnId: TURN, askerId: w.members.mod.id, question: "hi", mode: "agent", deep: false, publicReply: true, showStop: false, blockedWords: [] });
     return { said, s };
   }
 
@@ -628,6 +771,17 @@ describe("slash commands", () => {
     expect(card.embeds.map((e: any) => e.title)).toEqual(["Done"]);
     expect(buttonIds(card)).toEqual([`knox:ai:undo:t:${TURN}`]);
     expect((await w.store.plans.get(w.guild.id, plan.id))?.status).toBe("cancelled");
+  });
+
+  it("puts the line in place of the channel's card, and in the reply, when the card it changes is over", async () => {
+    const plan = await planned();
+    const { said, s } = slash(true);
+    const line = "That card already ran, so I dropped the change.";
+    const out = await done(s.finish(result({ status: "queued", text: "Changed.", plan }), { color: "#112233", beforeBind: async () => line }));
+    expect(out).toMatchObject({ cardChannelId: null, cardMessageId: null });
+    expect([bodies().at(-1).content, buttonIds(bodies().at(-1)), bodies().at(-1).embeds]).toEqual([line, [], []]);
+    expect(said.at(-1)!.body.content).toBe(`${line}\n\nChanged.`);
+    expect(await w.store.plans.get(w.guild.id, plan.id)).toMatchObject({ status: "cancelled", cardMessageId: null });
   });
 
   it("gives a tainted public answer in the reply when its card had to go", async () => {

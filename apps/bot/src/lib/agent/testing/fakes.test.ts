@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { TextChannel } from "discord.js";
+import { ComponentType, MessageFlags, type TextChannel } from "discord.js";
 import { createWorld, type World } from "./fakes.js";
 
 let w: World;
@@ -92,5 +92,63 @@ describe("channel changes on the fake Discord", () => {
   it("give way to what a test answers itself", async () => {
     w.rest.on("PATCH", /^\/channels\/\d+$/, (c) => ({ id: c.route.split("/").at(-1), type: 0, guild_id: w.guild.id, ...c.body }));
     expect(await rename(without("ManageChannels"))).toBeNull();
+  });
+});
+
+describe("buttons, menus and forms on the fake Discord", () => {
+  const panel = () => w.channels.general.messages.fetch(w.home.addMessage(w.channels.general.id, { authorId: w.discord.botId, content: "the panel" }));
+  const now = async (id: string) => (await w.channels.general.messages.fetch({ message: id, force: true })).content;
+
+  it("are what discord.js makes of them", async () => {
+    const message = await panel();
+    const at = { member: w.members.mod, message, customId: "knox:ai:x" };
+    const { interaction: button } = w.discord.pressButton(at);
+    const { interaction: menu } = w.discord.pickFromMenu({ ...at, values: ["a", "b"] });
+    const { interaction: form } = w.discord.sendForm({ ...at, fields: { why: "because", steps: { type: ComponentType.CheckboxGroup, values: ["1"] } } });
+    expect([button.isButton(), menu.isStringSelectMenu(), form.isModalSubmit()]).toEqual([true, true, true]);
+    for (const press of [button, menu, form]) {
+      expect([press.inCachedGuild(), press.member, press.message?.id, press.channelId]).toEqual([true, w.members.mod, message.id, message.channelId]);
+      expect(press.memberPermissions.has("BanMembers")).toBe(true);
+    }
+    expect(menu.values).toEqual(["a", "b"]);
+    expect([form.fields.getTextInputValue("why"), form.fields.getCheckboxGroup("steps")]).toEqual(["because", ["1"]]);
+  });
+
+  it("answer with a message of their own, private or not, and only once", async () => {
+    const press = w.discord.pressButton({ member: w.members.member, message: await panel(), customId: "x" });
+    await press.interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    expect(press.seen()).toMatchObject([{ content: null, alone: true }]);
+    await press.interaction.editReply("for you");
+    await press.interaction.followUp("for all");
+    expect(press.seen()).toMatchObject([{ content: "for you", alone: true }, { content: "for all", alone: false }]);
+    expect((await w.channels.general.messages.fetch({ limit: 10 })).map((m) => m.content)).toEqual(["for all", "the panel"]);
+    await press.interaction.deleteReply();
+    expect(press.seen()).toMatchObject([{ content: "for all" }]);
+    press.interaction.deferred = press.interaction.replied = false;
+    expect(await code(press.interaction.deferReply())).toBe(40060);
+    expect(press.steps).toEqual(["deferReply", "edit", "followUp", "delete"]);
+  });
+
+  it("give the next message the place of a reply that is still thinking", async () => {
+    const press = w.discord.sendForm({ member: w.members.member, channel: w.channels.general, customId: "x", fields: {} });
+    await press.interaction.deferReply();
+    await press.interaction.followUp({ content: "meant for one", flags: MessageFlags.Ephemeral });
+    expect(press.seen()).toMatchObject([{ content: "meant for one", alone: false }]);
+  });
+
+  it("edit the message they sit on after deferUpdate and update", async () => {
+    const [first, second] = [await panel(), await panel()];
+    const silent = w.discord.pressButton({ member: w.members.member, message: first, customId: "x" });
+    await silent.interaction.deferUpdate();
+    await silent.interaction.editReply("changed");
+    await w.discord.pickFromMenu({ member: w.members.member, message: second, customId: "x", values: ["a"] }).interaction.update("picked");
+    expect([await now(first.id), await now(second.id), silent.seen()]).toEqual(["changed", "picked", []]);
+    expect([silent.interaction.ephemeral, silent.steps]).toEqual([null, ["deferUpdate", "edit"]]);
+  });
+
+  it("open a form", async () => {
+    const press = w.discord.pressButton({ member: w.members.member, channel: w.channels.general, customId: "x" });
+    await press.interaction.showModal({ custom_id: "form", title: "Change it", components: [] });
+    expect(press.form()).toMatchObject({ custom_id: "form", title: "Change it" });
   });
 });

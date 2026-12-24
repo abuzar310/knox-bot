@@ -24,7 +24,7 @@ import { createGatewayWatch } from "./lib/gateway-watch.js";
 import { catchUpRecentPrefix, noteLiveMessage } from "./lib/prefix-message.js";
 import { routeZaruSentence } from "./lib/prefix-zaru.js";
 import { stopRunningTurns } from "./lib/agent/entry.js";
-import { agentEnabledFor } from "./lib/agent/flags.js";
+import { agentEnabledFor, agentFlag } from "./lib/agent/flags.js";
 
 dns.setDefaultResultOrder("ipv4first");
 if (process.env.RENDER) {
@@ -158,6 +158,9 @@ const aiReady: Promise<boolean> =
         })
     : Promise.resolve(false);
 
+/** the parts that plug into the AI, once they are loaded; null with AI_AGENT=off */
+let areas: typeof import("./lib/agent/areas/index.js") | null = null;
+
 // ---------------------------------------------------------------- process safety
 // Ctrl-C, a supervisor's stop, or a crash: leave voice and Discord cleanly, close the database, then exit.
 // An uncaught error exits non-zero so the launcher restarts a fresh process instead of limping on.
@@ -168,8 +171,11 @@ async function shutdown(code: number, why: string) {
   logger.info({ code, why }, "shutting down");
   const hardStop = setTimeout(() => process.exit(code), 8_000);
   hardStop.unref();
+  await areas?.stopAreas().catch((error) => logger.warn({ err: error }, "the parts of ZARU's AI could not be told to stop"));
   // answers still being written get a last line while Discord and the database are there to take it
   await stopRunningTurns().catch((error) => logger.warn({ err: error }, "running AI turns could not be stopped"));
+  // another copy may work with the database once the lock is free, so whatever is only in memory is written before that
+  await areas?.flushAreas().catch((error) => logger.warn({ err: error }, "the parts of ZARU's AI could not write what they had in memory"));
   try {
     await client.destroy();
   } catch (error) {
@@ -195,6 +201,18 @@ process.on("uncaughtException", (error) => {
   logger.fatal({ err: error }, "uncaught exception");
   void shutdown(1, "uncaughtException");
 });
+
+// Where the AI may read and work is asked for on its own and counts as unknown from here on, before the login: so it
+// also stands when the rest of the AI doesn't start. The bot waits for the file, not for the rules.
+if (agentFlag() !== "off") {
+  try {
+    areas = await import("./lib/agent/areas/index.js");
+    void areas.startReach(client);
+  } catch (error) {
+    logger.error({ err: error }, "the parts of ZARU's AI could not be loaded: it reads nothing and answers nobody");
+    await import("./lib/agent/reach.js").then(({ setReach }) => setReach(null)).catch(() => undefined);
+  }
+}
 
 // A quiet socket is cut here and Discord is logged in again without leaving the process.
 // The process exits only when that new login never finishes, or the socket keeps dying.

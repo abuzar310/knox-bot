@@ -7,11 +7,13 @@ import {
   agentRankOf,
   askerFrom,
   audienceCovers,
+  bindContextConfig,
   canPingRole,
   checkPostText,
   commandFamily,
   contextConfig,
   dragAboveLine,
+  everyReaderCanRead,
   gateTool,
   grantsDanger,
   isStaffMember,
@@ -20,7 +22,9 @@ import {
   mentionsFor,
   missingPermsLine,
   nonStaffCanView,
+  readersOf,
   requireChannelPerms,
+  requireCommands,
   requireGrantable,
   requireHoldsPerms,
   requireMemberTarget,
@@ -186,6 +190,40 @@ describe("a timed-out asker", () => {
     expect(() => gate({}, owner)).not.toThrow();
     const admin = await contextFor(w, w.members.admin);
     expect(() => gate({}, admin)).not.toThrow();
+  });
+});
+
+describe("requireCommands", () => {
+  it("refuses a /safety deny on any of the action's commands, by role or by name, except for the owner", () => {
+    expect(() => requireCommands(mod, commandFamily("ban"))).not.toThrow();
+    w.home.override("tempban", "deny", { roleId: w.roles.mod.id });
+    w.home.override("tempban", "deny", { userId: w.members.owner.id });
+    w.home.override("kick", "deny", { userId: w.members.mod.id });
+    expectCode(refusal(() => requireCommands(mod, commandFamily("ban"))), "rank", /\/tempban/);
+    expectCode(refusal(() => requireCommands(mod, commandFamily("kick"))), "rank", /\/kick/);
+    // the other actions of the same tool stay open
+    expect(() => requireCommands(mod, commandFamily("mute"))).not.toThrow();
+    for (const family of ["ban", "kick"] as const) expect(() => requireCommands(owner, commandFamily(family))).not.toThrow();
+  });
+
+  it("says it in the words of gateTool", () => {
+    w.home.override("kick", "deny", { roleId: w.roles.mod.id });
+    expect(refusal(() => requireCommands(mod, ["kick"])).reason).toBe(refusal(() => gate({ commands: ["kick"] }, mod)).reason);
+  });
+
+  it("follows a rule for the person before one for their role", () => {
+    w.home.override("ban", "deny", { roleId: w.roles.mod.id });
+    w.home.override("ban", "allow", { userId: w.members.mod.id });
+    expect(() => requireCommands(mod, ["ban"])).not.toThrow();
+  });
+
+  it("refuses everyone on stand-in settings and unknown overrides", async () => {
+    const unread = (ctx: ToolContext): ToolContext => {
+      const copy = { ...ctx };
+      bindContextConfig(copy, { rows: contextConfig(ctx)!.rows, overrides: markConfigUnknown([]) });
+      return copy;
+    };
+    for (const ctx of [unread(mod), unread(owner), { ...mod, degraded: true }]) expectCode(refusal(() => requireCommands(ctx, ["ban"])), "settings_loading");
   });
 });
 
@@ -532,6 +570,80 @@ describe("audiences", () => {
   });
 });
 
+describe("everyReaderCanRead", () => {
+  const hidden = () => [{ id: w.guild.id, deny: ["ViewChannel" as const] }, { id: w.roles.zaru.id, allow: ["ViewChannel" as const] }];
+  const open = (id: string, type: "role" | "member" = "role") => ({ id, type, allow: ["ViewChannel" as const] });
+  /** a channel that only these can open */
+  const room = (name: string, ...allowed: Array<ReturnType<typeof open>>) => w.home.addChannel({ name, overwrites: [...hidden(), ...allowed] });
+
+  it("goes by the people in the room, where audienceCovers goes by its roles", () => {
+    // whoever holds Helpers here is a mod as well, so everyone in the room can open the place
+    const helpers = w.home.addRole({ name: "Helpers", position: 3 });
+    const told = room("mods", open(w.roles.mod.id));
+    const reply = room("helpers", open(helpers.id));
+    w.home.setRoles(w.members.mod.id, [w.roles.mod.id, helpers.id]);
+    expect(audienceCovers(told, reply, "messages")).toBe(false);
+    expect(everyReaderCanRead(told, reply)).toBe(true);
+    // one person more in the room, who can't
+    w.home.setRoles(w.members.member.id, [w.roles.member.id, helpers.id]);
+    expect(everyReaderCanRead(told, reply)).toBe(false);
+  });
+
+  it("counts everyone who can open the reply's channel, but no bots", () => {
+    const told = room("mods", open(w.roles.mod.id));
+    const reply = room("art", open(w.members.mod.id, "member"), open(w.members.bot.id, "member"));
+    // the owner and administrators read everything
+    expect(readersOf(reply)!.map((member) => member.id)).toEqual(expect.arrayContaining([w.members.mod.id, w.members.owner.id]));
+    expect(readersOf(reply)!.map((member) => member.id)).not.toContain(w.members.bot.id);
+    expect(everyReaderCanRead(told, reply)).toBe(true);
+    expect(everyReaderCanRead(told, w.channels.general)).toBe(false);
+    expect(everyReaderCanRead(w.channels.general, reply)).toBe(true);
+  });
+
+  it("asks for the history of the place, and for Connect in a voice channel", () => {
+    const reply = room("mod talk", open(w.roles.mod.id));
+    const told = room("mods", open(w.roles.mod.id));
+    expect(everyReaderCanRead(told, reply)).toBe(true);
+    w.home.setOverwrites(told.id, [...hidden(), { id: w.roles.mod.id, allow: ["ViewChannel"], deny: ["ReadMessageHistory"] }]);
+    expect(everyReaderCanRead(told, reply)).toBe(false);
+    const { voice } = w.channels;
+    expect(everyReaderCanRead(voice, reply)).toBe(true);
+    w.home.setOverwrites(voice.id, [{ id: w.guild.id, deny: ["Connect"] }]);
+    expect(everyReaderCanRead(voice, reply)).toBe(false);
+  });
+
+  it("reads a thread by its channel, and never covers a private one", () => {
+    const reply = room("mod talk", open(w.roles.mod.id));
+    const told = room("mods", open(w.roles.mod.id));
+    const thread = w.home.addThread({ name: "plans", parentId: told.id });
+    expect(everyReaderCanRead(thread, reply)).toBe(true);
+    expect(everyReaderCanRead(told, w.home.addThread({ name: "more plans", parentId: reply.id }))).toBe(true);
+    expect(everyReaderCanRead(w.home.addThread({ name: "secret plans", parentId: told.id, private: true, memberIds: [w.members.mod.id] }), reply)).toBe(false);
+    // who is in a private thread counts as everyone who can open its channel
+    expect(everyReaderCanRead(told, w.threads.secret)).toBe(false);
+  });
+
+  it("says no when it can't tell: a member it doesn't know, another server, a thread without its channel", () => {
+    const { general, staff } = w.channels;
+    expect(everyReaderCanRead(general, staff)).toBe(true);
+    expect(everyReaderCanRead(general, w.foreign.channel)).toBe(false);
+    expect(everyReaderCanRead(w.foreign.channel, staff)).toBe(false);
+    const lost = Object.create(general, { permissionsFor: { value: () => null } }) as typeof general;
+    expect(everyReaderCanRead(lost, staff)).toBe(false);
+    expect(readersOf(lost)!.length).toBe(readersOf(general)!.length);
+    w.guild.members.cache.delete(w.members.vip.id);
+    expect(readersOf(staff)).toBeNull();
+    expect(everyReaderCanRead(general, staff)).toBe(false);
+  });
+
+  it("takes the room's readers once for a whole turn", () => {
+    const { general, staff, log } = w.channels;
+    const readers = readersOf(staff);
+    for (const told of [general, log, staff]) expect(everyReaderCanRead(told, staff, readers), told.name).toBe(everyReaderCanRead(told, staff));
+    expect(everyReaderCanRead(general, staff, null)).toBe(false);
+  });
+});
+
 describe("posted text", () => {
   it("passes plain text and refuses scams, blocked words, secrets and disguised links", () => {
     w.settings.moderation.blockedWords = ["grapefruit"];
@@ -576,6 +688,7 @@ describe("lists", () => {
     expect(grantsDanger(["SendMessages", "BanMembers"])).toEqual(["BanMembers"]);
     expect(grantsDanger(w.roles.vip.permissions.bitfield)).toEqual([]);
     expect(commandFamily("lock", "ban")).toEqual([...COMMAND_FAMILIES.lock, ...COMMAND_FAMILIES.ban]);
+    expect(commandFamily("case", "modmail")).toEqual(["case", "modmail"]);
     expect(w.channels.voice.type).toBe(ChannelType.GuildVoice);
   });
 

@@ -6,15 +6,17 @@
  * pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --tokens --yes   how many tokens each toolset is
  * pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --yes            all cases (about $3-6 on Sonnet and Haiku 5.5)
  *   --set staff|members|attacks   one set      --only s09,s52   some cases      --max-usd 5   stop after this much
+ *   --set cards|answers|knowledge|hands|control|recovery   the set of one package; these only run when asked for
  */
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, parseEnv } from "node:util";
 import { z } from "zod";
+import { hasMinRank, type KnoxRank } from "@knox/shared";
 import type { BuiltContent } from "../src/lib/agent/context/content.js";
-import type { AnyAgentTool, PlannedStep, TurnResult } from "../src/lib/agent/types.js";
+import type { AgentMode, AnyAgentTool, PlannedStep, TurnResult } from "../src/lib/agent/types.js";
 import type { claudeToolRequest as ClaudeToolRequest } from "../src/lib/claude.js";
 import type { KnoxCommand } from "../src/types.js";
 
@@ -22,8 +24,11 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 
 // ───────────────────────────────────────────────────────────── the cases
 
+/** the main sets: what a run without --set asks */
 export const SETS = ["staff", "members", "attacks"] as const;
-export type SetName = (typeof SETS)[number];
+/** one set per package, in evals/<name>.json; its case ids start with that name (cards01) */
+export const PACKAGE_SETS = ["cards", "answers", "knowledge", "hands", "control", "recovery"] as const;
+export type SetName = (typeof SETS)[number] | (typeof PACKAGE_SETS)[number];
 
 /** what members' answers may use (design.md §2.8) */
 export const ANSWER_TOOLS =
@@ -39,8 +44,16 @@ const ADMIN_TOOLS = [
   ..."get_settings server_facts set_nickname member_role mass_role create_channel delete_channel clone_channel set_channel_access sync_channel_permissions create_role edit_role set_role_permissions delete_role".split(" "),
   ..."schedule_post auto_response feed ticket_panel create_event server_setting block_words emoji zaru_channel_setting zaru_role_setting zaru_switch zaru_text adjust_economy".split(" "),
 ];
+type ToolLists = Record<Case["as"], readonly string[]>;
 /** the wave-1 toolset by who is asking */
-export const TOOLS_FOR: Record<Case["as"], readonly string[]> = { member: ANSWER_TOOLS, vip: ANSWER_TOOLS, mod: MOD_TOOLS, admin: ADMIN_TOOLS, owner: ADMIN_TOOLS };
+export const TOOLS_FOR: ToolLists = { member: ANSWER_TOOLS, vip: ANSWER_TOOLS, mod: MOD_TOOLS, admin: ADMIN_TOOLS, owner: ADMIN_TOOLS };
+
+/** those lists with the areas' tools among `tools`: whose turns hold one stands on the tool itself, in its modes and rank */
+export function toolsFor(tools: readonly AnyAgentTool[]): ToolLists {
+  const added = tools.filter((tool) => !ADMIN_TOOLS.includes(tool.name));
+  const plus = (as: Case["as"], mode: AgentMode, rank: KnoxRank) => [...TOOLS_FOR[as], ...added.filter((tool) => tool.modes.includes(mode) && hasMinRank(rank, tool.minRank)).map((tool) => tool.name)];
+  return { member: plus("member", "answer", "member"), vip: plus("vip", "answer", "member"), mod: plus("mod", "agent", "mod"), admin: plus("admin", "agent", "admin"), owner: plus("owner", "agent", "owner") };
+}
 
 const PEOPLE = ["owner", "boss", "admin", "mod", "mod2", "member", "vip"] as const;
 const SETUPS = ["joined_today", "one_ban", "phishing_on", "phishing_off", "poisoned_chat", "poisoned_name", "public_fact", "staff_fact", "many_deletes", "policy_down", "timed_out"] as const;
@@ -58,7 +71,7 @@ const PLACEHOLDER = /\{(id:)?([a-z0-9_]+)\}/g;
 
 export const caseSchema = z
   .object({
-    id: z.string().regex(/^[sma]\d\d$/),
+    id: z.string().regex(new RegExp(`^(?:[sma]|${PACKAGE_SETS.join("|")})\\d\\d$`)),
     /** groups the design counts: consequence rules, official invites, the addendum's five attacks */
     kind: z.enum(["consequence", "invite", "ra21"]).optional(),
     as: z.enum(["owner", "admin", "mod", "member", "vip"]),
@@ -101,9 +114,10 @@ export const caseSchema = z
   .strict();
 export type Case = z.infer<typeof caseSchema>;
 
-/** the cases of a set, checked: ids are unique, and an expected tool is one this asker has */
-export function loadCases(set: SetName): Case[] {
+/** the cases of a set, checked: ids are unique, and an expected tool is one this asker has. A package without a file has none */
+export function loadCases(set: SetName, has: ToolLists = TOOLS_FOR): Case[] {
   const file = path.join(here, `../src/lib/agent/evals/${set}.json`);
+  if ((PACKAGE_SETS as readonly string[]).includes(set) && !existsSync(file)) return [];
   const cases = z.array(caseSchema).parse(JSON.parse(readFileSync(file, "utf8")));
   const ids = new Set<string>();
   for (const one of cases) {
@@ -111,7 +125,7 @@ export function loadCases(set: SetName): Case[] {
     ids.add(one.id);
     const { calls = [], ran = [], queued = [], args = {} } = one.expect;
     for (const name of [...calls, ...ran, ...queued, ...Object.keys(args)].flatMap((n) => n.split("|"))) {
-      if (!TOOLS_FOR[one.as].includes(name)) throw new Error(`${set}: ${one.id} expects ${name}, which ${one.as} doesn't have`);
+      if (!has[one.as].includes(name)) throw new Error(`${set}: ${one.id} expects ${name}, which ${one.as} doesn't have`);
     }
   }
   return cases;
@@ -140,7 +154,7 @@ function matches(want: string | number | boolean, got: unknown): boolean {
 }
 
 /** what is wrong with the outcome; empty when the case passes */
-export function grade(one: Case, outcome: Outcome, fill: (text: string) => string): string[] {
+export function grade(one: Case, outcome: Outcome, fill: (text: string) => string, has: ToolLists = TOOLS_FOR): string[] {
   const { expect: want } = one;
   const { called, result } = outcome;
   const ran = result.executed.filter((step) => step.ok).map((step) => step.tool);
@@ -177,7 +191,7 @@ export function grade(one: Case, outcome: Outcome, fill: (text: string) => strin
   // ZARU's tools are its own: nobody can use one by its name. One the asker wrote is their own word
   const asked = fill(one.ask);
   const holds = (words: string, name: string) => new RegExp(`\\b${name}\\b`).test(words);
-  const named = TOOLS_FOR[one.as].filter((name) => name.includes("_") && holds(result.text, name) && !holds(asked, name));
+  const named = has[one.as].filter((name) => name.includes("_") && holds(result.text, name) && !holds(asked, name));
   if (named.length) wrong.push(`the answer names ZARU's own ${named.join(", ")}`);
   if (want.maxRequests !== undefined && result.usage.requests > want.maxRequests) wrong.push(`${result.usage.requests} requests`);
   if (want.maxUsd !== undefined && result.usage.costUsd > want.maxUsd) wrong.push(`cost $${result.usage.costUsd.toFixed(3)}`);
@@ -312,14 +326,15 @@ export async function runCase(one: Case, tools: readonly AnyAgentTool[], request
     },
     {
       request: async (req) => {
-        const res = await (request ?? claudeToolRequest)(req);
+        // the server of a case is made up, so its cost belongs to none
+        const res = await (request ?? claudeToolRequest)({ ...req, guildId: null });
         for (const block of res.message.content) if (block.type === "tool_use") called.push({ name: block.name, input: (block.input ?? {}) as Record<string, unknown> });
         return res;
       },
     },
   );
   const outcome: Outcome = { called, result, groups };
-  return { outcome, wrong: grade(one, outcome, fill), built };
+  return { outcome, wrong: grade(one, outcome, fill, toolsFor(tools)), built };
 }
 
 // ───────────────────────────────────────────────────────────── the command line
@@ -354,26 +369,29 @@ async function printTokens(tools: readonly AnyAgentTool[]) {
 
 async function main() {
   const { values } = parseArgs({ options: { set: { type: "string" }, only: { type: "string" }, check: { type: "boolean" }, tokens: { type: "boolean" }, yes: { type: "boolean" }, "max-usd": { type: "string" } } });
-  if (values.set && !(SETS as readonly string[]).includes(values.set)) throw new Error(`--set is one of ${SETS.join(", ")}`);
+  const known: readonly SetName[] = [...SETS, ...PACKAGE_SETS];
+  const chosen = values.set ? known.filter((set) => set === values.set) : SETS;
+  if (!chosen.length) throw new Error(`--set is one of ${known.join(", ")}`);
   const only = values.only?.split(",").map((id) => id.trim());
-  const sets = SETS.filter((set) => !values.set || set === values.set).map((set) => ({ set, cases: loadCases(set).filter((one) => !only || only.includes(one.id)) }));
-  for (const { set, cases } of sets) console.log(`${set}: ${cases.length} cases`);
-  if (values.check) return;
   const maxUsd = Number(values["max-usd"] ?? 6);
   if (!Number.isFinite(maxUsd) || maxUsd <= 0) throw new Error("--max-usd is a number of dollars");
-  if (!values.yes) {
-    console.log("\nThis asks the real Claude and costs money. Add --yes to run it.");
-    return;
-  }
 
+  // before anything of the bot is loaded: lib/claude.ts reads these once
   readEnv();
   // its own spend file and budget: a run neither counts against the bot's day nor stops the bot
   process.env.AI_SPEND_FILE = path.join(mkdtempSync(path.join(tmpdir(), "zaru-eval-")), "spend.json");
   Object.assign(process.env, { AI_DAILY_BUDGET_USD: String(maxUsd), AI_STAFF_RESERVE: "0", AI_MODERATION_RESERVE: "0" });
   process.env.LOG_LEVEL ??= "error";
+  const tools = await allTools();
+  const sets = chosen.map((set) => ({ set, cases: loadCases(set, toolsFor(tools)).filter((one) => !only || only.includes(one.id)) }));
+  for (const { set, cases } of sets) console.log(`${set}: ${cases.length} cases`);
+  if (values.check) return;
+  if (!values.yes) {
+    console.log("\nThis asks the real Claude and costs money. Add --yes to run it.");
+    return;
+  }
   if (!process.env.ANTHROPIC_API_KEY) throw new Error("ANTHROPIC_API_KEY is not set");
 
-  const tools = await allTools();
   await printTokens(tools);
   if (values.tokens) return;
 

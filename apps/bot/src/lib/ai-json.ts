@@ -52,8 +52,8 @@ export type AskOptions = {
   enforceSchema?: boolean;
   /** what Claude is asked for: planning staff instructions (default) or reading a whole server */
   job?: "plan" | "scan";
-  /** for the logs */
-  guildId?: string;
+  /** the server the question is about; null only when it belongs to none */
+  guildId: string | null;
 };
 
 /** worth one more try after a short pause: rate limit, overload, a dropped connection, or our own timeout */
@@ -88,7 +88,7 @@ const isThinkingGemini = (model: string) => /gemini-(?:2\.5|[3-9])/.test(model);
  * a plain conversational answer from whichever AI key the host has; null when none is set or the call fails.
  * temperature reaches Gemini and OpenAI only: current Claude models reject sampling parameters.
  */
-export async function askText(system: string, user: string, maxTokens = 500, temperature = 0.7, tier: ModelTier = "fast", guildId?: string): Promise<string | null> {
+export async function askText(system: string, user: string, maxTokens = 500, temperature = 0.7, tier: ModelTier = "fast", guildId: string | null): Promise<string | null> {
   const provider = aiProvider();
   if (!provider) return null;
   if (provider === "anthropic") {
@@ -157,10 +157,10 @@ export async function askText(system: string, user: string, maxTokens = 500, tem
 }
 
 /** null when no provider is configured or the call failed; callers fall back to rules */
-export async function askJson<T>(system: string, user: string, schema: JsonSchema, maxTokens = 2000, options: AskOptions = {}): Promise<T | null> {
+export async function askJson<T>(system: string, user: string, schema: JsonSchema, maxTokens = 2000, options: AskOptions): Promise<T | null> {
   const provider = aiProvider();
   if (!provider) return null;
-  const enforce = options.enforceSchema ?? true;
+  const { enforceSchema: enforce = true, job = "plan", guildId = null } = options ?? {};
   try {
     if (provider === "gemini") {
       // the fast model (GEMINI_FAST_MODEL, default the lite one) is the fastest this key has (a few seconds to ~20 s
@@ -231,7 +231,7 @@ export async function askJson<T>(system: string, user: string, schema: JsonSchem
     }
     // Claude: structured outputs guarantee one object matching the schema; the system prompt is the same on every
     // call, so it is cached
-    const answer = await askClaude({ job: options.job ?? "plan", system, stableSystem: true, user, answerTokens: maxTokens, schema, guildId: options.guildId });
+    const answer = await askClaude({ job, system, stableSystem: true, user, answerTokens: maxTokens, schema, guildId });
     return extractJson(answer.text) as T;
   } catch (err) {
     // claude.ts has already logged a Claude failure with its reason

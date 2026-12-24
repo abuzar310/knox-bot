@@ -2,7 +2,7 @@
 // lines that need no AI, the caps, what Claude is given, the loop, and what is posted and kept afterwards. Entry points
 // reach it through entry.ts; everything here runs only once init.ts has set the runtime.
 import { randomInt } from "node:crypto";
-import { GuildMember, MessageFlags, type GuildBasedChannel, type GuildTextBasedChannel, type Message, type TextBasedChannel } from "discord.js";
+import { ActionRowBuilder, GuildMember, MessageFlags, type ButtonBuilder, type GuildBasedChannel, type GuildTextBasedChannel, type Message, type TextBasedChannel } from "discord.js";
 import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../client.js";
 import { logger } from "../../logger.js";
@@ -12,11 +12,13 @@ import type { CommandOverrideRow, PermissionRoleRow } from "../../types.js";
 import { chatOnCooldown, greetingReply, makerReply, ownershipRefusal } from "../assistant/chat.js";
 import { isScamSweepOrder } from "../assistant/run.js";
 import { currentApiFlags } from "../claude.js";
+import { afterAnswer, beforeTurn, headerLines, underAnswer } from "./areas/index.js";
+import type { TurnEnd, TurnStart } from "./areas/types.js";
 import { postAuditLog } from "./audit.js";
 import { capLine, checkTurnCaps, heldBack } from "./caps.js";
 import { buildTurnContent, type TurnSource } from "./context/content.js";
 import { systemFor } from "./context/prompts.js";
-import { isStop, isThanks, rememberAnswer, thumbsUp, type AgentTurnInput } from "./entry.js";
+import { entryOf, interactionOf, isStop, isThanks, labelled, messageOf, rememberAnswer, thumbsUp, type AgentTurnInput } from "./entry.js";
 import { ToolRefusal } from "./errors.js";
 import { AGENT_LIMITS, agentCaps, agentEnabledFor } from "./flags.js";
 import { agentRankOf, askerFrom, nonStaffCanView } from "./gate.js";
@@ -25,12 +27,12 @@ import { discordCode } from "./resolve.js";
 import { agentRuntime } from "./runtime.js";
 import { cut } from "./sanitize.js";
 import { contextBaseFor, createdRegistry, makeToolContext, prepareCall } from "./step.js";
-import type { AgentMode, AgentRuntime, Asker, PlanRecord, TurnEntry, TurnFinish, TurnResult } from "./types.js";
-import { NO_PINGS, wasPersonal } from "./ui/cards.js";
+import type { AgentMode, AgentRuntime, Asker, PlanRecord, TurnEntry, TurnFinish, TurnResult, TurnSpec } from "./types.js";
+import { NO_PINGS, ticketButton, wasPersonal } from "./ui/cards.js";
 import { HELD_NOTICE } from "./ui/leak-guard.js";
 import { resetPlansForTests, stopAllPlans, stopReason } from "./ui/plan-runner.js";
 import { registerRunningTurn, runningPlansOf } from "./ui/running.js";
-import { createStreamer, type StreamTarget, type TurnStreamer } from "./ui/streamer.js";
+import { createStreamer, type FinishExtras, type FinishedTurn, type StreamTarget, type TurnStreamer } from "./ui/streamer.js";
 import { checkPlanVelocity } from "./velocity.js";
 
 // ───────────────────────────────────────────────────────────── who asks
@@ -49,13 +51,14 @@ export type Who = {
 
 type Config = { settings: GuildSettings; permissionRows: PermissionRoleRow[]; overrides: CommandOverrideRow[] };
 
-function whoIs(config: Config, member: GuildMember, channelId: string, entry: TurnEntry): Who | null {
+/** answersOnly: a button under a member's answer never gives more than that answer did, whatever rank its presser has by now */
+function whoIs(config: Config, member: GuildMember, channelId: string, entry: TurnEntry, answersOnly: boolean): Who | null {
   if (isConfigUnknown(config.permissionRows) || isConfigUnknown(config.overrides)) return null;
   const asker = askerFrom(member, agentRankOf(member, config.permissionRows), channelId);
   // askerFrom looks the deny up in the settings in memory, which can be gone by now: `config` is what was just read
   const denied = !asker.isGuildOwner && overrideDecision(member, "zaru", config.overrides) === "deny";
   // the AI channel answers everyone, staff too: there they act with "zaru, …"
-  let mode: AgentMode = entry === "ai_channel" || denied ? "answer" : asker.mode;
+  let mode: AgentMode = entry === "ai_channel" || denied || answersOnly ? "answer" : asker.mode;
   // nothing older answers /ask or a reply, so where staff turns are switched off they get answers like everyone
   if (mode === "agent" && (entry === "slash_ask" || entry === "reply") && !agentEnabledFor("agent")) mode = "answer";
   // decided before anything is said, so a raider learns nothing (§3.2 step 4)
@@ -70,9 +73,9 @@ function whoIs(config: Config, member: GuildMember, channelId: string, entry: Tu
 }
 
 /** from the settings already in memory; null while they are still loading */
-export function whoAsks(client: KnoxClient, member: GuildMember, channelId: string, entry: TurnEntry): Who | null {
+export function whoAsks(client: KnoxClient, member: GuildMember, channelId: string, entry: TurnEntry, answersOnly: boolean): Who | null {
   const config = client.guildConfig.peek(member.guild.id);
-  return config ? whoIs(config, member, channelId, entry) : null;
+  return config ? whoIs(config, member, channelId, entry, answersOnly) : null;
 }
 
 /** a member without staff rank can read this channel, or nobody knows yet */
@@ -85,12 +88,16 @@ export function othersCanRead(client: KnoxClient, channel: TextBasedChannel | nu
 
 type Running = { controller: AbortController; told: boolean; /** settles when the turn is over; it never fails */ over: Promise<void> };
 const running = new Map<string, Running>();
+/** questions an area is looking at before their turn takes its place: "stop" reaches them too. The value is the key of `running` */
+const asking = new Map<AbortController, string>();
+const askingOf = (key: string): AbortController[] => [...asking].flatMap(([controller, whose]) => (whose === key ? [controller] : []));
 const keyOf = (guildId: string, userId: string): string => `${guildId}:${userId}`;
 /** the bot is going down: no turn starts any more */
 let closing = false;
 
 export function hasRunningTurn(guildId: string, userId: string): boolean {
-  return running.has(keyOf(guildId, userId)) || runningPlansOf(guildId, userId).length > 0;
+  const key = keyOf(guildId, userId);
+  return running.has(key) || askingOf(key).length > 0 || runningPlansOf(guildId, userId).length > 0;
 }
 
 const GOING_DOWN = "the bot is going down";
@@ -112,6 +119,7 @@ export async function stopRunningTurns(waitMs: number): Promise<void> {
 
 export function resetTurnsForTests(): void {
   running.clear();
+  asking.clear();
   closing = false;
   resetPlansForTests();
 }
@@ -123,8 +131,10 @@ function newId(length: number): string {
 }
 
 const STILL = "Still answering your last one…";
+const STOPPED = "Stopped.";
 const BLOCKED = "You can't ask ZARU's AI in this server.";
 const WENT_WRONG = "That went wrong on my side. Try again.";
+const QUESTION_GONE = "Your question was deleted, so I can't answer it again.";
 /** far past every turn's own time: only something that never answers (a silent database) takes this long */
 const LONGEST_MS = 240_000;
 /** a turn that never reached Claude */
@@ -142,6 +152,7 @@ const NOTHING: TurnResult = {
 };
 
 type Turn = {
+  /** with the entry that counts (entryOf) */
   input: AgentTurnInput;
   runtime: AgentRuntime;
   channel: GuildTextBasedChannel;
@@ -149,20 +160,25 @@ type Turn = {
   config: Config;
   who: Who;
   controller: AbortController;
-  /** one line instead of an answer */
-  say: (line: string) => Promise<void>;
-  /** why there is no answer: after a slash command only the asker sees it */
+  /** one line instead of an answer, with buttons if it has some */
+  say: (line: string, rows?: ActionRowBuilder<ButtonBuilder>[]) => Promise<void>;
+  /** why there is no answer: after a command or a press only the asker sees it */
   refuse: (line: string) => Promise<void>;
+  /** someone waits for a word in any case: after a command or a press silence looks broken */
+  owesAWord: boolean;
   /** gives back the turn's place among the running ones, once it has one */
   release: () => void;
 };
 
 /** "legacy" is only returned while nothing has been said and nothing counted */
-export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "legacy"> {
-  const { client, source, entry } = input;
+export async function runAgentTurn(asked: AgentTurnInput): Promise<"handled" | "legacy"> {
+  const input: AgentTurnInput = { ...asked, entry: entryOf(asked) };
+  const { client, source, entry, rerun } = input;
   const runtime = agentRuntime();
-  const from = source.kind === "message" ? source.message : source.interaction;
-  const userId = source.kind === "message" ? source.message.author.id : source.interaction.user.id;
+  const interaction = interactionOf(source);
+  const message = messageOf(source);
+  const from = (message ?? interaction)!;
+  const userId = message ? message.author.id : interaction!.user.id;
   const { guild, channel } = from;
   if (!runtime || !guild || !channel?.isTextBased() || channel.isDMBased()) return "legacy";
   const member = from.member instanceof GuildMember ? from.member : (guild.members.cache.get(userId) ?? (await guild.members.fetch(userId).catch(() => null)));
@@ -170,14 +186,13 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "
   const config = await client.guildConfig.get(guild.id);
   // the Admin module is the AI's switch in a server; the AI channel has the Community one, which its handler checks
   if (entry !== "ai_channel" && !config.settings.moduleFlags.admin) return "legacy";
-  const who = whoIs(config, member, channel.id, entry);
+  const who = whoIs(config, member, channel.id, entry, !!rerun);
   if (!who?.enabled) return "legacy";
 
-  const slash = source.kind === "interaction";
-  const say = async (line: string): Promise<void> => {
-    const body = { content: line, allowedMentions: NO_PINGS };
+  const say: Turn["say"] = async (line, rows = []) => {
+    const body = { content: line, ...(rows.length ? { components: rows } : {}), allowedMentions: NO_PINGS };
     try {
-      const said = await (source.kind === "message" ? source.message.reply(body) : source.interaction.editReply(body));
+      const said = await (message ? message.reply(body) : interaction!.editReply(body));
       // "What do you need?" and "Try again" ask for a reply
       rememberAnswer(said.id, { turnId: null, guildId: guild.id, userId, at: Date.now() });
     } catch (err) {
@@ -185,8 +200,8 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "
     }
   };
   const refuse = async (line: string): Promise<void> => {
-    if (source.kind === "message" || isPrivate(source)) return say(line);
-    const { interaction } = source;
+    if (rerun) return rerun.tell(line).catch((err: unknown) => logger.debug({ err, channelId: channel.id }, "an AI notice could not be posted"));
+    if (!interaction || isPrivate(source)) return say(line);
     // a public "thinking…" can't be made private, and while it is there the next message takes its place
     const cleared = await interaction.deleteReply().then(
       () => true,
@@ -195,25 +210,30 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "
     if (!cleared) return say(line);
     await interaction.followUp({ content: line, allowedMentions: NO_PINGS, flags: MessageFlags.Ephemeral }).catch((err: unknown) => logger.debug({ err, channelId: channel.id }, "an AI notice could not be posted"));
   };
+  const owesAWord = interaction !== null || !!rerun;
 
   if (closing) {
     // a message stays unanswered: the catch-up after the restart may still take it
-    if (slash) await refuse(INTERRUPTED);
+    if (owesAWord) await refuse(INTERRUPTED);
     return "handled";
   }
   if (who.blocked) {
-    if (slash) await refuse(BLOCKED);
+    if (owesAWord) await refuse(BLOCKED);
     return "handled";
   }
 
   const key = keyOf(guild.id, userId);
-  const last = running.get(key);
-  if (last && isStop(input.text)) {
-    last.controller.abort(stopReason(userId));
-    if (slash) await say("Stopping. What I already did stays done.");
-    return "handled";
-  }
-  if (isStop(input.text)) {
+  // a change to a card and a pressed button are never small talk: their own code has read the words by now
+  const fresh = source.kind !== "continuation";
+  if (fresh && !rerun && isStop(input.text)) {
+    const last = running.get(key);
+    const waiting = askingOf(key);
+    for (const controller of waiting) controller.abort(stopReason(userId));
+    if (last || waiting.length) {
+      last?.controller.abort(stopReason(userId));
+      if (interaction) await say("Stopping. What I already did stays done.");
+      return "handled";
+    }
     const plans = runningPlansOf(guild.id, userId);
     for (const plan of plans) plan.controller.abort(stopReason(userId));
     if (plans.length) {
@@ -222,41 +242,66 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "
     }
   }
   if (who.heldBack) {
-    if (slash) await refuse(who.heldBack);
+    if (owesAWord) await refuse(who.heldBack);
     return "handled";
   }
-  if (isThanks(input.text) && !hasFiles(source)) {
+  const files = hasFiles(input);
+  if (fresh && isThanks(input.text) && !files) {
     // in the AI channel people also say "ok" to each other
-    if (slash) await say("👍");
-    else if (entry !== "ai_channel") await thumbsUp(source.message);
+    if (rerun) await refuse("👍");
+    else if (interaction) await say("👍");
+    else if (entry !== "ai_channel") await thumbsUp(message!);
     return "handled";
   }
-  if (who.mode === "answer" && !slash && entry !== "catch_up" && chatOnCooldown(channel.id, userId)) return "handled";
+  const ownPace = owesAWord || !!input.burst || input.noCooldown || entry === "catch_up";
+  if (who.mode === "answer" && !ownPace && chatOnCooldown(channel.id, userId)) return "handled";
 
-  const known = hasFiles(source) ? "" : greetingReply(input.text) || makerReply(input.text) || ownershipRefusal(input.text);
+  const known = !fresh || files ? "" : greetingReply(input.text) || makerReply(input.text) || ownershipRefusal(input.text);
   if (known) {
     await say(known);
+    await rerun?.done().catch((err: unknown) => logger.debug({ err, channelId: channel.id }, "the buttons of an earlier answer could not be taken away"));
+    return "handled";
+  }
+  const controller = new AbortController();
+  // an area may know the answer too, before the turn takes its place and costs anything
+  if (fresh) asking.set(controller, key);
+  const ready = fresh ? await beforeTurn(startOf({ input, channel, member, config, who })).finally(() => asking.delete(controller)) : null;
+  if (controller.signal.aborted) {
+    await refuse(STOPPED);
+    return "handled";
+  }
+  if (ready) {
+    await say(ready.say, ready.rows);
+    await rerun?.done().catch((err: unknown) => logger.debug({ err, channelId: channel.id }, "the buttons of an earlier answer could not be taken away"));
     return "handled";
   }
 
+  // read again, because something above may have waited. From here to running.set there is no await, so two messages at
+  // once can't both get there
+  if (closing) {
+    if (owesAWord) await refuse(INTERRUPTED);
+    return "handled";
+  }
+  const last = running.get(key);
   if (last) {
-    // members' messages hear it once per answer; staff and slash commands every time
-    if (slash || who.mode === "agent" || !last.told) {
+    // members' messages hear it once per answer; staff, commands and presses every time
+    if (owesAWord || who.mode === "agent" || !last.told) {
       last.told = true;
       await refuse(STILL);
     }
     return "handled";
   }
-  // no await since `last` was read, so two messages at once can't both get here
-  const mine: Running = { controller: new AbortController(), told: false, over: Promise.resolve() };
+  const mine: Running = { controller, told: false, over: Promise.resolve() };
   running.set(key, mine);
-  const turn: Turn = { input, runtime, channel, member, config, who, controller: mine.controller, say, refuse, release: () => undefined };
+  const turn: Turn = { input, runtime, channel, member, config, who, controller, say, refuse, owesAWord, release: () => undefined };
+  /** what broke is no answer: after a button only its presser hears of it */
+  const broke = (): Promise<void> => (rerun ? refuse(WENT_WRONG) : say(WENT_WRONG));
   const work = (async () => {
     try {
-      await (who.mode === "agent" && isScamSweepOrder(allChannels(input.text)) ? sweepScams(turn) : answer(turn));
+      await (who.mode === "agent" && fresh && isScamSweepOrder(allChannels(input.text)) ? sweepScams(turn) : answer(turn));
     } catch (err) {
       logger.error({ err, guildId: guild.id, channelId: channel.id, entry }, "an AI turn failed");
-      await say(WENT_WRONG);
+      await broke();
     } finally {
       turn.release();
       if (running.get(key) === mine) running.delete(key);
@@ -266,10 +311,10 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "
   const tooLong = new Promise<void>((resolve) => {
     timer = setTimeout(() => {
       logger.error({ guildId: guild.id, channelId: channel.id, entry }, "an AI turn never ended: its place is free again");
-      mine.controller.abort("it never ended");
+      controller.abort("it never ended");
       turn.release();
       if (running.get(key) === mine) running.delete(key);
-      resolve(say(WENT_WRONG));
+      resolve(broke());
     }, LONGEST_MS);
   });
   mine.over = Promise.race([work, tooLong]).finally(() => clearTimeout(timer));
@@ -277,15 +322,42 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<"handled" | "
   return "handled";
 }
 
-const hasFiles = (source: TurnSource): boolean => (source.kind === "message" ? source.message.attachments.size > 0 : source.attachment !== null);
+/** the question came with a file, in any of its messages */
+function hasFiles({ source, rerun, burst }: AgentTurnInput): boolean {
+  if (source.kind === "interaction" && source.attachment) return true;
+  const messages = rerun ? [...rerun.earlier, rerun.question] : [...(burst ?? []), messageOf(source)];
+  return messages.some((message) => !!message?.attachments.size);
+}
 
 // ───────────────────────────────────────────────────────────── the turn itself
 
-const isPrivate = (source: TurnSource): boolean => source.kind === "interaction" && source.interaction.ephemeral === true;
+/** only the asker reads the answer; never after a message, whatever it answers */
+const isPrivate = (source: TurnSource): boolean => interactionOf(source)?.ephemeral === true;
 
-type Opened = { streamer: TurnStreamer; publicReply: boolean; /** a member's question was deleted before anything was posted */ gone: () => Promise<boolean> };
+/** what the areas are told about a turn */
+const startOf = ({ input, channel, member, config, who }: Pick<Turn, "input" | "channel" | "member" | "config" | "who">): TurnStart => ({
+  client: input.client,
+  guild: member.guild,
+  channel,
+  member,
+  asker: who.asker,
+  mode: who.mode,
+  entry: input.entry,
+  source: input.source,
+  text: input.text,
+  settings: config.settings,
+  rows: config.permissionRows,
+  private: isPrivate(input.source),
+});
 
-function openStreamer(turn: Turn, turnId: string): Opened {
+type Opened = {
+  streamer: TurnStreamer;
+  publicReply: boolean;
+  /** a member's question, or one of its messages, was deleted before anything was posted; with `late` also after that */
+  gone: (late?: boolean) => Promise<boolean>;
+};
+
+function openStreamer(turn: Turn, turnId: string, deep: boolean): Opened {
   const { input, runtime, channel, config, who, controller } = turn;
   const { source } = input;
   const { guildId, userId } = who.asker;
@@ -296,20 +368,22 @@ function openStreamer(turn: Turn, turnId: string): Opened {
     rememberAnswer(id, { turnId, guildId, userId, at: Date.now() });
     if (!ephemeral) void runtime.store.turns.linkMessages(turnId, guildId, channel.id, [id]).catch((err: unknown) => logger.debug({ err, turnId }, "the first message of an AI answer could not be stored yet"));
   };
-  let gone = async (): Promise<boolean> => false;
+  let gone: Opened["gone"] = async () => false;
   let target: StreamTarget;
-  if (source.kind === "interaction") {
-    target = { kind: "interaction", interaction: noting(source.interaction, "editReply", posted), ephemeral };
+  const interaction = interactionOf(source);
+  const message = messageOf(source);
+  if (!message) {
+    target = { kind: "interaction", interaction: noting(interaction!, "editReply", posted), ephemeral };
   } else if (who.mode === "answer") {
-    const question = whileItStands(source.message, controller);
+    const question = whileItStands(message, [...(input.rerun?.earlier ?? input.burst ?? [])], controller);
     gone = question.gone;
     target = { kind: "reply", message: noting(question.message, "reply", posted) };
   } else {
     // staff may delete their own order while ZARU works
-    target = { kind: "reply", message: noting(source.message, "reply", posted) };
+    target = { kind: "reply", message: noting(message, "reply", posted) };
   }
   const { blockedWords } = config.settings.moderation;
-  return { publicReply, gone, streamer: createStreamer(target, { turnId, askerId: who.asker.userId, mode: who.mode, publicReply, showStop: who.mode === "agent", blockedWords }) };
+  return { publicReply, gone, streamer: createStreamer(target, { turnId, askerId: who.asker.userId, question: input.text, mode: who.mode, deep, publicReply, showStop: who.mode === "agent", blockedWords }) };
 }
 
 /** the same message or slash command; `posted` hears of the first message sent through it */
@@ -333,10 +407,13 @@ async function stillThere(message: Message): Promise<boolean> {
   );
 }
 
-/** a member's question that was removed gets no public answer: the first reply to it is held back and the turn ends */
-function whileItStands(message: Message, controller: AbortController): { message: Message; gone: () => Promise<boolean> } {
+/**
+ * A member's question that was removed gets no public answer: the first reply to it is held back and the turn ends. The
+ * same when only one message of a quick series was removed, because the answer is about all of them
+ */
+function whileItStands(message: Message, others: readonly Message[], controller: AbortController): Pick<Opened, "gone"> & { message: Message } {
   let answered = false;
-  const gone = async (): Promise<boolean> => !answered && !(await stillThere(message));
+  const gone = async (late = false): Promise<boolean> => (late || !answered) && (await Promise.all([message, ...others].map(stillThere))).includes(false);
   const reply = async (body: Parameters<Message["reply"]>[0]): Promise<Message> => {
     if (await gone()) {
       controller.abort("the question was deleted");
@@ -350,30 +427,64 @@ function whileItStands(message: Message, controller: AbortController): { message
 }
 
 async function answer(turn: Turn): Promise<void> {
-  const { input, runtime, channel, member, config, who, controller, refuse } = turn;
-  const { client, source, entry, text } = input;
+  const { input, runtime, channel, member, config, who, controller, refuse, owesAWord } = turn;
+  const { client, source, entry, text, rerun, burst, skipIds } = input;
   const { guild } = member;
   const { store } = runtime;
   const { asker, mode } = who;
+  const message = messageOf(source);
+  const carried = source.kind === "continuation" ? source : null;
 
   const caps = await checkTurnCaps({ store, guild, member, asker, mode, channelId: channel.id });
   if (!caps.ok) {
-    const line = caps.message ?? (source.kind === "interaction" ? capLine(caps.reason, caps.retryAt) : null);
+    const line = caps.message ?? (owesAWord ? capLine(caps.reason, caps.retryAt) : null);
     if (line) await refuse(line);
-    else if (caps.reason === "channel_rate" && source.kind === "message") await source.message.react("⏳").catch(() => undefined);
+    else if (caps.reason === "channel_rate") await message?.react("⏳").catch(() => undefined);
     return;
   }
 
   turn.release = caps.release;
 
+  // staff turns run on that model anyway
+  const profile = mode === "answer" ? input.profile : undefined;
+  const verdict = await profile?.allowed();
+  if (verdict && "refuse" in verdict) return refuse(verdict.refuse);
+  const deep = verdict?.go === "deep" ? profile! : null;
+  const limits = deep?.limits ?? AGENT_LIMITS[mode];
+
   const turnId = newId(12);
-  const { streamer, publicReply, gone } = openStreamer(turn, turnId);
+  const { streamer, publicReply, gone } = openStreamer(turn, turnId, !!deep);
+  /** somebody who pressed a button for a new answer hears alone why there is none, as long as nothing of it was posted */
+  const toldAlone = async (line: string): Promise<boolean> => {
+    if (!rerun || !(await streamer.leave())) return false;
+    await refuse(line);
+    return true;
+  };
+  const giveUp = async (line: string): Promise<void> => {
+    if (!(await toldAlone(line))) await streamer.fail(line);
+  };
   const stopped = registerRunningTurn(turnId, asker.userId, controller);
   let stored = false;
   let result: TurnResult | null = null;
   try {
-    const built = await buildTurnContent({ client, asker, source, text, entry, settings: config.settings, rows: config.permissionRows, store, searchesLeft: caps.searchesLeft });
-    await store.turns.start({ id: turnId, guildId: guild.id, channelId: channel.id, userId: asker.userId, mode, entry, parentTurnId: built.parentTurnId, question: cut(text, 300) });
+    const built = await buildTurnContent({
+      client,
+      asker,
+      source,
+      text,
+      entry,
+      settings: config.settings,
+      rows: config.permissionRows,
+      store,
+      searchesLeft: caps.searchesLeft,
+      rerun,
+      burst,
+      skipIds,
+      deep: !!deep,
+      maxReads: limits.maxReads,
+      areaLines: await headerLines(startOf(turn)),
+    });
+    await store.turns.start({ id: turnId, guildId: guild.id, channelId: channel.id, userId: asker.userId, mode, entry, parentTurnId: built.parentTurnId, question: questionOf(input, !!deep) });
     stored = true;
     const base = await contextBaseFor({
       client,
@@ -381,41 +492,57 @@ async function answer(turn: Turn): Promise<void> {
       channel,
       member,
       turnId,
-      instruction: text,
+      instruction: carried?.instruction ?? text,
       replyVisibility: isPrivate(source) ? "private" : "public",
       attachments: built.attachments,
       askedAt: built.askedAt,
       mode,
     });
-    const flags = currentApiFlags(mode);
-    const web = { search: caps.webSearch, fetch: caps.webSearch };
-    const late = entry === "catch_up" || (source.kind === "message" && Date.now() - built.askedAt > LATE_MS);
-    result = await runTurn({
+    const flags = currentApiFlags(deep ? deep.job : mode);
+    const web = { search: caps.webSearch, fetch: caps.webSearch && !built.noFetch };
+    const old = Date.now() - built.askedAt > LATE_MS;
+    const late = entry === "catch_up" || (source.kind === "message" && old);
+    const when = late ? sentAt(built.askedAt) : carried && old ? carriedFrom(built.askedAt) : "";
+    const spec: TurnSpec = {
       base,
       entry,
-      system: [systemFor(mode), late ? { ...built.context, text: `${built.context.text}\n${sentAt(built.askedAt)}` } : built.context],
+      system: [systemFor(mode), when ? { ...built.context, text: `${built.context.text}\n${when}` } : built.context],
       content: built.content,
       tainted: built.tainted,
       taintSources: built.taintSources,
       nonce: built.nonce,
       seenIds: built.seenIds,
       toolset: runtime.registry.toolset(mode, asker.rank, web, flags),
-      limits: AGENT_LIMITS[mode],
+      limits,
       flags,
       ui: streamer,
       signal: controller.signal,
       store,
-      forceCard: late || (source.kind === "message" && (entry === "mention" || entry === "reply") && mentionedOnTheWay(source.message)),
+      forceCard: late || !!carried?.forceCard || (source.kind === "message" && (entry === "mention" || entry === "reply") && mentionedOnTheWay(source.message)),
       publicReply,
-    });
-    if (await gone()) {
-      await streamer.fail(WENT_WRONG);
+      ...(carried ? { sensitive: carried.sensitive, editsPlan: carried.editsPlan } : {}),
+    };
+    if (deep) streamer.status("Thinking harder…");
+    result = await (deep ? runTurn(spec, { job: deep.job }) : runTurn(spec));
+    // these two may stand on a status line for a while before they answer anything, so the question is looked at once more
+    if (await gone(!!rerun || !!deep)) {
+      if (!(await streamer.leave(true))) await streamer.fail(rerun ? QUESTION_GONE : WENT_WRONG);
+      else if (rerun) await refuse(QUESTION_GONE);
       return await finishRow(turn, turnId, rowOf({ ...result, status: "stopped" }));
     }
-    await close(turn, turnId, streamer, caps.notice && result.status === "answered" && result.text ? { ...result, text: `${result.text}\n-# ${caps.notice}` } : result);
+    const answered = result.status === "answered" && !!result.text;
+    const empty = !answered && !result.plan && !result.executed.length;
+    if (empty && (await toldAlone(controller.signal.reason === GOING_DOWN ? INTERRUPTED : result.text))) return await finishRow(turn, turnId, rowOf(result));
+    const posted = await close(turn, turnId, streamer, caps.notice && answered ? { ...result, text: `${result.text}\n-# ${caps.notice}` } : result, {
+      parentTurnId: built.parentTurnId,
+      deep: !!deep,
+      publicReply,
+      line: verdict?.go === "plain" && answered ? verdict.line : undefined,
+    });
+    if (rerun && answered && posted.messageIds.length) await rerun.done().catch((err: unknown) => logger.debug({ err, turnId }, "the buttons of an earlier answer could not be taken away"));
   } catch (err) {
     logger.error({ err, turnId, guildId: guild.id, channelId: channel.id, entry }, "an AI turn failed");
-    await streamer.fail(WENT_WRONG).catch(() => undefined);
+    await giveUp(WENT_WRONG).catch(() => undefined);
     // what was spent still counts, also when the answer could not be posted. Without a result nothing says what the turn
     // had read, so one that continues it must assume the worst
     if (stored) await finishRow(turn, turnId, { ...rowOf({ ...(result ?? NOTHING), status: "failed", text: WENT_WRONG }), ...(result ? {} : { tainted: true, sensitive: true }) });
@@ -423,6 +550,15 @@ async function answer(turn: Turn): Promise<void> {
     stopped();
     caps.release();
   }
+}
+
+/**
+ * The question as it is stored. What a member may have of the stronger model is counted from these rows, so "[deep]"
+ * stands only where it ran; a button that got an ordinary answer instead is still one more try at the same question
+ */
+function questionOf({ text, label, profile, rerun }: AgentTurnInput, deep: boolean): string {
+  const ran = profile && !deep ? (rerun ? "again" : undefined) : label;
+  return cut(labelled(text, ran), 300);
 }
 
 /** "@ZARU lock this" starts with the mention; "guys, @ZARU lock this" doesn't, so every write waits for a tap */
@@ -436,6 +572,8 @@ const LATE_MS = 2 * 60_000;
 
 /** a message answered late: "in 10 minutes" is meant from when it was written */
 const sentAt = (at: number): string => `The asker wrote this at ${new Date(at).toISOString().slice(0, 19)}Z, while you were offline: times such as "in 10 minutes" count from then, and how long a punishment, role or pause lasts counts from when it runs.`;
+/** a change to something that waited: the same rule, but nobody was away */
+const carriedFrom = (at: number): string => `The asker first asked for this at ${new Date(at).toISOString().slice(0, 19)}Z: times such as "in 10 minutes" count from then, and how long a punishment, role or pause lasts counts from when it runs.`;
 
 // ───────────────────────────────────────────────────────────── the end
 
@@ -458,9 +596,11 @@ const rowOf = (result: TurnResult): TurnFinish => ({
   ms: result.usage.ms,
 });
 
-/** posts the answer or card, then keeps what a reply, the caps and the mod log need */
-async function close(turn: Turn, turnId: string, streamer: TurnStreamer, result: TurnResult): Promise<void> {
-  const { channel, member, who } = turn;
+type Closing = Pick<TurnEnd, "parentTurnId" | "deep" | "publicReply"> & { /** small print */ line?: string };
+
+/** posts the answer or card with what goes under it, then keeps what a reply, the caps and the mod log need */
+async function close(turn: Turn, turnId: string, streamer: TurnStreamer, result: TurnResult, { line, ...how }: Closing): Promise<FinishedTurn> {
+  const { input, channel, member, who } = turn;
   const { settings } = turn.config;
   const { store } = turn.runtime;
   const { guild } = member;
@@ -468,15 +608,40 @@ async function close(turn: Turn, turnId: string, streamer: TurnStreamer, result:
 
   // nobody could open a held answer after the restart, so half of one isn't kept for [Show me] either
   const interrupted = result.status === "stopped" && turn.controller.signal.reason === GOING_DOWN;
-  const posted = await streamer.finish(interrupted ? { ...result, text: INTERRUPTED, sources: [], sensitive: false } : result, { color: settings.embedColor, staffButton });
+  const start = startOf(turn);
+  const end: TurnEnd = {
+    ...start,
+    ...how,
+    turnId,
+    question: messageOf(input.source),
+    burst: [...(input.burst ?? [])],
+    rerun: input.rerun ?? null,
+    isPrivate: start.private,
+    // no less strict than the streamer: with a card, also words written after reading what others wrote
+    held: !start.private && (result.sensitive || (!!result.plan && (result.plan.tainted || result.tainted))),
+    result,
+  };
+  // a restart leaves no time to ask the areas, and what it cut off is no answer
+  const asked = interrupted ? null : underAnswer(end);
+  const under = asked && (await asked);
+  const extras: FinishExtras = {
+    rows: [...(staffButton ? [new ActionRowBuilder<ButtonBuilder>().addComponents(ticketButton())] : []), ...(under?.rows ?? [])],
+    line: [line, under?.line].filter(Boolean).join(" · ") || undefined,
+  };
+  const posted = await streamer.finish(interrupted ? { ...result, text: INTERRUPTED, sources: [], sensitive: false } : result, { color: settings.embedColor, extras });
+  const { thread } = posted;
   const at = Date.now();
-  for (const id of posted.messageIds) rememberAnswer(id, { turnId, guildId: guild.id, userId: who.asker.userId, at });
+  const messageIds = [...posted.messageIds, ...(thread?.messageIds ?? [])];
+  for (const id of messageIds) rememberAnswer(id, { turnId, guildId: guild.id, userId: who.asker.userId, at });
   await finishRow(turn, turnId, rowOf(result));
-  if (posted.messageIds.length) {
-    await store.turns.linkMessages(turnId, guild.id, channel.id, posted.messageIds).catch((err: unknown) => logger.warn({ err, turnId }, "the messages of an AI answer could not be stored: replies continue it only until a restart"));
+  for (const [channelId, ids] of [[channel.id, posted.messageIds], [thread?.id, thread?.messageIds]] as const) {
+    if (!channelId || !ids?.length) continue;
+    await store.turns.linkMessages(turnId, guild.id, channelId, ids).catch((err: unknown) => logger.warn({ err, turnId }, "the messages of an AI answer could not be stored: replies continue it only until a restart"));
   }
   const lines = result.executed.filter((step) => !wasPersonal(step)).map((step) => step.line);
   if (lines.length) await postAuditLog(guild, settings, { title: "steps done", askerId: who.asker.userId, turnId, lines });
+  if (!interrupted && messageIds.length) await afterAnswer(end, messageIds);
+  return posted;
 }
 
 // ───────────────────────────────────────────────────────────── the scam sweep (no AI)
@@ -494,7 +659,7 @@ async function sweepScams(turn: Turn): Promise<void> {
   if (!tool) return answer(turn);
 
   const turnId = newId(12);
-  const asked = source.kind === "message" ? source.message : source.interaction;
+  const asked = (messageOf(source) ?? interactionOf(source))!;
   const base = await contextBaseFor({ client, guild, channel, member, turnId, instruction: text, replyVisibility: isPrivate(source) ? "private" : "public", askedAt: asked.createdTimestamp });
   const ctx = await makeToolContext(base, {
     actorId: member.id,
@@ -534,6 +699,7 @@ async function sweepScams(turn: Turn): Promise<void> {
     if (err instanceof ToolRefusal) return say(`Nothing was queued. ${err.reason}`);
     throw err;
   }
-  await store.turns.start({ id: turnId, guildId: guild.id, channelId: channel.id, userId: who.asker.userId, mode: who.mode, entry, parentTurnId: null, question: cut(text, 300) });
-  await close(turn, turnId, openStreamer(turn, turnId).streamer, { ...NOTHING, status: "queued", plan, toolsUsed: [tool.name] });
+  await store.turns.start({ id: turnId, guildId: guild.id, channelId: channel.id, userId: who.asker.userId, mode: who.mode, entry, parentTurnId: null, question: questionOf(input, false) });
+  const { streamer, publicReply } = openStreamer(turn, turnId, false);
+  await close(turn, turnId, streamer, { ...NOTHING, status: "queued", plan, toolsUsed: [tool.name] }, { parentTurnId: null, deep: false, publicReply });
 }

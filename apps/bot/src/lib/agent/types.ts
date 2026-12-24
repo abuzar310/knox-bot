@@ -480,6 +480,8 @@ export type PlanRecord = {
 
 export type NewPlan = Omit<PlanRecord, "status" | "cardChannelId" | "cardMessageId" | "decidedBy" | "decidedAt" | "results" | "createdAt" | "expiresAt"> & {
   ttlMinutes: number;
+  /** the plan ends at this time at the latest: one the database gave, like the expiresAt of the card it replaces */
+  notAfter?: Date;
 };
 
 // ───────────────────────────────────────────────────────────── ledger, turns, memory, velocity (implemented by the data package)
@@ -716,7 +718,7 @@ export interface TurnUi {
   demoteText(): void;
   /** the turn now holds staff-only or narrower-audience content: stop showing model text live; the final text goes through the leak guard */
   sensitive(): void;
-  /** replace everything with this text now (refusal, failure, budget) */
+  /** the turn ends with this text instead of an answer (a refusal): words shown so far make room for it at once. finish() still follows */
   replace(text: string): Promise<void>;
 }
 
@@ -730,6 +732,8 @@ export type TurnSpec = {
   /** the content already holds others' text (a replied-to message, recent chat, an image, a ZARU answer to someone else) */
   tainted: boolean;
   taintSources: string[];
+  /** the turn goes on from something that not everyone in the channel may know: it is held back like an answer that read it itself */
+  sensitive?: boolean;
   /** random per turn; every <untrusted n="…"> block and its closing tag carry it */
   nonce: string;
   /** ids seen in trusted places at turn start (BuiltContent.seenIds); the loop adds the ids every tool result carries in code-built fields */
@@ -740,8 +744,10 @@ export type TurnSpec = {
   ui: TurnUi;
   signal: AbortSignal;
   store: AgentStore;
-  /** queue every write for a card (catch-up replays, @ZARU mid-sentence) */
+  /** queue every write for a card (catch-up replays, @ZARU mid-sentence, a change to a waiting card) */
   forceCard?: boolean;
+  /** the waiting plan this turn changes; it comes back in TurnResult, so that a new card can take the old one's place */
+  editsPlan?: string | null;
   /** a member without staff rank can read the reply: agent turns never stream model text there */
   publicReply: boolean;
 };
@@ -766,6 +772,8 @@ export type TurnResult = {
   sources: Array<{ url: string; title: string }>;
   /** queued steps, already stored; wiring posts the card. Null when the turn did not end normally. */
   plan: PlanRecord | null;
+  /** the waiting plan this turn was asked to change (TurnSpec.editsPlan) */
+  editsPlan?: string;
   executed: ExecutedStep[];
   /** queued steps dropped because the turn did not end with end_turn */
   discarded: number;

@@ -1,4 +1,4 @@
-import { PermissionFlagsBits, type ButtonInteraction } from "discord.js";
+import { PermissionFlagsBits, type AnySelectMenuInteraction, type ButtonInteraction, type ModalSubmitInteraction } from "discord.js";
 import { and, eq, sql } from "drizzle-orm";
 import { giveaways, reactionPanels, tickets } from "@knox/db";
 import { hasMinRank } from "@knox/shared";
@@ -24,14 +24,25 @@ import { MOD_YESNO_PREFIX, handleModYesNo } from "../modules/moderation/lib/yes-
 import { APPEAL_OPEN_ID, isAppealButton, openAppealForm, startDecision } from "../modules/moderation/lib/appeals.js";
 
 /** the cards and answers of ZARU's AI */
-const AI_BUTTONS = "knox:ai:";
+export const AI_PREFIX = "knox:ai:";
+const AI_IS_OFF = "ZARU's AI is off right now, so this button does nothing. Try again later.";
+
+/** a knox:ai: menu or form. Like the buttons, they load nothing of the AI while it is off */
+export async function handleAiPress(interaction: AnySelectMenuInteraction | ModalSubmitInteraction, client: KnoxClient): Promise<void> {
+  if (!agentReady()) {
+    await interaction.reply({ content: AI_IS_OFF, ephemeral: true });
+    return;
+  }
+  const { handleAgentPress } = await import("../lib/agent/ui/buttons.js");
+  await handleAgentPress(interaction, client);
+}
 
 export async function handleKnoxButton(interaction: ButtonInteraction, client: KnoxClient) {
   const id = interaction.customId;
   // before the server-only check: the owner gets one of these in a DM
-  if (id.startsWith(AI_BUTTONS)) {
+  if (id.startsWith(AI_PREFIX)) {
     if (!agentReady()) {
-      await interaction.reply({ content: "ZARU's AI is off right now, so this button does nothing. Try again later.", ephemeral: true });
+      await interaction.reply({ content: AI_IS_OFF, ephemeral: true });
       return;
     }
     const { handleAgentButton } = await import("../lib/agent/ui/buttons.js");

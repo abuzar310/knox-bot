@@ -5,8 +5,8 @@ import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { applyMigrations, createDb, guilds, type KnoxDb, type KnoxPool } from "@knox/db";
-import { eq, sql } from "drizzle-orm";
+import { applyMigrations, createDb, guilds, tickets, type KnoxDb, type KnoxPool } from "@knox/db";
+import { and, eq, getTableName, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { logger } from "../../logger.js";
@@ -244,7 +244,7 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
     );
     const tables = new Map<string, string[]>();
     for (const { t, c } of columns) tables.set(t, [...(tables.get(t) ?? []), `"${c}" = "${c}" - interval '${ms} milliseconds'`]);
-    expect(tables.size).toBe(7);
+    expect(tables.size).toBe(14);
     for (const [table, sets] of tables) await db.execute(sql.raw(`update "${table}" set ${sets.join(", ")}`));
   }
 
@@ -265,7 +265,10 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
 
   storeContract("the database store", async () => ({ store, guildA: await guild(), guildB: await guild(), advance: age }));
 
-  it("adds the seven tables to a database at 0031 and keeps what was there", async () => {
+  it.each([
+    { from: 31, tables: 0, brings: "all of its tables" },
+    { from: 32, tables: 7, brings: "the tables of its second wave" },
+  ])("adds $brings to a database at 00$from and keeps what was there", async ({ from, tables }) => {
     const url = await scratch();
     const older = await mkdtemp(path.join(tmpdir(), "zaru-migrations-"));
     const journalFile = path.join(older, "meta", "_journal.json");
@@ -273,20 +276,31 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
       await cp(MIGRATIONS, older, { recursive: true });
       const journal = JSON.parse(await readFile(journalFile, "utf8")) as { entries: Array<{ idx: number }> };
       const total = journal.entries.length;
-      await writeFile(journalFile, JSON.stringify({ ...journal, entries: journal.entries.filter((e) => e.idx <= 31) }));
+      await writeFile(journalFile, JSON.stringify({ ...journal, entries: journal.entries.filter((e) => e.idx <= from) }));
       const old = open(url);
       await migrate(old, { migrationsFolder: older });
-      const count = async (from: string) => Number((await old.execute<{ n: string }>(sql.raw(`select count(*) as n from ${from}`)))[0]!.n);
-      const aiTables = String.raw`information_schema.tables where table_schema = 'public' and table_name like 'ai\_%'`;
-      expect(await count("drizzle.__drizzle_migrations")).toBe(32);
-      expect(await count(aiTables)).toBe(0);
-      await old.insert(guilds).values({ id: "g1", name: "Older than the AI", ownerId: USER });
+      const count = async (source: string) => Number((await old.execute<{ n: string }>(sql.raw(`select count(*) as n from ${source}`)))[0]!.n);
+      const aiTables = String.raw`information_schema.tables where table_schema = 'public' and table_name ~ '^(ai|kb)_'`;
+      expect(await count("drizzle.__drizzle_migrations")).toBe(from + 1);
+      expect(await count(aiTables)).toBe(tables);
+      await old.insert(guilds).values({ id: "g1", name: "Older than this version", ownerId: USER });
+      // in SQL: this version's own insert already names the new column
+      await old.execute(sql`insert into tickets (guild_id, channel_id, opener_id, topic) values ('g1', ${CHANNEL}, ${USER}, 'billing')`);
+      const kept = createDbStore(old);
+      if (tables) {
+        await kept.turns.start(turn("g1"));
+        await kept.actions.record(action("g1", { status: "done", undo: UNDO }));
+        await kept.memories.add({ guildId: "g1", scope: "server", subjectId: null, text: "opens at 9", authorId: USER, audience: "public", originTainted: false, sourceMessageId: null });
+      }
+      const before = tables ? await Promise.all([kept.turns.get("g1", "t1"), kept.actions.recent("g1", { limit: 5 }), kept.memories.list("g1", "server", null, { limit: 5 })]) : null;
 
       await applyMigrations(url);
-      expect(await count(aiTables)).toBe(7);
-      expect(await old.select().from(guilds)).toMatchObject([{ id: "g1", name: "Older than the AI" }]);
-      await createDbStore(old).turns.start(turn("g1"));
-      expect(await createDbStore(old).turns.get("g1", "t1")).toMatchObject({ question: "hi" });
+      expect(await count(aiTables)).toBe(Object.keys(agentTables).length);
+      expect(await old.select().from(guilds)).toMatchObject([{ id: "g1", name: "Older than this version" }]);
+      expect(await old.select().from(tickets)).toMatchObject([{ guildId: "g1", topic: "billing", open: true, audience: "staff" }]);
+      if (before) expect(await Promise.all([kept.turns.get("g1", "t1"), kept.actions.recent("g1", { limit: 5 }), kept.memories.list("g1", "server", null, { limit: 5 })])).toEqual(before);
+      else await kept.turns.start(turn("g1"));
+      expect(await kept.turns.get("g1", "t1")).toMatchObject({ question: "hi" });
 
       await applyMigrations(url);
       expect(await count("drizzle.__drizzle_migrations")).toBe(total);
@@ -294,6 +308,38 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
       await rm(older, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("has a server and a time on everything the AI stores, for the clean-up", async () => {
+    const stored = await db.execute<{ name: string }>(
+      sql`select table_name as name from information_schema.columns where table_schema = 'public' and table_name ~ '^(ai|kb)_' and is_nullable = 'NO' and column_name in ('guild_id', 'created_at') group by 1 having count(*) = 2`,
+    );
+    expect(Object.values(agentTables).map(getTableName).sort()).toEqual(stored.map((row) => row.name).sort());
+    expect(stored).toHaveLength(17);
+  });
+
+  it("finds saved answers by the words the bot wrote for them, once per indexed message", async () => {
+    const [a, b] = [await guild(), await guild()];
+    const { kbEntries } = agentTables;
+    const entry = (guildId: string, over: Partial<typeof kbEntries.$inferInsert> = {}) =>
+      ({ guildId, kind: "saved", body: "Open Settings and press Verify.", audience: "public", authorId: USER, savedBy: USER, ...over }) satisfies typeof kbEntries.$inferInsert;
+    const made = await db
+      .insert(kbEntries)
+      .values([entry(a, { search: "'verifi':1A 'it''s':7B '\\\\':9D" }), entry(a), entry(b, { search: "'verifi':1A" })])
+      .returning();
+    expect(made.map((row) => row.search)).toEqual(["'\\\\':9 'it''s':7B 'verifi':1A", "", "'verifi':1A"]);
+    expect(made[1]).toMatchObject({ question: "", phrasings: [], phrasedAt: null, foldVersion: 0, uses: 0, helped: 0, notHelped: 0, validUntil: null, originTainted: false });
+    const found = await db
+      .select({ id: kbEntries.id })
+      .from(kbEntries)
+      .where(and(eq(kbEntries.guildId, a), sql`${kbEntries.search} @@ ${"'verifi' | 'role'"}::tsquery`));
+    expect(found).toEqual([{ id: made[0]!.id }]);
+
+    // several saved answers may come from one message; the message itself is indexed once per server
+    const from = { sourceMessageId: snowflake(77) };
+    const page = { ...from, kind: "page" };
+    await db.insert(kbEntries).values([entry(a, from), entry(a, from), entry(a, page), entry(b, page)]);
+    await expect(db.insert(kbEntries).values(entry(a, page))).rejects.toMatchObject({ code: "23505" });
+  });
 
   it("settles every call on a line that stopped carrying anything", async () => {
     const line = await overLine(home);

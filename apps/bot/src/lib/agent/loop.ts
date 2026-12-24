@@ -7,7 +7,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { randomInt } from "node:crypto";
 import type { GuildBasedChannel } from "discord.js";
 import { logger } from "../../logger.js";
-import { ClaudeError, answerText, claudeOnlyBusy, claudePausedUntil, claudeToolRequest, type ClaudeToolResponse, type Spent } from "../claude.js";
+import { ClaudeError, answerText, claudeOnlyBusy, claudePausedUntil, claudeToolRequest, type ClaudeToolResponse, type Spent, type ToolJob } from "../claude.js";
 import { logLine } from "../../modules/moderation/lib/modlog.js";
 import { aiReadSlot } from "./batch.js";
 import { noteRefusedAnswer } from "./caps.js";
@@ -209,9 +209,12 @@ type Ending = {
   plan?: PlanRecord | null;
 };
 
-/** one turn; `request` and `now` are replaced in tests */
-export async function runTurn(spec: TurnSpec, deps: { request?: typeof claudeToolRequest; now?: () => number } = {}): Promise<TurnResult> {
-  const turn = new Turn(spec, deps.request ?? claudeToolRequest, deps.now ?? Date.now);
+/** one turn; `job` picks the model and the part of the budget, and is the turn's mode when left out; `request` and `now` are replaced in tests */
+export async function runTurn(spec: TurnSpec, deps: { job?: ToolJob; request?: typeof claudeToolRequest; now?: () => number } = {}): Promise<TurnResult> {
+  const job = deps.job ?? spec.toolset.mode;
+  // a stronger model for a member's answer, never more tools
+  if (job === "deep" && spec.toolset.mode !== "answer") throw new Error("the job deep runs with the members' tools only");
+  const turn = new Turn(spec, job, deps.request ?? claudeToolRequest, deps.now ?? Date.now);
   return turn.run();
 }
 
@@ -236,7 +239,7 @@ class Turn {
 
   private readonly taints = new Set<string>();
   private tainted: boolean;
-  private sensitive = false;
+  private sensitive: boolean;
   private readonly seenIds: Set<string>;
   private readonly seenUrls = new Set<string>();
   private readonly fetched: Source[] = [];
@@ -257,6 +260,7 @@ class Turn {
 
   constructor(
     private readonly spec: TurnSpec,
+    private readonly job: ToolJob,
     private readonly request: typeof claudeToolRequest,
     private readonly now: () => number,
   ) {
@@ -267,6 +271,7 @@ class Turn {
     this.messages = [{ role: "user", content: spec.content }];
     this.signal = AbortSignal.any([spec.signal, this.deadline.signal]);
     this.tainted = spec.tainted;
+    this.sensitive = spec.sensitive ?? false;
     for (const source of spec.taintSources) this.taints.add(source);
     this.seenIds = new Set(spec.seenIds);
     // the asker's own links: their words, and whatever else in the message isn't inside an untrusted block
@@ -283,6 +288,8 @@ class Turn {
       this.stoppedBy ??= "deadline";
       this.deadline.abort();
     }, this.spec.limits.wallClockMs);
+    // before the first word is written
+    if (this.sensitive) this.ui(() => this.spec.ui.sensitive());
     try {
       let ending: Ending;
       try {
@@ -373,7 +380,7 @@ class Turn {
     const first = this.usage.requests === 0;
     this.usage.requests++;
     const sent = this.request({
-      job: this.mode,
+      job: this.job,
       system: spec.system,
       tools: spec.toolset.api,
       messages: [...this.messages],
@@ -459,8 +466,12 @@ class Turn {
     const because = "something went wrong";
     switch (failure?.reason) {
       case "budget": {
-        if (claudeOnlyBusy(this.mode)) return { status: "failed", text: "I'm busy with other questions right now. Ask me again in a minute.", because: "I was busy with other questions", why };
-        const until = claudePausedUntil(this.mode) ?? this.now() + 60_000;
+        if (claudeOnlyBusy(this.job)) return { status: "failed", text: "I'm busy with other questions right now. Ask me again in a minute.", because: "I was busy with other questions", why };
+        const until = claudePausedUntil(this.job) ?? this.now() + 60_000;
+        // deep rests before ordinary answers do: as long as the day has room for those, asking again helps
+        if (this.job === "deep" && claudeOnlyBusy("answer")) {
+          return { status: "budget", text: `Think harder is resting until <t:${Math.ceil(until / 1000)}:t>. Try again still works.`, because: "Think harder is resting", why };
+        }
         return { status: "budget", text: `AI rests until <t:${Math.ceil(until / 1000)}:t>: today's AI budget is used up.`, because: "today's AI budget is used up", why };
       }
       case "no_key":
@@ -538,7 +549,7 @@ class Turn {
 
   /** staff text never streams where a member could read along, and nothing streams once the turn holds something narrower than the channel */
   private mayShowText(): boolean {
-    return !this.sensitive && !(this.mode === "agent" && this.spec.publicReply);
+    return (!this.sensitive || this.base.replyVisibility === "private") && !(this.mode === "agent" && this.spec.publicReply);
   }
 
   private judgeAudience(outcome: Pick<ToolOutcome, "sensitive" | "sourceChannelIds" | "untrusted" | "images">, isRead: boolean): void {
@@ -940,6 +951,7 @@ class Turn {
       text: checked.text,
       sources: checked.held ? [] : sources,
       plan,
+      ...(spec.editsPlan ? { editsPlan: spec.editsPlan } : {}),
       executed: this.executed,
       discarded,
       tainted: this.tainted,

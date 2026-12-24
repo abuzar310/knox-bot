@@ -24,7 +24,7 @@ async function post(spec: MessageSpec, to?: Message): Promise<Message> {
 }
 const asker = () => w.members.mod;
 const mine = (content: string, to?: Message) => post({ authorId: asker().id, content }, to);
-const chain = (message: Message) => readReplyChain({ message, channel, askerId: asker().id, botId: w.discord.botId, store: w.store });
+const chain = (message: Message, mode: AgentMode = "agent") => readReplyChain({ message, channel, askerId: asker().id, botId: w.discord.botId, mode, store: w.store });
 
 /** an answer of ZARU's that belongs to an AI turn */
 async function answer(content: string, turn: { userId?: string; mode?: AgentMode; tainted?: boolean; status?: TurnStatus | null; question?: string } = {}, to?: Message, spec: Partial<MessageSpec> = {}) {
@@ -132,6 +132,12 @@ describe("readReplyChain", () => {
       const { message } = await answer("Approve?", {}, undefined, under(id));
       expect((await chain(await mine("yes", message))).hops, id).toMatchObject([{ kind: "zaru_answer" }]);
     }
+  });
+
+  it("shows what a button asked again without its label, and the asker's own brackets as they typed them", async () => {
+    const said = async (question: string) => (await chain(await mine("why", (await answer("Ice floats.", { question })).message))).hops.filter((hop) => hop.kind === "asker").map((hop) => hop.text);
+    expect(await said("[again] why does ice float")).toEqual(["why does ice float"]);
+    expect(await said(" [again] is what I wrote")).toEqual(["[again] is what I wrote"]);
   });
 
   it("reads a poll's question and answers", async () => {

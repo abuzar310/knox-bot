@@ -94,7 +94,7 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
     plans: {
       async create(plan) {
         if (plans.has(plan.id)) throw new Error(`plan ${plan.id} already exists`);
-        const { ttlMinutes, ...rest } = copy(plan);
+        const { ttlMinutes, notAfter, ...rest } = copy(plan);
         const at = now();
         const row: PlanRecord = {
           ...rest,
@@ -105,7 +105,7 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
           decidedAt: null,
           results: [],
           createdAt: new Date(at),
-          expiresAt: new Date(at + ttlMinutes * 60_000),
+          expiresAt: new Date(Math.min(at + ttlMinutes * 60_000, notAfter?.getTime() ?? Infinity)),
         };
         plans.set(row.id, row);
         return copy(row);

@@ -4,7 +4,7 @@
 // of threads, ticket channels and join-to-create rooms are left out.
 import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type GuildTextBasedChannel } from "discord.js";
 import { and, eq } from "drizzle-orm";
-import type { GuildSettings } from "@knox/config";
+import { PERSONAL_TOOLS, type GuildSettings } from "@knox/config";
 import { tempVoiceChannels, tickets } from "@knox/db";
 import { hasMinRank } from "@knox/shared";
 import { logger } from "../../../logger.js";
@@ -15,8 +15,8 @@ import { isObfuscated } from "../access-diff.js";
 import { MODERATION_POWERS, askerFrom, audienceCovers, nonStaffCanView } from "../gate.js";
 import { canView, channelKind } from "../resolve.js";
 import { oneLine, quoted as inQuotes } from "../sanitize.js";
-import { PERSONAL } from "../tools/read/moderation-reads.js";
 import type { ActionRow, AgentStore, Asker, PlanRecord, TurnEntry } from "../types.js";
+import type { RerunKind } from "./content.js";
 import { soon } from "./soon.js";
 import { languageLine } from "./language.js";
 
@@ -40,6 +40,16 @@ const ENTRY_WORDS: Record<TurnEntry, string> = {
   catch_up: "a message from while ZARU was restarting",
 };
 
+/** what a button under an answer asks for, said to Claude; "asked": /ask with deep on, where no earlier answer exists */
+const RERUN_WORDS: Record<RerunKind | "asked", string> = {
+  again: "button: the asker pressed Try again on your earlier answer (the zaru_answer block). Answer <request> again from the start. Check facts again and drop anything you can't support. Don't mention the button or the earlier answer.",
+  deep: "button: the asker pressed Think harder on your earlier answer (the zaru_answer block). Work <request> through carefully, look up or search what matters, correct the earlier answer where it was wrong, and say what is uncertain. Don't mention the button.",
+  short: "button: the asker wants the zaru_answer block shorter. Give the same answer in at most 3 short lines.",
+  easy: "button: the asker wants the zaru_answer block simpler. Give the same answer in plain words, without jargon, for someone new to the subject.",
+  long: "button: the asker wants more detail than the zaru_answer block gives. Give the fuller answer: reasons, steps or an example, and check what you add.",
+  asked: "the asker asked you to think harder: work it through carefully, look up or search what matters, and say what is uncertain.",
+};
+
 export type HeaderInput = {
   client: KnoxClient;
   channel: GuildTextBasedChannel;
@@ -60,6 +70,13 @@ export type HeaderInput = {
   /** left in this server today; 0: a cap holds them back; null: the web is switched off */
   searchesLeft: number | null;
   publicReply: boolean;
+  /** lines other parts of the bot add; written by code, so an id in them counts as named here */
+  areaLines?: readonly string[];
+  /** what a continued request goes on from (Continuation.facts); which of its ids may be used is decided there */
+  facts?: readonly string[];
+  rerun?: RerunKind | "asked";
+  /** server lookups this answer may make, when not the usual number */
+  maxReads?: number;
   now: Date;
 };
 
@@ -195,7 +212,7 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
         input.store.actions.recent(guild.id, { channelId: where.id, sinceHours: 24, limit: ACTION_SCAN }),
         input.store.actions.recent(guild.id, { requesterId: asker.userId, sinceHours: 24, limit: MAX_ACTIONS }),
       ]))
-        .then((lists) => [...new Map(lists.flat().filter((row) => mayName(row.channelId) && (row.requesterId === asker.userId || !PERSONAL.has(row.tool))).map((row) => [row.id, row])).values()].sort((a, b) => b.id - a.id).slice(0, MAX_ACTIONS))
+        .then((lists) => [...new Map(lists.flat().filter((row) => mayName(row.channelId) && (row.requesterId === asker.userId || !PERSONAL_TOOLS.has(row.tool))).map((row) => [row.id, row])).values()].sort((a, b) => b.id - a.id).slice(0, MAX_ACTIONS))
         .catch((err: unknown) => {
           logger.warn({ err, guildId: guild.id }, "the AI's recent actions could not be read for its context");
           return null;
@@ -212,8 +229,10 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
     else lines.push("your recent actions here or for the asker (24 h), newest first:", ...recent.map((row) => `- ${actionLine(row, id, now)}`));
   }
 
+  lines.push(...(input.facts ?? []), ...(input.areaLines ?? []).map(id));
+
   const web = input.searchesLeft === null ? "web search is off" : input.searchesLeft > 0 ? `web searches left today ${input.searchesLeft}` : "web search unavailable today";
-  lines.push(`limits: ${web}${asker.mode === "answer" ? ` · server lookups left for this answer ${AGENT_LIMITS.answer.maxReads}` : ""}`);
+  lines.push(`limits: ${web}${asker.mode === "answer" ? ` · server lookups left for this answer ${input.maxReads ?? AGENT_LIMITS.answer.maxReads}` : ""}`);
 
   if (asker.mode === "answer") {
     const all = [...guild.channels.cache.values()].filter((c) => !c.isThread() && c.type !== ChannelType.GuildCategory);
@@ -237,10 +256,12 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
     for (const [name, channels] of groups) lines.push(`- ${name}: ${channels.join(", ")}`);
     if (open.length > MAX_CHANNELS) lines.push(`(and ${open.length - MAX_CHANNELS} more: list_channels has them all)`);
   }
-
-  if (input.followsUp) lines.push(FOLLOWS_UP);
+  // the same answer in other words says again what was said
+  const sameAnswer = input.rerun === "short" || input.rerun === "easy" || input.rerun === "long";
+  if (input.followsUp && !sameAnswer) lines.push(FOLLOWS_UP);
   const language = languageLine(input.text, input.earlier);
   if (language) lines.push(language);
+  if (input.rerun) lines.push(RERUN_WORDS[input.rerun]);
 
   return { text: `<zaru_context>\n${lines.join("\n")}\n</zaru_context>`, ids: [...ids] };
 }

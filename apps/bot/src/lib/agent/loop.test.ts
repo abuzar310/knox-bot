@@ -9,7 +9,7 @@ vi.hoisted(() => {
 });
 
 import { logger } from "../../logger.js";
-import { ClaudeError } from "../claude.js";
+import { ClaudeError, type ToolJob } from "../claude.js";
 import { resetBatchStateForTests } from "./batch.js";
 import { ToolRefusal } from "./errors.js";
 import { AGENT_LIMITS } from "./flags.js";
@@ -104,7 +104,8 @@ type Setup = {
   limits?: Partial<TurnLimits>;
   signal?: AbortSignal;
   costUsd?: number;
-} & Partial<Pick<TurnSpec, "tainted" | "taintSources" | "seenIds" | "forceCard" | "content">>;
+  job?: ToolJob;
+} & Partial<Pick<TurnSpec, "tainted" | "taintSources" | "seenIds" | "forceCard" | "content" | "sensitive" | "editsPlan">>;
 
 async function setup(replies: ScriptedReply[], opts: Setup = {}) {
   const mode = opts.mode ?? "agent";
@@ -131,9 +132,11 @@ async function setup(replies: ScriptedReply[], opts: Setup = {}) {
     signal: opts.signal ?? new AbortController().signal,
     store: w.store,
     forceCard: opts.forceCard,
+    sensitive: opts.sensitive,
+    editsPlan: opts.editsPlan,
     publicReply: opts.publicReply ?? false,
   };
-  return { spec, claude, ui, registry, run: () => runTurn(spec, { request: claude.request }) };
+  return { spec, claude, ui, registry, run: () => runTurn(spec, { job: opts.job, request: claude.request }) };
 }
 
 async function turn(replies: ScriptedReply[], opts: Setup = {}): Promise<{ result: TurnResult; claude: ReturnType<typeof scriptedClaude>; ui: ReturnType<typeof fakeUi> }> {
@@ -180,6 +183,23 @@ describe("an answer", () => {
     expect((b!.messages[2]!.content as { type: string }[]).map((p) => p.type)).toEqual(["tool_result"]);
     expect([a!.ladder, b!.ladder]).toEqual([true, false]);
     expect(ui.of("demoteText")).toHaveLength(1);
+  });
+
+  it("asks for the job of its mode, or for the one it is given, with the server it runs in", async () => {
+    const jobs = async (opts: Setup) => (await turn([calls(toolUse("look", { q: "a" })), says("ok")], opts)).claude.requests.map((req) => [req.job, req.guildId]);
+    const g = w.guild.id;
+    expect(await jobs({ mode: "agent" })).toEqual([["agent", g], ["agent", g]]);
+    expect(await jobs({ mode: "answer" })).toEqual([["answer", g], ["answer", g]]);
+    expect(await jobs({ mode: "answer", job: "deep" })).toEqual([["deep", g], ["deep", g]]);
+  });
+
+  it("gives a deep answer the members' tools, and starts no staff turn as one", async () => {
+    const ordinary = await turn([says("ok")], { mode: "answer" });
+    const deep = await turn([says("ok")], { mode: "answer", job: "deep" });
+    expect(deep.claude.requests[0]!.tools).toEqual(ordinary.claude.requests[0]!.tools);
+    const staff = await setup([says("ok")], { mode: "agent", job: "deep" });
+    await expect(staff.run()).rejects.toThrow("members' tools");
+    expect(staff.claude.requests).toHaveLength(0);
   });
 
   it("keeps the flags the first request ended up with, and echoes the container", async () => {
@@ -535,6 +555,22 @@ describe("endings", () => {
     expect(result.text).toBe("I'm busy with other questions right now. Ask me again in a minute.");
   });
 
+  it("lets a deep answer rest on its own part of the budget, and names what still works", async () => {
+    // nothing is spent: ordinary answers have 15 % left for them, deep ones nothing
+    vi.stubEnv("AI_STAFF_RESERVE", "0.85");
+    vi.stubEnv("AI_MODERATION_RESERVE", "0");
+    const refused = () => [new ClaudeError("budget", "the rest of the daily budget is kept back")];
+    const deep = (await turn(refused(), { mode: "answer", job: "deep" })).result;
+    const ordinary = (await turn(refused(), { mode: "answer" })).result;
+    vi.stubEnv("AI_DAILY_BUDGET_USD", "0");
+    const spentUp = (await turn(refused(), { mode: "answer", job: "deep" })).result;
+    vi.unstubAllEnvs();
+    expect(deep.status).toBe("budget");
+    expect(deep.text).toMatch(/^Think harder is resting until <t:\d+:t>\. Try again still works\.$/);
+    expect(ordinary.text).toBe("I'm busy with other questions right now. Ask me again in a minute.");
+    expect(spentUp.text).toMatch(/^AI rests until <t:\d+:t>/);
+  });
+
   it("fails the turn on a 400 of its second request instead of changing its tools", async () => {
     const { result, claude } = await turn([calls(toolUse("look", { q: "a" })), new ClaudeError("error", "400 strict schema too complex")]);
     expect(result).toMatchObject({ status: "failed", text: "I hit an API limit; ask again." });
@@ -781,6 +817,27 @@ describe("ids", () => {
 });
 
 // ───────────────────────────────────────────────────────────── who may read along
+
+describe("a turn that goes on from something", () => {
+  it("starts sensitive when that was: nothing of it is shown on the way, and the result says so", async () => {
+    const open = await turn([says("the vault code is 1")], { sensitive: true, publicReply: true, mode: "answer" });
+    expect(open.ui.seen[0]).toEqual(["sensitive"]);
+    expect(open.ui.of("text")).toEqual([]);
+    expect(open.result.sensitive).toBe(true);
+    // where only the asker reads along, there is nobody to keep it from
+    const alone = await turn([says("the vault code is 1")], { sensitive: true, replyVisibility: "private" });
+    expect(alone.ui.of("text")).not.toEqual([]);
+    expect(alone.result.sensitive).toBe(true);
+    expect((await turn([says("hi")], { sensitive: false, publicReply: true, mode: "answer" })).ui.of("sensitive")).toEqual([]);
+  });
+
+  it("names the plan it was asked to change, with a new card and without one", async () => {
+    const changed = await turn([calls(toolUse("fake_drop", { id: nextId() })), says("Changed.")], { editsPlan: "oldplan123" });
+    expect([changed.result.status, changed.result.editsPlan]).toEqual(["queued", "oldplan123"]);
+    expect((await turn([says("Nothing to change.")], { editsPlan: "oldplan123" })).result.editsPlan).toBe("oldplan123");
+    expect((await turn([says("hi")], { editsPlan: null })).result).not.toHaveProperty("editsPlan");
+  });
+});
 
 describe("sensitive turns", () => {
   it("treats a staff lookup as staff-only unless it says otherwise, where members read along", async () => {

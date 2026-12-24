@@ -36,10 +36,12 @@ import {
   isStop,
   isThanks,
   knownAnswer,
+  labelled,
   loadAgentTurn,
   rememberAnswer,
   startAgentTurn,
   stopRunningTurns,
+  withoutLabel,
   type AgentTurnInput,
 } from "./entry.js";
 import { guildAiPolicy } from "./flags.js";
@@ -882,6 +884,56 @@ describe("a slash command", () => {
     answers(says("Hello."));
     expect(await s.ask("what changed here this week")).toBe("handled");
     expect(answeredBy()).toBe("answer");
+  });
+});
+
+describe("a button or a form that asks", () => {
+  const QUESTION = "what games do people play here";
+  const panel = () => w.channels.general.messages.fetch(w.home.addMessage(w.channels.general.id, { authorId: w.discord.botId, content: "the panel" }));
+  /** acknowledged: its own code gives Discord the first answer */
+  const press = async (kind: "pressButton" | "sendForm", { alone, late, acknowledged }: { alone: boolean; late: boolean; acknowledged: boolean }) => {
+    const message = await panel();
+    const made = w.discord[kind]({ member: w.members.member, message, customId: "x", fields: {} });
+    const { interaction } = made;
+    const guard = guardAcks(interaction)!;
+    if (late) guard.autoAck();
+    if (acknowledged) {
+      await interaction.deferReply(alone ? { flags: MessageFlags.Ephemeral } : {});
+      interaction.ephemeral = alone;
+    }
+    answers(says("Minecraft."));
+    expect(await done(startAgentTurn({ client: w.client, source: { kind: "interaction", interaction, attachment: null }, text: QUESTION, entry: "slash_ask", private: alone, ...(acknowledged ? { acknowledged } : {}) }))).toBe("handled");
+    expect((await message.channel.messages.fetch({ message: message.id, force: true })).content).toBe("the panel");
+    return made;
+  };
+  const cases = (["pressButton", "sendForm"] as const).flatMap((kind) => [true, false].flatMap((alone) => [true, false].flatMap((late) => [true, false].map((acknowledged) => ({ kind, alone, late, acknowledged })))));
+
+  it.each(cases)("$kind: one answer for the right people, never over its panel (alone $alone, Discord answered late $late, by its own code $acknowledged)", async ({ kind, ...how }) => {
+    const made = await press(kind, how);
+    expect(made.seen()).toEqual([{ id: expect.any(String), content: "Minecraft.", alone: how.alone }]);
+  });
+
+  it("answers Discord once when its own code did so before", async () => {
+    expect((await press("pressButton", { alone: true, late: false, acknowledged: true })).steps.filter((step) => step === "deferReply")).toHaveLength(1);
+  });
+
+  it("starts nothing without a reply of its own: the answer would take the panel's place", async () => {
+    const { interaction } = w.discord.pressButton({ member: w.members.member, message: await panel(), customId: "x" });
+    await interaction.update("On it.");
+    await expect(start(w.members.member, QUESTION, { source: { kind: "interaction", interaction, attachment: null } })).rejects.toThrow("a reply of its own");
+    expect(script.requests).toHaveLength(0);
+  });
+});
+
+describe("the label in front of a stored question", () => {
+  it("is only what code put there", () => {
+    expect(labelled("why", "again")).toBe("[again] why");
+    expect(labelled("[again] why")).toBe(" [again] why");
+    expect(labelled("why [again]")).toBe("why [again]");
+    for (const question of ["why", "[again] why", "[ 1, 2 ] what is this"]) {
+      expect(withoutLabel(labelled(question))).toBe(question);
+      expect(withoutLabel(labelled(question, "deep"))).toBe(question);
+    }
   });
 });
 

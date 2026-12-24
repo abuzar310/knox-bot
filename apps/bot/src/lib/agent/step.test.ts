@@ -9,7 +9,7 @@ import { createRegistry } from "./registry.js";
 import { pendingTarget, resolveMember, resolveRole, targetOf } from "./resolve.js";
 import { INVALID_TRIP, noteRestResponse, resetRestGuardForTests } from "./rest-guard.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "./runtime.js";
-import { contextBaseFor, createdRegistry, defaultRecheck, executeStep, makeToolContext, prepareCall, prepareUndoStep, recheckAndExecute } from "./step.js";
+import { actionIdOf, contextBaseFor, createdRegistry, defaultRecheck, executeStep, makeToolContext, prepareCall, prepareUndoStep, recheckAndExecute } from "./step.js";
 import { baseFor, bits, contextFor, createWorld, discordError, fakeTool, type World } from "./testing/fakes.js";
 import { fieldUndo } from "./undo-kit.js";
 import { RISK_ORDER, type ActionRow, type AnyAgentTool, type JsonValue, type NewPlan, type Prepared, type RiskClass, type StepEffect, type ToolContext } from "./types.js";
@@ -235,6 +235,18 @@ describe("executeStep", () => {
       expect((await executeStep({ tool: fakeTool(), rawInput: p.rawInput, prepared: p.prepared, ctx, requesterId: ctx.member.id })).executed).toMatchObject({ ok: true, undoable: false });
       spy.mockRestore();
     }
+  });
+
+  it("tells a tool which ledger row its step has, and that there is none", async () => {
+    const seen: Array<number | null> = [];
+    const t = tool({}, { execute: async (_, c) => (seen.push(actionIdOf(c)), { ok: true, summary: "poked" }) });
+    const [first, second] = [await runNow(t), await runNow(t)];
+    vi.spyOn(w.store.actions, "record").mockRejectedValue(new Error("down"));
+    expect((await runNow(t)).executed).toMatchObject({ ok: true, actionId: null });
+    expect(seen).toEqual([first.executed.actionId, second.executed.actionId, null]);
+    expect(new Set(seen).size).toBe(3);
+    // a context whose step hasn't started has none either
+    expect(actionIdOf(ctx)).toBeNull();
   });
 
   it("won't run a counted step it can't record", async () => {
@@ -656,6 +668,21 @@ describe("Undo", () => {
     expect(executed).toMatchObject({ ok: true, line: `✅ unbanned <@${w.members.member.id}>`, undoable: false });
     expect((await rows())[0]).toMatchObject({ status: "undo", undoesActionId: action.id });
     expect(w.rest.find("DELETE", /\/bans\//)!.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.mod.id}`));
+  });
+
+  it("has a ledger row of its own, which the tool can read", async () => {
+    const seen: Array<number | null> = [];
+    const t = banTool();
+    const { undo } = t;
+    t.undo = async (p, c) => (seen.push(actionIdOf(c)), undo!(p, c));
+    setAgentRuntime({ registry: createRegistry([t], { env: {} }), store: w.store });
+    const { executed: ban } = await runNow(t, ctx, "confirm", { id: w.members.member.id });
+    const step = await press((await w.store.actions.get(w.guild.id, ban.actionId!))!);
+    if (!step.ok) throw new Error(step.error);
+    const { executed } = await executeStep({ tool: step.tool, rawInput: null, prepared: step.prepared, ctx: step.ctx, requesterId: w.members.mod.id, undo: { actionId: ban.actionId!, data: { id: w.members.member.id } } });
+    expect(executed.ok).toBe(true);
+    expect(seen).toEqual([executed.actionId]);
+    expect(executed.actionId).not.toBe(ban.actionId);
   });
 
   it("is for the requester or someone of strictly higher rank", async () => {

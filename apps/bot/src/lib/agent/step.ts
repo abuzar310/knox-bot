@@ -638,6 +638,14 @@ async function finishRow(ctx: ToolContext, tool: string, actionId: number, finis
   }
 }
 
+/** the ledger row of the step each context runs */
+const runningRows = new WeakMap<ToolContext, number>();
+
+/** for a tool's execute() and undo(): the ledger row of the step that runs with this context; null when there is none, or it couldn't be written */
+export function actionIdOf(ctx: ToolContext): number | null {
+  return runningRows.get(ctx) ?? null;
+}
+
 /** does it, finishes the row and alerts the owner after an alarm change; the write's own errors end here */
 async function runWrite(input: { tool: AnyAgentTool; ctx: ToolContext; prepared: Prepared; undo: boolean; actionId: number | null; startedAt: number }): Promise<StepOutput> {
   const { tool, ctx, prepared, undo, actionId, startedAt } = input;
@@ -646,6 +654,7 @@ async function runWrite(input: { tool: AnyAgentTool; ctx: ToolContext; prepared:
   /** the tool itself said no: nothing was changed */
   let declined = false;
   bindActionId(ctx, actionId);
+  if (actionId !== null) runningRows.set(ctx, actionId);
   // anti-nuke counts the audit entries of this write, and only this write, against ctx.member
   const endWrite = beginAgentWrite(ctx.auditReason, prepared.targets.map((t) => t.id), { startedAt, freshOnly: freshKinds(prepared.velocity ?? []), ownUnused: undo && prepared.ownUnused === true });
   try {

@@ -5,7 +5,7 @@ import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, fakeTool, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlannedStep, PlanRecord, Prepared } from "../types.js";
-import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, ownTexts, progressCard, resultCard, rowsOf, safeLine, showButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
+import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, ownTexts, progressCard, resultCard, rowsOf, safeLine, showButton, ticketButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
 const ASKER = "500000000000000001";
@@ -277,6 +277,13 @@ describe("a full result card", () => {
       expect(lengthOf(50 + room)).toBe(4_096);
       for (const more of [1, 2, 3]) expect(lengthOf(50 + room + more)).toBeLessThan(4_096);
     }
+  });
+});
+
+describe("the button to staff", () => {
+  it("opens the ticket form, or what the id it is given stands for", () => {
+    expect(ticketButton().toJSON()).toMatchObject({ custom_id: "knox:ticket:open", label: "Talk to staff", emoji: { name: "🎫" } });
+    expect(ticketButton("knox:ai:kb:staff:turn1").toJSON()).toEqual({ ...ticketButton().toJSON(), custom_id: "knox:ai:kb:staff:turn1" });
   });
 });
 

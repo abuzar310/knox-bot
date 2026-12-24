@@ -1,12 +1,12 @@
 // The door every way of talking to ZARU goes through (design.md §1.1, §4.6). It is loaded with the bot, also with
 // AI_AGENT=off, so of the AI it imports only the switches (flags.ts, runtime.ts). The rest lives in turn.ts, which
 // init.ts loads once start-up has succeeded. "legacy" means: do what ZARU did before the AI brain.
-import { GuildMember, MessageFlags, PermissionFlagsBits, type Message } from "discord.js";
+import { GuildMember, Message, MessageFlags, PermissionFlagsBits } from "discord.js";
 import type { KnoxClient } from "../../client.js";
 import { agentEnabledFor } from "./flags.js";
 import { agentRuntime } from "./runtime.js";
-import type { TurnSource } from "./context/content.js";
-import type { TurnEntry } from "./types.js";
+import type { Rerun, TurnInteraction, TurnSource } from "./context/content.js";
+import type { TurnEntry, TurnLimits } from "./types.js";
 import type { Who } from "./turn.js";
 
 export type AgentTurnInput = {
@@ -17,6 +17,30 @@ export type AgentTurnInput = {
   entry: TurnEntry;
   /** slash commands: answer only the asker */
   private: boolean;
+  /**
+   * the caller has given Discord its first answer already, with a reply of its own: it called deferReply and set
+   * interaction.ephemeral. Not to be read from interaction.deferred: ack-guard.ts may have been faster
+   */
+  acknowledged?: boolean;
+  /** "again": the question is stored as "[again] …" */
+  label?: string;
+  /** the same question once more, from a button under its answer */
+  rerun?: Rerun;
+  /** the other messages of a quick series, oldest first; `source` is the last one and `text` holds the words of all */
+  burst?: readonly Message[];
+  /** the caller has asked for the pause between two answers itself (chatOnCooldown) */
+  noCooldown?: boolean;
+  /** a member's answer on the staff's model, with limits of its own; a staff turn runs on that model anyway */
+  profile?: TurnProfile;
+  /** messages left out of the recent chat */
+  skipIds?: readonly string[];
+};
+
+export type TurnProfile = {
+  job: "deep";
+  limits: TurnLimits;
+  /** asked once the caps said yes and before anything is stored or posted. plain: an ordinary answer, with this small line under it. refuse: no turn, and this line says why */
+  allowed(): Promise<{ go: "deep" } | { go: "plain"; line: string } | { refuse: string }>;
 };
 
 type TurnModule = typeof import("./turn.js");
@@ -32,9 +56,9 @@ export function agentReady(): boolean {
   return agentRuntime() !== null && (agentEnabledFor("answer") || agentEnabledFor("agent"));
 }
 
-/** who this member is to the AI, from what is already in memory; null when that isn't known yet */
-export function whoAsks(client: KnoxClient, member: GuildMember, channelId: string, entry: TurnEntry): Who | null {
-  return turnModule?.whoAsks(client, member, channelId, entry) ?? null;
+/** who this member is to the AI, from what is already in memory; null when that isn't known yet. answersOnly: staff too get what members get */
+export function whoAsks(client: KnoxClient, member: GuildMember, channelId: string, entry: TurnEntry, answersOnly = false): Who | null {
+  return turnModule?.whoAsks(client, member, channelId, entry, answersOnly) ?? null;
 }
 
 /** this member's own turn, or a card they approved, is still running in this server */
@@ -47,20 +71,45 @@ export async function stopRunningTurns(waitMs = 2_000): Promise<void> {
   await turnModule?.stopRunningTurns(waitMs);
 }
 
+/** the command, press or form a turn came from; null when it came as a message */
+export function interactionOf(source: TurnSource): TurnInteraction | null {
+  if (source.kind === "interaction") return source.interaction;
+  return source.kind === "continuation" && !(source.from instanceof Message) ? source.from : null;
+}
+
+/** the message a turn came as; null after a command, a press or a form */
+export function messageOf(source: TurnSource): Message | null {
+  if (source.kind === "message") return source.message;
+  return source.kind === "continuation" && source.from instanceof Message ? source.from : null;
+}
+
+/** what counts as this turn's entry: a change to a waiting card is a reply, or a private request when only the asker reads the answer; a button is pressed now, whenever its question was asked */
+export function entryOf({ source, entry, rerun, private: onlyAsker }: Pick<AgentTurnInput, "source" | "entry" | "rerun" | "private">): TurnEntry {
+  if (source.kind === "continuation") {
+    const interaction = interactionOf(source);
+    return interaction && (interaction.ephemeral ?? onlyAsker) ? "slash_zaru" : "reply";
+  }
+  return rerun && entry === "catch_up" ? "mention" : entry;
+}
+
 /** one AI turn from any entry point; "legacy": nothing was said, and the caller answers as before (a slash command may already be deferred) */
 export async function startAgentTurn(input: AgentTurnInput): Promise<"handled" | "legacy"> {
   if (!agentReady()) return "legacy";
-  const { client, source, entry } = input;
+  const { client, source } = input;
   // Discord wrote it (a new thread's title, say): nobody is asking ZARU anything
-  if (source.kind === "message" && source.message.system) return "handled";
-  if (source.kind === "interaction") {
-    const { interaction } = source;
-    const { member, channel, channelId } = interaction;
+  if (messageOf(source)?.system) return "handled";
+  const interaction = interactionOf(source);
+  if (interaction) {
+    const { member, channel } = interaction;
+    // after deferUpdate or update its "reply" is the message the button sits on: the answer would overwrite that, for everyone
+    const answered = input.acknowledged || (interaction.replied && "message" in interaction);
+    if (answered && typeof interaction.ephemeral !== "boolean") throw new Error("a press needs a reply of its own before it can start a turn: deferReply, with interaction.ephemeral set");
     if (!interaction.guild || !channel?.isTextBased() || channel.isDMBased()) return "legacy";
-    const who = member instanceof GuildMember ? whoAsks(client, member, channelId, entry) : null;
+    const entry = entryOf(input);
+    const who = member instanceof GuildMember ? whoAsks(client, member, channel.id, entry, !!input.rerun) : null;
     if (who && !who.enabled) return "legacy";
     // Discord waits three seconds: this comes before the database, whatever else has to be looked up
-    if (!interaction.replied) {
+    if (!input.acknowledged && !interaction.replied) {
       // why someone gets no answer is for them alone
       const onlyAsker = input.private || !!who?.blocked || !!who?.heldBack || (entry === "slash_zaru" && (turnModule?.othersCanRead(client, channel) ?? true));
       // also when ack-guard.ts was faster: only this call tells it who may see the answer, and its own "thinking…" is always private
@@ -70,6 +119,17 @@ export async function startAgentTurn(input: AgentTurnInput): Promise<"handled" |
   }
   return (await loadAgentTurn()).runAgentTurn(input);
 }
+
+// ───────────────────────────────────────────────────────────── how a question is stored
+
+/** "[again] why does ice float": how the question of a button is stored. Somebody's own "[again] …" gets a space in front, so nobody can write a label */
+export function labelled(question: string, label?: string): string {
+  if (label) return `[${label}] ${question}`;
+  return question.startsWith("[") ? ` ${question}` : question;
+}
+
+/** a stored question without its label: the asker's own words */
+export const withoutLabel = (question: string): string => question.replace(/^\[\w+\] /, "").trim();
 
 // ───────────────────────────────────────────────────────────── ZARU's answers, so a reply continues them
 

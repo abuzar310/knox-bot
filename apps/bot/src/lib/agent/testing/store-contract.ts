@@ -192,6 +192,26 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.plans.get(h.guildB, made.id)).toBeNull();
       });
 
+      it("ends at its own time or at notAfter, whichever comes first", async () => {
+        const old = await card({ ttlMinutes: 10 });
+        await h.advance(6 * 60_000);
+        // a card that takes the place of another lives as long as that one had left
+        const notAfter = (await s.plans.get(h.guildA, old.id))!.expiresAt;
+        const taking = await card({ ttlMinutes: 10, notAfter });
+        expect(taking.expiresAt).toEqual(notAfter);
+        expect(await s.plans.get(h.guildA, taking.id)).toMatchObject({ expiresAt: notAfter });
+        expect(taking).not.toHaveProperty("notAfter");
+        const shorter = await card({ ttlMinutes: 1, notAfter });
+        expect(shorter.expiresAt.getTime() - shorter.createdAt.getTime()).toBeCloseTo(60_000, -3);
+
+        await h.advance(5 * 60_000);
+        expect(await claim(taking.id)).toBeNull();
+        expect((await s.plans.expireDue()).map((p) => p.id).sort()).toEqual([old.id, taking.id, shorter.id].sort());
+        // made after that time: over from the start
+        const late = await card({ ttlMinutes: 10, notAfter: (await s.plans.get(h.guildA, old.id))!.expiresAt });
+        expect(await claim(late.id)).toBeNull();
+      });
+
       it("lets only the requester claim, in this guild, on the card's own message", async () => {
         const made = await s.plans.create(plan());
         expect(await claim(made.id)).toBeNull(); // no card yet

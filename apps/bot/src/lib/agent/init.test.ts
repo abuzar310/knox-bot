@@ -129,7 +129,14 @@ describe("starting", () => {
 
   it("says to migrate when the tables are missing", async () => {
     vi.spyOn(w.client.db, "execute").mockRejectedValue(Object.assign(new Error('relation "ai_turns" does not exist'), { code: "42P01" }));
-    await failsWith(/run pnpm db:migrate/);
+    await failsWith(/table ai_turns is missing: run pnpm db:migrate/);
+  });
+
+  it("names the table that is missing after an update", async () => {
+    vi.spyOn(w.client.db, "execute")
+      .mockResolvedValueOnce([] as never)
+      .mockRejectedValue(Object.assign(new Error('relation "ai_policies" does not exist'), { code: "42P01" }));
+    await failsWith(/table ai_policies is missing: run pnpm db:migrate/);
   });
 
   it("doesn't start without a database", async () => {
@@ -205,7 +212,7 @@ describe("starting", () => {
     // the server's own database has none of the bot's tables
     const { db, pool } = createDb(SERVER!);
     w.client.db = db;
-    await failsWith(/run pnpm db:migrate/);
+    await failsWith(/table ai_turns is missing: run pnpm db:migrate/);
     await pool.end();
   });
 });

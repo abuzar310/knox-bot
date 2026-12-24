@@ -227,20 +227,31 @@ export function windowRecent(botId: string | undefined, messagesOldestFirst: Cha
   return { text: rendered.map((row) => row.line).join("\n"), window: rendered.map((row) => row.message) };
 }
 
-/** the last 10 readable messages, oldest first, including panels that have no typed text */
-export async function loadRecentChat(client: KnoxClient, channel: GuildTextBasedChannel, excludeId?: string): Promise<{ text: string; window: ChatMessage[] }> {
+export type RecentChatOptions = {
+  /** messages left out: the one being answered, say */
+  skipIds?: readonly string[];
+  /** whose messages are left out */
+  skipAuthors?: { has(userId: string): boolean };
+};
+
+/** what of the chat may go to a model (lib/agent/reach.ts); loaded when it is needed, like everything of the AI */
+const reach = () => import("../agent/reach.js");
+
+/** the last 10 readable messages, oldest first, including panels that have no typed text. Nothing from a channel the AI stays out of */
+export async function loadRecentChat(client: KnoxClient, channel: GuildTextBasedChannel, { skipIds = [], skipAuthors }: RecentChatOptions = {}): Promise<{ text: string; window: ChatMessage[] }> {
+  if (await (await reach()).aiStaysOut(channel)) return { text: "", window: [] };
   const fetched = await channel.messages.fetch({ limit: 25 }).catch(() => null);
   if (!fetched) return { text: "", window: [] };
   const messages = [...fetched.values()]
     .reverse()
-    .filter((message) => message.id !== excludeId)
+    .filter((message) => !skipIds.includes(message.id) && !skipAuthors?.has(message.author.id))
     .map(toChatMessage);
   return windowRecent(client.user?.id, messages);
 }
 
 /** the last 10 readable messages in the channel, oldest first, as "Name: text" (the bot's own lines are "ZARU") */
 export async function recentConversation(client: KnoxClient, channel: GuildTextBasedChannel, excludeId?: string): Promise<string> {
-  return (await loadRecentChat(client, channel, excludeId)).text;
+  return (await loadRecentChat(client, channel, { skipIds: excludeId ? [excludeId] : [] })).text;
 }
 
 const cooldown = new Map<string, number>();
@@ -280,8 +291,6 @@ export async function conversationalReply(input: {
   alwaysAnswer?: boolean;
   text: string;
   prefix: string;
-  /** pass the recent conversation if the caller already fetched it; otherwise it is fetched here */
-  conversation?: string;
   /** the message being answered, so it is not counted as one of the previous 10 */
   excludeId?: string;
   rank?: string;
@@ -299,9 +308,12 @@ export async function conversationalReply(input: {
   if (recent) return recent;
   const ownership = ownershipRefusal(text);
   if (ownership) return ownership;
-  const chat = await loadRecentChat(client, channel, input.excludeId);
-  const conversation = chat.text || input.conversation || "";
-  const duplicate = duplicateReply(chat.window, text);
+  const { aiStaysOut, hiddenAuthors } = await reach();
+  const [closed, skipAuthors] = await Promise.all([aiStaysOut(channel), hiddenAuthors(guild, "answer", input.speakerId)]);
+  const chat = await loadRecentChat(client, channel, { skipIds: input.excludeId ? [input.excludeId] : [], skipAuthors });
+  const conversation = closed ? "" : chat.text;
+  // nothing was read there, so nothing is said about it either
+  const duplicate = closed ? "" : duplicateReply(chat.window, text);
   if (duplicate) return duplicate.slice(0, 1900);
   // the reply is public and the asker may be a member: it only names channels the asker can open themselves
   const viewer = input.speakerId && asksAboutVisibility(text) ? (guild.members.cache.get(input.speakerId) ?? (await guild.members.fetch(input.speakerId).catch(() => null))) : null;

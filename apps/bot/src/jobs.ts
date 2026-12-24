@@ -105,6 +105,10 @@ export async function tick(client: KnoxClient) {
       const { sweepExpiredPlans } = await import("./lib/agent/ui/expiry.js");
       await sweepExpiredPlans(client);
     });
+    await step("AI areas", async () => {
+      const { runAreaJobs } = await import("./lib/agent/areas/index.js");
+      await runAreaJobs(client);
+    });
   }
   const today = Math.floor(Date.now() / 86_400_000);
   if (aiPrunedOn !== today && Date.now() >= aiPruneAgainAt) {

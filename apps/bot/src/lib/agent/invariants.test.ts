@@ -1,10 +1,14 @@
 // What must hold for the tools ZARU's AI really has (design.md §4.7): what each kind of person's turn may hold, that no
 // argument gets around a check, and that the lists stay small enough. The rules of single tools and of the loop are
-// tested where they live; these look at the whole set, so a new tool can't slip past them.
+// tested where they live; these look at the whole set, so a new tool can't slip past them. The exact counts and names are
+// about the core's own tools: what an area adds (areas/index.ts) is counted in that area's test, and every rule here holds
+// for it too.
 import fs from "node:fs";
 import path from "node:path";
+import { PERSONAL_TOOLS } from "@knox/config";
 import type { KnoxRank } from "@knox/shared";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { areaTools } from "./areas/index.js";
 import { createRegistry, strictToolNames, validateToolDefinition } from "./registry.js";
 import { AGENT_TOOLS } from "./tools/index.js";
 import type { AgentMode, AnyAgentTool, ApiFlags, ToolSet } from "./types.js";
@@ -20,13 +24,18 @@ const toolset = (mode: AgentMode, rank: KnoxRank): ToolSet => registry.toolset(m
 const names = (list: readonly AnyAgentTool[]): string[] => list.map((tool) => tool.name).sort();
 const writes = (list: readonly AnyAgentTool[]) => list.filter((tool) => tool.risk !== "read");
 
+const ofAnArea = new Set(areaTools.map((tool) => tool.name));
+const core = (list: readonly AnyAgentTool[]) => list.filter((tool) => !ofAnArea.has(tool.name));
+
+/** the asker's own things, which are all that an answer may change */
 const OWN_THINGS = ["my_memory", "my_reminders"];
+const notOwn = (list: readonly AnyAgentTool[]): string[] => names(list).filter((name) => !PERSONAL_TOOLS.has(name));
 const RANKS: readonly KnoxRank[] = ["member", "dj", "mod", "admin", "owner"];
 
 describe("the tools ZARU has", () => {
-  it("are 79, each with its own name and a valid definition", () => {
-    expect(new Set(tools.map((tool) => tool.name)).size).toBe(79);
-    expect(tools).toHaveLength(79);
+  it("are 79 without the areas', each with its own name and a valid definition", () => {
+    expect(core(tools)).toHaveLength(79);
+    expect(new Set(tools.map((tool) => tool.name)).size).toBe(tools.length);
     expect(tools.flatMap((tool) => validateToolDefinition(tool).map((problem) => `${tool.name}: ${problem}`))).toEqual([]);
   });
 
@@ -49,13 +58,14 @@ describe("a member's turn", () => {
   it("writes nothing but the asker's own reminders and notes", () => {
     for (const rank of RANKS) {
       const set = toolset("answer", rank);
-      expect([rank, names(writes(set.tools))]).toEqual([rank, OWN_THINGS]);
+      expect([rank, names(core(writes(set.tools)))]).toEqual([rank, OWN_THINGS]);
+      expect([rank, notOwn(writes(set.tools))]).toEqual([rank, []]);
       expect(writes(set.tools).every((tool) => tool.targetRule === "self_only")).toBe(true);
     }
   });
 
   it("holds the same 19 tools for a member and a DJ", () => {
-    expect(names(toolset("answer", "member").tools)).toEqual(
+    expect(names(core(toolset("answer", "member").tools))).toEqual(
       ["server_overview", "list_channels", "channel_info", "who_can_see", "list_roles", "role_info", "member_info", "read_messages", "server_stats", "list_events", "find_command", "check_link", "server_faq", "staff_list", "my_status", "list_server_items", "voice_overview", ...OWN_THINGS].sort(),
     );
     expect(names(toolset("answer", "dj").tools)).toEqual(names(toolset("answer", "member").tools));
@@ -65,15 +75,18 @@ describe("a member's turn", () => {
 describe("a staff turn", () => {
   it("changes the server only from mod up", () => {
     const open = writes(tools).filter((tool) => !["mod", "admin", "owner"].includes(tool.minRank));
-    expect(names(open)).toEqual(OWN_THINGS);
-    expect(writes(tools).filter((tool) => tool.modes.includes("answer")).map((tool) => tool.name).sort()).toEqual(OWN_THINGS);
+    const inAnswers = writes(tools).filter((tool) => tool.modes.includes("answer"));
+    for (const list of [open, inAnswers]) {
+      expect(names(core(list))).toEqual(OWN_THINGS);
+      expect(notOwn(list)).toEqual([]);
+    }
     // someone below mod who lands in a staff turn finds no way to change anything either
-    for (const rank of ["member", "dj"] as const) expect(names(writes(toolset("agent", rank).tools))).toEqual(OWN_THINGS);
+    for (const rank of ["member", "dj"] as const) expect(notOwn(writes(toolset("agent", rank).tools))).toEqual([]);
   });
 
   it("grows with the rank, never the other way", () => {
     const [mod, admin, owner] = (["mod", "admin", "owner"] as const).map((rank) => new Set(names(toolset("agent", rank).tools)));
-    expect([mod!.size, admin!.size, owner!.size]).toEqual([52, 79, 79]);
+    expect((["mod", "admin", "owner"] as const).map((rank) => core(toolset("agent", rank).tools).length)).toEqual([52, 79, 79]);
     expect([...mod!].filter((name) => !admin!.has(name))).toEqual([]);
     for (const name of names(toolset("answer", "member").tools)) expect(admin!.has(name)).toBe(true);
   });

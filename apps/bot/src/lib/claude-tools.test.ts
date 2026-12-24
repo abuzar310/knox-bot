@@ -32,6 +32,7 @@ vi.mock("@anthropic-ai/sdk", async (original) => {
 });
 
 import Anthropic from "@anthropic-ai/sdk";
+import { logger } from "../logger.js";
 import { fallbackBlock, fakeStream, message, says, text, thinking, toolUse, webSearch, webSearchError } from "./agent/testing/fake-claude.js";
 import {
   ClaudeError,
@@ -45,10 +46,13 @@ import {
   costUsd,
   countToolTokens,
   currentApiFlags,
+  deepHelps,
   effortFor,
   modelFor,
+  setClaudeUsage,
   webSearchCostUsd,
   type ClaudeToolRequest,
+  type ClaudeUse,
 } from "./claude.js";
 
 const AI_KEYS = /^(CLAUDE_|AI_(?!SPEND_FILE))/;
@@ -93,6 +97,7 @@ function request(over: Partial<ClaudeToolRequest> = {}): ClaudeToolRequest {
     ladder: true,
     signal: new AbortController().signal,
     streamIdleMs: 45_000,
+    guildId: null,
     ...over,
   };
 }
@@ -134,6 +139,25 @@ describe("which model answers whom", () => {
   it("stays on Opus 5.5 when nothing is set", () => {
     expect(modelFor("agent", {})).toBe("claude-opus-5-5");
     expect(modelFor("answer", {})).toBe("claude-opus-5-5");
+  });
+
+  it("gives deep the staff's model: its own setting, then AGENT's, then PLAN's, then the one for every job", () => {
+    const env: Record<string, string> = { CLAUDE_MODEL: "claude-haiku-5-5", CLAUDE_EFFORT: "low", CLAUDE_CHAT_MODEL: "claude-opus-4-8", CLAUDE_CHAT_EFFORT: "max" };
+    expect([modelFor("deep", env), effortFor("deep", env)]).toEqual(["claude-haiku-5-5", "low"]);
+    Object.assign(env, { CLAUDE_PLAN_MODEL: "claude-sonnet-5-5", CLAUDE_PLAN_EFFORT: "high" });
+    expect([modelFor("deep", env), effortFor("deep", env)]).toEqual(["claude-sonnet-5-5", "high"]);
+    Object.assign(env, { CLAUDE_AGENT_MODEL: "claude-opus-5-5", CLAUDE_AGENT_EFFORT: "xhigh" });
+    expect([modelFor("deep", env), effortFor("deep", env)]).toEqual(["claude-opus-5-5", "xhigh"]);
+    Object.assign(env, { CLAUDE_DEEP_MODEL: "claude-fable-5-2", CLAUDE_DEEP_EFFORT: "max" });
+    expect([modelFor("deep", env), effortFor("deep", env)]).toEqual(["claude-fable-5-2", "max"]);
+    expect([modelFor("agent", env), modelFor("plan", env), modelFor("answer", env)]).toEqual(["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-4-8"]);
+    expect([modelFor("deep", {}), effortFor("deep", {})]).toEqual(["claude-opus-5-5", "medium"]);
+  });
+
+  it("has a deep answer to offer only when that is another model than the ordinary one", () => {
+    expect(deepHelps(OWNER_PC)).toBe(true);
+    expect(deepHelps({})).toBe(false);
+    expect(deepHelps({ ...OWNER_PC, CLAUDE_DEEP_MODEL: "claude-haiku-5-5" })).toBe(false);
   });
 });
 
@@ -192,6 +216,16 @@ describe("what a request sends", () => {
     await claudeToolRequest(request({ job: "answer" }));
     expect(sdk.calls[1]!.params.system[0].cache_control).toEqual({ type: "ephemeral" });
     expect(sdk.calls[1]!.params).not.toHaveProperty("thinking");
+  });
+
+  it("sends a deep answer on the staff's model with the staff's time, and the short cache of answers", async () => {
+    setEnv({ ...OWNER_PC, AI_DAILY_BUDGET_USD: "off", AI_CACHE_TTL: "1h" });
+    expect(currentApiFlags("deep")).toEqual({ strict: true, web: true, fallbacks: true });
+    await claudeToolRequest(request({ job: "deep", flags: currentApiFlags("deep") }));
+    const { params, options } = sdk.calls[0]!;
+    expect(params).toMatchObject({ model: "claude-sonnet-5-5", output_config: { effort: "medium" }, fallbacks: "default" });
+    expect(params.system[0].cache_control).toEqual({ type: "ephemeral" });
+    expect(options).toMatchObject({ timeout: 120_000, maxRetries: 1 });
   });
 
   it("streams every text block as one growing text, and names the blocks as they start", async () => {
@@ -418,6 +452,33 @@ describe("the day's budget", () => {
     expect([blockedFor("answer"), blockedFor("agent"), blockedFor("moderation"), blockedFor("chat")]).toEqual(["budget", "budget", "budget", "budget"]);
   });
 
+  it("stops deep answers at 50 %, while ordinary ones go on", async () => {
+    setEnv({ ...OWNER_PC, AI_DAILY_BUDGET_USD: "5" });
+    await spend(2.49);
+    expect([blockedFor("deep"), blockedFor("answer")]).toEqual([null, null]);
+    await expect(claudeToolRequest(request({ job: "deep" }))).resolves.toBeTruthy();
+    await spend(0.01);
+    expect([blockedFor("deep"), blockedFor("answer"), blockedFor("agent")]).toEqual(["reserve", null, null]);
+    expect(claudePausedUntil("deep")).toBe(Date.UTC(2099, 0, day + 1));
+    expect([claudeOnlyBusy("deep"), claudeOnlyBusy("answer")]).toEqual([false, true]);
+    sdk.calls.length = 0;
+    await expect(claudeToolRequest(request({ job: "deep" }))).rejects.toMatchObject({ reason: "budget" });
+    expect(sdk.calls).toHaveLength(0);
+    await expect(claudeToolRequest(request({ job: "answer" }))).resolves.toBeTruthy();
+    await spend(2.5);
+    expect(blockedFor("deep")).toBe("budget");
+  });
+
+  it("keeps the reserves of answers for deep ones, whatever they are set to, and its own part on top", async () => {
+    setEnv({ ...OWNER_PC, AI_DAILY_BUDGET_USD: "1", AI_STAFF_RESERVE: "0", AI_MODERATION_RESERVE: "0" });
+    await spend(0.84);
+    expect(blockedFor("deep")).toBeNull();
+    await spend(0.01);
+    expect([blockedFor("deep"), blockedFor("answer")]).toEqual(["reserve", null]);
+    setEnv({ ...OWNER_PC, AI_DAILY_BUDGET_USD: "off" });
+    expect(blockedFor("deep")).toBeNull();
+  });
+
   it("gives a pause time exactly when a job is blocked: the next UTC midnight", async () => {
     setEnv({ ...OWNER_PC, AI_DAILY_BUDGET_USD: "5" });
     await spend(3.5);
@@ -463,8 +524,183 @@ describe("the day's budget", () => {
 
   it("still answers the older jobs through askClaude", async () => {
     sdk.answer = () => fakeStream(says("four"));
-    const answer = await askClaude({ job: "plan", system: "s", user: "2+2", answerTokens: 100 });
+    const answer = await askClaude({ job: "plan", system: "s", user: "2+2", answerTokens: 100, guildId: null });
     expect(answer.text).toBe("four");
+  });
+});
+
+describe("the usage hook", () => {
+  const GUILD = "111111111111111111";
+  const OTHER = "222222222222222222";
+  let heard: ClaudeUse[] = [];
+  /** everything that waited goes to the listener, once */
+  const listen = () => setClaudeUsage((use) => void heard.push(use));
+  let day = 0;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.UTC(2098, 0, ++day, 12)));
+    listen();
+    heard = [];
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    setClaudeUsage(null);
+  });
+
+  const today = () => new Date().toISOString().slice(0, 10);
+  const all = (uses: ClaudeUse[], part: "calls" | "costUsd") => uses.reduce((sum, use) => sum + use[part], 0);
+
+  it("hears of a request with its server, job, model, tokens and cost", async () => {
+    sdk.answer = () => fakeStream(says("ok", { model: "claude-haiku-5-5", webSearches: 2, usage: { input_tokens: 1_000, output_tokens: 200, cache_read_input_tokens: 5_000, cache_creation_input_tokens: 300 } }));
+    const res = await claudeToolRequest(request({ job: "answer", guildId: GUILD }));
+    expect(heard).toEqual([{ day: today(), guildId: GUILD, job: "answer", model: "claude-haiku-5-5", calls: 1, input: 1_000, cacheRead: 5_000, cacheWrite: 300, output: 200, webSearches: 2, costUsd: res.costUsd }]);
+  });
+
+  it("hears of the older jobs too, whatever became of the answer", async () => {
+    sdk.answer = () => fakeStream(says("four"));
+    await askClaude({ job: "plan", system: "s", user: "2+2", answerTokens: 100, guildId: GUILD });
+    sdk.answer = () => fakeStream(message([], { stop: "refusal" }));
+    await expect(askClaude({ job: "scan", system: "s", user: "x", answerTokens: 100, guildId: null })).rejects.toMatchObject({ reason: "refusal" });
+    sdk.answer = () => fakeStream(says('{"a":', { stop: "max_tokens" }));
+    await expect(askClaude({ job: "plan", system: "s", user: "x", answerTokens: 100, schema: { type: "object" }, guildId: OTHER })).rejects.toMatchObject({ reason: "max_tokens" });
+    expect(heard.map((use) => [use.job, use.guildId, use.calls])).toEqual([["plan", GUILD, 1], ["scan", null, 1], ["plan", OTHER, 1]]);
+    expect(heard.every((use) => use.costUsd > 0)).toBe(true);
+  });
+
+  it("counts a call without a server as one for none", async () => {
+    const { guildId: _none, ...rest } = request();
+    await claudeToolRequest(rest as ClaudeToolRequest);
+    expect(heard[0]!.guildId).toBeNull();
+  });
+
+  const half = () => message([...webSearch("x", [{ url: "https://a.example" }]), text("half")], { usage: { input_tokens: 1_000_000, output_tokens: 1 } });
+
+  it("hears of an answer that broke off or was stopped, with what it had cost", async () => {
+    sdk.answer = () => fakeStream(new Anthropic.APIConnectionError({ message: "terminated" }), { partial: half() });
+    const err = await claudeToolRequest(request({ guildId: GUILD })).catch((e: ClaudeError) => e);
+    const stop = new AbortController();
+    sdk.answer = (_p, options) => fakeStream("hang", { signal: options.signal, aborted: () => new Anthropic.APIUserAbortError(), partial: half() });
+    const running = claudeToolRequest(request({ job: "deep", guildId: OTHER, signal: stop.signal })).catch(() => undefined);
+    setTimeout(() => stop.abort(), 5);
+    await running;
+    expect(heard).toHaveLength(2);
+    expect(heard[0]).toMatchObject({ guildId: GUILD, job: "agent", model: "claude-sonnet-5-5", calls: 1, input: 1_000_000, output: 1, webSearches: 1, costUsd: (err as ClaudeError).spent!.costUsd });
+    expect(heard[1]).toMatchObject({ guildId: OTHER, job: "deep", calls: 1, webSearches: 1 });
+  });
+
+  it("hears of a plan or scan that broke off as well, and so does the day's ledger", async () => {
+    const before = spent();
+    const ask = () => askClaude({ job: "scan", system: "s", user: "x", answerTokens: 100, guildId: GUILD });
+    const said = "x".repeat(4_000);
+    sdk.answer = () => fakeStream(new Anthropic.APIConnectionError({ message: "terminated" }), { partial: message([thinking(said), text(said)], { model: "claude-sonnet-5-5", usage: { input_tokens: 1_000, output_tokens: 1 } }) });
+    await expect(ask()).rejects.toMatchObject({ reason: "network" });
+    // 8,000 letters are about 2,000 tokens: more than Claude's own count had reached by then
+    const costs = costUsd("claude-sonnet-5-5", { input_tokens: 1_000, output_tokens: 2_000 });
+    expect(heard).toEqual([{ day: today(), guildId: GUILD, job: "scan", model: "claude-sonnet-5-5", calls: 1, input: 1_000, cacheRead: 0, cacheWrite: 0, output: 2_000, webSearches: 0, costUsd: costs }]);
+    expect(spent() - before).toBeCloseTo(costs, 9);
+    // nothing had come back yet, so nothing was billed
+    sdk.answer = () => fakeStream(new Anthropic.APIConnectionError({ message: "terminated" }));
+    await expect(ask()).rejects.toMatchObject({ reason: "network" });
+    expect(heard).toHaveLength(1);
+  });
+
+  it("hears once of a call that needed a second try, with both tries added up", async () => {
+    const answers = [() => fakeStream(new Anthropic.AnthropicError("Unable to parse tool parameter JSON"), { partial: half() }), () => fakeStream(says("ok", { usage: { input_tokens: 10, output_tokens: 20 } }))];
+    sdk.answer = () => answers.shift()!();
+    const res = await claudeToolRequest(request({ guildId: GUILD }));
+    expect(heard).toHaveLength(1);
+    expect(heard[0]).toMatchObject({ calls: 1, input: 1_000_010, output: 21, webSearches: 1, costUsd: res.costUsd });
+  });
+
+  it("puts a call that fell back under the model that answered, with the cost of both", async () => {
+    const iterations = [
+      { type: "message", model: "claude-sonnet-5-5", input_tokens: 1_000, output_tokens: 0 },
+      { type: "fallback_message", model: "claude-sonnet-5", input_tokens: 1_000, output_tokens: 1_000 },
+    ];
+    sdk.answer = () => fakeStream(message([fallbackBlock(), text("ok")], { model: "claude-sonnet-5", usage: { input_tokens: 2_000, output_tokens: 1_000, iterations } as never }));
+    const res = await claudeToolRequest(request({ guildId: GUILD }));
+    expect(heard).toEqual([expect.objectContaining({ model: "claude-sonnet-5", calls: 1, costUsd: res.costUsd })]);
+    expect(res.costUsd).toBeCloseTo(0.014, 6);
+  });
+
+  it("hears nothing of a call that cost nothing: a 400, a busy API, a job the budget stopped", async () => {
+    sdk.answer = () => fakeStream(badRequest("messages.0.content.0.image: could not process image"));
+    await expect(claudeToolRequest(request())).rejects.toBeInstanceOf(ClaudeError);
+    sdk.answer = () => fakeStream(new Anthropic.RateLimitError(429, undefined, "slow down", new Headers()));
+    await expect(claudeToolRequest(request())).rejects.toBeInstanceOf(ClaudeError);
+    setEnv({ ...OWNER_PC, AI_DAILY_BUDGET_USD: "0" });
+    await expect(claudeToolRequest(request())).rejects.toMatchObject({ reason: "budget" });
+    expect(heard).toEqual([]);
+  });
+
+  it("takes over the calls from before it was set, added up by day, server, job and model", async () => {
+    setClaudeUsage(null);
+    const before = spent();
+    const first = today();
+    sdk.answer = () => fakeStream(says("ok", { usage: { input_tokens: 100, output_tokens: 10 } }));
+    for (const guildId of [GUILD, GUILD, OTHER, null]) await claudeToolRequest(request({ guildId }));
+    await claudeToolRequest(request({ job: "answer", guildId: GUILD }));
+    sdk.answer = () => fakeStream(says("ok", { model: "claude-opus-5-5", usage: { input_tokens: 100, output_tokens: 10 } }));
+    await claudeToolRequest(request({ guildId: GUILD }));
+    const cost = spent() - before;
+    vi.setSystemTime(new Date(Date.UTC(2098, 0, ++day, 0, 0, 1)));
+    await claudeToolRequest(request({ guildId: GUILD }));
+    expect(heard).toEqual([]);
+
+    listen();
+    expect(heard.map((use) => [use.day, use.guildId, use.job, use.model, use.calls, use.input, use.output])).toEqual([
+      [first, GUILD, "agent", "claude-sonnet-5-5", 2, 200, 20],
+      [first, OTHER, "agent", "claude-sonnet-5-5", 1, 100, 10],
+      [first, null, "agent", "claude-sonnet-5-5", 1, 100, 10],
+      [first, GUILD, "answer", "claude-sonnet-5-5", 1, 100, 10],
+      [first, GUILD, "agent", "claude-opus-5-5", 1, 100, 10],
+      [today(), GUILD, "agent", "claude-opus-5-5", 1, 100, 10],
+    ]);
+    expect(all(heard.filter((use) => use.day === first), "costUsd")).toBeCloseTo(cost, 9);
+
+    // handed over once; from now on each call comes by itself
+    const taken = heard.length;
+    await claudeToolRequest(request({ guildId: GUILD }));
+    expect(heard).toHaveLength(taken + 1);
+    listen();
+    expect(heard).toHaveLength(taken + 1);
+  });
+
+  it("keeps at most 1,000 sums waiting: the oldest makes room, and one it has still grows", async () => {
+    setClaudeUsage(null);
+    for (let i = 0; i < 1_001; i++) await claudeToolRequest(request({ guildId: `g${i}` }));
+    await claudeToolRequest(request({ guildId: "g1" }));
+    listen();
+    expect(heard).toHaveLength(1_000);
+    expect(heard[0]).toMatchObject({ guildId: "g1", calls: 2 });
+    expect(heard.at(-1)).toMatchObject({ guildId: "g1000", calls: 1 });
+  });
+
+  it("answers all the same when the hook fails, says so once, and loses nothing", async () => {
+    const warned = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    setClaudeUsage((use) => {
+      use.calls = 99;
+      throw new Error("no room");
+    });
+    const before = spent();
+    const costs: number[] = [];
+    for (let i = 0; i < 3; i++) costs.push((await claudeToolRequest(request({ guildId: GUILD }))).costUsd);
+    await expect(askClaude({ job: "plan", system: "s", user: "x", answerTokens: 100, guildId: GUILD })).resolves.toMatchObject({ text: "hi" });
+    expect(warned).toHaveBeenCalledTimes(1);
+    listen();
+    expect(heard.map((use) => [use.job, use.calls])).toEqual([["agent", 3], ["plan", 1]]);
+    expect(heard[0]!.costUsd).toBeCloseTo(costs[0]! * 3, 9);
+    expect(all(heard, "costUsd")).toBeCloseTo(spent() - before, 9);
+  });
+
+  it("does not wait for a hook that takes its time", async () => {
+    setClaudeUsage((() => new Promise(() => undefined)) as () => void);
+    await expect(claudeToolRequest(request())).resolves.toMatchObject({ model: "claude-sonnet-5-5" });
+  });
+
+  it("is told in the same place as the ledger, which is the only one", () => {
+    expect(readFileSync(new URL("./claude.ts", import.meta.url), "utf8").match(/ledger\.add\(/g)).toHaveLength(1);
   });
 });
 
@@ -476,5 +712,7 @@ describe("countToolTokens", () => {
     expect(sdk.calls[0]!.params).toMatchObject({ model: "claude-haiku-5-5", tools: [own] });
     expect(sdk.calls[0]!.params.tools).toHaveLength(1);
     expect(spent()).toBe(before);
+    await countToolTokens("deep", [{ type: "text", text: "prompt" }], [own]);
+    expect(sdk.calls[1]!.params.model).toBe("claude-sonnet-5-5");
   });
 });
