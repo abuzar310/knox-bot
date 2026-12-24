@@ -61,7 +61,7 @@ export function preparedProblems(tool: AnyAgentTool, prepared: Prepared): string
   const { effect } = prepared;
   if (!effect) return [...problems, "no effect"];
   if (RISK_ORDER[prepared.risk] < RISK_ORDER[riskForEffect(effect)]) problems.push("risk below its effect");
-  if ((effect.punishes || effect.destroys || prepared.creates?.length) && !prepared.velocity?.length) problems.push("no velocity");
+  if ((effect.punishes || effect.destroys || prepared.creates?.some((made) => made.kind !== "thread")) && !prepared.velocity?.length) problems.push("no velocity");
   // the lines may name only some of it; one thread is all its line can stand for
   if (!effect.gains && effect.access.some((line) => isGainLine(line) && !/ in the thread <#\d+>$/.test(line))) problems.push("gives access without its fingerprint");
   if (/<@!?undefined>|undefined|\[object/.test(JSON.stringify([prepared.summary, prepared.warnings ?? [], effect.access]))) problems.push(`broken text: ${prepared.summary}`);

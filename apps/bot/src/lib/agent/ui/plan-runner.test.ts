@@ -4,7 +4,7 @@ import { resetBatchStateForTests, withGuildJob } from "../batch.js";
 import { ToolRefusal } from "../errors.js";
 import { stepEffect } from "../policy.js";
 import { createRegistry } from "../registry.js";
-import { resetRestGuardForTests } from "../rest-guard.js";
+import { INVALID_TRIP, noteRestResponse, resetRestGuardForTests } from "../rest-guard.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, fakeTool, type World } from "../testing/fakes.js";
 import type { AnyAgentTool, NewPlan, PlannedStep, PlanRecord, Prepared, ToolContext } from "../types.js";
@@ -29,6 +29,9 @@ const poke = (over: Partial<AnyAgentTool> = {}): AnyAgentTool =>
     undo: async () => ({ ok: true, summary: "unpoked" }),
     ...over,
   });
+
+/** as mass_role and purge_messages do, it works through a list of ids fixed on its card */
+const massPoke = (over: Partial<AnyAgentTool> = {}): AnyAgentTool => poke({ name: "fake_mass", bindsIds: true, recheck: async (prepared) => prepared, ...over });
 
 const use = (...tools: AnyAgentTool[]): void => setAgentRuntime({ registry: createRegistry(tools, { env: {} }), store: w.store });
 
@@ -55,6 +58,7 @@ const stepOf = (n: number, id: string, prepared: Partial<Prepared> = {}): Planne
   prepared: { input: { id }, summary: `poke ${id}`, risk: "low", targets: [{ kind: "zaru_row", id, label: id }], effect: stepEffect({}), ...prepared },
   why: "forced",
 });
+const massStep = (n: number, id: string, count: number): PlannedStep => ({ ...stepOf(n, id, { count, risk: "confirm" }), tool: "fake_mass" });
 let plans = 0;
 /** a plan with its card posted in #general, as a finished turn leaves it */
 async function card(steps: PlannedStep[], over: Partial<NewPlan> = {}): Promise<{ plan: PlanRecord; message: Message }> {
@@ -279,10 +283,44 @@ describe("Approve", () => {
     expect(runningPlan(w.guild.id, plan.id)).toBeNull();
   });
 
+  it("says who stopped a mass step that was the last one", async () => {
+    let release: (() => void) | null = null;
+    use(
+      massPoke({
+        execute: async () => {
+          await new Promise<void>((resolve) => (release = resolve));
+          return { ok: true, summary: "poked 2 of 8 members (6 not changed: stopped)" };
+        },
+      }),
+    );
+    const { plan, message } = await card([massStep(1, "mass", 8)]);
+    const work = approve(w.members.mod, message, plan.id);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    runningPlan(w.guild.id, plan.id)!.controller.abort(stopReason(w.members.admin.id));
+    release!();
+    await work;
+    const by = `<@${w.members.admin.id}> pressed Stop. What was done stays done.`;
+    expect(lastCard().embeds[0].description).toMatch(new RegExp(`^${by}\n\n1\\. ✅ poked 2 of 8 members`));
+    expect(w.discord.postsIn(w.channels.log.id)[0].embeds[0].description).toContain(by);
+  });
+
+  it("keeps a card for later while ZARU's AI may not call Discord", async () => {
+    const { plan, message } = await card([stepOf(1, "a")]);
+    for (let i = 0; i < INVALID_TRIP; i++) noteRestResponse(403);
+    expect(await approve(w.members.mod, message, plan.id)).toEqual([expect.stringMatching(/^Discord is refusing a lot of requests.*AI actions resume <t:\d+:R>\.$/)]);
+    expect(ran).toEqual([]);
+    expect(edits()).toEqual([]);
+    expect(await stored(plan)).toMatchObject({ status: "pending" });
+    resetRestGuardForTests();
+    expect(await approve(w.members.mod, message, plan.id)).toEqual([]);
+    expect(ran).toEqual(["a"]);
+  });
+
   it("ends at once when Stop came just before the wait for another job", async () => {
+    use(massPoke());
     let free = (): void => undefined;
     void withGuildJob(w.guild.id, () => new Promise<void>((resolve) => (free = resolve)));
-    const { plan, message } = await card([stepOf(1, "a", { count: 2 })]);
+    const { plan, message } = await card([massStep(1, "a", 2)]);
     vi.spyOn(w.store.holds, "active").mockImplementationOnce(async () => {
       runningPlan(w.guild.id, plan.id)!.controller.abort(stopReason(w.members.mod.id));
       return null;
@@ -293,14 +331,24 @@ describe("Approve", () => {
     free();
   });
 
+  it("doesn't wait with a step that touches many things but isn't a mass job: a lockdown", async () => {
+    let free = (): void => undefined;
+    const job = withGuildJob(w.guild.id, () => new Promise<void>((resolve) => (free = resolve)));
+    const { plan, message } = await card([stepOf(1, "lockdown", { count: 40 })]);
+    const work = approve(w.members.mod, message, plan.id);
+    await vi.waitFor(() => expect(ran).toEqual(["lockdown"]));
+    free();
+    await Promise.all([work, job]);
+    expect(lastCard().embeds[0].title).toBe("Done");
+  });
+
   it("queues only mass plans behind the server's running job, and Stop works while one waits", async () => {
+    use(poke(), massPoke());
     let free = (): void => undefined;
     const job = withGuildJob(w.guild.id, () => new Promise<void>((resolve) => (free = resolve)));
     const urgent = await card([stepOf(1, "urgent")]);
     await approve(w.members.mod, urgent.message, urgent.plan.id);
-    expect(ran).toEqual(["urgent"]);
-
-    const mass = await card([stepOf(1, "mass", { count: 40, risk: "confirm" })]);
+    const mass = await card([massStep(1, "mass", 40)]);
     const work = approve(w.members.mod, mass.message, mass.plan.id);
     await vi.waitFor(() => expect(edits().at(-1)?.embeds[0].description).toMatch(/Waiting for another big job/));
     expect(ran).toEqual(["urgent"]);

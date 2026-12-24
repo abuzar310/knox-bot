@@ -225,11 +225,20 @@ function lackingLine(tool: AnyAgentTool, prepared: Prepared | null, ctx: ToolCon
 
 type Failure = { code: RefusalCode | null; reason: string; candidates: Array<{ id: string; label: string }> };
 
+const UNREACHABLE = "I can't reach something I need right now; try again in a minute.";
+
+/** from the database's driver or the system, whose text is for the log only. Discord's codes are numbers, discord.js's own are CamelCase */
+function isSystemError(err: unknown): boolean {
+  const { name, code } = (err ?? {}) as { name?: unknown; code?: unknown };
+  return name === "PostgresError" || (typeof code === "string" && /^[A-Z0-9_]+$/.test(code));
+}
+
 /** any error as a line the asker can read; a surprise is logged with its details */
 function failureOf(err: unknown, tool: AnyAgentTool, prepared: Prepared | null, ctx: ToolContext): Failure {
   if (err instanceof ToolRefusal) return { code: err.code, reason: err.reason, candidates: err.candidates.map((c) => ({ id: c.id, label: c.label })) };
   if (isDiscordPermissionError(err)) return { code: "bot_permission", reason: lackingLine(tool, prepared, ctx), candidates: [] };
   ctx.log.warn({ err, tool: tool.name }, "agent step failed");
+  if (isSystemError(err)) return { code: null, reason: UNREACHABLE, candidates: [] };
   return { code: null, reason: cut(botPermissionLine(err).replace(/\s+/g, " "), 300) || "failed", candidates: [] };
 }
 
@@ -673,7 +682,7 @@ async function runWrite(input: { tool: AnyAgentTool; ctx: ToolContext; prepared:
   }
   const access = ok ? (prepared.effect?.access ?? []) : [];
   return {
-    executed: { step: ctx.step, tool: tool.name, summary: prepared.summary, ok, line, actionId, undoable: actionId !== null && undoPlan !== null, ...(access.length ? { access: [...access] } : {}) },
+    executed: { step: ctx.step, tool: tool.name, summary: prepared.summary, ok, line, actionId, undoable: actionId !== null && undoPlan !== null, ...(access.length ? { access: [...access] } : {}), ...(ok && outcome?.personal ? { personal: true as const } : {}) },
     outcome,
     riskRose: false,
   };

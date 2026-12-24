@@ -13,8 +13,6 @@ import { autoSetup } from "../modules/community/lib/auto-setup.js";
 import { applyTidy } from "../lib/server-tidy.js";
 import { AGENT_PREFIX, handleAssistantButton } from "./assistant-buttons.js";
 import { agentReady } from "../lib/agent/entry.js";
-import { agentEnabledFor } from "../lib/agent/flags.js";
-import { agentRuntime } from "../lib/agent/runtime.js";
 import { VC_PREFIX, handleVoiceButton } from "../lib/temp-voice.js";
 import { BJ_PREFIX, handleBlackjackButton } from "../modules/levels/lib/blackjack.js";
 import { HLO_PREFIX, handleHigherLowerButton } from "../modules/levels/lib/higher-lower.js";
@@ -27,15 +25,6 @@ import { APPEAL_OPEN_ID, isAppealButton, openAppealForm, startDecision } from ".
 
 /** the cards and answers of ZARU's AI */
 const AI_BUTTONS = "knox:ai:";
-const AI_APPROVE = `${AI_BUTTONS}ok:`;
-
-/** this card is staff work. What only takes ZARU's changes back, or only concerns the member who asked, is not */
-async function isStaffCard(guildId: string | null, planId: string): Promise<boolean> {
-  const plan = guildId ? await agentRuntime()?.store.plans.get(guildId, planId) : null;
-  if (!plan) return false;
-  const { isPersonal } = await import("../lib/agent/ui/cards.js");
-  return !plan.steps.every((step) => step.undoOf !== undefined || isPersonal(step.tool));
-}
 
 export async function handleKnoxButton(interaction: ButtonInteraction, client: KnoxClient) {
   const id = interaction.customId;
@@ -43,11 +32,6 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
   if (id.startsWith(AI_BUTTONS)) {
     if (!agentReady()) {
       await interaction.reply({ content: "ZARU's AI is off right now, so this button does nothing. Try again later.", ephemeral: true });
-      return;
-    }
-    // a card can be older than the switch
-    if (id.startsWith(AI_APPROVE) && !agentEnabledFor("agent") && (await isStaffCard(interaction.guildId, id.slice(AI_APPROVE.length)))) {
-      await interaction.reply({ content: "ZARU's AI does no staff work right now, so this card can't be approved.", ephemeral: true });
       return;
     }
     const { handleAgentButton } = await import("../lib/agent/ui/buttons.js");

@@ -111,14 +111,13 @@ export async function finishGiveaway(client: KnoxClient, id: number): Promise<Fi
   announceTries.delete(id);
 
   // winners leave the pool, so a reroll picks someone new (still weighted by bonus entries). Removed in the database
-  // rather than written back from this draw's copy, so a reroll that ran during the send keeps its own removal
-  if (winners.length) {
-    await client.db
-      .update(giveaways)
-      .set({ entries: entriesWithout(winners) })
-      .where(eq(giveaways.id, id))
-      .catch((err) => logger.warn({ err, giveawayId: id }, "couldn't take the winners out of the giveaway pool"));
-  }
+  // rather than written back from this draw's copy, so a reroll that ran during the send keeps its own removal.
+  // One ended early keeps the time it really ended: a reroll is for the channel's last one
+  await client.db
+    .update(giveaways)
+    .set({ endsAt: sql`least(${giveaways.endsAt}, now())`, ...(winners.length ? { entries: entriesWithout(winners) } : {}) })
+    .where(eq(giveaways.id, id))
+    .catch((err) => logger.warn({ err, giveawayId: id }, "couldn't store when the giveaway ended, or take its winners out of the pool"));
 
   // the Join button on the original post goes grey so nobody taps a finished giveaway
   const original = await channel.messages.fetch(row.messageId).catch(() => null);

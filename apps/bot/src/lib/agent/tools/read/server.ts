@@ -186,7 +186,7 @@ const listEvents = readTool<{ include_past: boolean }>({
   name: "list_events",
   group: "lookup",
   description:
-    "What's coming up here: Discord scheduled events (time, place, how many are interested), active giveaways and the lottery; staff also see ZARU's scheduled posts. Times are Discord timestamps that show in each reader's own time zone.",
+    "What's coming up here: Discord scheduled events (time, place, how many are interested), active giveaways and the lottery; staff also see ZARU's scheduled posts. Regular events are often written down only in the server's knowledge: call server_faq in the same step. Times are Discord timestamps that show in each reader's own time zone.",
   inputSchema: toolSchema({ include_past: p.bool("true = also events and giveaways that are over, as far as they are still known") }),
   input: z.object({ include_past: z.boolean() }).strict(),
   modes: BOTH_MODES,
@@ -202,9 +202,10 @@ const listEvents = readTool<{ include_past: boolean }>({
         if (err instanceof ToolRefusal) return null;
         throw err;
       }),
-      optional(ctx, "giveaways", db.select().from(giveaways).where(eq(giveaways.guildId, guildId)).orderBy(desc(giveaways.endsAt)).limit(100), []),
-      optional(ctx, "the lottery", db.select().from(lotteries).where(eq(lotteries.guildId, guildId)), []),
-      staff ? optional(ctx, "scheduled posts", db.select().from(scheduledPosts).where(eq(scheduledPosts.guildId, guildId)).orderBy(scheduledPosts.nextRunAt).limit(50), []) : Promise.resolve([]),
+      // null = couldn't be read, which the answer says: "no giveaways" would be a guess
+      optional(ctx, "giveaways", db.select().from(giveaways).where(eq(giveaways.guildId, guildId)).orderBy(desc(giveaways.endsAt)).limit(100), null),
+      optional(ctx, "the lottery", db.select().from(lotteries).where(eq(lotteries.guildId, guildId)), null),
+      staff ? optional(ctx, "scheduled posts", db.select().from(scheduledPosts).where(eq(scheduledPosts.guildId, guildId)).orderBy(scheduledPosts.nextRunAt).limit(50), null) : Promise.resolve([]),
       placeNames(ctx),
     ]);
     const places = new Places(ctx);
@@ -214,8 +215,8 @@ const listEvents = readTool<{ include_past: boolean }>({
     const people = new Set<string>();
 
     const events: JsonObject[] = [];
-    const known = [...(scheduled?.values() ?? [])].sort((a, b) => (a.scheduledStartTimestamp ?? 0) - (b.scheduledStartTimestamp ?? 0));
-    for (const event of known) {
+    const dated = [...(scheduled?.values() ?? [])].sort((a, b) => (a.scheduledStartTimestamp ?? 0) - (b.scheduledStartTimestamp ?? 0));
+    for (const event of dated) {
       if (events.length >= MAX_EVENTS) break;
       const over = event.status === GuildScheduledEventStatus.Completed || event.status === GuildScheduledEventStatus.Canceled;
       if (over && !input.include_past) continue;
@@ -243,7 +244,7 @@ const listEvents = readTool<{ include_past: boolean }>({
     }
 
     const gifted: JsonObject[] = [];
-    const giftRows = ofGuild(ctx, gifts);
+    const giftRows = ofGuild(ctx, gifts ?? []);
     const running = giftRows.filter((row) => !row.ended).sort((a, b) => a.endsAt.getTime() - b.endsAt.getTime());
     const ended = input.include_past ? giftRows.filter((row) => row.ended).sort((a, b) => b.endsAt.getTime() - a.endsAt.getTime()).slice(0, MAX_ENDED_GIVEAWAYS) : [];
     for (const row of [...running.slice(0, MAX_EVENTS), ...ended]) {
@@ -267,7 +268,7 @@ const listEvents = readTool<{ include_past: boolean }>({
       );
     }
 
-    const pot = ofGuild(ctx, lottery)[0];
+    const pot = ofGuild(ctx, lottery ?? [])[0];
     const drawnIn = pot?.channelId ? await find(pot.channelId) : null;
     if (drawnIn) places.add(drawnIn);
     const draw = pot
@@ -275,7 +276,7 @@ const listEvents = readTool<{ include_past: boolean }>({
       : null;
 
     const planned: JsonObject[] = [];
-    for (const row of ofGuild(ctx, posts).sort((a, b) => a.nextRunAt.getTime() - b.nextRunAt.getTime()).slice(0, MAX_EVENTS)) {
+    for (const row of ofGuild(ctx, posts ?? []).sort((a, b) => a.nextRunAt.getTime() - b.nextRunAt.getTime()).slice(0, MAX_EVENTS)) {
       const channel = await find(row.channelId);
       if (!channel) continue;
       places.add(channel);
@@ -286,9 +287,25 @@ const listEvents = readTool<{ include_past: boolean }>({
 
     const upcoming = events.filter((event) => event.status === EVENT_STATUS[GuildScheduledEventStatus.Scheduled] || event.status === EVENT_STATUS[GuildScheduledEventStatus.Active]).length;
     const live = gifted.filter((row) => !row.over).length;
+    const known = [
+      ...(scheduled ? [`${count(upcoming, "event")} coming up or happening`] : []),
+      ...(gifts ? [count(live, "active giveaway")] : []),
+      ...(draw ? ["a lottery"] : []),
+      ...(staff && posts ? [`${count(planned.length, "scheduled post")} (staff only)`] : []),
+    ];
+    const unread = [...(scheduled ? [] : ["Discord's events"]), ...(gifts ? [] : ["the giveaways"]), ...(lottery ? [] : ["the lottery"]), ...(posts ? [] : ["the scheduled posts"])];
     return found({
-      summary: `${count(upcoming, "event")} coming up or happening, ${count(live, "active giveaway")}${draw ? " and a lottery" : ""}${staff ? `, plus ${count(planned.length, "scheduled post")} (staff only)` : ""}.${scheduled ? "" : " I couldn't read Discord's events right now."} Copy the timestamps as they are.`,
-      data: { events, giveaways: gifted, lottery: draw, ...(staff ? { scheduledPosts: planned } : {}), ...(scheduled ? {} : { eventsUnavailable: true }) },
+      summary: `${unread.length ? `I couldn't read ${unread.join(", ")} right now, so there may be some. ` : ""}${known.length ? `${known.join(", ")}. ` : ""}Copy the timestamps as they are.`,
+      data: {
+        events,
+        giveaways: gifted,
+        lottery: draw,
+        ...(staff ? { scheduledPosts: planned } : {}),
+        ...(scheduled ? {} : { eventsUnavailable: true }),
+        ...(gifts ? {} : { giveawaysUnavailable: true }),
+        ...(lottery ? {} : { lotteryUnavailable: true }),
+        ...(posts ? {} : { scheduledPostsUnavailable: true }),
+      },
       untrusted: [...blocksOf("other", texts), ...lines.blocks(), ...peopleBlock(ctx, cachedMembers(ctx, people))],
       places,
       open: places.allPublic(),
@@ -474,7 +491,13 @@ const itemsBase = readTool<ItemsInput>({
     requireKind(input.kind, ctx);
     const places = new Places(ctx);
     const lines = new NameLines(await placeNames(ctx));
-    const query = flat(input.query, 100).toLowerCase().replace(/^<(?:@!?|#|a?:\w+:)(\d+)>$/, "$1");
+    // a mention, an invite link, "@name" and ":emoji:" are how people write what is looked for
+    const query = flat(input.query, 100)
+      .toLowerCase()
+      .replace(/^<(?:@!?|#|a?:\w+:)(\d+)>$/, "$1")
+      .replace(/^(?:https?:\/\/)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com\/invite)\//, "")
+      .replace(/^[@#]/, "")
+      .replace(/^:(\w+):$/, "$1");
     const listed = await itemsOf(input.kind, query, ctx, places, lines);
     const [one, many] = ITEM_WORDS[input.kind];
     const more = listed.total - listed.rows.length;
@@ -525,7 +548,7 @@ const staffList = readTool<Record<string, never>>({
   name: "staff_list",
   group: "lookup",
   description:
-    "Who the staff are (by ZARU rank and role) and how members can reach them: the ticket panel, modmail, the appeal channel. Use it when someone needs a human, asks who the mods are, or asks for something only staff can do. Name people as <@id>, not as counts.",
+    "Who the staff are (by ZARU rank and role) and how members reach them here; tickets, modmail or an appeal channel exist only if the result names them. Use it when someone needs a human, asks who the mods are, or asks for something only staff can do. Name people as <@id>, not as counts.",
   inputSchema: toolSchema({}),
   input: z.object({}).strict(),
   modes: BOTH_MODES,
@@ -575,7 +598,7 @@ const staffList = readTool<Record<string, never>>({
     ];
     const total = STAFF_RANKS.reduce((sum, rank) => sum + (byRank.get(rank)?.length ?? 0), 0);
     return found({
-      summary: `${count(total, "person", "people")} on staff${mapped.length ? "" : " (no staff roles are mapped in ZARU, so this goes by Discord permissions)"}. Members reach them this way: ${ways.length ? ways.join("; ") : "mention a mod; no tickets, modmail or appeal channel is set up"}.`,
+      summary: `${count(total, "person", "people")} on staff${mapped.length ? "" : " (no staff roles are mapped in ZARU, so this goes by Discord permissions)"}. Members reach them this way: ${ways.length ? ways.join("; ") : "mention a mod or send one a direct message"}.`,
       data: { staff, humanRoute: { tickets: hasTickets, modmail: hasModmail, modmailChannelId: modmail?.id ?? null, appealChannelId: appeal?.id ?? null } },
       untrusted: peopleBlock(ctx, people),
       places,

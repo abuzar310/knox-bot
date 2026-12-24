@@ -1,7 +1,8 @@
 import { ChannelType, GuildScheduledEventEntityType } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
-import { ZARU_PERMS } from "../../testing/fakes.js";
+import { ZARU_PERMS, contextFor } from "../../testing/fakes.js";
+import { createEvent } from "./events.js";
 import { contentWorld, perform, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
 
 let w: ContentWorld;
@@ -39,6 +40,27 @@ describe("create_event", () => {
     expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: false, error: expect.stringContaining("already started") });
     w.events.clear();
     expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: false, error: expect.stringContaining("already gone") });
+  });
+
+  it("leaves an event alone that someone changed since", async () => {
+    const done = await perform(w, "create_event", w.members.admin, event());
+    const row = [...w.events.values()][0]!;
+    for (const change of [{ name: "Movie night" }, { description: "Bring a chair" }, { description: null }, { scheduled_start_time: inHours(6) }]) {
+      const before = { ...row };
+      Object.assign(row, change);
+      expect(await press(w, done.row!.id, w.members.admin), JSON.stringify(change)).toMatchObject({ ok: false, error: expect.stringContaining("someone changed that event") });
+      Object.assign(row, before);
+    }
+    // Discord keeps whole seconds, and says "no description" in two ways
+    row.scheduled_start_time = new Date(Date.parse(row.scheduled_start_time) + 400).toISOString();
+    expect(await press(w, done.row!.id, w.members.admin)).toMatchObject({ ok: true });
+    const plain = await perform(w, "create_event", w.members.admin, event({ name: "Plain", description: "" }));
+    [...w.events.values()].at(-1)!.description = "";
+    expect(await press(w, plain.row!.id, w.members.admin)).toMatchObject({ ok: true });
+    // an action from before the name was written down is still undone
+    row.name = "Movie night";
+    const old = { eventId: row.id, startAt: row.scheduled_start_time };
+    expect((await createEvent.prepareUndo!(old, await contextFor(w, w.members.admin))).targets).toEqual([expect.objectContaining({ id: row.id })]);
   });
 
   it("checks Create Events for the asker and for ZARU, not Manage Events", async () => {

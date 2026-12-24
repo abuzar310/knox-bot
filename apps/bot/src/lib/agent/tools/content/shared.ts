@@ -14,7 +14,7 @@ import { ToolRefusal } from "../../errors.js";
 import { checkPostText, missingPermsLine, requireChannelPerms } from "../../gate.js";
 import { logChannelReached, stepEffect } from "../../policy.js";
 import { discordCode, resolveChannel, targetOf, type ChannelKind } from "../../resolve.js";
-import { cleanText, cut, label } from "../../sanitize.js";
+import { cleanText, cut, label, quoted } from "../../sanitize.js";
 import type { CreatedKind, JsonObject, JsonValue, PermissionKey, Prepared, TargetRef, ToolContext, ToolOutcome, UndoPlan } from "../../types.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 
@@ -43,11 +43,6 @@ export function placeTarget(what: string, channel: GuildBasedChannel): TargetRef
 /** a short, stable stand-in for a text inside an id */
 export function shortHash(text: string): string {
   return createHash("sha256").update(text).digest("hex").slice(0, 16);
-}
-
-/** a raw id the model wrote must be one this turn saw in a trusted place (the rule core's resolvers apply) */
-export function requireSeenId(ctx: ToolContext, id: string): void {
-  if (ctx.seenIds && !ctx.seenIds.has(id)) throw new ToolRefusal("not_found", "I haven't seen that id in this conversation; look it up by name first.");
 }
 
 // ───────────────────────────────────────────────────────────── permissions and channels
@@ -140,6 +135,17 @@ export function parseWhen(raw: string, what: string): Date {
 
 export function stamp(at: Date | number, style: "f" | "F" | "R" | "t" = "f"): string {
   return `<t:${Math.floor((typeof at === "number" ? at : at.getTime()) / 1000)}:${style}>`;
+}
+
+/** the link to a message in this server, for the lines that say which one a step is about */
+export function linkTo(ctx: ToolContext, channelId: string, messageId: string): string {
+  return `https://discord.com/channels/${ctx.guild.id}/${channelId}/${messageId}`;
+}
+
+/** where a picture's link leads, for the person approving it: the host and the path, not the long rest behind the "?" */
+export function shownLink(link: string): string {
+  const url = new URL(link);
+  return quoted(`${url.host}${url.pathname}`, 120);
 }
 
 export function plural(n: number, word: string): string {

@@ -2,14 +2,13 @@
 // and everything heavier is imported in here, inside one try: whatever is missing or broken is logged once, the runtime
 // stays unset, and every entry point keeps answering the way it did before the AI brain. Only a database that doesn't
 // answer yet is worth waiting for: the PC may start ZARU before its network is up.
-import { and, eq, isNull, lt, sql } from "drizzle-orm";
-import type { Message } from "discord.js";
+import { sql } from "drizzle-orm";
 import type { KnoxClient } from "../../client.js";
 import { logger } from "../../logger.js";
 import { loadAgentTurn } from "./entry.js";
 import { agentEnabledFor, agentFlag } from "./flags.js";
 import { agentRuntime, setAgentRuntime } from "./runtime.js";
-import type { ActionRow, AgentMode, AgentRuntime, AnyAgentTool } from "./types.js";
+import type { AnyAgentTool } from "./types.js";
 
 const PROBE_MS = 15_000;
 /** after a table check without an answer: how long to wait before the next one, and the last of these from then on */
@@ -76,65 +75,9 @@ export async function initAgentRuntime(client: KnoxClient, waits: readonly numbe
   }
 }
 
-// ───────────────────────────────────────────────────────────── what the last run left open
-
-type CutOff = { turnId: string; mode: string; guildId: string; channelId: string; messageId: string };
-
-/** the messages of turns that were still running when the process ended */
-async function cutOffAnswers(client: KnoxClient, startedAt: Date): Promise<CutOff[]> {
-  const { aiTurnMessages, aiTurns } = (await import("./store-db.js")).agentTables;
-  // stored times are the database's, and this PC may be fast or slow
-  const before = sql`now() - ${Date.now() - startedAt.getTime()}::float8 * interval '1 millisecond'`;
-  return client.db
-    .select({ turnId: aiTurns.id, mode: aiTurns.mode, guildId: aiTurns.guildId, channelId: aiTurnMessages.channelId, messageId: aiTurnMessages.messageId })
-    .from(aiTurns)
-    .innerJoin(aiTurnMessages, eq(aiTurnMessages.turnId, aiTurns.id))
-    .where(and(isNull(aiTurns.status), lt(aiTurns.createdAt, before)));
-}
-
-/** the message of a cut-off turn says so, and what the turn had already done, with its Undo; nothing else would ever finish it */
-async function closeCutOff(client: KnoxClient, { store }: AgentRuntime, cutOff: CutOff): Promise<void> {
-  const [{ INTERRUPTED }, cards, { canUndoNow }] = await Promise.all([loadAgentTurn(), import("./ui/cards.js"), import("./ui/undo-runner.js")]);
-  const { turnId, guildId } = cutOff;
-  const guild = client.guilds.cache.get(guildId);
-  const message = guild && (await cards.findMessage(guild, cutOff.channelId, cutOff.messageId));
-  if (!message || !unfinished(message, cutOff.mode as AgentMode, cards.stopButtonId("t", turnId))) return;
-
-  const rows = (await store.actions.recent(guildId, { turnId, limit: 50 })).filter((row) => row.planId === null);
-  const steps = rows.reverse().map((row) => ({ step: row.step, tool: row.tool, summary: row.summary, ok: worked(row), line: lineOf(row), actionId: row.id, undoable: canUndoNow(row) }));
-  const done = cards.doneBlock(steps, { turnId, color: await cards.cardColor(client, guildId) });
-  await cards.editMessage(message, ({ content }) => {
-    // status lines go; the part of an answer that was written stays
-    const written = content.split("\n").every((line) => line.startsWith("-# ")) ? "" : content.replace(/\n-# …$/, "");
-    return { content: written ? `${written}\n-# ${INTERRUPTED}` : INTERRUPTED, embeds: done ? [done.embed] : [], components: cards.rowsOf(done?.buttons ?? []), allowedMentions: cards.NO_PINGS };
-  });
-}
-
-/** a staff turn's live message has its Stop button until the answer or card takes its place; an answer's has no buttons and no embeds yet */
-function unfinished(message: Message, mode: AgentMode, stopId: string): boolean {
-  if (mode === "agent") return message.components.some((row) => "components" in row && row.components.some((c) => "customId" in c && c.customId === stopId));
-  return !message.components.length && !message.embeds.some((embed) => embed.data.type === "rich");
-}
-
-/** "undo": a step that took an earlier one back */
-const worked = ({ status }: ActionRow): boolean => status === "done" || status === "undo";
-
-function lineOf(row: ActionRow): string {
-  if (worked(row)) return `✅ ${row.summary}`;
-  // failInterrupted has closed what was still running, and nobody knows how far that got
-  return row.error === "interrupted by a restart" ? `❔ ${row.summary}: this may or may not have happened, so check it before asking again` : `❌ ${row.summary}: ${row.error ?? "it failed"}`;
-}
-
 /** once, when the AI is ready: whatever was running before `startedAt` was cut off by a restart, and says so */
 export async function recoverAgent(client: KnoxClient, startedAt: Date): Promise<void> {
-  const runtime = agentRuntime();
-  if (!runtime) return;
-  // looked up first: recoverAfterRestart marks these turns as over
-  const cutOff = await cutOffAnswers(client, startedAt).catch((err: unknown) => {
-    logger.warn({ err }, "answers a restart cut off could not be looked up");
-    return [];
-  });
+  if (!agentRuntime()) return;
   const { recoverAfterRestart } = await import("./ui/recover.js");
   await recoverAfterRestart(client, startedAt);
-  for (const answer of cutOff) await closeCutOff(client, runtime, answer).catch((err: unknown) => logger.warn({ err, turnId: answer.turnId }, "an answer a restart cut off could not be closed"));
 }

@@ -10,10 +10,10 @@ import { checkPostText, commandFamily } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveChannel } from "../../resolve.js";
-import { quoted } from "../../sanitize.js";
+import { oneLine, quoted } from "../../sanitize.js";
 import type { ActionType } from "../../../assistant/actions.js";
 import type { AgentTool, JsonObject, Prepared, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { TEXT_KINDS, driftSince, legacy, plural, readUndo, requireLatest, settingTarget } from "./shared.js";
+import { TEXT_KINDS, driftSince, legacy, plural, readUndo, requireLatest, settingTarget, shownLink } from "./shared.js";
 
 // ───────────────────────────────────────────────────────────── server_setting
 
@@ -89,6 +89,12 @@ function shown(setting: ServerSetting, value: string | null): string {
   if (value === null) return "none";
   if (isLevel(setting)) return levelName(setting, value);
   return setting.endsWith("_channel") ? `<#${value}>` : quoted(value);
+}
+
+/** the asker's own attached picture, or where on the web it comes from */
+function iconSource(ctx: ToolContext, value: string): string {
+  const own = ctx.attachments.some((a) => a.authorId === ctx.asker.userId && a.url === value);
+  return own ? "your attached picture" : `the picture at ${shownLink(value)}`;
 }
 
 const serverTarget = (ctx: ToolContext, setting: ServerSetting) => settingTarget(ctx, `server:${setting}`, LABEL[setting]);
@@ -175,7 +181,7 @@ export const serverSetting: AgentTool<ServerSettingInput, ServerSettingPlan> = {
     const effect = effectFor(setting, now, value);
     return {
       input: { setting, value, before },
-      summary: setting === "icon" ? `change the server icon` : `set the ${LABEL[setting]} to ${shown(setting, value)}${isLevel(setting) ? ` (now ${shown(setting, now)})` : ""}`,
+      summary: setting === "icon" ? `change the server icon to ${iconSource(ctx, value)}` : `set the ${LABEL[setting]} to ${shown(setting, value)}${isLevel(setting) ? ` (now ${shown(setting, now)})` : ""}`,
       risk: effect.raises ? "low" : "confirm",
       targets: [serverTarget(ctx, setting)],
       ...(setting === "name" ? { text: value } : {}),
@@ -234,6 +240,8 @@ const wordsUndo = z.object({ add: wordList, drop: wordList }).strict();
 const MAX_SHOWN = 20;
 
 const currentWords = (ctx: ToolContext) => normalizeWords(ctx.settings.moderation.blockedWords);
+/** the entries a word to remove means: itself, or the same word saved with stars around it (*word*) */
+const entriesFor = (now: readonly string[], word: string) => (now.includes(word) ? [word] : now.filter((entry) => entry.replace(/^\*+|\*+$/g, "") === word));
 const wordsTarget = (ctx: ToolContext): TargetRef => settingTarget(ctx, "zaru:blocked_words", "blocked words");
 
 /** the words behind spoilers, so the card doesn't show them to everyone */
@@ -252,7 +260,8 @@ async function changeWords(ctx: ToolContext, plan: { add: readonly string[]; dro
   // the comma at the end keeps a list of one word a list: "all" and "default" have their own meaning in these actions
   if (plan.drop.length) ({ line } = await legacy(ctx, "unblock_words", { text: `${plan.drop.join(",")},` }));
   if (plan.add.length) ({ line } = await legacy(ctx, "block_words", { text: `${plan.add.join(",")},` }));
-  return /Discord refused the rule/.test(line) ? ". The list is saved, but Discord refused its AutoMod rule, so only ZARU's own filter has it for now" : "";
+  const refused = /Discord refused the rule: ([\s\S]*)$/.exec(line);
+  return refused ? `. The list is saved, but Discord refused its AutoMod rule (${oneLine(refused[1]!, 120)}), so chat doesn't follow the new list yet` : "";
 }
 
 function changeLine(plan: { add: readonly string[]; drop: readonly string[] }): string {
@@ -263,7 +272,7 @@ export const blockWords: AgentTool<BlockWordsInput, BlockWordsPlan> = {
   name: "block_words",
   group: "automod",
   description:
-    "Manage ZARU's blocked-word list, which a Discord AutoMod rule and ZARU's own filter enforce: add or remove words, reset_default (the Hindi/Hinglish list) or clear. Removing, clearing, or a reset that drops words goes on the approval card, which lists every word that goes.",
+    "Manage the server's blocked-word list: a Discord AutoMod rule blocks the words in chat, and ZARU never says them. add or remove words, reset_default (the Hindi/Hinglish list) or clear. Removing, clearing, or a reset that drops words goes on the approval card, which lists every word that goes.",
   inputSchema: toolSchema({
     action: p.str("What to do with the list", WORD_ACTIONS),
     words: p.strs("add and remove: the words, each up to 60 characters; *word* also matches inside longer words. An empty list for reset_default and clear"),
@@ -286,7 +295,7 @@ export const blockWords: AgentTool<BlockWordsInput, BlockWordsPlan> = {
     if (input.action === "add" || input.action === "remove") {
       if (!typed.length) throw new ToolRefusal("invalid", "Say which words; each needs at least 2 letters.");
       if (input.action === "add") add = typed.filter((w) => !now.includes(w));
-      else drop = typed.filter((w) => now.includes(w));
+      else drop = [...new Set(typed.flatMap((w) => entriesFor(now, w)))];
       if (!add.length && !drop.length) throw new ToolRefusal("invalid", input.action === "add" ? "Those words are already blocked." : "None of those words is on the blocked list.");
     } else if (input.action === "clear") {
       drop = now;
@@ -298,7 +307,7 @@ export const blockWords: AgentTool<BlockWordsInput, BlockWordsPlan> = {
     }
     if (now.length - drop.length + add.length > MAX_BLOCKED_WORDS) throw new ToolRefusal("limit", `The list holds at most ${MAX_BLOCKED_WORDS} words; it has ${now.length} now.`);
     const plan = { action: input.action, add, drop };
-    const missing = input.action === "remove" ? typed.length - drop.length : 0;
+    const missing = input.action === "remove" ? typed.filter((w) => !entriesFor(now, w).length).length : 0;
     return {
       input: plan,
       summary: `${changeLine(plan)}${input.action === "clear" ? " (the whole list)" : input.action === "reset_default" ? " (back to the default list)" : ""}`,

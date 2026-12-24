@@ -137,3 +137,27 @@ describe.each(["agent", "answer"] as const)("a list of one's own things in an %s
     for (const { id } of [member, mod]) expect(await world.store.actions.recent(world.guild.id, { requesterId: id, limit: 5 })).toEqual([]);
   });
 });
+
+describe("a long read", () => {
+  it("reaches Claude whole: fifty long posts each keep their line, and everybody's name is there", async () => {
+    const { general } = world.channels;
+    const writers = Array.from({ length: 50 }, (_, i) => world.home.addMember({ username: `writer${i}`, globalName: `Somebody with a rather long name ${i}` }));
+    writers.forEach((writer, i) =>
+      world.home.addMessage(general.id, {
+        authorId: writer.id,
+        content: `post number ${i}. ${"a.very.long.link.example.org/page ".repeat(20)}`,
+        at: Date.now() - (60 - i) * 60_000,
+        embeds: [{ type: "rich", title: `embed ${i}`, description: "words of an embed ".repeat(20) }],
+      }),
+    );
+    const { read } = await ask("agent", "read_messages", { channel: "general", limit: 50, before: "", author: "" });
+    expect(read.failed).toBe(false);
+    // the names come first, so that not even a longer result would lose them
+    expect(read.text.indexOf("writer49)")).toBeLessThan(read.text.indexOf("post number 0. "));
+    for (let i = 0; i < 50; i++) {
+      expect(read.text).toContain(`post number ${i}. `);
+      expect(read.text).toContain(`[embed: embed ${i}`);
+      expect(read.text).toContain(`writer${i})`);
+    }
+  });
+});

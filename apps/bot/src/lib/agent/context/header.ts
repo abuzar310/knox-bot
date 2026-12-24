@@ -6,11 +6,12 @@ import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMem
 import { and, eq } from "drizzle-orm";
 import type { GuildSettings } from "@knox/config";
 import { tempVoiceChannels, tickets } from "@knox/db";
+import { hasMinRank } from "@knox/shared";
 import { logger } from "../../../logger.js";
 import type { KnoxClient } from "../../../client.js";
 import type { PermissionRoleRow } from "../../../types.js";
 import { AGENT_LIMITS } from "../flags.js";
-import { MODERATION_POWERS, audienceCovers, nonStaffCanView } from "../gate.js";
+import { MODERATION_POWERS, askerFrom, audienceCovers, nonStaffCanView } from "../gate.js";
 import { canView, channelKind } from "../resolve.js";
 import { oneLine, quoted as inQuotes } from "../sanitize.js";
 import type { ActionRow, AgentStore, Asker, PlanRecord, TurnEntry } from "../types.js";
@@ -63,6 +64,14 @@ function isoWithOffset(d: Date): string {
 
 /** a name staff gave something, as a one-line label in quotes */
 const quoted = (name: string): string => inQuotes(oneLine(name, 100));
+
+/** what kind of turn this is; staff who only get answers here are told where they can act, so nobody sends them to the staff */
+function modeWords({ asker, member, channel, settings }: HeaderInput): string {
+  if (asker.mode === "agent") return "staff agent";
+  if (!hasMinRank(asker.rank, "mod")) return "answers only";
+  const mayAct = settings.moduleFlags.admin && askerFrom(member, asker.rank, channel.id).mode === "agent";
+  return `answers only (${mayAct ? 'the asker is staff: they act by starting a message with "zaru,"' : "the asker is staff, but AI actions are off for them: they use slash commands"})`;
+}
 
 /** which channels carry a name a member chose: threads and forum posts, join-to-create rooms, ticket channels */
 async function memberNamedPlaces(client: KnoxClient, guildId: string, settings: GuildSettings): Promise<(channel: GuildBasedChannel) => boolean> {
@@ -144,10 +153,10 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
 
   const lines = [
     `now ${isoWithOffset(now)} (${Intl.DateTimeFormat().resolvedOptions().timeZone}) · UTC ${now.toISOString().slice(0, 19)}Z · ${new Intl.DateTimeFormat("en-GB", { weekday: "long" }).format(now)}`,
-    `server ${quoted(guild.name)} (id ${id(guild.id)}) · ${guild.memberCount} members · owner <@${id(guild.ownerId)}>`,
-    `asker <@${id(asker.userId)}> @${asker.username} · agent rank ${asker.rank} · roles ${asker.roleNames.slice(0, 8).map((name) => `"${name.replace(/"/g, "'")}"`).join(", ") || "none"} · discord: ${held.join(", ") || "no staff permissions"} · mode: ${asker.mode === "agent" ? "staff agent" : "answers only"}`,
+    `server ${quoted(guild.name)} (id ${id(guild.id)}) · ${guild.memberCount} members, bots included · owner <@${id(guild.ownerId)}>`,
+    `asker <@${id(asker.userId)}> @${asker.username} · agent rank ${asker.rank} · roles ${asker.roleNames.slice(0, 8).map((name) => `"${name.replace(/"/g, "'")}"`).join(", ") || "none"} · discord: ${held.join(", ") || "no staff permissions"} · mode: ${modeWords(input)}`,
     [
-      `channel <#${id(where.id)}> ${place(where)}`,
+      `the asker is writing in channel <#${id(where.id)}> ${place(where)}`,
       channelKind(where),
       nonStaffCanView(where, rows) ? "non-staff can read" : "staff only",
       ...(parent ? [`thread in <#${id(parent.id)}> ${place(parent)}`] : []),

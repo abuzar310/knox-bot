@@ -221,6 +221,27 @@ describe("requireNoNewerAction", () => {
     }
   });
 
+  it("counts every newer step, whatever the bot's clock says", async () => {
+    const first = await act();
+    const newer = await act();
+    const undone = await act();
+    await w.store.actions.claimUndo(w.guild.id, undone.id, "u");
+    await act({ undoesActionId: undone.id });
+    await w.store.actions.finishUndo(w.guild.id, undone.id, true, "");
+    const recent = vi.spyOn(w.store.actions, "recent");
+    for (const skew of [0, -90 * 60_000, 5 * 3_600_000]) {
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + skew });
+      try {
+        expect(await changedSince(ctx, first, ["77"])).toEqual(new Set(["77"]));
+        await expect(requireNoNewerAction(ctx, first, ["77"])).rejects.toMatchObject({ code: "drift", reason: expect.stringContaining(`#${newer.id}`) });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    // stored times are the database's: a window worked out from this clock could miss some
+    for (const [, filter] of recent.mock.calls) expect(filter.sinceHours).toBeUndefined();
+  });
+
   it("names nobody when it can't check", async () => {
     const first = await act();
     w.db.failing.on = true;

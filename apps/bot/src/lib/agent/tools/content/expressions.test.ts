@@ -47,6 +47,14 @@ describe("emoji", () => {
     for (const image_url of ["http://cdn.example.com/p.png", "https://127.0.0.1/p.png", "https://169.254.169.254/latest"]) expect(await refusal(w, "emoji", w.members.admin, add({ image_url }))).toMatch(/public https/);
   });
 
+  it("says on the card where the picture comes from", async () => {
+    const own = await step(w, "emoji", w.members.admin, add({ image_url: "" }), { attachments: [picture(w.members.admin)] });
+    expect(own.summary).toBe("add the emoji :Pepe_Sad: from your attached picture");
+    expect(own.warnings ?? []).toEqual([]);
+    const linked = await step(w, "emoji", w.members.admin, add({ image_url: "https://cdn.example.com/a/p.png?token=1" }));
+    expect(linked).toMatchObject({ summary: "add the emoji :Pepe_Sad:", warnings: ['The picture comes from "cdn.example.com/a/p.png".'] });
+  });
+
   it("says when there is no slot left, still or animated", async () => {
     for (const code of [30008, 30018]) {
       w.rest.fail("POST", /emojis$/, code);

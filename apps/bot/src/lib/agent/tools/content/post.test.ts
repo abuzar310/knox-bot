@@ -47,7 +47,8 @@ describe("send_message", () => {
     expect(sent.allowed_mentions).toMatchObject({ parse: ["users"], roles: [open.id] });
     expect(mod.outcome!.summary).toContain("won't ping @everyone");
     expect(mod.outcome!.summary).toContain(`won't ping <@&${closed.id}>`);
-    expect(mod.prepared.warnings).toEqual([`This pings <@&${open.id}>.`]);
+    // the card says so before it is approved, not only the line after it
+    expect(mod.prepared.warnings).toEqual([`This pings <@&${open.id}>.`, expect.stringContaining("won't ping @everyone"), expect.stringContaining(`won't ping <@&${closed.id}>`)]);
     // an admin could ping both by hand
     const admin = await perform(w, "send_message", w.members.admin, message({ text }));
     expect(w.discord.postsIn(w.channels.general.id)[1].allowed_mentions).toMatchObject({ parse: ["users", "everyone"], roles: [closed.id, open.id] });
@@ -90,6 +91,10 @@ describe("send_message", () => {
     const [sent] = w.discord.postsIn(w.channels.general.id);
     expect(sent).toMatchObject({ message_reference: { message_id: here }, flags: MessageFlags.SuppressNotifications });
     expect(sent.allowed_mentions.replied_user).toBe(false);
+    // the card says which message, and the step is for that one only
+    const ready = await step(w, "send_message", w.members.mod, message({ reply_to: here, silent: true }));
+    expect(ready.summary).toBe(`post a message in <#${w.channels.general.id}> silently, as a reply to ${link(w.channels.general.id, here)}`);
+    expect(ready.targets).toEqual([expect.objectContaining({ kind: "message", id: `post:${w.channels.general.id}:reply:${here}`, channelId: w.channels.general.id })]);
     expect(await refusal(w, "send_message", w.members.mod, message({ reply_to: link(w.channels.staff.id, there) }))).toMatch(/same channel/);
     expect(await refusal(w, "send_message", w.members.mod, message({ reply_to: link(w.foreign.channel.id, here, w.away.guild.id) }))).toMatch(/another server/);
   });
@@ -116,6 +121,12 @@ describe("send_message", () => {
     expect(waiting.targets[0]!.id).toMatch(/^pending:/);
     expect(waiting.summary).toContain('"#news" (made by an earlier step)');
     expect(waiting.input).toMatchObject({ channelId: null });
+    // who it pings there can't be known yet, only what this person may ping on the whole server
+    const open = w.home.addRole({ name: "Open", position: 1, mentionable: true });
+    const text = `@everyone <@&${w.roles.vip.id}> <@&${open.id}>`;
+    const pings = async (member: typeof w.members.mod) => (await step(w, "send_message", member, message({ channel: "#news", text }), { created })).warnings;
+    expect(await pings(w.members.admin)).toEqual(["This may ping @everyone or @here.", `This may ping <@&${w.roles.vip.id}>.`, `This may ping <@&${open.id}>.`]);
+    expect(await pings(w.members.mod)).toEqual([`This may ping <@&${open.id}>.`]);
     // the card runs: the channel is there, and the step is compared by its real id
     const room = w.home.addChannel({ name: "news" });
     const inCard = createdRegistry();
@@ -197,6 +208,9 @@ describe("create_poll", () => {
     expect(done.prepared).toMatchObject({ risk: "low", text: "Pizza?\n1. Yes\n2. No\n3. Later" });
     expect(w.discord.postsIn(w.channels.general.id)[0].poll).toMatchObject({ question: { text: "Pizza?" }, duration: 48, allow_multiselect: true, layout_type: PollLayoutType.Default, answers: [{ poll_media: { text: "Yes" } }, { poll_media: { text: "No" } }, { poll_media: { text: "Later" } }] });
     expect(done.outcome!.undo!.fidelity).toBe("partial");
+    expect(done.prepared.summary).toMatch(/open for 48 h, several choices allowed$/);
+    expect(done.outcome!.summary).toContain("(3 answers, 48 h, several choices allowed)");
+    expect((await step(w, "create_poll", w.members.mod, poll())).summary).toMatch(/open for 24 h$/);
     expect((await takeBack(w, done.row!.id, w.members.mod)).executed.ok).toBe(true);
   });
 

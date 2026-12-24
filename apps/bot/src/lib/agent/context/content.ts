@@ -7,11 +7,11 @@ import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import type { PermissionRoleRow } from "../../../types.js";
-import { loadRecentChat, renderChatLine } from "../../assistant/chat.js";
+import { CHAT_LOOKBACK, loadRecentChat, renderChatLine, type ChatMessage } from "../../assistant/chat.js";
 import { aiReadSlot } from "../batch.js";
-import { audienceCovers } from "../gate.js";
+import { audienceCovers, nonStaffCanView } from "../gate.js";
 import { canRead } from "../resolve.js";
-import { cleanText, newNonce, oneLine, stripTrustedTags, untrustedBlock } from "../sanitize.js";
+import { cleanText, cut, newNonce, oneLine, stripTrustedTags, untrustedBlock } from "../sanitize.js";
 import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedSource, UntrustedText } from "../types.js";
 import { buildHeader } from "./header.js";
 import { imageBlocks } from "./images.js";
@@ -59,8 +59,19 @@ const EARLIER_MINUTES = 120;
 
 const idsIn = (text: string): string[] => text.match(/(?<!\d)\d{17,20}(?!\d)/g) ?? [];
 
-/** the asker's own words: cleaned, but with their links whole, so a page they pasted can be read */
-const ownWords = (text: string, max: number): string => stripTrustedTags(cleanText(text, max)).trim();
+/** characters nobody sees, except the line break and what joins letters and emoji (U+200C, U+200D, U+FE0F) */
+const UNSEEN = /(?![\n\u200C\u200D\uFE0F])[\p{Cc}\p{Cf}\p{Co}\p{Cs}\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u{E0000}-\u{E007F}\u034F\u115F\u1160\u3164\uFFA0]/gu;
+
+/**
+ * The asker's own words as they typed them (12² stays 12², a joined emoji stays one), with their links whole, so a page
+ * they pasted can be read. Only when the cleaned text shows one of ZARU's own tags is that text used instead.
+ */
+function ownWords(text: string, max: number): string {
+  const clean = cleanText(text, Infinity);
+  const safe = stripTrustedTags(clean);
+  const typed = safe === clean ? stripTrustedTags(text.replace(/\r\n?/g, "\n").replace(/\t/g, " ").replace(UNSEEN, "")) : safe;
+  return cut(typed, max).trim();
+}
 
 async function placeOf(client: KnoxClient, source: TurnSource, userId: string): Promise<{ channel: GuildTextBasedChannel; member: GuildMember }> {
   const from = source.kind === "message" ? source.message : source.interaction;
@@ -76,17 +87,25 @@ async function placeOf(client: KnoxClient, source: TurnSource, userId: string): 
 type RecentChat = { text: string; authorIds: string[] };
 const NO_CHAT: RecentChat = { text: "", authorIds: [] };
 
+/** "[picture]" for each picture a message carries and "[file]" for each other file: a member's "what is this?" may mean one */
+const filesOf = (message: Message | undefined): string => [...(message?.attachments.values() ?? [])].slice(0, 5).map((file) => (file.contentType?.startsWith("image/") ? "[picture]" : "[file]")).join(" ");
+
 /** the last messages of the channel, for a member's "this" and "that"; empty when they (or ZARU) can't read back */
 async function recentChat(client: KnoxClient, member: GuildMember, channel: GuildTextBasedChannel, excludeId?: string): Promise<RecentChat> {
   try {
     if (!(await canRead(member, channel))) return NO_CHAT;
     await aiReadSlot();
     const { window } = await soon(loadRecentChat(client, channel, excludeId));
-    // who is who: the asker's and ZARU's lines are marked, the others carry their mention
-    const text = window
-      .map((line) => (line.authorId === client.user?.id ? renderChatLine(undefined, { ...line, authorName: "you (ZARU)" }) : renderChatLine(client.user?.id, { ...line, authorName: line.authorId === member.id ? `${line.authorName} (the asker)` : `${line.authorName} <@${line.authorId}>` })))
-      .join("\n");
-    return { text, authorIds: window.map((line) => line.authorId) };
+    // loadRecentChat keeps what has words; it fetched the rest too, and a picture on its own is put back in its place
+    const { cache } = channel.messages;
+    const wordless = [...cache.values()].filter((m) => !m.partial && m.id !== excludeId && m.attachments.size > 0 && !m.content.trim() && !window.some((line) => line.id === m.id));
+    const lines: ChatMessage[] = [...window, ...wordless.map((m) => ({ id: m.id, authorId: m.author.id, authorName: m.member?.displayName ?? m.author.username, content: "", embeds: [], controls: [] }))]
+      .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))
+      .slice(-CHAT_LOOKBACK);
+    // who is who comes first and from Discord. A name is in quotes and a message on one line, so neither can pass for another person's line
+    const who = (line: ChatMessage): string => (line.authorId === client.user?.id ? "you (ZARU)" : `<@${line.authorId}> ${line.authorId === member.id ? "(the asker)" : `"${oneLine(line.authorName, 40)}"`}`);
+    const text = lines.map((line) => renderChatLine(undefined, { ...line, authorName: who(line), content: `${filesOf(cache.get(line.id))} ${line.content}` }).replace(/\s+/g, " ")).join("\n");
+    return { text, authorIds: lines.map((line) => line.authorId) };
   } catch (err) {
     logger.debug({ err, channelId: channel.id }, "recent chat could not be read for an AI answer");
     return NO_CHAT;
@@ -176,7 +195,9 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
   // 1. notes: facts, never instructions
   const kept = memories.filter((row) => !row.originTainted);
   const lessons = agent ? (settings.features.staffLessons ?? []).slice(-MAX_LESSONS) : [];
-  const notes = [...kept.map((row) => `- the asker asked you to remember: ${oneLine(row.text, 300)}`), ...lessons.map((lesson) => `- from the server owner: ${oneLine(lesson.text, 400)}`)];
+  // the owner wrote these for the staff: where members read along they are marked
+  const from = publicReply && nonStaffCanView(channel, input.rows) ? "from the server owner, staff only" : "from the server owner";
+  const notes = [...kept.map((row) => `- the asker asked you to remember: ${oneLine(row.text, 300)}`), ...lessons.map((lesson) => `- ${from}: ${oneLine(lesson.text, 400)}`)];
   if (notes.length) say(`<notes>\n${notes.join("\n")}\n</notes>`);
   const doubtful = memories.filter((row) => row.originTainted);
   if (doubtful.length) say(untrusted("memory", { text: doubtful.map((row) => `- ${oneLine(row.text, 300)}`).join("\n") }, "a saved note"));

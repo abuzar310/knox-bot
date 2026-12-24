@@ -9,10 +9,11 @@ import { applyMigrations, createDb, guilds, type KnoxDb, type KnoxPool } from "@
 import { eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { logger } from "../../logger.js";
 import { agentTables, createDbStore, withAnswerLimit } from "./store-db.js";
 import { snowflake } from "./testing/ids.js";
 import { storeContract } from "./testing/store-contract.js";
-import type { AgentStore, NewActionRow, NewPlan, NewTurn, TurnFinish, UndoPlan } from "./types.js";
+import type { ActionRow, AgentStore, NewActionRow, NewPlan, NewTurn, TurnFinish, UndoPlan } from "./types.js";
 
 const SERVER = process.env.TEST_DATABASE_URL;
 if (process.env.CI && !SERVER) throw new Error("TEST_DATABASE_URL must be set in CI: without it every test here that needs Postgres is skipped");
@@ -109,16 +110,16 @@ describe("the database store's SQL", () => {
   it("fails only unfinished rows older than the restart", async () => {
     const { store, sent } = recorded();
     const before = new Date();
-    expect(await store.turns.failInterrupted(before)).toBe(0);
+    expect(await store.turns.failInterrupted(before)).toEqual([]);
     expect(await store.plans.failInterrupted(before)).toEqual([]);
     expect(await store.actions.failInterrupted(before)).toEqual({ actions: 0, undos: 0 });
-    const [turns, plans, actions, undos] = sent.map((s) => where(s.sql));
+    const [cutOff, turns, plans, actions, undos] = sent.map((s) => where(s.sql));
     const ago = String.raw`now\(\) - \$\d::float8 \* interval '1 millisecond'`;
-    expect(turns).toMatch(new RegExp(String.raw`^ where \("ai_turns"\."status" is null and "ai_turns"\."created_at" < ${ago}\)$`));
+    for (const text of [cutOff, turns]) expect(text).toMatch(new RegExp(String.raw`^ where \("ai_turns"\."status" is null and "ai_turns"\."created_at" < ${ago}\)$`));
     expect(plans).toMatch(new RegExp(String.raw`^ where \("ai_plans"\."status" = \$\d and "ai_plans"\."decided_at" < ${ago}\)$`));
     expect(actions).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."status" = \$\d and "ai_actions"\."created_at" < ${ago}\)$`));
     expect(undos).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."undo_state" = \$\d and \("ai_actions"\."undone_at" is null or "ai_actions"\."undone_at" < ${ago}\)\)$`));
-    expect(sent[3]!.sql).toMatch(/"undo_state" = case when exists \(select 1 from "ai_actions" as back where .* and back\.status = 'undo'\) then 'done' when "ai_actions"\."undo_expires_at" > now\(\) then 'available' else 'expired' end/);
+    expect(sent[4]!.sql).toMatch(/"undo_state" = case when exists \(select 1 from "ai_actions" as back where .* and back\.status = 'undo'\) then 'done' when "ai_actions"\."undo_expires_at" > now\(\) then 'available' else 'expired' end/);
   });
 
   it("offers an Undo that didn't work again, by the database's clock and only while somebody holds it", async () => {
@@ -149,12 +150,32 @@ it("passes answers and errors on, and stops waiting after its limit", async () =
   active.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("down")).mockReturnValueOnce(new Promise(() => undefined));
   expect(await store.holds.active("g", "u")).toBeNull();
   await expect(store.holds.active("g", "u")).rejects.toThrow("down");
-  await expect(store.holds.active("g", "u")).rejects.toThrow("did not answer holds.active within 20 ms");
+  await expect(store.holds.active("g", "u")).rejects.toMatchObject({ message: "the database did not answer holds.active within 20 ms", code: "DB_NO_ANSWER" });
+});
+
+it("gives back only a claim that came after its limit, and logs one it could not give back", async () => {
+  const row = { id: 7, guildId: "g" } as ActionRow;
+  const claimUndo = vi.fn<() => Promise<ActionRow | null>>();
+  const free = vi.fn<(late: ActionRow) => Promise<void>>().mockRejectedValueOnce(new Error("down again")).mockResolvedValue(undefined);
+  const logged = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+  const store = withAnswerLimit({ actions: { claimUndo } } as unknown as AgentStore, 20, { "actions.claimUndo": free });
+  const after = (ms: number, answer: ActionRow | null) => new Promise<ActionRow | null>((resolve) => setTimeout(resolve, ms, answer));
+  try {
+    claimUndo.mockResolvedValueOnce(row).mockReturnValueOnce(after(60, null)).mockReturnValueOnce(after(60, row));
+    expect(await store.actions.claimUndo("g", 7, "u")).toBe(row);
+    const late = [store.actions.claimUndo("g", 7, "u"), store.actions.claimUndo("g", 7, "u")];
+    await Promise.all(late.map((claim) => expect(claim).rejects.toThrow("did not answer")));
+    await vi.waitFor(() => expect(logged).toHaveBeenCalledTimes(1));
+    expect(free.mock.calls).toEqual([[row]]);
+  } finally {
+    logged.mockRestore();
+  }
 });
 
 describe.skipIf(!SERVER)("the database store on Postgres", () => {
   const names: string[] = [];
   const pools: KnoxPool[] = [];
+  let home: string;
   let db: KnoxDb;
   let store: AgentStore;
   let guildCount = 0;
@@ -177,6 +198,40 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
     pools.push(pool);
     return opened;
   }
+  /** a database reached through a line a test can hold: what is sent meanwhile waits, both ways, until it is let go */
+  async function overLine(url: string): Promise<{ db: KnoxDb; hold: () => void; letGo: () => void; close: () => Promise<void> }> {
+    const to = new URL(url);
+    const real = { port: Number(to.port || 5432), host: to.hostname };
+    let held: Array<() => void> | null = null;
+    const sockets: net.Socket[] = [];
+    const line = net.createServer((near) => {
+      const far = net.connect(real);
+      sockets.push(near, far);
+      for (const [from, other] of [[near, far], [far, near]] as const) {
+        from.on("data", (data) => void (held ? held.push(() => other.write(data)) : other.write(data)));
+        from.on("error", () => undefined);
+      }
+    });
+    await new Promise<void>((resolve) => line.listen(0, "127.0.0.1", resolve));
+    to.hostname = "127.0.0.1";
+    to.port = String((line.address() as net.AddressInfo).port);
+    const { db: far, pool } = createDb(to.href);
+    await far.execute(sql`select 1`);
+    return {
+      db: far,
+      hold: () => void (held = []),
+      letGo: () => {
+        const waiting = held ?? [];
+        held = null;
+        for (const send of waiting) send();
+      },
+      close: async () => {
+        for (const socket of sockets) socket.destroy();
+        await pool.end({ timeout: 0 });
+        line.close();
+      },
+    };
+  }
   async function guild(): Promise<string> {
     const id = snowflake(1000 + guildCount++);
     await db.insert(guilds).values({ id, name: "Test", ownerId: USER });
@@ -194,9 +249,9 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
   }
 
   beforeAll(async () => {
-    const url = await scratch();
-    await applyMigrations(url);
-    db = open(url);
+    home = await scratch();
+    await applyMigrations(home);
+    db = open(home);
     store = createDbStore(db);
   }, 60_000);
   afterEach(async () => {
@@ -241,30 +296,62 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
   }, 60_000);
 
   it("settles every call on a line that stopped carrying anything", async () => {
-    const to = new URL(await scratch());
-    const real = { port: Number(to.port || 5432), host: to.hostname };
-    let quiet = false;
-    const sockets: net.Socket[] = [];
-    const line = net.createServer((near) => {
-      const far = net.connect(real);
-      sockets.push(near, far);
-      near.on("data", (data) => void (quiet || far.write(data)));
-      far.on("data", (data) => void (quiet || near.write(data)));
-      for (const socket of [near, far]) socket.on("error", () => undefined);
-    });
-    await new Promise<void>((resolve) => line.listen(0, "127.0.0.1", resolve));
-    to.hostname = "127.0.0.1";
-    to.port = String((line.address() as net.AddressInfo).port);
-    const { db: far, pool } = createDb(to.href);
+    const line = await overLine(home);
     try {
-      await far.execute(sql`select 1`);
-      quiet = true;
-      await expect(createDbStore(far, { answerMs: 200 }).holds.active("g", "u")).rejects.toThrow("did not answer");
+      line.hold();
+      await expect(createDbStore(line.db, { answerMs: 200 }).holds.active("g", "u")).rejects.toThrow("did not answer");
     } finally {
-      for (const socket of sockets) socket.destroy();
-      await pool.end({ timeout: 0 });
-      line.close();
+      await line.close();
     }
+  });
+
+  it("gives back a claim that reached the database after nobody waited for it any more", async () => {
+    const guildId = await guild();
+    const line = await overLine(home);
+    const far = createDbStore(line.db, { answerMs: 200 });
+    /** which change the row is at: a claim that never arrived must not pass for one that was given back */
+    const version = async (table: string) => (await db.execute<{ xmin: string }>(sql.raw(`select xmin::text from ${table}`)))[0]!.xmin;
+    try {
+      const { id } = await store.plans.create(plan(guildId));
+      await store.plans.setCard(id, guildId, CHANNEL, CARD);
+      const row = await store.actions.record(action(guildId, { status: "done", undo: UNDO }));
+      const tap = { id, guildId, userId: USER, cardMessageId: CARD };
+      const [planBefore, undoBefore] = [await version("ai_plans"), await version("ai_actions")];
+
+      line.hold();
+      await expect(far.plans.claim(tap)).rejects.toThrow("did not answer plans.claim");
+      line.letGo();
+      await vi.waitFor(async () => {
+        expect(await version("ai_plans")).not.toBe(planBefore);
+        expect(await store.plans.get(guildId, id)).toMatchObject({ status: "pending", decidedBy: null, decidedAt: null });
+      }, 5_000);
+      expect(await store.plans.claim(tap)).toMatchObject({ status: "running", decidedBy: USER });
+
+      line.hold();
+      await expect(far.actions.claimUndo(guildId, row, USER)).rejects.toThrow("did not answer actions.claimUndo");
+      line.letGo();
+      await vi.waitFor(async () => {
+        expect(await version("ai_actions")).not.toBe(undoBefore);
+        expect(await store.actions.get(guildId, row)).toMatchObject({ undoState: "available", undoneBy: null, undoneAt: null });
+      }, 5_000);
+      expect(await store.actions.claimUndo(guildId, row, USER)).toMatchObject({ undoState: "running" });
+    } finally {
+      await line.close();
+    }
+  }, 15_000);
+
+  it("keeps a mass step's longest list of ids when an earlier save arrives last, also after its end", async () => {
+    const guildId = await guild();
+    const ids = Array.from({ length: 30 }, (_, i) => snowflake(10_000 + i));
+    const mass = await store.actions.record(action(guildId));
+    const saved = async () => (await store.actions.get(guildId, mass))?.progressIds;
+    await store.actions.progress(mass, guildId, ids.slice(0, 1));
+    await store.actions.progress(mass, guildId, ids);
+    await store.actions.progress(mass, guildId, ids.slice(0, 21));
+    expect(await saved()).toEqual(ids);
+    await store.actions.finish(mass, guildId, done());
+    await store.actions.progress(mass, guildId, ids.slice(0, 29));
+    expect(await saved()).toEqual(ids);
   });
 
   it("gives one of many simultaneous taps the plan, and one the Undo", async () => {

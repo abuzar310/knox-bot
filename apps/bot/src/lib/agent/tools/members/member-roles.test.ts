@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { tempRoles } from "@knox/db";
 import { markQuarantined, setQuarantineRole } from "../../../role-guard.js";
+import { runTempRoles } from "../../../../modules/moderation/lib/temp-roles.js";
 import { createdRegistry } from "../../step.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { toolWorld, type ToolWorld } from "./testing/world.js";
@@ -167,6 +168,65 @@ describe("temp_role", () => {
     expect(ran.ok).toBe(true);
     expect(has(w.members.member, w.roles.vip)).toBe(false);
     expect(w.tables.rows(tempRoles)).toEqual([]);
+  });
+
+  describe("a timer left from before", () => {
+    const change = (action: string) => ({ member: at(w.members.member), role: role(w.roles.vip), action, reason: "" });
+    /** the time of every timer is up, and the job looks */
+    const passes = async () => {
+      for (const row of w.tables.rows(tempRoles)) row.expiresAt = new Date(Date.now() - 1_000);
+      await runTempRoles(w.client);
+    };
+    /** the role went by hand, so its timer still runs */
+    const leftover = async () => {
+      await w.run("temp_role", temp(w.roles.vip), w.members.mod);
+      w.home.setRoles(w.members.member.id, [w.roles.member.id]);
+      expect(w.tables.rows(tempRoles)).toHaveLength(1);
+    };
+
+    it("doesn't take away the role they get for good", async () => {
+      await leftover();
+      expect((await w.run("member_role", change("add"), w.members.admin)).ok).toBe(true);
+      await passes();
+      expect(has(w.members.member, w.roles.vip)).toBe(true);
+    });
+
+    it("isn't the end of a new temporary role, whose Undo takes the role and the timer away", async () => {
+      await leftover();
+      const step = await w.prepare("temp_role", temp(w.roles.vip, 48), w.members.mod);
+      expect(step.prepared.summary).toMatch(/^give .* for 2d/);
+      const ran = await w.run("temp_role", temp(w.roles.vip, 48), w.members.mod);
+      expect(await w.undo(ran, w.members.mod)).toMatchObject({ ok: true });
+      expect([has(w.members.member, w.roles.vip), w.tables.rows(tempRoles)]).toEqual([false, []]);
+    });
+
+    it("comes back with the role when the removal is undone, so the role still ends", async () => {
+      await w.run("temp_role", temp(w.roles.vip), w.members.mod);
+      const { expiresAt } = w.tables.rows(tempRoles)[0]!;
+      expect(await w.refusal("member_role", change("add"), w.members.admin)).toContain("as a temporary role until <t:");
+      const ran = await w.run("member_role", change("remove"), w.members.admin);
+      const undone = await w.undo(ran, w.members.admin);
+      expect(undone).toMatchObject({ ok: true, line: expect.stringMatching(/ until <t:\d+:f>/) });
+      expect(w.tables.rows(tempRoles)).toMatchObject([{ userId: w.members.member.id, roleId: w.roles.vip.id, expiresAt, grantedBy: w.members.mod.id, reason: "event" }]);
+      await passes();
+      expect(has(w.members.member, w.roles.vip)).toBe(false);
+    });
+
+    it("whose time has passed isn't brought back", async () => {
+      await w.run("temp_role", temp(w.roles.vip), w.members.mod);
+      w.tables.rows(tempRoles)[0]!.expiresAt = new Date(Date.now() + 300);
+      const ran = await w.run("member_role", change("remove"), w.members.admin);
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(await w.undoRefusal(ran, w.members.admin)).toContain("that has passed");
+    });
+
+    it("leaves none behind when Discord refuses the role on the Undo", async () => {
+      await w.run("temp_role", temp(w.roles.vip), w.members.mod);
+      const ran = await w.run("member_role", change("remove"), w.members.admin);
+      w.rest.fail("PUT", /\/roles\//, 50013);
+      expect((await w.undo(ran, w.members.admin)).ok).toBe(false);
+      expect(w.tables.rows(tempRoles)).toEqual([]);
+    });
   });
 
   it("leaves no timer behind when Discord refuses the role", async () => {

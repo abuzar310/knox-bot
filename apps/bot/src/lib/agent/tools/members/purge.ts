@@ -85,24 +85,37 @@ async function* pages(ctx: ToolContext, channel: GuildTextBasedChannel, before: 
   }
 }
 
+/** `stoppedBy`: why it looked no further back though it found fewer than asked for; null when it found them all or the channel ended */
+type Found = { doomed: Message[]; stoppedBy: "age" | "scan" | null };
+
 /** the newest matching messages written before the request, after leaving the newest `keep` messages alone */
-async function findDoomed(ctx: ToolContext, channel: GuildTextBasedChannel, want: Match, opts: { count: number; keep: number; scan: number }): Promise<Message[]> {
+async function findDoomed(ctx: ToolContext, channel: GuildTextBasedChannel, want: Match, opts: { count: number; keep: number; scan: number }): Promise<Found> {
   const doomed: Message[] = [];
   let kept = 0;
-  // never what people wrote while ZARU worked, or the card itself
-  for await (const page of pages(ctx, channel, snowflakeAfter(ctx.askedAt), opts.scan)) {
+  let seen = 0;
+  // never the request itself, what people wrote while ZARU worked, or the card
+  for await (const page of pages(ctx, channel, snowflakeAfter(ctx.askedAt - 1), opts.scan)) {
     for (const message of page) {
-      if (message.createdTimestamp <= Date.now() - MAX_AGE_MS) return doomed;
+      if (message.createdTimestamp <= Date.now() - MAX_AGE_MS) return { doomed, stoppedBy: "age" };
+      seen++;
       if (!matches(ctx, message, want)) continue;
       if (kept < opts.keep) {
         kept++;
         continue;
       }
       doomed.push(message);
-      if (doomed.length >= opts.count) return doomed;
+      if (doomed.length >= opts.count) return { doomed, stoppedBy: null };
     }
   }
-  return doomed;
+  return { doomed, stoppedBy: seen >= opts.scan ? "scan" : null };
+}
+
+const newest = (scan: number, each: boolean): string => `the newest ${scan.toLocaleString("en-US")} messages${each ? " of each channel" : ""}`;
+
+/** for the card: why it is fewer messages than asked for */
+function stoppedLine(stops: ReadonlySet<Found["stoppedBy"]>, scan: number, each: boolean): string[] {
+  const why = [...(stops.has("scan") ? [`I looked through ${newest(scan, each)}`] : []), ...(stops.has("age") ? ["Discord lets bots clear only the last 14 days, so older messages stay"] : [])];
+  return why.length ? [`ℹ️ ${why.join("; ")}`] : [];
 }
 
 type Area = { channel: string; ids: string[] };
@@ -139,7 +152,8 @@ async function deleteChunk(ctx: ToolContext, channelId: string, ids: readonly st
   else await rest.post(Routes.channelBulkDelete(channelId), { body: { messages: ids }, reason });
 }
 
-type PurgeInput = { areas: Area[]; match: Match; keep: number };
+/** `lost`: channels the card had that can't be cleared any more */
+type PurgeInput = { areas: Area[]; match: Match; keep: number; lost: number };
 
 const messageTarget = (id: string, channelId: string): TargetRef => ({ kind: "message", id, label: "message", channelId });
 
@@ -213,13 +227,16 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
     let author: string | null = null;
     if (input.author.trim()) {
       const who = await resolveUser(ctx, /^(me|myself)$/i.test(input.author.trim()) ? `<@${ctx.member.id}>` : input.author);
-      // anyone may clear their own messages; others' follow the member rules
-      if (who.member && who.id !== ctx.member.id) requireMemberTarget(ctx, who.member, { rule: "affect", protectedApplies: false });
+      // anyone may clear their own messages, and another bot's as with filter bots; others' follow the member rules
+      const otherBot = who.member?.user.bot === true && who.id !== ctx.me.id;
+      if (who.member && who.id !== ctx.member.id && !otherBot) requireMemberTarget(ctx, who.member, { rule: "affect", protectedApplies: false });
       author = who.id;
     }
     const match: Match = { filter: input.filter, contains: input.contains.trim().toLowerCase(), author };
     const areas: Area[] = [];
     const warnings: string[] = [];
+    const stops = new Set<Found["stoppedBy"]>();
+    let scan = PAGE;
     if (everywhere) {
       let left = input.count;
       let skipped = 0;
@@ -232,7 +249,8 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
           skipped++;
           continue;
         }
-        const doomed = await findDoomed(ctx, channel, match, { count: left, keep: input.keep_newest, scan: PAGE });
+        const { doomed, stoppedBy } = await findDoomed(ctx, channel, match, { count: left, keep: input.keep_newest, scan });
+        stops.add(stoppedBy);
         if (doomed.length) areas.push({ channel: channel.id, ids: doomed.map((m) => m.id) });
         left -= doomed.length;
       }
@@ -240,32 +258,50 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
     } else {
       const channel = await purgeable(ctx, await resolveChannel(ctx, input.channel, { kinds: TEXT_KINDS, exact: true }));
       const filtered = match.filter !== "any" || match.contains !== "" || author !== null;
-      const doomed = await findDoomed(ctx, channel, match, { count: input.count, keep: input.keep_newest, scan: filtered ? SCAN_MAX : Math.min(SCAN_MAX, input.count + input.keep_newest + PAGE) });
+      scan = filtered ? SCAN_MAX : Math.min(SCAN_MAX, input.count + input.keep_newest + PAGE);
+      const { doomed, stoppedBy } = await findDoomed(ctx, channel, match, { count: input.count, keep: input.keep_newest, scan });
+      stops.add(stoppedBy);
       if (doomed.length) areas.push({ channel: channel.id, ids: doomed.map((m) => m.id) });
     }
-    if (!areas.length) throw new ToolRefusal("not_found", "I found no messages like that to delete (pinned messages, ZARU's cards and logs, and anything over 14 days old don't count).");
-    return purgeStep({ areas, match, keep: input.keep_newest }, warnings);
+    if (!areas.length) throw new ToolRefusal("not_found", `I found no messages like that to delete in ${newest(scan, everywhere)} (pinned messages, ZARU's cards and logs, and anything over 14 days old don't count).`);
+    if (areas.reduce((n, area) => n + area.ids.length, 0) < input.count) warnings.push(...stoppedLine(stops, scan, everywhere));
+    return purgeStep({ areas, match, keep: input.keep_newest, lost: 0 }, warnings);
   },
   async recheck(prepared, ctx) {
     const { areas, match, keep } = prepared.input;
     const left: Area[] = [];
+    // one channel that is gone or closed to them now doesn't keep the rest of a sweep from running
+    const lost: ToolRefusal[] = [];
     for (const area of areas) {
-      const channel = await purgeable(ctx, ctx.guild.channels.cache.get(area.channel));
+      const channel = await purgeable(ctx, ctx.guild.channels.cache.get(area.channel)).catch((err: unknown) => {
+        if (!(err instanceof ToolRefusal)) throw err;
+        lost.push(err);
+        return null;
+      });
+      if (!channel) continue;
       const still = (await stillThere(ctx, channel, area.ids)).filter((m) => matches(ctx, m, match));
       if (still.length) left.push({ channel: area.channel, ids: still.map((m) => m.id) });
     }
-    if (!left.length) throw new ToolRefusal("drift", "Those messages are already gone.");
-    return purgeStep({ areas: left, match, keep }, prepared.warnings ?? []);
+    if (!left.length) throw lost[0] ?? new ToolRefusal("drift", "Those messages are already gone.");
+    return purgeStep({ areas: left, match, keep, lost: lost.length }, prepared.warnings ?? []);
   },
   async execute({ input, count }, ctx) {
     const total = count ?? 0;
     const gone: string[] = [];
     let error: string | null = null;
     let first = true;
+    /** some may be deleted already: say how many rather than fail as if nothing happened */
+    const endEarly = (err: unknown): void => {
+      if (!gone.length) throw err;
+      error = err instanceof ToolRefusal ? cut(err.reason, 200) : `Discord refused the rest: ${cut(err instanceof Error ? err.message : String(err), 100)}`;
+    };
     outer: for (const area of input.areas) {
+      if (ctx.signal.aborted) break;
       const channel = ctx.guild.channels.cache.get(area.channel);
       if (!channel?.isTextBased()) continue;
-      const known = new Set((await stillThere(ctx, channel, area.ids)).filter((m) => matches(ctx, m, input.match)).map((m) => m.id));
+      const live = await stillThere(ctx, channel, area.ids).catch(endEarly);
+      if (!live) break;
+      const known = new Set(live.filter((m) => matches(ctx, m, input.match)).map((m) => m.id));
       const doomed = area.ids.filter((id) => known.has(id));
       for (let i = 0; i < doomed.length; i += PAGE) {
         if (ctx.signal.aborted) break outer;
@@ -277,9 +313,7 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
           gone.push(...chunk);
         } catch (err) {
           if (discordCode(err) === 10008) continue;
-          // some may be deleted already: say how many rather than fail as if nothing happened
-          if (!gone.length) throw err;
-          error = err instanceof Error ? err.message : String(err);
+          endEarly(err);
           break outer;
         }
         ctx.progress(`Deleted ${gone.length}/${total} messages`);
@@ -288,10 +322,11 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
     }
     const where = mentions(input.areas.map((a) => a.channel), "#");
     const missed = total - gone.length;
-    const why = ctx.signal.aborted ? "stopped" : error ? `Discord refused the rest: ${cut(error, 100)}` : "already gone";
+    const why = ctx.signal.aborted ? "stopped" : (error ?? "already gone");
+    const lost = input.lost ? `; ${plural(input.lost, "channel")} left out: gone, or you or ZARU can't clear messages there any more` : "";
     return {
       ok: gone.length > 0,
-      summary: gone.length ? `deleted ${plural(gone.length, "message")} in ${where}${missed > 0 ? ` (${missed} not deleted: ${why})` : ""}` : `nothing was deleted in ${where}: ${why}`,
+      summary: gone.length ? `deleted ${plural(gone.length, "message")} in ${where}${missed > 0 ? ` (${missed} not deleted: ${why})` : ""}${lost}` : `nothing was deleted in ${where}: ${why}`,
       data: { deleted: gone.length, bound: total },
     };
   },

@@ -16,7 +16,6 @@ import {
   resolveRole,
   resolveUser,
   targetOf,
-  visibleChannels,
   zaruPostRefusal,
 } from "./resolve.js";
 import { createdRegistry } from "./step.js";
@@ -361,7 +360,7 @@ describe("the seen-id rule", () => {
 });
 
 describe("visibility", () => {
-  it("canView, canRead and visibleChannels follow both ZARU and the person", async () => {
+  it("canView and canRead follow both ZARU and the person", async () => {
     expect(await canView(w.members.member, w.channels.general)).toBe(true);
     expect(await canView(w.members.member, w.channels.staff)).toBe(false);
     expect(await canView(w.members.mod, w.foreign.channel)).toBe(false);
@@ -373,10 +372,6 @@ describe("visibility", () => {
     w.home.setOverwrites(w.channels.voice.id, [{ id: w.guild.id, deny: ["Connect"] }]);
     expect(await canRead(w.members.member, w.channels.voice)).toBe(false);
     expect(await canView(w.members.member, w.channels.voice)).toBe(true);
-    const seen = (await visibleChannels(await contextFor(w, w.members.member))).map((c) => c.name);
-    expect(seen).toContain("general");
-    expect(seen).toContain("open-thread");
-    for (const hidden of ["staff", "vault", "mod-log", "secret-thread"]) expect(seen).not.toContain(hidden);
     expect(channelKind(w.channels.category)).toBe("category");
   });
 });

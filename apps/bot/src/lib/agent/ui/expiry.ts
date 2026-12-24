@@ -3,11 +3,10 @@
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import { postAuditLog } from "../audit.js";
+import { agentCaps } from "../flags.js";
 import { agentRuntime } from "../runtime.js";
 import type { PlanRecord } from "../types.js";
 import { cardColor, closedCard, editMessage, findMessage, isPersonal, safeLine, withPlanCard } from "./cards.js";
-
-const logsExpired = (): boolean => /^(on|1|true|yes)$/i.test(process.env.AI_LOG_EXPIRED?.trim() ?? "");
 
 async function closeCard(client: KnoxClient, plan: PlanRecord): Promise<void> {
   const guild = client.guilds.cache.get(plan.guildId);
@@ -18,7 +17,7 @@ async function closeCard(client: KnoxClient, plan: PlanRecord): Promise<void> {
     await editMessage(message, (now) => withPlanCard(now, plan.id, card));
   }
   const steps = plan.steps.filter((step) => !isPersonal(step.tool));
-  if (!logsExpired() || !steps.length) return;
+  if (!agentCaps().logExpired || !steps.length) return;
   const { settings } = await client.guildConfig.get(guild.id);
   await postAuditLog(guild, settings, { title: "card expired", askerId: plan.requesterId, planId: plan.id, turnId: plan.turnId, lines: [`⏳ nobody approved: ${steps.map((step) => safeLine(step.prepared.summary)).join("; ")}`] });
 }

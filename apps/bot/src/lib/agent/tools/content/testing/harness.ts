@@ -84,8 +84,6 @@ export function contentWorld(opts: { mfa?: boolean } = {}): ContentWorld {
     return found;
   });
 
-  rest.on("GET", /^\/guilds\/\d+\/auto-moderation\/rules$/, () => []);
-  rest.on("POST", /^\/guilds\/\d+\/auto-moderation\/rules$/, (c) => ({ id: nextId(), guild_id: guild.id, creator_id: world.me.id, trigger_metadata: {}, actions: [], exempt_roles: [], exempt_channels: [], enabled: true, ...c.body }));
 
   return Object.assign(world, { guildRaw, incidents, events, invites, live: () => world.client.guildConfig.peek(guild.id)!.settings });
 }

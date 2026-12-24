@@ -1,14 +1,15 @@
-import type { ChatInputCommandInteraction, Message } from "discord.js";
+import { ChannelType, type ChatInputCommandInteraction, type Message, type TextChannel } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HELD_BACK } from "../../assistant/chat.js";
 import { stepEffect } from "../policy.js";
 import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
-import { createWorld, discordError, type World } from "../testing/fakes.js";
+import { createWorld, discordError, fakeTool, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlanRecord, TurnResult } from "../types.js";
 import { HELD_NOTICE, SENT_PRIVATELY, heldAnswer, resetLeakGuardForTests, type HeldAnswer } from "./leak-guard.js";
 import { EDIT_LIMIT, EDIT_WINDOW_MS, resetSchedulerForTests } from "./scheduler.js";
 import { CUT_SHORT, PAGE_MAX, createStreamer, splitAnswer } from "./streamer.js";
+import { markUndone } from "./undo-runner.js";
 
 const SCAM = "https://discord-nitro-free.example/claim";
 const TURN = "turn12345678";
@@ -234,6 +235,36 @@ describe("the finished answer", () => {
     for (const said of contents()) expect(said.length).toBeLessThanOrEqual(2_000);
   });
 
+  describe("a long answer with sources, cut in a public channel", () => {
+    const FOOTER = "-# AI answer · check links before you click";
+    const long = "A sentence of some length. ".repeat(210).trim();
+    const site = (name: string, length = 0) => ({ url: `https://${name}.example/${"p".repeat(length)}`, title: name });
+
+    it("keeps its sources, the link note and that nothing was queued", async () => {
+      await done(streamer().finish(result({ text: `${long}\nNothing was queued because it took too long.\n${FOOTER}`, sources: [site("a"), site("b")] }), { color: "#112233" }));
+      expect(contents()).toHaveLength(2);
+      expect(contents()[0]).not.toMatch(/Cut short|Sources/);
+      expect(contents()[1]!.split("\n").slice(-5)).toEqual([expect.stringMatching(/length\.$/), CUT_SHORT, "Nothing was queued because it took too long.", "Sources: <https://a.example/> · <https://b.example/>", FOOTER]);
+      for (const said of contents()) expect(said.length).toBeLessThanOrEqual(1_900);
+    });
+
+    it("leaves out the addresses that are too long together, and cuts no more than it has to", async () => {
+      await done(streamer().finish(result({ text: `${long}\n${FOOTER}`, sources: [site("a", 200), site("b", 200), site("c", 1_500)] }), { color: "#112233" }));
+      expect(contents()[1]).toContain(`\nSources: <${site("a", 200).url}> · <${site("b", 200).url}>\n${FOOTER}`);
+      expect(contents()[1]).toContain(CUT_SHORT);
+
+      // here only the addresses were too much: the words are whole
+      w.rest.clear();
+      await done(streamer({ turnId: "turn2" }).finish(result({ text: `Short.\n${FOOTER}`, sources: [site("a", 1_300), site("b", 1_300), site("c", 1_300)] }), { color: "#112233" }));
+      expect(contents()).toEqual(["Short.", `Sources: <${site("a", 1_300).url}>\n${FOOTER}`]);
+    });
+
+    it("holds it back when a source is a scam link", async () => {
+      await done(streamer().finish(result({ text: long, sources: [{ url: SCAM, title: "x" }] }), { color: "#112233" }));
+      expect(contents()).toEqual([HELD_BACK]);
+    });
+  });
+
   it("sends four messages and a file where only staff read", async () => {
     const send = vi.spyOn(w.channels.general, "send");
     const text = "A sentence of some length. ".repeat(500).trim();
@@ -307,6 +338,36 @@ describe("the leak guard", () => {
     expect(heldAnswer(TURN, w.away.guild.id)).toBeNull();
     await settle(30 * 60_000 + 1);
     expect(heldAnswer(TURN, w.guild.id)).toBe("expired");
+  });
+});
+
+describe("a sensitive turn that ends with a line written by code", () => {
+  const sensitive = async (over: Partial<TurnResult>, said?: string) => {
+    const s = streamer({ mode: "agent" });
+    s.sensitive();
+    await settle();
+    if (said) await done(s.replace(said));
+    await done(s.finish(result({ sensitive: true, ...over }), { color: "#112233" }));
+    return bodies().at(-1);
+  };
+
+  it.each(["failed", "limited", "budget"] as const)("shows it to everyone: %s", async (status) => {
+    const text = "I hit an API limit; ask again.\nNothing was queued because something went wrong.";
+    const body = await sensitive({ status, text, discarded: 1 });
+    expect(body.content).toBe(text);
+    expect(buttonIds(body)).toEqual([]);
+    expect(heldAnswer(TURN, w.guild.id)).toBeNull();
+  });
+
+  it("leaves a refusal as it is", async () => {
+    const body = await sensitive({ status: "refused", text: "I can't help with that one." }, "I can't help with that one.");
+    expect(body.content).toBe("I can't help with that one.");
+    expect(contents()).not.toContain(HELD_NOTICE);
+  });
+
+  it("still holds back what may be Claude's own words", async () => {
+    expect((await sensitive({ status: "stopped", text: "The staff log says (stopped)" })).content).toBe(HELD_NOTICE);
+    expect(contents().join()).not.toContain("staff log");
   });
 });
 
@@ -419,6 +480,95 @@ describe("slash commands", () => {
     expect(bodies()[0].embeds.map((e: any) => e.title)).toEqual(["Approve these steps?", "Done"]);
     expect(out.cardMessageId).not.toBeNull();
     expect((await w.store.plans.get(w.guild.id, plan.id))?.cardMessageId).toBe(out.cardMessageId);
+  });
+
+  describe("the asker's own notes and reminders", () => {
+    const REMINDED = "✅ Reminder #101 is set: they get it by direct message.";
+    const reminder = (n: number) => step({ step: n, tool: "fake_note", line: REMINDED, actionId: 10 + n });
+    beforeEach(() => setAgentRuntime({ registry: createRegistry([fakeTool(), fakeTool({ name: "fake_note", targetRule: "self_only" })], { env: {} }), store: w.store }));
+
+    it.each(["general", "announcements"])("stay in the private reply, also in a channel they can't write in: #%s", async (name) => {
+      const channel = name === "general" ? w.channels.general : (w.home.addChannel({ name, type: ChannelType.GuildAnnouncement }) as unknown as TextChannel);
+      const { said, s } = slash(true, { channelId: channel.id, channel });
+      const out = await done(s.finish(result({ text: "Will do.", executed: [reminder(1)] }), { color: "#112233" }));
+      expect(w.discord.postsIn(channel.id)).toEqual([]);
+      const { body } = said.at(-1)!;
+      expect(body.content).toBe("Will do.");
+      expect(body.embeds.map((e: any) => e.data)).toMatchObject([{ title: "Done", description: REMINDED }]);
+      expect(buttonIds({ components: body.components.map((row: any) => row.toJSON()) })).toEqual([`knox:ai:undo:t:${TURN}`]);
+      expect(out.messageIds).toHaveLength(1);
+    });
+
+    it("are left out of what a mixed turn shows the channel; its lines keep their numbers", async () => {
+      const { said, s } = slash(true);
+      await done(s.finish(result({ text: "Both done.", executed: [reminder(1), step({ step: 2 })] }), { color: "#112233" }));
+      expect(bodies()).toHaveLength(1);
+      expect(bodies()[0].embeds.map((e: any) => e.description)).toEqual([`2. ✅ locked <#${w.channels.general.id}>`]);
+      expect(buttonIds(bodies()[0])).toEqual([`knox:ai:undo:t:${TURN}`]);
+      expect(said.at(-1)!.body.embeds.map((e: any) => e.data.description)).toEqual([`1. ${REMINDED}`]);
+    });
+
+    it("stay in the private reply when undo_recent takes them back", async () => {
+      const { said, s } = slash(true);
+      const undid = step({ tool: "fake_undo", line: "✅ ↩️ Undone: Reminder #3 is cancelled.", personal: true });
+      const out = await done(s.finish(result({ text: "Cancelled.", executed: [undid] }), { color: "#112233" }));
+      expect(said.at(-1)!.body.embeds[0].data.description).toContain("Reminder #3 is cancelled");
+      expect(out.cardMessageId).toBeNull();
+      expect(w.rest.calls.filter((c) => c.method === "POST" && c.route.endsWith("/messages"))).toEqual([]);
+    });
+
+    it("the channel's part of a mixed turn is marked when the reply's Undo took it back", async () => {
+      const id = await w.store.actions.record({ guildId: w.guild.id, channelId: w.channels.general.id, turnId: TURN, planId: null, step: 2, tool: "fake_poke", requesterId: w.members.mod.id, approverId: null, input: {}, summary: "s", risk: "low", status: "undo", error: null, resultSummary: null, undo: null, auditReason: "x", targetIds: [], createdIds: [] });
+      const { s } = slash(true);
+      await done(s.finish(result({ executed: [reminder(1), step({ step: 2, actionId: id })] }), { color: "#112233" }));
+      await markUndone(w.guild, w.store, [(await w.store.actions.get(w.guild.id, id))!], w.members.mod.id);
+      await settle();
+      expect(bodies().at(-1).embeds[0].description).toBe(`2. ✅ locked <#${w.channels.general.id}> · ↩️ undone by <@${w.members.mod.id}>`);
+      expect(buttonIds(bodies().at(-1))).toEqual([]);
+    });
+
+    it("are all in the reply when the channel takes no message", async () => {
+      w.rest.fail("POST", /\/messages$/, 50013);
+      const { said, s } = slash(true);
+      await done(s.finish(result({ executed: [reminder(1), step({ step: 2 })] }), { color: "#112233" }));
+      expect(said.at(-1)!.body.embeds.map((e: any) => e.data.description)).toEqual([`1. ${REMINDED}\n2. ✅ locked <#${w.channels.general.id}>`]);
+    });
+
+    describe("on a card", () => {
+      const SECRET = "I am looking for another job";
+      const withNote = (replyVisibility: "private" | "public" = "private") =>
+        planned({ replyVisibility, steps: [{ step: 1, tool: "fake_note", rawInput: {}, prepared: { input: {}, summary: `remember a note about <@${w.members.mod.id}>`, risk: "low", targets: [], text: SECRET, effect: stepEffect({}) }, why: "tainted" }] });
+      const end = (plan: PlanRecord) => result({ status: "queued", text: "Queued.", plan, tainted: true });
+
+      it("their text is only in the private reply", async () => {
+        const plan = await withNote();
+        const { said, s } = slash(true);
+        const out = await done(s.finish(end(plan), { color: "#112233" }));
+        expect(JSON.stringify(bodies())).not.toContain(SECRET);
+        expect(bodies()[0].embeds[0].description).toContain(`1. 🔶 remember a note about <@${w.members.mod.id}>\n   ↳ (their own text, ${SECRET.length} characters: only they see it)`);
+        const { body } = said.at(-1)!;
+        expect(body.content).toBe("Queued.");
+        expect(body.embeds.map((e: any) => e.data.description)).toEqual([`1. 🔶 remember a note about <@${w.members.mod.id}>\n   ↳ with this text (${SECRET.length} characters):\n> ${SECRET}`]);
+        expect(await w.store.plans.get(w.guild.id, plan.id)).toMatchObject({ status: "pending", cardMessageId: out.cardMessageId });
+      });
+
+      it("and when that reply fails, the card goes: nobody approves a text they can't see", async () => {
+        const plan = await withNote();
+        const { s } = slash(true, { editReply: async () => Promise.reject(discordError(50027, "Invalid Webhook Token")) });
+        const out = await done(s.finish(end(plan), { color: "#112233" }));
+        expect(out).toMatchObject({ cardChannelId: null, cardMessageId: null });
+        expect((await w.store.plans.get(w.guild.id, plan.id))?.status).toBe("cancelled");
+        expect(bodies().at(-1)).toMatchObject({ content: expect.stringMatching(/couldn't show the asker the text.*nothing was queued/), embeds: [], components: [] });
+      });
+
+      it("asked for in the open, it is on the card", async () => {
+        const plan = await withNote("public");
+        const { said, s } = slash(false);
+        await done(s.finish(end(plan), { color: "#112233" }));
+        expect(bodies()[0].embeds[0].description).toContain(`↳ with this text (${SECRET.length} characters):\n> ${SECRET}`);
+        expect(said.at(-1)!.body.embeds).toEqual([]);
+      });
+    });
   });
 
   it("answers privately when a public reply turned out sensitive", async () => {

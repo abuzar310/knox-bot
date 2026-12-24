@@ -7,6 +7,7 @@ import {
 import type { KnoxClient } from "../client.js";
 import { executeChatCommand } from "../interactions/command-dispatch.js";
 import { logger } from "../logger.js";
+import { agentReady } from "./agent/entry.js";
 import { aliasRewrite } from "./command-aliases.js";
 import { parseMusicAsk } from "./music-words.js";
 import { runMusicAsk } from "./music-request.js";
@@ -404,6 +405,8 @@ async function runCatchUp(client: KnoxClient) {
       const ordered = [...recent.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
       for (const message of ordered) {
         if (message.author.bot || message.webhookId || message.createdTimestamp < cutoff) continue;
+        // Discord wrote it (a new thread's title, say) and nobody asks for anything: as routeZaruSentence does live
+        if (message.system && agentReady()) continue;
         // only what the gateway never delivered: anything else is a live handler's (possibly still being planned)
         if (taken.has(message.id)) continue;
         const prefix = cached.settings.features.commandPrefix || DEFAULT_PREFIX;

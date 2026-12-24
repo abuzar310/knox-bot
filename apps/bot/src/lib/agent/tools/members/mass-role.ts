@@ -1,7 +1,9 @@
 // mass_role (design.md §2.3, RA6): one role for many members, chosen by filters. The filters run once, when the card
 // is made, and bind the exact member ids; Approve changes those and nobody else, even if more people fit by then.
 import type { GuildMember, Role } from "discord.js";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
+import { tempRoles } from "@knox/db";
 import { isQuarantined } from "../../../role-guard.js";
 import { accessDataOf, accessDiff, hiddenChannels, refreshRoleCounts, rolesPermissionsIn } from "../../access-diff.js";
 import { auditReason } from "../../audit.js";
@@ -134,8 +136,9 @@ async function pick(ctx: ToolContext, input: MassInput): Promise<{ members: Guil
     ...(input.no_roles ? ["with no roles"] : []),
     ...(input.no_avatar ? ["with no avatar"] : []),
   ];
-  const all = await fetchAllMembers(ctx.guild);
-  const members = [...all.values()].filter(
+  await fetchAllMembers(ctx.guild);
+  // the list is asked for once a minute at most; the cache it fills also knows who joined or left since
+  const members = [...ctx.guild.members.cache.values()].filter(
     (m) =>
       (!input.joined_within_hours || (m.joinedTimestamp !== null && now - m.joinedTimestamp <= input.joined_within_hours * HOUR_MS)) &&
       (!input.account_younger_than_days || now - m.user.createdTimestamp < input.account_younger_than_days * DAY_MS) &&
@@ -248,6 +251,13 @@ const massRole: AgentTool<MassInput, Bound> = {
   async execute({ input }, ctx) {
     const adding = input.action === "add";
     const result = await runMass(ctx, input.role, input.action, input.ids, auditReason(ctx.auditReason, `mass role ${input.action}`));
+    // the timer of an earlier temporary role would take this one away again
+    if (adding && result.doneIds.length) {
+      await ctx.client.db
+        .delete(tempRoles)
+        .where(and(eq(tempRoles.guildId, ctx.guild.id), eq(tempRoles.roleId, input.role), inArray(tempRoles.userId, result.doneIds)))
+        .catch((err: unknown) => ctx.log.warn({ err }, "the timers of temporary roles could not be cleared"));
+    }
     const total = input.ids.length;
     const rest = total - result.done;
     const stopped = ctx.signal.aborted ? "stopped" : (result.firstError ?? "left, or changed in the meantime");

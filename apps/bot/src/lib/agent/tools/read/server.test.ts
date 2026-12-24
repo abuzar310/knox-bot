@@ -79,12 +79,36 @@ describe("list_events", () => {
     const outcome = await callAs(world, world.members.mod, "list_events", { include_past: false });
     expect((outcome.data as Events).scheduledPosts).toHaveLength(1);
     expect(outcome.data).toMatchObject({ eventsUnavailable: true, events: [] });
+    expect(outcome.summary).toMatch(/^I couldn't read Discord's events right now, so there may be some\./);
+    expect(outcome.summary).not.toContain("0 events");
     expect(untrustedText(outcome)).toContain(SAID.post);
     expect(outcome.sensitive).toBe(true);
   });
 });
 
+describe("list_events without the database", () => {
+  it("says what it couldn't read instead of counting none", async () => {
+    world.db.failing.on = true;
+    const outcome = await callAs(world, world.members.mod, "list_events", { include_past: false });
+    expect(outcome.summary).toMatch(/^I couldn't read the giveaways, the lottery, the scheduled posts right now, so there may be some\./);
+    expect(outcome.summary).not.toMatch(/0 active|0 scheduled/);
+    expect(outcome.data).toMatchObject({ giveawaysUnavailable: true, lotteryUnavailable: true, scheduledPostsUnavailable: true, lottery: null });
+    const member = await callAs(world, world.members.member, "list_events", { include_past: false });
+    expect(everything(member)).not.toMatch(/scheduled ?posts/i);
+    world.db.failing.on = false;
+    expect(trustedText(await callAs(world, world.members.mod, "list_events", { include_past: false }))).not.toMatch(/couldn't read|Unavailable/);
+  });
+});
+
 describe("list_server_items", () => {
+  it("takes what is looked for the way people write it", async () => {
+    const one = async (kind: string, query: string) => items((await callAs(world, world.members.owner, "list_server_items", { kind, query })).data);
+    expect(await one("bans", "@smuggler")).toHaveLength(1);
+    expect(await one("emojis", `:${SAID.emojiName}:`)).toHaveLength(1);
+    for (const query of ["openCODE", "discord.gg/openCODE", "https://discord.gg/openCODE", "https://discord.com/invite/openCODE"]) expect(await one("invites", query), query).toMatchObject([{ code: "openCODE" }]);
+    expect(await one("invites", "https://discord.gg/otherCODE")).toEqual([]);
+  });
+
   const items = (data: unknown) => (data as { items: Array<Record<string, unknown>> }).items;
 
   it("lets members list emojis and stickers only", async () => {
@@ -184,5 +208,6 @@ describe("staff_list", () => {
     expect((outcome.data as Staff).staff.flatMap((group) => group.people.map((row) => row.who))).toContain(`<@${world.members.admin.id}>`);
     expect(outcome.data).toMatchObject({ humanRoute: { tickets: false, modmail: false, modmailChannelId: null, appealChannelId: null } });
     expect(outcome.summary).toMatch(/no staff roles are mapped.*mention a mod/);
+    expect(outcome.summary).not.toMatch(/ticket|modmail|appeal/);
   });
 });

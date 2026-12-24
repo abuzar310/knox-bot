@@ -7,6 +7,8 @@ import { logger } from "../../../logger.js";
 import { postAuditLog } from "../audit.js";
 import { withGuildJob } from "../batch.js";
 import { ToolRefusal } from "../errors.js";
+import { agentFlag } from "../flags.js";
+import { aiDiscordPausedUntil, pausedLine } from "../rest-guard.js";
 import { agentRuntime } from "../runtime.js";
 import { contextBaseFor, createdRegistry, makeToolContext, recheckAndExecute } from "../step.js";
 import type { ActionRow, AgentRuntime, PlanRecord, StepResult, ToolContextBase, ToolRegistry } from "../types.js";
@@ -20,6 +22,7 @@ const PLAN_DEADLINE_MS = 30 * 60_000;
 
 export const CARD_GONE = "This card has expired or already ran.";
 export const AI_OFF = "ZARU's AI is off right now, so this button does nothing. Try again later.";
+const NO_STAFF_WORK = "ZARU's AI does no staff work right now, so this card can't be approved.";
 const NOT_ITS_CARD = "This isn't that plan's own card, so it can't be approved from here.";
 const NOT_READY = "I'm still setting this card up. Press it again in a moment.";
 const ALREADY_RUNNING = "It's already running.";
@@ -66,6 +69,9 @@ export function resetPlansForTests(): void {
   closing = false;
 }
 
+/** only takes ZARU's changes back, or only concerns the member who asked: neither is staff work */
+const noStaffWork = (plan: PlanRecord): boolean => plan.steps.every((step) => step.undoOf !== undefined || isPersonal(step.tool));
+
 /** Approve: claims the plan and runs it */
 export async function approvePlan(interaction: ButtonInteraction<"cached">, client: KnoxClient, planId: string): Promise<void> {
   const runtime = agentRuntime();
@@ -73,6 +79,14 @@ export async function approvePlan(interaction: ButtonInteraction<"cached">, clie
   if (closing) return tell(interaction, RESTARTING);
   const { guild, message, user } = interaction;
   await interaction.deferUpdate();
+  // no step could run now, and a claimed card is used up: it keeps waiting
+  const paused = aiDiscordPausedUntil();
+  if (paused) return tell(interaction, pausedLine(paused));
+  // a card can be older than the switch
+  if (agentFlag() === "members") {
+    const plan = await runtime.store.plans.get(guild.id, planId);
+    if (plan && !noStaffWork(plan)) return tell(interaction, NO_STAFF_WORK);
+  }
 
   const claimed = await runtime.store.plans.claim({ id: planId, guildId: guild.id, userId: user.id, cardMessageId: message.id });
   if (!claimed) {
@@ -118,9 +132,12 @@ async function channelOf(guild: Guild, plan: PlanRecord, message: Message): Prom
   return (asked?.isTextBased() ? asked : message.channel) as GuildTextBasedChannel;
 }
 
-/** mass steps run one job at a time per server; a plan without one never waits behind them */
+/**
+ * Mass steps, the ones that bind a list of ids, run one job at a time per server. A plan without one never waits behind
+ * them, however many things it touches: a lockdown of every channel has to start now
+ */
 function isMass(plan: PlanRecord, registry: ToolRegistry): boolean {
-  return plan.steps.some((step) => (step.prepared.count ?? 0) > 1 || registry.get(step.tool)?.bindsIds === true);
+  return plan.steps.some((step) => registry.get(step.tool)?.bindsIds === true);
 }
 
 /** a claimed plan, from the whole-plan limit check to the result card. Never throws */
@@ -224,8 +241,11 @@ export async function runPlan(input: { client: KnoxClient; guild: Guild; runtime
     }
 
     const failed = results.find((r) => !r.ok);
-    if (results.length < plan.steps.length) {
-      const stoppedBy = stoppedByOf(stop.signal);
+    const stoppedBy = stoppedByOf(stop.signal);
+    if (results.length === plan.steps.length) {
+      // a mass step ends early and still counts as done
+      if (stoppedBy) note = `<@${stoppedBy}> pressed Stop. What was done stays done.`;
+    } else {
       if (stoppedBy) note = `Stopped by <@${stoppedBy}>. What was done stays done; the rest didn't run.`;
       else if (stop.signal.reason === GOING_DOWN) note = "A restart stopped this. What was done stays done; the rest didn't run.";
       else if (signal.aborted) note = "This took too long, so I stopped. What was done stays done; the rest didn't run.";

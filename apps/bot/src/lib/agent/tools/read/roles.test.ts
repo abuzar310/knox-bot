@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { applicationForms, guildIncomeRoles } from "@knox/db";
 import { SAID, callAs, createReadWorld, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
@@ -60,6 +61,31 @@ describe("role_info", () => {
     expect(outcome.untrusted!.filter((block) => block.source === "names")).toHaveLength(1);
     expect(untrustedText(outcome)).toContain("Very Important (vipuser)");
     expect(trustedText(outcome)).not.toContain("vipuser");
+  });
+
+  it("knows the open application forms that give the role, by name in the untrusted part only", async () => {
+    const guildId = world.guild.id;
+    const form = (id: number, over: Record<string, unknown>) => ({ id, guildId, name: `walnut form ${id}`, questions: ["why?"], reviewChannelId: world.channels.staff.id, roleId: world.roles.member.id, open: true, createdBy: world.members.admin.id, ...over });
+    world.db.rows.set(applicationForms, [form(1, {}), form(2, { open: false }), form(3, { roleId: world.roles.vip.id }), form(4, { guildId: world.away.guild.id })]);
+    const outcome = await callAs(world, world.members.member, "role_info", { role: "Member" });
+    expect(outcome.data).toMatchObject({ howToGet: { applications: 1 } });
+    expect(outcome.summary).toContain("ZARU knows how members get it (howToGet)");
+    expect(untrustedText(outcome)).toContain("application form: walnut form 1 (used with /apply)");
+    expect(untrustedText(outcome)).not.toMatch(/walnut form [234]/);
+    expect(trustedText(outcome)).not.toContain("walnut form");
+    expect(JSON.stringify(outcome)).not.toContain(world.channels.staff.id);
+  });
+
+  it("doesn't guess that staff hand out a role it knows no way to get", async () => {
+    const say = async (role: string) => (await callAs(world, world.members.member, "role_info", { role })).summary;
+    expect(await say("Mod")).toMatch(/no automatic way to get it: staff know how/);
+    expect(await say("everyone")).toMatch(/; everyone has it\.$/);
+    Object.assign(world.roles.mod, { managed: true, tags: { botId: world.members.bot.id } });
+    expect(await say("Mod")).toMatch(/managed by a bot, so nobody can hand it out/);
+    // a role salary is what the role pays
+    world.db.rows.set(guildIncomeRoles, [{ guildId: world.guild.id, roleId: world.roles.member.id, amount: 50 }]);
+    expect(await say("Member")).toMatch(/no automatic way to get it/);
+    for (const role of ["Mod", "Member", "everyone"]) expect(await say(role)).not.toMatch(/by hand/);
   });
 
   it("answers about @everyone without listing the whole server", async () => {

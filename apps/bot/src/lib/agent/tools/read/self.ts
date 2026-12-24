@@ -19,6 +19,8 @@ export const MAX_FACTS = 100;
 const REMINDER_TEXT = 500;
 const MEMORY_TEXT = 300;
 const FACT_TEXT = 500;
+/** what a list of facts may hold in all, each with its id, author and date; the loop cuts a result's data at 24,000 characters */
+const FACTS_CHARS = 20_000;
 const MAX_AHEAD_MS = 366 * DAY_MS;
 
 /**
@@ -139,7 +141,7 @@ const myReminders: AgentTool<RemindersInput, RemindersStep> = {
   name: "my_reminders",
   group: "knowledge",
   description:
-    "Reminders for the asker only. create: remind them later in this channel (when = ISO 8601 date-time with offset from zaru_context, or minutes from now). list: show theirs. cancel: remove one by id. What and when may come from the conversation (a time before an event just named). Never use it to message other people.",
+    "Reminders for the asker only. create: remind them later in this channel (when = ISO 8601 date-time with offset from zaru_context, or minutes from now; a length of time in any language, such as \"in half an hour\", is minutes and needs no time zone). list: show theirs. cancel: remove one by id. What and when may come from the conversation (a time before an event just named). Never use it to message other people.",
   inputSchema: toolSchema({
     action: p.str("What to do", ["create", "list", "cancel"]),
     text: p.str('create: what to remind them about, in their words; else ""'),
@@ -283,10 +285,16 @@ function noteFrom(data: Record<string, JsonValue>): NoteBack | null {
   };
 }
 
+function notesFrom(data: Record<string, JsonValue>): NoteBack[] {
+  const notes = Array.isArray(data.notes) ? data.notes.map((one) => noteFrom(asObject(one))) : [];
+  if (!notes.length || notes.includes(null)) throw unreadable();
+  return notes as NoteBack[];
+}
+
 // ───────────────────────────────────────────────────────────── my_memory
 
-type MemoryInput = { action: "remember" | "forget" | "list"; text: string; id: number };
-type MemoryStep = { action: "list" } | { action: "remember"; text: string } | { action: "forget"; id: number };
+type MemoryInput = { action: "remember" | "forget" | "forget_all" | "list"; text: string; id: number };
+type MemoryStep = { action: "list" } | { action: "remember"; text: string } | { action: "forget"; id: number } | { action: "forget_all"; ids: number[] };
 
 const memoryTarget = (id: number) => rowTarget("memory", id, `note #${id}`);
 const memoryList = (ctx: ToolContext) => rowTarget("memories", `${ctx.guild.id}:${ctx.member.id}`, "your notes");
@@ -313,8 +321,8 @@ async function memoryToForget(ctx: ToolContext, input: MemoryInput): Promise<Mem
   throw new ToolRefusal("not_found", "None of your notes has those words (list shows them).");
 }
 
-async function requireMemoryRoom(ctx: ToolContext): Promise<void> {
-  if ((await ctx.store.memories.count(ctx.guild.id, "self", ctx.member.id)) >= MAX_MEMORIES) throw new ToolRefusal("limit", `I already keep ${MAX_MEMORIES} notes about you, which is the most; forget one first.`);
+async function requireMemoryRoom(ctx: ToolContext, notes = 1): Promise<void> {
+  if ((await ctx.store.memories.count(ctx.guild.id, "self", ctx.member.id)) + notes > MAX_MEMORIES) throw new ToolRefusal("limit", `I already keep ${MAX_MEMORIES} notes about you, which is the most; forget one first.`);
 }
 
 async function saveMemory(ctx: ToolContext, note: NoteBack): Promise<MemoryRow> {
@@ -325,13 +333,13 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
   name: "my_memory",
   group: "knowledge",
   description:
-    "Personal notes about the asker that you use in their later conversations (where they're from, their main game, what to call them). remember: save one short fact they asked you to remember. forget: remove one (by id or words). list: show what you remember about them. Only facts about the asker themselves that they asked you to keep, never about other people, and never your own guesses about anyone's age, gender, location, health or other private traits.",
+    "Personal notes about the asker that you use in their later conversations (where they're from, their main game, what to call them). remember: save one short fact they asked you to remember. forget: remove one (by id or words). forget_all: remove every one. list: show what you remember about them. Only facts about the asker themselves that they asked you to keep, never about other people, and never your own guesses about anyone's age, gender, location, health or other private traits.",
   inputSchema: toolSchema({
-    action: p.str("What to do", ["remember", "forget", "list"]),
+    action: p.str("What to do", ["remember", "forget", "forget_all", "list"]),
     text: p.str('remember: the one fact, at most 300 characters; forget: words from the note when you don\'t have its id; else ""'),
     id: p.int("forget: the note's id; else 0"),
   }),
-  input: z.object({ action: lowerEnum(["remember", "forget", "list"]), text: z.string().max(2_000), id: z.number().int().min(0).max(2_147_483_647) }).strict(),
+  input: z.object({ action: lowerEnum(["remember", "forget", "forget_all", "list"]), text: z.string().max(2_000), id: z.number().int().min(0).max(2_147_483_647) }).strict(),
   strict: true,
   modes: BOTH_MODES,
   minRank: "member",
@@ -346,6 +354,12 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
     if (input.action === "forget") {
       const row = await memoryToForget(ctx, input);
       return { input: { action: "forget", id: row.id }, summary: `forget note #${row.id} about <@${me}>`, risk: "low", targets: [memoryTarget(row.id)], effect: ONE };
+    }
+    if (input.action === "forget_all") {
+      const ids = (await ownMemories(ctx)).map((row) => row.id);
+      if (!ids.length) throw new ToolRefusal("not_found", "I have no notes about you.");
+      // one place it touches, however many notes: they are all the asker's own
+      return { input: { action: "forget_all", ids }, summary: `forget ${count(ids.length, "note")} about <@${me}>`, risk: "low", targets: [memoryList(ctx)], effect: ONE };
     }
     const text = noteText(ctx, input.text, MEMORY_TEXT, "Say what to remember.");
     const twin = (await ownMemories(ctx)).find((row) => sameText(row.text, text));
@@ -374,6 +388,21 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
         undo: { tool: "my_memory", data: { op: "remember", userId: me, ...noteData(row) }, summary: `remember note #${input.id} again`, fidelity: "full" },
       };
     }
+    if (input.action === "forget_all") {
+      const gone: MemoryRow[] = [];
+      let left = 0;
+      for (const id of input.ids) {
+        const row = await ctx.store.memories.remove(ctx.guild.id, "self", me, id).catch(() => (left++, null));
+        if (row) gone.push(row);
+      }
+      if (!gone.length) throw left ? new Error("no note could be removed") : new ToolRefusal("not_found", "Those notes are already gone.");
+      return {
+        ok: true,
+        summary: `${count(gone.length, "note")} about <@${me}> forgotten${left ? `; ${left} could not be removed, so ask again` : ""}.`,
+        data: { forgotten: gone.length },
+        undo: { tool: "my_memory", data: { op: "remember_all", userId: me, notes: gone.reverse().map(noteData) }, summary: `remember ${count(gone.length, "note")} again`, fidelity: "full" },
+      };
+    }
     const rows = await ownMemories(ctx);
     const plain = rows.filter((row) => !row.originTainted && row.authorId === me);
     const others = rows.filter((row) => !plain.includes(row));
@@ -395,6 +424,11 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
       if (!(await ownMemories(ctx)).some((row) => row.id === id)) throw new ToolRefusal("drift", `Note #${id} is already gone.`);
       return { input: { op: "forget", id }, summary: `forget note #${id} about <@${ctx.member.id}>`, risk: "low", targets: [memoryTarget(id)], effect: ONE };
     }
+    if (data.op === "remember_all") {
+      const notes = notesFrom(data);
+      await requireMemoryRoom(ctx, notes.length);
+      return { input: { op: "remember_all", notes }, summary: `remember ${count(notes.length, "note")} about <@${ctx.member.id}> again`, risk: "low", targets: [memoryList(ctx)], effect: ONE };
+    }
     const note = data.op === "remember" ? noteFrom(data) : null;
     if (!note) throw unreadable();
     await requireMemoryRoom(ctx);
@@ -405,6 +439,11 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
     if (step.op === "forget") {
       if (!(await ctx.store.memories.remove(ctx.guild.id, "self", ctx.member.id, Number(step.id)))) throw new ToolRefusal("drift", `Note #${String(step.id)} is already gone.`);
       return { ok: true, summary: `Note #${String(step.id)} is forgotten.` };
+    }
+    if (step.op === "remember_all") {
+      const notes = notesFrom(step);
+      for (const note of notes) await saveMemory(ctx, note);
+      return { ok: true, summary: `${count(notes.length, "note")} remembered again.` };
     }
     const note = noteFrom(step);
     if (!note) throw unreadable();
@@ -447,6 +486,8 @@ function narrowPlaces(ctx: ToolContext, text: string): string[] {
   });
 }
 
+const namedOf = (ids: readonly string[]) => ids.slice(0, 5).map((id) => `<#${id}>`).join(", ");
+
 const serverFacts: AgentTool<FactsInput, FactsStep> = {
   name: "server_facts",
   group: "knowledge",
@@ -477,7 +518,7 @@ const serverFacts: AgentTool<FactsInput, FactsStep> = {
     const twin = (await serverFactRows(ctx)).find((row) => row.audience === input.audience && sameText(row.text, text));
     if (twin) throw new ToolRefusal("invalid", `That is already saved, as server fact #${twin.id}.`);
     await requireFactRoom(ctx);
-    const narrow = input.audience === "public" ? narrowPlaces(ctx, text) : [];
+    const narrow = input.audience === "public" ? namedOf(narrowPlaces(ctx, text)) : "";
     return {
       input: { action: "add", text, audience: input.audience },
       summary: `save a server fact (${FACT_READERS[input.audience]})`,
@@ -485,15 +526,17 @@ const serverFacts: AgentTool<FactsInput, FactsStep> = {
       targets: [factList(ctx)],
       text,
       effect: ONE,
-      ...(narrow.length ? { warnings: [`names ${narrow.slice(0, 5).map((id) => `<#${id}>`).join(", ")}, which members can't open`] } : {}),
+      ...(narrow ? { warnings: [`names ${narrow}, which members can't open`] } : {}),
     };
   },
   async execute({ input }, ctx): Promise<ToolOutcome> {
     if (input.action === "add") {
       const row = await saveFact(ctx, { text: input.text, authorId: ctx.member.id, audience: input.audience, originTainted: ctx.tainted(), sourceMessageId: null });
+      // saving asks for no tap, so nobody saw the step's warning: the answer says it
+      const narrow = input.audience === "public" ? namedOf(narrowPlaces(ctx, input.text)) : "";
       return {
         ok: true,
-        summary: `Saved as server fact #${row.id}; ${FACT_READERS[input.audience]}.`,
+        summary: `Saved as server fact #${row.id}; ${FACT_READERS[input.audience]}.${narrow ? ` It names ${narrow}, which members can't open.` : ""}`,
         data: { id: row.id, audience: input.audience },
         undo: { tool: "server_facts", data: { op: "remove", id: row.id }, summary: `remove server fact #${row.id}`, fidelity: "full" },
       };
@@ -511,11 +554,14 @@ const serverFacts: AgentTool<FactsInput, FactsStep> = {
     const rows = await serverFactRows(ctx);
     const own = (row: MemoryRow) => !row.originTainted && (row.authorId === ctx.guild.ownerId || row.authorId === ctx.member.id);
     const others = rows.filter((row) => !own(row));
-    const untrusted: UntrustedText[] = [...blocksOf("fact", others.map((row) => `fact ${row.id}: ${flat(row.text, FACT_TEXT)}`)), ...peopleBlock(ctx, cachedMembers(ctx, others.map((row) => row.authorId)))];
+    // every fact keeps its line, so a long list shows less of each
+    const size = Math.min(FACT_TEXT, Math.max(60, Math.floor(FACTS_CHARS / Math.max(1, rows.length)) - 120));
+    const short = rows.some((row) => row.text.length > size);
+    const untrusted: UntrustedText[] = [...blocksOf("fact", others.map((row) => `fact ${row.id}: ${flat(row.text, size)}`)), ...peopleBlock(ctx, cachedMembers(ctx, others.map((row) => row.authorId)))];
     return {
       ...found({
-        summary: rows.length ? `${count(rows.length, "server fact")}, newest first (at most ${MAX_FACTS}).` : "No server facts are saved yet.",
-        data: { facts: rows.map((row) => lean({ id: row.id, audience: row.audience, by: `<@${row.authorId}>`, saved: iso(row.createdAt), text: own(row) ? flat(row.text, FACT_TEXT) : undefined, textIn: own(row) ? undefined : "untrusted" })) },
+        summary: rows.length ? `${count(rows.length, "server fact")}, newest first (at most ${MAX_FACTS}).${short ? " Long ones are shortened here." : ""}` : "No server facts are saved yet.",
+        data: { facts: rows.map((row) => lean({ id: row.id, audience: row.audience, by: `<@${row.authorId}>`, saved: iso(row.createdAt), text: own(row) ? flat(row.text, size) : undefined, textIn: own(row) ? undefined : "untrusted" })) },
         untrusted,
       }),
       sensitive: rows.some((row) => row.audience === "staff"),

@@ -10,10 +10,10 @@ import { ToolRefusal } from "../../errors.js";
 import { checkPostText, missingPermsLine } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
-import { discordCode } from "../../resolve.js";
+import { discordCode, requireSeen } from "../../resolve.js";
 import { label } from "../../sanitize.js";
 import type { AgentTool, JsonObject, JsonValue, Prepared, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { P, RESTORES, driftSince, readUndo, requireLatest, requireSeenId, requireServerPerms, settingTarget } from "./shared.js";
+import { P, RESTORES, driftSince, readUndo, requireLatest, requireServerPerms, settingTarget, shownLink } from "./shared.js";
 
 type EmojiInput = { action: "add" | "delete"; name: string; image_url: string };
 type EmojiPlan = { action: "add"; name: string; image: string } | { action: "delete"; emojiId: string };
@@ -39,7 +39,7 @@ function findEmoji(ctx: ToolContext, raw: string): GuildEmoji {
   if (id) {
     const found = cache.get(id);
     if (!found) throw new ToolRefusal("not_found", "This server has no such emoji.");
-    if (/^\d+$/.test(want)) requireSeenId(ctx, id);
+    if (/^\d+$/.test(want)) requireSeen(ctx, id);
     return found;
   }
   const name = want.replace(/:/g, "");
@@ -50,13 +50,13 @@ function findEmoji(ctx: ToolContext, raw: string): GuildEmoji {
   return hits.first()!;
 }
 
-/** where the picture comes from: checked here, uploaded in execute() */
-async function pictureOf(ctx: ToolContext, raw: string): Promise<string> {
+/** the picture, and whether it is the asker's own attachment: checked here, uploaded in execute() */
+async function pictureOf(ctx: ToolContext, raw: string): Promise<{ image: string; own: boolean }> {
   const want = raw.trim();
   const own = ctx.attachments.some((a) => a.authorId === ctx.asker.userId && a.url === want);
-  if (own || !/^[a-z][a-z0-9+.-]*:/i.test(want)) return String((await assetFromTurn(ctx, want, MAX_EMOJI_BYTES)).attachment);
+  if (own || !/^[a-z][a-z0-9+.-]*:/i.test(want)) return { image: String((await assetFromTurn(ctx, want, MAX_EMOJI_BYTES)).attachment), own: true };
   if (!/^https:\/\//i.test(want) || !(await isSafePublicUrl(want))) throw new ToolRefusal("invalid", "The picture has to be a public https:// link, or one attached to your message.");
-  return want;
+  return { image: want, own: false };
 }
 
 export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
@@ -95,13 +95,14 @@ export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
     requireServerPerms(ctx, ["CreateGuildExpressions"]);
     const name = emojiName(input.name);
     checkPostText(ctx, name);
-    const image = await pictureOf(ctx, input.image_url);
+    const { image, own } = await pictureOf(ctx, input.image_url);
     return {
       input: { action: "add", name, image },
-      summary: `add the emoji :${name}:`,
+      summary: `add the emoji :${name}:${own ? " from your attached picture" : ""}`,
       risk: "low",
       targets: [settingTarget(ctx, `new_emoji:${name.toLowerCase()}`, `new emoji :${name}:`)],
       creates: [{ kind: "emoji", name }],
+      ...(own ? {} : { warnings: [`The picture comes from ${shownLink(image)}.`] }),
       effect: stepEffect({}),
     };
   },

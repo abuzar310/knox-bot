@@ -292,8 +292,10 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
 
 // ───────────────────────────────────────────────────────────── channels (check 9)
 
-/** when ZARU read a private thread's whole member list; from then on the gateway keeps the cached one true */
-const listedThreads = new WeakMap<ThreadChannel, number>();
+/** when ZARU read a private thread's whole member list (from then on the gateway keeps the cached one true), or was refused it */
+const listedThreads = new WeakMap<ThreadChannel, { at: number; refused: boolean }>();
+/** Discord's "Missing Access": ZARU isn't in that thread */
+const NO_ACCESS = 50001;
 const LISTED_MS = 600_000;
 
 /** View Channel by discord.js's math; a private thread also needs membership or Manage Threads in its parent */
@@ -306,19 +308,24 @@ export async function memberCanView(member: GuildMember, channel: GuildBasedChan
   if (perms.has(P.ManageThreads)) return true;
   const thread = channel as ThreadChannel;
   if (thread.members.cache.has(member.id)) return true;
-  if (Date.now() - (listedThreads.get(thread) ?? 0) < LISTED_MS) return false;
+  const listed = listedThreads.get(thread);
+  // a refusal lasts until someone adds ZARU to the thread
+  if (listed && Date.now() - listed.at < LISTED_MS && !(listed.refused && thread.joined)) return false;
   // the whole list at once: asking about one person at a time costs a request for each of them, every time
   return thread.members.fetch().then(
     (all) => {
-      listedThreads.set(thread, Date.now());
+      listedThreads.set(thread, { at: Date.now(), refused: false });
       return all.has(member.id);
     },
-    () => false,
+    (err: unknown) => {
+      if ((err as { code?: unknown } | null)?.code === NO_ACCESS) listedThreads.set(thread, { at: Date.now(), refused: true });
+      return false;
+    },
   );
 }
 
 /** the one answer for a channel that doesn't exist, is on another server or can't be seen, so it never says which */
-export const NO_SUCH_CHANNEL = "I can't find that channel (or you can't see it).";
+export const NO_SUCH_CHANNEL = "I can't find that among the channels we can both open.";
 
 function missingIn(member: GuildMember, channel: GuildBasedChannel, perms: readonly PermissionKey[]): PermissionKey[] {
   const held = channel.permissionsFor(member);

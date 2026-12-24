@@ -13,7 +13,7 @@ import { chatOnCooldown, greetingReply, makerReply, ownershipRefusal } from "../
 import { isScamSweepOrder } from "../assistant/run.js";
 import { currentApiFlags } from "../claude.js";
 import { postAuditLog } from "./audit.js";
-import { capLine, checkTurnCaps } from "./caps.js";
+import { capLine, checkTurnCaps, heldBack } from "./caps.js";
 import { buildTurnContent, type TurnSource } from "./context/content.js";
 import { systemFor } from "./context/prompts.js";
 import { isStop, isThanks, rememberAnswer, thumbsUp, type AgentTurnInput } from "./entry.js";
@@ -26,7 +26,7 @@ import { agentRuntime } from "./runtime.js";
 import { cut } from "./sanitize.js";
 import { contextBaseFor, createdRegistry, makeToolContext, prepareCall } from "./step.js";
 import type { AgentMode, AgentRuntime, Asker, PlanRecord, TurnEntry, TurnFinish, TurnResult } from "./types.js";
-import { NO_PINGS, isPersonal } from "./ui/cards.js";
+import { NO_PINGS, wasPersonal } from "./ui/cards.js";
 import { HELD_NOTICE } from "./ui/leak-guard.js";
 import { resetPlansForTests, stopAllPlans, stopReason } from "./ui/plan-runner.js";
 import { registerRunningTurn, runningPlansOf } from "./ui/running.js";
@@ -58,12 +58,14 @@ function whoIs(config: Config, member: GuildMember, channelId: string, entry: Tu
   let mode: AgentMode = entry === "ai_channel" || denied ? "answer" : asker.mode;
   // nothing older answers /ask or a reply, so where staff turns are switched off they get answers like everyone
   if (mode === "agent" && (entry === "slash_ask" || entry === "reply") && !agentEnabledFor("agent")) mode = "answer";
+  // decided before anything is said, so a raider learns nothing (§3.2 step 4)
+  const held = mode === "answer" ? heldBack(member, asker, config.settings, Date.now()) : null;
   return {
     asker: { ...asker, mode },
     mode,
     enabled: agentEnabledFor(mode),
     blocked: mode === "answer" && !asker.isGuildOwner && overrideDecision(member, "ask", config.overrides) === "deny",
-    heldBack: mode === "answer" ? heldBack(member, asker, config.settings, Date.now()) : null,
+    heldBack: held && capLine(held.reason, held.retryAt),
   };
 }
 
@@ -77,17 +79,6 @@ export function whoAsks(client: KnoxClient, member: GuildMember, channelId: stri
 export function othersCanRead(client: KnoxClient, channel: TextBasedChannel | null): boolean {
   const config = channel && !channel.isDMBased() ? client.guildConfig.peek(channel.guild.id) : undefined;
   return !config || isConfigUnknown(config.permissionRows) || nonStaffCanView(channel as GuildBasedChannel, config.permissionRows);
-}
-
-/** too new here, or the server is under a raid: decided before anything is said, so a raider learns nothing (§3.2 step 4) */
-function heldBack(member: GuildMember, asker: Asker, { moderation }: GuildSettings, now: number): string | null {
-  if (asker.rank === "mod" || asker.rank === "admin" || asker.rank === "owner") return null;
-  const caps = agentCaps();
-  const from = Math.max((member.joinedTimestamp ?? 0) + caps.newMemberMinutes * 60_000, member.user.createdTimestamp + caps.newAccountDays * 86_400_000);
-  if (from > now) return capLine("new_member", from);
-  const raidEnds = moderation.raidModeUntil ? Date.parse(moderation.raidModeUntil) : NaN;
-  if (moderation.raidMode && !(raidEnds <= now)) return capLine("raid", Number.isFinite(raidEnds) ? raidEnds : null);
-  return moderation.lockdownChannelIds.length ? capLine("raid", null) : null;
 }
 
 // ───────────────────────────────────────────────────────────── one turn per person
@@ -314,7 +305,7 @@ function openStreamer(turn: Turn, turnId: string): Opened {
     gone = question.gone;
     target = { kind: "reply", message: noting(question.message, "reply", posted) };
   } else {
-    // staff may well delete their own order with it ("clear the last 20 messages")
+    // staff may delete their own order while ZARU works
     target = { kind: "reply", message: noting(source.message, "reply", posted) };
   }
   const { blockedWords } = config.settings.moderation;
@@ -484,7 +475,7 @@ async function close(turn: Turn, turnId: string, streamer: TurnStreamer, result:
   if (posted.messageIds.length) {
     await store.turns.linkMessages(turnId, guild.id, channel.id, posted.messageIds).catch((err: unknown) => logger.warn({ err, turnId }, "the messages of an AI answer could not be stored: replies continue it only until a restart"));
   }
-  const lines = result.executed.filter((step) => !isPersonal(step.tool)).map((step) => step.line);
+  const lines = result.executed.filter((step) => !wasPersonal(step)).map((step) => step.line);
   if (lines.length) await postAuditLog(guild, settings, { title: "steps done", askerId: who.asker.userId, turnId, lines });
 }
 

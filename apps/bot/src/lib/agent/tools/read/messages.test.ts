@@ -63,9 +63,46 @@ describe("read_messages", () => {
     const rows = (await callAs(world, world.members.member, "read_messages", read)).data as { messages: Row[] };
     const link = `https://discord.com/channels/${world.guild.id}/${general.id}/${rows.messages[2]!.id}`;
     const before = await callAs(world, world.members.member, "read_messages", { ...read, channel: "", before: link });
-    expect((before.data as { messages: Row[] }).messages.map((row) => row.id)).toEqual(rows.messages.slice(0, 2).map((row) => row.id));
+    // a link: that message and what came before it; an id: only what came before
+    expect((before.data as { messages: Row[] }).messages.map((row) => row.id)).toEqual(rows.messages.slice(0, 3).map((row) => row.id));
+    const older = await callAs(world, world.members.member, "read_messages", { ...read, before: rows.messages[2]!.id });
+    expect((older.data as { messages: Row[] }).messages.map((row) => row.id)).toEqual(rows.messages.slice(0, 2).map((row) => row.id));
     expect(await refusalAs(world, world.members.member, "read_messages", { ...read, before: `https://discord.com/channels/${world.away.guild.id}/1/123456789012345678` })).not.toBeNull();
     expect(await refusalAs(world, world.members.member, "read_messages", { ...read, before: `https://discord.com/channels/${world.away.guild.id}/${general.id}/123456789012345678` })).toMatch(/another server/);
+  });
+
+  it("marks the message a link points to, and says when it isn't among what was read", async () => {
+    const { general } = world.channels;
+    const { vip, mod } = world.members;
+    const asked = world.home.addMessage(general.id, { authorId: vip.id, content: "the one asked about", at: Date.now() - 9 * MINUTE });
+    const link = (id: string) => `https://discord.com/channels/${world.guild.id}/${general.id}/${id}`;
+    const found = await callAs(world, world.members.member, "read_messages", { ...read, channel: "", before: link(asked) });
+    expect((found.data as { messages: Array<Row & { linked?: boolean }> }).messages.filter((row) => row.linked).map((row) => row.id)).toEqual([asked]);
+    expect(untrustedText(found)).toContain("the one asked about");
+    expect(found.summary).toContain("The last one is the message the link points to.");
+    const others = await callAs(world, world.members.member, "read_messages", { ...read, channel: "", before: link(asked), author: `<@${mod.id}>` });
+    expect(others.data).toMatchObject({ linkedMessage: "by someone else" });
+    const gone = await callAs(world, world.members.member, "read_messages", { ...read, channel: "", before: link(snowflake(7, Date.now() - 5 * MINUTE)) });
+    expect(gone.data).toMatchObject({ linkedMessage: "not found" });
+    expect(gone.summary).toMatch(/isn't there/);
+  });
+
+  it("reads a forwarded message whole, and doesn't call it a reply", async () => {
+    const { general } = world.channels;
+    const from = "111111111111111115";
+    const raw = (over: Record<string, unknown>) => ({ id: snowflake(1, Date.now() - MINUTE), channel_id: general.id, type: 0, author: { id: world.members.vip.id, username: "vipuser", discriminator: "0", avatar: null }, content: "", timestamp: new Date().toISOString(), edited_timestamp: null, attachments: [], embeds: [], mentions: [], mention_roles: [], ...over });
+    const forward = raw({
+      message_reference: { type: 1, message_id: from, channel_id: general.id, guild_id: world.guild.id },
+      message_snapshots: [{ message: { type: 0, content: "", timestamp: new Date().toISOString(), edited_timestamp: null, mentions: [], mention_roles: [], flags: 0, attachments: [{ id: "1", filename: "sunset.png", content_type: "image/png", size: 1, url: "https://cdn.example/sunset.png", proxy_url: "https://cdn.example/sunset.png" }], embeds: [{ type: "rich", title: "Old news" }] } }],
+    });
+    world.rest.on("GET", /\/messages$/, () => [forward]);
+    const outcome = await callAs(world, world.members.member, "read_messages", read);
+    expect(untrustedText(outcome)).toContain("[forwarded] [picture: sunset[.]png] [embed: Old news]");
+    const [row] = (outcome.data as { messages: Array<Row & { replyTo?: string; forwarded?: boolean }> }).messages;
+    expect(row).toMatchObject({ forwarded: true });
+    expect(row).not.toHaveProperty("replyTo");
+    world.rest.on("GET", /\/messages$/, () => [raw({ content: "an answer", message_reference: { type: 0, message_id: from, channel_id: general.id, guild_id: world.guild.id } })]);
+    expect((await callAs(world, world.members.member, "read_messages", read)).data).toMatchObject({ messages: [{ replyTo: from }] });
   });
 
   it("puts each message on one line, whatever it held, with notes about files and embeds", async () => {
@@ -164,6 +201,25 @@ describe("search_messages", () => {
     expect(outcome.data).toMatchObject({ count: 1, days: 7, total: null });
     await callAs(world, world.members.mod, "search_messages", { ...search, has: "image" });
     expect(searches()[1]!.query!.getAll("has")).toEqual(["image"]);
+  });
+
+  it("finds a picture that was forwarded when Discord's search isn't ready", async () => {
+    const { general } = world.channels;
+    world.rest.on("GET", /messages\/search$/, () => ({ code: 110000, message: "Index not yet available", documents_indexed: 0, retry_after: 60 }));
+    world.rest.on("GET", /\/channels\/\d+\/messages$/, () => [
+      { ...hit(general.id, "", 3), message_reference: { type: 1, message_id: "111111111111111115", channel_id: general.id }, message_snapshots: [{ message: { content: "look", attachments: [{ id: "1", filename: "sunset.png", content_type: "image/png", size: 1, url: "https://cdn.example/a", proxy_url: "https://cdn.example/a" }], embeds: [], mentions: [], mention_roles: [], timestamp: new Date().toISOString(), edited_timestamp: null, type: 0 } }] },
+    ]);
+    const outcome = await callAs(world, world.members.mod, "search_messages", { ...search, query: "", has: "image" });
+    expect(outcome.data).toMatchObject({ count: 1, fallbackScan: true, hits: [{ forwarded: true }] });
+    expect(untrustedText(outcome)).toContain("[forwarded] look [picture: sunset[.]png]");
+  });
+
+  it("looks only at messages older than the request, which holds the same words", async () => {
+    answer();
+    const askedAt = Date.now() - 5 * MINUTE;
+    await callAs(world, world.members.mod, "search_messages", search, { askedAt });
+    const max = BigInt(searches()[0]!.query!.get("max_id")!);
+    expect(Number(max >> 22n) + 1_420_070_400_000).toBe(askedAt);
   });
 
   it("asks for age-restricted results in a thread of an age-restricted channel too", async () => {

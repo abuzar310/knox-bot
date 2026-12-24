@@ -7,7 +7,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { randomInt } from "node:crypto";
 import type { GuildBasedChannel } from "discord.js";
 import { logger } from "../../logger.js";
-import { ClaudeError, claudeOnlyBusy, claudePausedUntil, claudeToolRequest, type ClaudeToolResponse } from "../claude.js";
+import { ClaudeError, answerText, claudeOnlyBusy, claudePausedUntil, claudeToolRequest, type ClaudeToolResponse, type Spent } from "../claude.js";
 import { logLine } from "../../modules/moderation/lib/modlog.js";
 import { aiReadSlot } from "./batch.js";
 import { noteRefusedAnswer } from "./caps.js";
@@ -60,6 +60,8 @@ const MAX_SOURCES = 10;
 const RESULT_TEXT_MAX = 24_000;
 /** untrusted text that people posted in a channel */
 const WRITTEN = new Set<UntrustedText["source"]>(["message", "search", "attachment", "embed", "forum_post"]);
+/** how long a stopped request may take to say what it had cost */
+const SETTLE_MS = 1_000;
 /** what a picture is counted as, in tokens */
 const IMAGE_TOKENS = 1_600;
 
@@ -90,13 +92,16 @@ export function echoable(content: readonly Block[]): BlockParam[] {
   }) as unknown as BlockParam[];
 }
 
-/** the words of one message; what was said before a web search is a paragraph of its own (cited text comes in many blocks, which join without a gap) */
-const textOf = (content: readonly Block[]): string =>
-  content.reduce((said, block, i) => {
-    if (block.type !== "text") return said;
-    const afterTool = i > 0 && content[i - 1]!.type !== "text" && said.trim() !== "";
-    return afterTool ? `${said.trimEnd()}\n\n${block.text.trimStart()}` : said + block.text;
-  }, "");
+/** the words of one message, joined as they were while it streamed */
+function textOf(content: readonly Block[]): string {
+  const said = answerText();
+  let text = "";
+  for (const block of content) {
+    said.block(block.type);
+    if (block.type === "text") text = said.add(block.text);
+  }
+  return text;
+}
 
 function hostName(url: string): string {
   try {
@@ -232,7 +237,6 @@ class Turn {
   private readonly queued: PlannedStep[] = [];
   private readonly executed: ExecutedStep[] = [];
   private readonly toolsUsed = new Set<string>();
-  private steps = 0;
   private immediate = 0;
   private reads = 0;
   private resultTokens = 0;
@@ -360,36 +364,41 @@ class Turn {
     this.partial = "";
     const first = this.usage.requests === 0;
     this.usage.requests++;
-    const response = await this.untilStopped(
-      this.request({
-        job: this.mode,
-        system: spec.system,
-        tools: spec.toolset.api,
-        messages: [...this.messages],
-        maxTokens,
-        flags: this.flags,
-        // nothing depends on the exact tools before the first answer; afterwards a dropped part would break its thinking blocks
-        ladder: first,
-        signal: this.signal,
-        streamIdleMs: spec.limits.streamIdleMs,
-        container: this.container,
-        guildId: base.guild.id,
-        turnId: base.turnId,
-        onText: (_delta, soFar) => {
-          this.partial = soFar;
-          if (this.mayShowText()) this.ui(() => spec.ui.text(soFar));
-        },
-        onThinking: (snapshot) => {
-          const note = oneLine(snapshot, 200);
-          if (note && this.mayShowText()) this.ui(() => spec.ui.status(note));
-        },
-        onBlockStart: (block) => {
-          if (block.type !== "server_tool_use") return;
-          if (block.name === "web_search") this.ui(() => spec.ui.status("🔎 Searching the web…"));
-          else if (block.name === "web_fetch") this.ui(() => spec.ui.status("📄 Reading a page…"));
-        },
-      }),
-    );
+    const sent = this.request({
+      job: this.mode,
+      system: spec.system,
+      tools: spec.toolset.api,
+      messages: [...this.messages],
+      maxTokens,
+      flags: this.flags,
+      // nothing depends on the exact tools before the first answer; afterwards a dropped part would break its thinking blocks
+      ladder: first,
+      signal: this.signal,
+      streamIdleMs: spec.limits.streamIdleMs,
+      container: this.container,
+      guildId: base.guild.id,
+      turnId: base.turnId,
+      onText: (_delta, soFar) => {
+        this.partial = soFar;
+        if (this.mayShowText()) this.ui(() => spec.ui.text(soFar));
+      },
+      onThinking: (snapshot) => {
+        const note = oneLine(snapshot, 200);
+        if (note && this.mayShowText()) this.ui(() => spec.ui.status(note));
+      },
+      onBlockStart: (block) => {
+        if (block.type !== "server_tool_use") return;
+        if (block.name === "web_search") this.ui(() => spec.ui.status("🔎 Searching the web…"));
+        else if (block.name === "web_fetch") this.ui(() => spec.ui.status("📄 Reading a page…"));
+      },
+    });
+    let response: ClaudeToolResponse;
+    try {
+      response = await this.untilStopped(sent);
+    } catch (err) {
+      await this.countSpent(sent);
+      throw err;
+    }
     // what the API accepted for the first request holds for the rest of the turn
     this.flags = response.flags;
     if (response.message.container?.id) this.container = response.message.container.id;
@@ -402,6 +411,19 @@ class Turn {
     this.usage.webSearches += response.webSearches;
     this.usage.costUsd += response.costUsd;
     return response;
+  }
+
+  /** a request that gave no answer still counts for what it cost; a stopped one gets a moment to say so */
+  private async countSpent(sent: Promise<ClaudeToolResponse>): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const spent = await Promise.race([
+      sent.then((response): Spent => response, (err: unknown) => (err instanceof ClaudeError ? err.spent : undefined)),
+      new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), SETTLE_MS))),
+    ]);
+    clearTimeout(timer);
+    if (!spent) return;
+    this.usage.costUsd += spent.costUsd;
+    this.usage.webSearches += spent.webSearches;
   }
 
   private overBudget(): Ending | null {
@@ -627,7 +649,8 @@ class Turn {
     return calls.map((call) => results.get(call.id)!);
   }
 
-  private async context(step: number): Promise<ToolContext> {
+  /** `lookup`: the step only reads, so it may start from any id; what it finds counts as seen, and only then may a step that changes something name it */
+  private async context(step: number, lookup = false): Promise<ToolContext> {
     const ctx = await makeToolContext(this.base, {
       actorId: this.base.asker.userId,
       planId: null,
@@ -639,7 +662,7 @@ class Turn {
       tainted: () => this.tainted,
       progress: (line) => this.progress(line),
       store: this.spec.store,
-      seenIds: this.seenIds,
+      seenIds: lookup ? null : this.seenIds,
     });
     // ctx.mode is what the person may do now, ctx.asker.mode what they count as in this turn: staff who ask in an answer
     // turn (/ask, the AI chat channel) get what members get. Set on the object itself: core keeps its settings by it
@@ -706,7 +729,7 @@ class Turn {
       return await this.untilStopped(
         (async (): Promise<[ResultPart[] | string, boolean]> => {
           if (asksDiscord) await aiReadSlot(this.signal);
-          const ctx = await this.context(++this.steps);
+          const ctx = await this.context(this.executed.length + 1, true);
           const prepared = await prepareCall(tool, call.input, ctx);
           if (!prepared.ok) return this.refused(tool, prepared.error, prepared.candidates);
           if (prepared.risk !== "read") {
@@ -737,9 +760,11 @@ class Turn {
     if (this.signal.aborted) return ["Stopped before this ran.", true];
     this.showTool(tool, input);
     try {
-      const step = ++this.steps;
-      const ctx = await this.context(step);
-      const prepared = await prepareCall(tool, call.input, ctx);
+      // as the Done lines count: a lookup or a refused call leaves no gap
+      const step = this.executed.length + 1;
+      // nothing has changed yet, so Stop and the deadline needn't wait for Discord here; a step that runs is never left half-way
+      const ctx = await this.untilStopped(this.context(step));
+      const prepared = await this.untilStopped(prepareCall(tool, call.input, ctx));
       if (!prepared.ok) return this.refused(tool, prepared.error, prepared.candidates);
       this.seePrepared(prepared.prepared);
       if (changesNothing(prepared.prepared)) return await this.look(tool, prepared.prepared, ctx);
@@ -756,7 +781,7 @@ class Turn {
         this.immediate--;
         if (this.mode === "answer") return [`${tool.name} is not available to you.`, true];
         // something changed since it was prepared (a second warning at the same moment): the card shows the step as it is now
-        const again = await prepareCall(tool, call.input, ctx);
+        const again = await this.untilStopped(prepareCall(tool, call.input, ctx));
         if (!again.ok) return this.refused(tool, again.error, again.candidates);
         this.seePrepared(again.prepared);
         return this.queue(tool, again.rawInput, { ...again.prepared, risk: "confirm" }, "risk", ctx);

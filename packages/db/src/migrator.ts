@@ -24,7 +24,8 @@ export async function applyMigrations(connectionString: string) {
     // closing the connection below frees the lock too; unlocking first frees it even if closing is slow
     if (locked) await pool`select pg_advisory_unlock(${LOCK_CLASS}, ${LOCK_OBJ})`.catch(() => undefined);
   } finally {
-    await pool.end();
+    // after a lost connection there may be nobody left to answer the goodbye
+    await pool.end({ timeout: 5 });
   }
 }
 

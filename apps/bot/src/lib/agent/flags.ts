@@ -2,6 +2,8 @@
 // index.ts and the entry points import this file statically to decide whether the agent runs at all, so it imports
 // nothing from the agent runtime or the new database tables: only env parsing, the AI provider check and the
 // existing home-server rule.
+import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import type { Guild } from "discord.js";
 import { aiProvider } from "../ai-moderation.js";
 import { isHomeGuild } from "../assistant/owner-mod.js";
@@ -49,12 +51,44 @@ export type AgentFlag = "on" | "off" | "members" | "staff";
 
 let warnedFlag: string | null = null;
 
+/** Claude Code puts its own name in AI_AGENT in the terminals it opens ("claude-code_2-1-358_agent") */
+const TOOL_NAME = /^claude[-_]code/i;
+
+/** AI_AGENT as the files given with `node --env-file` have it, where a value from the terminal wins over the file's */
+export function envFileFlag(args: readonly string[] = process.execArgv): string | undefined {
+  let line: string | undefined;
+  for (const [i, arg] of args.entries()) {
+    const option = /^--env-file(?:-if-exists)?(?:=([\s\S]+))?$/.exec(arg);
+    if (!option) continue;
+    try {
+      line = parseEnv(readFileSync(option[1] ?? args[i + 1] ?? "", "utf8")).AI_AGENT ?? line;
+    } catch {
+      // no such file: node has said so itself, or was told that it may be missing
+    }
+  }
+  return line;
+}
+
+let ownLine: { value: string | undefined } | null = null;
+
+/** the owner's value: a coding tool's name isn't one, so then the settings file counts, or the default */
+function flagLine(env: Env): string | undefined {
+  const raw = env.AI_AGENT;
+  if (!raw || !TOOL_NAME.test(raw.trim())) return raw;
+  if (env !== process.env) return undefined;
+  if (!ownLine) {
+    ownLine = { value: envFileFlag() };
+    logger.info({ ignored: raw, aiAgent: ownLine.value ?? "on (the default)" }, "AI_AGENT holds the name of the coding tool that opened this terminal, so ZARU goes by its settings file or the default");
+  }
+  return ownLine.value;
+}
+
 /**
  * AI_AGENT: on (default), off, members, staff. A value ZARU can't read is treated as off, so a typo in the rollback
  * line leaves today's planner and chat running rather than the new brain.
  */
 export function agentFlag(env: Env = process.env): AgentFlag {
-  const raw = env.AI_AGENT?.trim().toLowerCase();
+  const raw = flagLine(env)?.trim().toLowerCase();
   if (!raw) return "on";
   if (OFF_WORDS.has(raw)) return "off";
   if (ON_WORDS.has(raw)) return "on";
@@ -177,6 +211,7 @@ export type AgentCaps = {
   strictTools: boolean;
   confirmTtlMinutes: number;
   undoHours: number;
+  logExpired: boolean;
 };
 
 /** every cap with the defaults of Appendix B; an unreadable value keeps its default */
@@ -207,5 +242,6 @@ export function agentCaps(env: Env = process.env): AgentCaps {
     strictTools: envSwitch(env, "AI_STRICT_TOOLS", true),
     confirmTtlMinutes: int("AI_CONFIRM_TTL_MIN", 10, 1),
     undoHours: int("AI_UNDO_HOURS", 24, 1),
+    logExpired: envSwitch(env, "AI_LOG_EXPIRED", false),
   };
 }

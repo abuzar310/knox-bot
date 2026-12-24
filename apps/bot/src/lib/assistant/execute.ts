@@ -571,10 +571,8 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "set_channel_position": {
       const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
-      // Discord sorts categories, voice rooms and the rest apart; a place outside the list would move nothing
-      const group = (c: GuildBasedChannel) => (c.type === ChannelType.GuildCategory ? "category" : c.isVoiceBased() ? "voice" : "text");
-      const last = guild.channels.cache.filter((c) => !c.isThread() && group(c) === group(ch) && c.parentId === ch.parentId).size - 1;
-      const position = g.name?.toLowerCase() === "bottom" ? last : Math.min(g.amount ?? 0, last);
+      const siblings = ch.parent ? ch.parent.children.cache.size : guild.channels.cache.filter((c) => !c.isThread() && c.parentId === null && c.type !== ChannelType.GuildCategory).size;
+      const position = g.name?.toLowerCase() === "bottom" ? Math.max(0, siblings - 1) : g.amount !== undefined ? g.amount : 0;
       await ch.setPosition(position, { reason: why });
       return `<#${ch.id}> is now at the ${position === 0 ? "top" : `position ${position}`}`;
     }
