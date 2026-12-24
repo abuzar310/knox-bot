@@ -145,8 +145,9 @@ export function createKbStore(db: KnoxDb, plain: (guildId: string, text: string)
         .set({ phrasings: lines, phrasedAt: sql`now()`, ...indexed(guildId, { ...now, phrasings: lines }) })
         .where(and(entryIs(guildId, id), sameTime(expect)));
     },
-    async withoutPhrasings(limit) {
-      const rows = await db.select().from(kbEntries).where(and(saved, isNull(kbEntries.phrasedAt), or(isNull(kbEntries.validUntil), gt(kbEntries.validUntil, sql`now()`)))).orderBy(asc(kbEntries.id)).limit(limit);
+    async withoutPhrasings(guildIds, limit) {
+      if (!guildIds.length) return [];
+      const rows = await db.select().from(kbEntries).where(and(saved, inArray(kbEntries.guildId, [...guildIds]), isNull(kbEntries.phrasedAt), or(isNull(kbEntries.validUntil), gt(kbEntries.validUntil, sql`now()`)))).orderBy(asc(kbEntries.id)).limit(limit);
       return rows.map(entryOf);
     },
     async reindex(limit) {

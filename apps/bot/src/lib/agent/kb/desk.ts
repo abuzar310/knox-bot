@@ -24,7 +24,7 @@ import { agentRuntime } from "../runtime.js";
 import { cut, newNonce, untrustedBlock } from "../sanitize.js";
 import type { Asker } from "../types.js";
 import { NO_PINGS } from "../ui/cards.js";
-import { aboutOf, keepWords, mayHaveLine, routeOf, staffRow, topicLine } from "./contact.js";
+import { aboutOf, forgetLine, hadLine, keepWords, mayHaveLine, routeOf, staffRow, topicLine } from "./contact.js";
 import { fold } from "./fold.js";
 import { groundAnswer } from "./ground.js";
 import { createMarks, withoutMarks } from "./marks.js";
@@ -204,7 +204,8 @@ export async function lookAt(messages: Message<true>[]): Promise<void> {
   const text = cut([...(opening(messages) ? [channel.name] : []), ...messages.map((message) => message.content)].join("\n").trim(), TEXT_MAX);
   const topic = topicOf(text, topicsOf(place.settings));
   if (!text || (!topic && !isHelpQuestion(text, channel.isThread())) || !(await isOpenPost(last, channel))) return;
-  if (!onceIn(asked, `${channel.id}:${member.id}`, AGAIN_MS)) return;
+  // a forum counts as one channel, however many posts there are
+  if (!onceIn(asked, `${place.help.id}:${member.id}`, AGAIN_MS)) return;
   const question: Question = { place, messages, last, text };
 
   if (topic) return sayLine(question, { line: topicLine(topic), about: aboutOf(topic), outcome: "to_staff", topic: topic.name });
@@ -212,7 +213,7 @@ export async function lookAt(messages: Message<true>[]): Promise<void> {
   const [hits, titles] = await Promise.all([searchKb(place.store, guild, text, MEMBERS), titlesHere(place.store, guild.id, MEMBERS, TITLES)]);
   if (!titles.length) return void (await note(question, { outcome: "unanswered", posted: false }));
   if (!mayJudge(guild.id)) return;
-  const caps = await checkTurnCaps({ store: agentRuntime()!.store, guild, member, asker: place.asker, mode: "answer", channelId: channel.id, countAnswer: false });
+  const caps = await checkTurnCaps({ store: agentRuntime()!.store, guild, member, asker: place.asker, mode: "answer", channelId: place.help.id, countAnswer: false });
   if (!caps.ok) {
     const clear = QUOTE_ONLY.has(caps.reason) ? strongHit(hits) : null;
     if (clear && mayQuote(guild.id, member.id)) await quote(question, clear, "", 0);
@@ -295,9 +296,18 @@ async function judge(question: Question, candidates: readonly KbEntry[], titles:
 
 // ───────────────────────────────────────────────────────────── what is posted
 
-async function note({ place, messages, last, text }: Question, what: Pick<NewKbQuestion, "outcome" | "posted"> & Partial<NewKbQuestion>) {
+/** the message a stored question belongs to: a forum's opening post, else the one that says the most */
+function mainOf(messages: readonly Message<true>[]): Message<true> {
+  const says = (message: Message<true>): number => fold(message.content).length;
+  return opening(messages) ?? messages.reduce((best, one) => (says(one) >= says(best) ? one : best));
+}
+
+/** only the words of the message that the row names are kept: when their author deletes it, all of them go */
+async function note({ place, messages }: Question, what: Pick<NewKbQuestion, "outcome" | "posted"> & Partial<NewKbQuestion>) {
   if (place.hidden) return null;
-  return place.store.questions.note({ guildId: place.guild.id, channelId: place.channel.id, messageId: opening(messages)?.id ?? last.id, userId: place.member.id, turnId: null, question: text, gist: "", ...what });
+  const main = mainOf(messages);
+  const words = cut([...(opening(messages) ? [place.channel.name] : []), main.content].join("\n").trim(), TEXT_MAX);
+  return place.store.questions.note({ guildId: place.guild.id, channelId: place.channel.id, messageId: main.id, userId: place.member.id, turnId: null, question: words, gist: "", ...what });
 }
 
 /** none of the question's messages was deleted meanwhile */
@@ -311,6 +321,15 @@ async function stillStands({ place, messages }: Question): Promise<boolean> {
     ),
   );
   return !there.includes(false);
+}
+
+/** Claude took its seconds: the question is still there, ZARU may still answer here, and the entries are as they were */
+async function mayStill(question: Question, cited: readonly KbEntry[]): Promise<boolean> {
+  const { place, last } = question;
+  const entries = Promise.all(cited.map((entry) => place.store.get(place.guild.id, entry.id)));
+  const [stands, now, fresh] = await Promise.all([stillStands(question), placeOf(last), entries]);
+  if (!stands || !now || now === "staff" || now.help.mode !== "answer") return false;
+  return fresh.every((entry, i) => !!entry && visibleHere(entry, MEMBERS) && entry.updatedAt.getTime() === cited[i]!.updatedAt.getTime());
 }
 
 const watches = ({ place }: Question): boolean => place.help.mode !== "answer";
@@ -346,9 +365,9 @@ async function post(question: Question, cited: readonly KbEntry[], content: stri
   const { guild, channel, member, store } = place;
   const entryIds = cited.map((entry) => entry.id);
   if (watches(question)) return void (await note(question, { outcome, posted: false, gist, entryIds }));
-  if (!(await stillStands(question))) return;
+  if (!(await mayStill(question, cited))) return;
   // somebody was faster: no answer is better than one too many
-  if (!takeAnswerPlace(guild.id, member.id, channel.id, outcome === "answered" ? "answer" : "line")) return;
+  if (!takeAnswerPlace(guild.id, member.id, place.help.id, outcome === "answered" ? "answer" : "line")) return;
   const turnId = newTurnId();
   const row = await note(question, { outcome, posted: false, gist, entryIds, turnId });
   const said = await last.reply({ content, components: row ? [answerRow(row.id)] : [], allowedMentions: NO_PINGS });
@@ -375,15 +394,20 @@ async function sayLine(question: Question, { line, about, outcome, gist = "", to
   const { settings } = await client.guildConfig.get(guild.id);
   const route = watches(question) ? null : await routeOf(client, guild, settings, member.user);
   const helper = outcome === "unanswered" ? helperHere(place) : null;
-  // without anybody to go to, the line would help nobody
-  if (watches(question) || (!route && !helper) || !(await stillStands(question)) || !mayHaveLine(guild.id, member.id) || !takeAnswerPlace(guild.id, member.id, channel.id, "line")) {
+  if (!watches(question) && !(await mayStill(question, []))) return;
+  // without anybody to go to, the line would help nobody. No await in here: the member's half hour is only used up when there is a place
+  if (watches(question) || (!route && !helper) || hadLine(guild.id, member.id) || !takeAnswerPlace(guild.id, member.id, place.help.id, "line")) {
     return void (await note(question, { ...what, posted: false }));
   }
+  mayHaveLine(guild.id, member.id);
   const row = await note(question, { ...what, posted: false });
   const ref = row ? `q-${row.id}` : keepWords({ guildId: guild.id, userId: member.id, text, channelId: channel.id, messageId: last.id });
-  const ping = helper && onceIn(pinged, channel.id, PING_MS) ? helper : null;
+  const ping = helper && onceIn(pinged, place.help.id, PING_MS) ? helper : null;
   const allowedMentions: MessageMentionOptions = ping ? { parse: [], roles: [ping], repliedUser: false } : NO_PINGS;
-  const said = await last.reply({ content: `${line}${ping ? ` <@&${ping}>` : ""}`, components: route ? staffRow(ref, about) : [], allowedMentions });
+  const said = await last.reply({ content: `${line}${ping ? ` <@&${ping}>` : ""}`, components: route ? staffRow(ref, about) : [], allowedMentions }).catch((err: unknown) => {
+    forgetLine(guild.id, member.id);
+    throw err;
+  });
   rememberAnswer(said.id, { turnId: null, guildId: guild.id, userId: member.id, at: Date.now() });
   if (row) await store.questions.update(guild.id, row.id, { posted: true, replyMessageId: said.id });
 }

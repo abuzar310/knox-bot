@@ -87,7 +87,7 @@ describe("closing, claiming and reopening", () => {
   it("an admins-only ticket leaves one line in a log that mods read, and is locked instead of deleted", async () => {
     expect(await close(row())).toBe("Ticket closed and locked. The transcript isn't in the log, because only admins may read it.");
     expect(w.discord.postsIn(w.channels.log.id)).toHaveLength(1);
-    expect(w.discord.postsIn(w.channels.log.id)[0].content).toBe(`Ticket #41 (admins only) closed by <@${w.members.admin.id}>`);
+    expect(w.discord.postsIn(w.channels.log.id)[0].content).toBe(`Ticket #41 (admins only) closed`);
     expect(inLog()).not.toMatch(/coins|plainuser|\.html/);
     expect(inLog()).not.toContain(w.members.member.id);
     expect(w.guild.channels.cache.has(ticket.id)).toBe(true);
@@ -133,6 +133,7 @@ describe("closing, claiming and reopening", () => {
     };
     store(row());
     await both(ticket);
+    await both(w.home.addThread({ name: "aside", parentId: ticket.id }) as typeof ticket);
     expect(w.discord.postsIn(w.channels.log.id)).toEqual([]);
     w.db.rows.set(tickets, []);
     forgetAdminTicketsForTests();

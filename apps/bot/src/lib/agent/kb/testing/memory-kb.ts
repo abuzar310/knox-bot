@@ -96,8 +96,8 @@ export function createMemoryKb(opts: { now?: () => number } = {}): KbStore {
       const entry = current(guildId, id, expect);
       if (entry) Object.assign(entry, { phrasings: [...phrasings], phrased: true });
     },
-    async withoutPhrasings(limit) {
-      return [...entries.values()].filter((entry) => !entry.phrased && live(entry)).slice(0, limit).map(plain);
+    async withoutPhrasings(guildIds, limit) {
+      return [...entries.values()].filter((entry) => guildIds.includes(entry.guildId) && !entry.phrased && live(entry)).slice(0, limit).map(plain);
     },
     async reindex() {
       return 0;

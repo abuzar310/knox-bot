@@ -89,8 +89,8 @@ export interface KbStore {
   touch(guildId: string, ids: readonly number[], verdict?: "helped" | "not_helped"): Promise<void>;
   /** the other ways to ask it; dropped when the entry changed since `expect` */
   setPhrasings(guildId: string, id: number, phrasings: string[], expect: Date): Promise<void>;
-  /** entries without them yet, oldest first, of every server */
-  withoutPhrasings(limit: number): Promise<KbEntry[]>;
+  /** entries of these servers without them yet, oldest first */
+  withoutPhrasings(guildIds: readonly string[], limit: number): Promise<KbEntry[]>;
   /** writes the search words of entries that an older version indexed; how many */
   reindex(limit: number): Promise<number>;
   /** entries that end within these hours and that staff weren't told about */

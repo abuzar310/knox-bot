@@ -1,6 +1,7 @@
 // "Also asked as" (knowledge.md §5.5): the other ways members would ask for an entry, written once by Claude so the search
 // finds it by them. They are search keys and nothing else: never shown, never posted, never given to Claude again. An
 // entry works without them, so whatever goes wrong here is tried again by the daily job.
+import type { Guild } from "discord.js";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import { extractJson } from "../../ai-json.js";
@@ -32,12 +33,13 @@ export function cleanLines(lines: readonly string[]): string[] {
   return out;
 }
 
+/** a server with a few cents a day keeps them for its members' questions */
+const mayHaveThem = async (guild: Guild | undefined): Promise<boolean> => !!guild && guildAiPolicy(guild).dailyUsd === null && (await aiAllowed(guild, "memberAnswers", null));
+
 /** false: Claude can't be asked now, so there is no use in going on */
 async function write(client: KnoxClient, entry: KbEntry): Promise<boolean> {
-  const guild = client.guilds.cache.get(entry.guildId);
   if (blockedFor("answer")) return false;
-  // a server with a few cents a day keeps them for its members' questions
-  if (!guild || guildAiPolicy(guild).dailyUsd !== null || !(await aiAllowed(guild, "memberAnswers", null))) return true;
+  if (!(await mayHaveThem(client.guilds.cache.get(entry.guildId)))) return true;
   try {
     const user = untrustedBlock({ source: "fact", text: `${entry.question || "(no question)"}\n\n${entry.body}` }, newNonce());
     const { text } = await askClaude({ job: "answer", system: PHRASINGS, stableSystem: true, user, answerTokens: 500, schema: PHRASINGS_SCHEMA, guildId: entry.guildId });
@@ -62,7 +64,9 @@ export function queuePhrasings(client: KnoxClient, guildId: string, id: number):
 /** daily: the entries that have none yet */
 export async function writeMissing(client: KnoxClient): Promise<void> {
   const mine = line.then(async () => {
-    for (const entry of (await kbRuntime()?.store.withoutPhrasings(PER_DAY)) ?? []) if (!(await write(client, entry))) break;
+    const ids: string[] = [];
+    for (const guild of client.guilds.cache.values()) if (await mayHaveThem(guild)) ids.push(guild.id);
+    for (const entry of (await kbRuntime()?.store.withoutPhrasings(ids, PER_DAY)) ?? []) if (!(await write(client, entry))) break;
   });
   line = mine.catch(() => undefined);
   await mine;

@@ -77,13 +77,17 @@ export const topicLine = (topic: KbTopic): string =>
 
 /** who got such a line lately: one in half an hour is enough for a message */
 const lines = new Map<string, number>();
-export function mayHaveLine(guildId: string, userId: string, now = Date.now()): boolean {
+export function hadLine(guildId: string, userId: string, now = Date.now()): boolean {
   for (const [key, at] of lines) if (now - at >= BETWEEN_MS) lines.delete(key);
-  const key = `${guildId}:${userId}`;
-  if (lines.has(key)) return false;
-  lines.set(key, now);
+  return lines.has(`${guildId}:${userId}`);
+}
+export function mayHaveLine(guildId: string, userId: string, now = Date.now()): boolean {
+  if (hadLine(guildId, userId, now)) return false;
+  lines.set(`${guildId}:${userId}`, now);
   return true;
 }
+/** it could not be posted after all */
+export const forgetLine = (guildId: string, userId: string): void => void lines.delete(`${guildId}:${userId}`);
 
 /** such a request to ZARU itself gets the button at once, with no AI and no money. null: there is no way to staff here, so Claude names them */
 export async function lineFor(turn: TurnStart, topic: KbTopic): Promise<{ say: string; rows: ActionRowBuilder<ButtonBuilder>[] } | null> {
@@ -195,8 +199,14 @@ async function sendTicket(client: KnoxClient, guild: Guild, user: User, text: st
 async function sendModmail(client: KnoxClient, guild: Guild, user: User, text: string, extra: EmbedBuilder[]): Promise<{ line: string; ref: string | null }> {
   const opened = await openModmail(client, guild, user, "with the button under an answer of ZARU's");
   if (!opened) return { line: "I couldn't reach the staff just now. Try again in a few minutes, or message a mod.", ref: null };
-  await opened.thread.send({ embeds: [new EmbedBuilder().setTitle("Sent with [Talk to staff]").setDescription(text), ...extra], allowedMentions: NO_PINGS });
   rememberChoice(client, user.id, guild.id);
+  try {
+    await opened.thread.send({ embeds: [new EmbedBuilder().setTitle("Sent with [Talk to staff]").setDescription(text), ...extra], allowedMentions: NO_PINGS });
+  } catch (err) {
+    // the thread stands, so another try with the button would only hear that one is open
+    logger.warn({ err, guildId: guild.id }, "a modmail thread was opened, but the member's words could not be put in it");
+    return { line: "Staff know that you need help, but your text didn't get through. Send it to me as a DM and they will see it.", ref: opened.thread.id };
+  }
   const reached = await user.send({ content: `Your message reached **${guild.name}** staff:\n>>> ${cut(text, 1_500)}`, allowedMentions: NO_PINGS }).then(
     () => true,
     () => false,

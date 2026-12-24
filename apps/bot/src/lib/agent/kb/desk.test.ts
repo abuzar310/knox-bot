@@ -236,6 +236,16 @@ describe("what always goes to a person", () => {
     expect(posts()).toHaveLength(7);
   });
 
+  it("doesn't use up the half hour of someone who saw no line", async () => {
+    const people = Array.from({ length: 7 }, (_, i) => w.home.addMember({ username: `late${i}` }));
+    for (const who of people) await onHelpMessage(await write("my account got hacked", who));
+    await settle();
+    expect(posts()).toHaveLength(6);
+    later(120_000);
+    await said("my account got hacked", people[6]);
+    expect(posts()).toHaveLength(7);
+  });
+
   it("is quiet where nobody could be reached", async () => {
     w.settings.features.ticketCategoryId = null;
     await said("unban me please");
@@ -379,6 +389,15 @@ describe("one question", () => {
     expect(await questions()).toEqual([]);
   });
 
+  it("keeps only the words of the message it is stored for, so nothing of a deleted one stays", async () => {
+    await settings({}, "watch");
+    const lines = [];
+    for (const line of ["my mail is someone at example", "verify button is not working since yesterday"]) lines.push(await write(line));
+    for (const line of lines) await onHelpMessage(line);
+    await settle();
+    expect(await questions()).toMatchObject([{ messageId: lines[1]!.id, question: "verify button is not working since yesterday" }]);
+  });
+
   it("has a mark typed by a member taken out", async () => {
     await save({ question: "Server ip?", body: "play.example.net" });
     judge(({ user }) => {
@@ -392,6 +411,28 @@ describe("one question", () => {
   it("knows a question from chat", () => {
     for (const yes of ["how do i verify", "verify not working", "button nahi ho raha", "verify ho hi nhi raha", "where is the shop?", "वेरिफाई कैसे करें", "role kaise milega"]) expect(isHelpQuestion(yes, false), yes).toBe(true);
     for (const no of ["hi", "lol", "good morning everyone", "gg wp", "ok?"]) expect(isHelpQuestion(no, false), no).toBe(false);
+  });
+});
+
+describe("what changes while the judge thinks", () => {
+  it("counts: a raid, the mode, the entry", async () => {
+    const entry = await save({ question: "Rules?", body: "Be kind" });
+    for (const change of [
+      async () => void (w.settings.moderation.raidMode = true),
+      async () => settings({}, "watch"),
+      async () => void (await store.edit(w.guild.id, entry.id, { audience: "staff" }, (await store.get(w.guild.id, entry.id))!.updatedAt)),
+    ]) {
+      w.settings.moderation.raidMode = false;
+      await settings();
+      judge(async () => {
+        await change();
+        return { verdict: "answer", entries: [entry.id], answer: "Be kind" };
+      });
+      await said("what are the rules?");
+      later(61_000);
+    }
+    expect(claude.ask).toHaveBeenCalledTimes(3);
+    expect(posts()).toEqual([]);
   });
 });
 
@@ -437,5 +478,22 @@ describe("a forum", () => {
     await said("and what now?", member, post);
     expect(posts(post)).toHaveLength(1);
     expect(claude.ask).toHaveBeenCalledTimes(1);
+  });
+
+  it("is one channel for the limits: one ping, and one question a minute from each member", async () => {
+    await settings({ helperRoleId: w.roles.mod.id }, "answer", forum.id);
+    judge({ verdict: "no_answer" });
+    const openPost = async (who: GuildMember) => {
+      const thread = w.home.addThread({ name: "how do trades work", parentId: forum.id, ownerId: who.id });
+      await onHelpMessage(await write("see title", who, thread, thread.id));
+      return thread;
+    };
+    const threads = [];
+    for (const who of [member, member, member, w.members.vip]) threads.push(await openPost(who));
+    await settle();
+    expect(claude.ask).toHaveBeenCalledTimes(2);
+    const said = threads.flatMap((thread) => posts(thread));
+    expect(said).toHaveLength(2);
+    expect(said.filter((one) => one.content.includes("<@&"))).toHaveLength(1);
   });
 });

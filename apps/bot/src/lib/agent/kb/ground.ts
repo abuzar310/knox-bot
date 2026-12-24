@@ -12,25 +12,32 @@ const SOMEBODY = /<@!?\d+>|@(?:everyone|here)\b/i;
 const PLACES = /<(?:#|@&)\d+>/g;
 const COMMANDS = /(?<![\p{L}\p{N}/<:])\/[a-z][a-z0-9_-]{1,31}/giu;
 /** "9 pm", "9 baje": one digit counts too when it is a time */
-const TIMES = /(\d{1,2})(?=(?::\d{2})?\s*(?:am|pm|baje|bje|बजे|o'?clock)(?![\p{L}]))/giu;
-const DAYS = /(?<!\p{L})(mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)(?:day|sday|nesday|rsday|urday|uary|ruary|ch|il|e|y|ust|t|tember|ober|ember)?(?!\p{L})/giu;
+const TIMES = /(\d{1,2})(?::\d{2})?\s*(?:([ap])\.?m|baje|bje|बजे|o'?clock)(?!\p{L})/giu;
+const DAYS = /(?<!\p{L})(mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)(?:day|sday|nesday|rsday|urday|uary|ruary|ch|il|e|y|ust|t|tember|ober|ember)?s?(?!\p{L})/giu;
 
 /** ९ and 9 are the same digit */
 const digits = (text: string): string => text.replace(/[\u0966-\u096F]/g, (ch) => String(ch.charCodeAt(0) - 0x0966));
 const all = (text: string, pattern: RegExp, group = 0): string[] => [...text.matchAll(pattern)].map((match) => match[group]!.toLowerCase());
+
+type Time = { hour: number; /** a, p, or null when it isn't said */ half: string | null };
+const timesIn = (text: string): Time[] => [...text.matchAll(TIMES)].map((match) => ({ hour: Number(match[1]), half: match[2]?.toLowerCase() ?? null }));
 
 /** the first thing in the answer that stands nowhere in its sources; null when there is none */
 export function inventedIn(answer: string, sources: string): string | null {
   const said = digits(answer);
   const known = digits(sources).toLowerCase();
   const numbers = new Set(known.match(/\d+/g) ?? []);
+  const times = timesIn(known);
+  const days = new Set(all(known, DAYS, 1));
+  /** "9 baje" may stand for "9 pm" or a bare "9"; "9 pm" only for itself */
+  const isTime = ({ hour, half }: Time): boolean => (half ? times.some((one) => one.hour === hour && one.half === half) : numbers.has(String(hour)) || numbers.has(`0${hour}`));
   const has = (word: string): boolean => known.includes(word);
   return (
     all(said, PLACES).find((place) => !has(place)) ??
     all(said, COMMANDS).find((command) => !has(command)) ??
     all(said.replace(PLACES, " "), /\d{2,}/g).find((number) => !numbers.has(number)) ??
-    all(said, TIMES, 1).find((hour) => !numbers.has(hour) && !numbers.has(`0${hour}`)) ??
-    all(said, DAYS, 1).find((day) => !new RegExp(`(?<!\\p{L})${day}`, "iu").test(known)) ??
+    timesIn(said).filter((time) => !isTime(time)).map(({ hour, half }) => `${hour}${half ? ` ${half}m` : ""}`)[0] ??
+    all(said, DAYS, 1).find((day) => !days.has(day)) ??
     null
   );
 }

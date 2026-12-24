@@ -50,11 +50,18 @@ describe("what goes", () => {
     await ask(id(1), thread);
     await ask(id(2));
     await ask(id(3), w.channels.staff.id);
-    await place(Events.ThreadDelete).execute({ id: thread, guildId: w.guild.id }, w.client as never);
+    await place(Events.ThreadDelete).execute({ id: thread, guildId: w.guild.id, client: w.client }, w.client as never);
     expect(await left()).toEqual([id(2), id(3)]);
-    await place(Events.ChannelDelete).execute({ id: w.channels.general.id, guildId: w.guild.id }, w.client as never);
+    await place(Events.ChannelDelete).execute({ id: w.channels.general.id, guildId: w.guild.id, client: w.client }, w.client as never);
     expect(await left()).toEqual([id(3)]);
     expect((await kb.store.settings.get(w.guild.id)).helpChannels.map((one) => one.id)).toEqual([w.channels.staff.id]);
+  });
+
+  it("takes the questions of a deleted forum's posts along, which Discord doesn't report", async () => {
+    await ask(id(1), "7".repeat(18));
+    await ask(id(2));
+    await place(Events.ChannelDelete).execute({ id: "8".repeat(18), guildId: w.guild.id, client: w.client }, w.client as never);
+    expect(await left()).toEqual([id(2)]);
   });
 
   it("marks a copied answer when its message is edited, not when Discord only adds an embed", async () => {

@@ -112,6 +112,21 @@ describe("/kb channel", () => {
     expect(await set(id)).toMatch(/at most 5/);
   });
 
+  it("lets nobody have a role pinged that they can't ping", async () => {
+    const small = w.home.addMember({ username: "smalladmin", roles: [w.home.addRole({ name: "Manager", position: 7, perms: ["ManageGuild"] }).id] });
+    w.home.mapRank(small.roles.highest.id, "admin");
+    await use("settings", { helper_role: w.roles.mod.id }, small);
+    expect(await set(w.channels.general.id, "answer", small)).toMatch(/can't do that yourself/);
+    expect(await channels()).toEqual([]);
+    expect(await set(w.channels.general.id, "answer")).toMatch(/^I answer/);
+  });
+
+  it("keeps two changes at once", async () => {
+    await Promise.all([set(w.channels.general.id), set(w.home.addChannel({ name: "help" }).id), use("settings", { topics: false })]);
+    expect(await channels()).toHaveLength(2);
+    expect((await kb.store.settings.get(w.guild.id)).starterTopics).toBe(false);
+  });
+
   it("says that members' answers are off, and what a dearer model means", async () => {
     vi.stubEnv("AI_AGENT", "staff");
     expect(await set(w.channels.general.id)).toMatch(/help channels wait/);

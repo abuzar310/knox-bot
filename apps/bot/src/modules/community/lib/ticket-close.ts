@@ -163,9 +163,9 @@ async function sendTranscriptBundle(
   const logId = logChannelId(cached);
   const found = logId ? await guild.channels.fetch(logId).catch(() => null) : null;
   const log = found && found.isTextBased() && !found.isDMBased() ? found : null;
-  // an admins-only ticket is no news for the mods who read the log: not who opened it, not what it says
+  // an admins-only ticket is no news for the mods who read the log: not who opened it, not what it says, and so not who closed it either: that can be the opener
   const whole = audienceOf(row) === "staff" || (log !== null && onlyAdminsRead(log, cached.permissionRows));
-  if (!whole) await log?.send({ content: `Ticket #${row.id} (admins only) closed by <@${closedById}>`, allowedMentions: { parse: [] } }).catch(() => undefined);
+  if (!whole) await log?.send({ content: `Ticket #${row.id} (admins only) closed`, allowedMentions: { parse: [] } }).catch(() => undefined);
   else await log?.send({ content: summary, files: [html, txt], allowedMentions: { parse: [] } }).catch(() => undefined);
 
   const opener = await client.users.fetch(row.openerId).catch(() => null);
