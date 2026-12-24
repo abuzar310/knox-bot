@@ -19,7 +19,7 @@ import { ToolRefusal, type Candidate } from "./errors.js";
 import { agentRankOf, contextConfig, memberCanView } from "./gate.js";
 import { zaruLogChannelIds } from "./policy.js";
 import { cleanText, label } from "./sanitize.js";
-import type { TargetRef, ToolContext } from "./types.js";
+import type { CreatedKind, TargetKind, TargetRef, ToolContext } from "./types.js";
 
 const P = PermissionFlagsBits;
 const SNOWFLAKE = /^\d{17,20}$/;
@@ -29,6 +29,7 @@ const CHANNEL_MENTION = /^<#(\d{17,20})>$/;
 const LINK = /^<?https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/(\d{17,20}|@me)\/(\d{17,20})(?:\/(\d{17,20}))?\/?>?$/i;
 const DISCORD_EPOCH = 1420070400000n;
 const MAX_CANDIDATES = 5;
+const MEMBER_SEARCH_LIMIT = 100;
 
 export const AI_BUTTON_PREFIX = "knox:ai:" as const;
 
@@ -60,6 +61,40 @@ export function discordCode(err: unknown): number | null {
 function snowflakeAt(ms: number): string {
   const delta = BigInt(Math.max(0, Math.floor(ms))) - DISCORD_EPOCH;
   return (delta > 0n ? delta << 22n : 0n).toString();
+}
+
+// ───────────────────────────────────────────────────────────── things this turn or plan creates
+
+/** one name however it is typed: "#New Room", "new room" and "new-room" are the same channel */
+export function createdNameKey(kind: CreatedKind, name: string): string {
+  return `${kind}:${fold(name).replace(/^[#@]+/, "").replace(/[\s_-]+/g, "-")}`;
+}
+
+const PENDING = "pending:";
+const CREATED_KINDS: readonly CreatedKind[] = ["channel", "category", "role", "thread", "message", "emoji", "sticker", "invite", "webhook", "event", "automod_rule"];
+
+/** the target of a queued step that acts on something an earlier queued step will create; at Approve it matches the real id */
+export function pendingTarget(kind: CreatedKind & TargetKind, name: string): TargetRef {
+  return { kind, id: `${PENDING}${createdNameKey(kind, name)}`, label: label(name, 60) };
+}
+
+/** the kind and name inside a pendingTarget id, or null for a real id */
+export function parsePendingTargetId(id: string): { kind: CreatedKind; name: string } | null {
+  if (!id.startsWith(PENDING)) return null;
+  const rest = id.slice(PENDING.length);
+  const at = rest.indexOf(":");
+  const kind = CREATED_KINDS.find((k) => k === rest.slice(0, at));
+  return at > 0 && kind ? { kind, name: rest.slice(at + 1) } : null;
+}
+
+/** a name this turn or plan created → its id; one that only exists after Approve is refused with the reason */
+function createdId(ctx: ToolContext, kinds: readonly CreatedKind[], name: string): string | null {
+  for (const kind of kinds) {
+    const made = ctx.created.get(kind, name);
+    if (made === "pending") throw new ToolRefusal("not_found", `That ${kind} doesn't exist yet: an earlier step on the card creates it. Ask for this once the card has run.`);
+    if (made) return made;
+  }
+  return null;
 }
 
 // ───────────────────────────────────────────────────────────── kinds and visibility
@@ -156,15 +191,21 @@ export async function resolveMember(ctx: ToolContext, ref: string, opts: { exact
   const want = fold(typed);
   if (!want) throw new ToolRefusal("invalid", "Say which member: a mention, an id or their exact name.");
   const pool = new Map<string, GuildMember>(ctx.guild.members.cache);
-  let same = [...pool.values()].filter((m) => memberNames(m).includes(want));
-  if (!same.length) {
-    // not cached yet: Discord's member search (REST, so it never waits on the gateway's member-request limit)
-    const found = await ctx.guild.members.search({ query: typed.slice(0, 32), limit: MAX_CANDIDATES }).catch(() => null);
+  let complete = pool.size >= ctx.guild.memberCount;
+  if (!complete) {
+    // someone ZARU hasn't cached may have the same name (anyone can take another's name as a nickname), so Discord's
+    // member search is always asked (REST: it never waits on the gateway's member-request limit)
+    const found = await ctx.guild.members.search({ query: typed.slice(0, 32), limit: MEMBER_SEARCH_LIMIT }).catch(() => null);
     for (const member of found?.values() ?? []) pool.set(member.id, member);
-    same = [...pool.values()].filter((m) => memberNames(m).includes(want));
+    complete = !!found && found.size < MEMBER_SEARCH_LIMIT;
   }
-  if (same.length === 1) return same[0]!;
+  const same = [...pool.values()].filter((m) => memberNames(m).includes(want));
   if (same.length > 1) throw new ToolRefusal("ambiguous", `${same.length} members are called that; which one did you mean?`, memberCandidates(same));
+  if (same.length === 1) {
+    // no candidate is offered: the one ZARU knows of may be the wrong person
+    if (exact && !complete) throw new ToolRefusal("ambiguous", "I couldn't check who else has that name; use a mention or an id.");
+    return same[0]!;
+  }
   if (!exact) {
     const partial = [...pool.values()].filter((m) => memberNames(m).some((name) => name.includes(want)));
     if (partial.length === 1) return partial[0]!;
@@ -229,6 +270,8 @@ export function resolveRole(ctx: ToolContext, ref: string, opts: { exact?: boole
     if (partial.length === 1) return partial[0]!;
     if (partial.length > 1) throw new ToolRefusal("ambiguous", `${partial.length} roles have names like that; which one did you mean?`, candidates(partial));
   }
+  const made = ctx.guild.roles.cache.get(createdId(ctx, ["role"], raw) ?? "");
+  if (made) return made;
   throw new ToolRefusal("not_found", "I can't find a role with that name.");
 }
 
@@ -272,6 +315,7 @@ export async function resolveChannel(ctx: ToolContext, ref: string, opts: { kind
         if (partial.length > 1) throw new ToolRefusal("ambiguous", `${partial.length} channels have names like that; which one did you mean?`, candidates(partial));
         channel = partial[0] ?? null;
       }
+      channel ??= ctx.guild.channels.cache.get(createdId(ctx, ["channel", "category", "thread"], raw) ?? "") ?? null;
       if (!channel) throw new ToolRefusal("not_found", "I can't find a channel with that name.");
     }
   }
@@ -289,13 +333,15 @@ function isPerson(message: Message): boolean {
   return !message.author.bot && !message.webhookId && !message.system;
 }
 
-/** a message link (this guild only), an id in the channel, or `last` (a person's newest, or with last:"zaru" ZARU's newest plain message); the actor must be able to read the channel */
+/** a message link (this guild only), an id in the channel, or `last` (a person's newest, or with last:"zaru" ZARU's newest plain message; an empty ref means it too when opts.last is given); the actor must be able to read the channel */
 export async function resolveMessage(ctx: ToolContext, ref: string, opts: { channel?: GuildTextBasedChannel; last?: "human" | "zaru" } = {}): Promise<Message> {
   const raw = String(ref ?? "").trim();
   let channel: GuildBasedChannel = (opts.channel ?? ctx.channel) as GuildBasedChannel;
   let messageId: string | null = null;
   const link = LINK.exec(raw);
-  const wantLast = opts.last ?? (/^(last|latest|newest)$/i.test(raw) ? "human" : null);
+  // anything else that isn't a link or an id is refused: "the one Bob posted" must never become the newest message
+  const saysLast = /^(last|latest|newest)$/i.test(raw) || (raw === "" && opts.last !== undefined);
+  const wantLast = saysLast ? (opts.last ?? "human") : null;
   if (link) {
     if (link[1] !== ctx.guild.id) throw new ToolRefusal("not_found", "That message link is from another server.");
     if (!link[3]) throw new ToolRefusal("invalid", "That's a channel link, not a message link.");

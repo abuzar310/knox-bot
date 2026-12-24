@@ -1,0 +1,124 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { VELOCITY_KINDS, checkPlanVelocity, checkVelocity, velocityLimits } from "./velocity.js";
+import { contextFor, createWorld, type World } from "./testing/fakes.js";
+import type { ToolContext, VelocityCharge, VelocityKind } from "./types.js";
+
+let w: World;
+let mod: ToolContext;
+let owner: ToolContext;
+
+beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 5, 1, 12) });
+  w = createWorld();
+  mod = await contextFor(w, w.members.mod);
+  owner = await contextFor(w, w.members.owner);
+});
+afterEach(() => vi.useRealTimers());
+
+const charge = (kind: VelocityKind, established = 1, fresh = 0): VelocityCharge[] => [{ kind, established, fresh }];
+const wait = (ms: number) => vi.setSystemTime(Date.now() + ms);
+const sums = (ctx: ToolContext) => w.store.velocity.sum(w.guild.id, ctx.member.id, new Date(0));
+
+describe("velocityLimits", () => {
+  it("follows anti-nuke, takes the lower value, and reads 0 as the default", () => {
+    const base = velocityLimits(w.settings);
+    expect(Object.keys(base).sort()).toEqual([...VELOCITY_KINDS].sort());
+    expect(base.ban).toMatchObject({ perMinute: 4, perMinuteFresh: 30, perHour: { established: 20, fresh: 200 } });
+    expect(base.channel.perMinute).toBe(3);
+    const mods = w.settings.moderation;
+    Object.assign(mods, { antiNuke: true, antiNukeBanLimit: 0, antiNukeKickLimit: 3, antiNukeChannelLimit: 50 });
+    const own = velocityLimits(w.settings);
+    expect(own.ban.perMinute).toBe(4);
+    expect(own.kick.perMinute).toBe(2);
+    expect(own.channel.perMinute).toBe(3);
+  });
+});
+
+describe("checkVelocity", () => {
+  it("counts per affected item, fresh and established apart", async () => {
+    await checkVelocity(mod, [...charge("ban", 2, 5), ...charge("messages", 40)]);
+    await checkVelocity(mod, charge("ban", 1));
+    expect(await sums(mod)).toEqual({ ban: { established: 3, fresh: 5 }, messages: { established: 40, fresh: 0 } });
+  });
+
+  it("holds a burst, tells the owner and the mod log, and refuses everything after", async () => {
+    for (let i = 0; i < 4; i++) await checkVelocity(mod, charge("ban"));
+    await expect(checkVelocity(mod, charge("ban"))).rejects.toMatchObject({ code: "held" });
+    const hold = await w.store.holds.active(w.guild.id, mod.member.id);
+    expect(hold?.reason).toBe("5 bans in a minute");
+    const [dm] = w.discord.dmsTo(w.guild.ownerId);
+    expect(dm!.content).toContain(`<@${mod.member.id}>`);
+    expect(dm!.body.components[0].components[0].custom_id).toBe(`knox:ai:lift:${hold!.id}:${w.guild.id}`);
+    const [post] = w.discord.postsIn(w.channels.log.id);
+    expect(post.components[0].components[0].custom_id).toBe(`knox:ai:lift:${hold!.id}`);
+    wait(3 * 3_600_000);
+    await expect(checkVelocity(mod, charge("channel"))).rejects.toMatchObject({ code: "held", reason: expect.stringContaining("Only the server owner can lift it") });
+    await expect(checkVelocity(mod, [])).rejects.toMatchObject({ code: "held" });
+    await w.store.holds.lift(w.guild.id, hold!.id, w.guild.ownerId);
+    await checkVelocity(mod, charge("channel"));
+  });
+
+  it("lets a raid clean-up of fresh accounts go much faster", async () => {
+    for (let i = 0; i < 30; i++) await checkVelocity(mod, charge("ban", 0, 1));
+    await expect(checkVelocity(mod, charge("ban", 0, 1))).rejects.toMatchObject({ code: "held" });
+  });
+
+  it("refuses over the hourly ceiling without a hold, until the hour passes", async () => {
+    for (let i = 0; i < 5; i++) {
+      await checkVelocity(mod, charge("channel_delete"));
+      wait(61_000);
+    }
+    await expect(checkVelocity(mod, charge("channel_delete"))).rejects.toMatchObject({ code: "limit", reason: expect.stringContaining("hourly limit") });
+    expect(await w.store.holds.active(w.guild.id, mod.member.id)).toBeNull();
+    wait(3_600_000);
+    await checkVelocity(mod, charge("channel_delete"));
+  });
+
+  it("refuses one step that is too big, without a hold", async () => {
+    await expect(checkVelocity(mod, charge("ban", 10))).rejects.toMatchObject({ code: "limit" });
+    expect(await w.store.holds.active(w.guild.id, mod.member.id)).toBeNull();
+    expect(await sums(mod)).toEqual({});
+  });
+
+  it("exempts only the guild owner, not a co-owner or an admin", async () => {
+    for (let i = 0; i < 30; i++) await checkVelocity(owner, charge("ban"));
+    w.home.mapRank(w.roles.boss.id, "owner");
+    const coOwner = await contextFor(w, w.members.boss);
+    expect(coOwner.rank).toBe("owner");
+    for (let i = 0; i < 4; i++) await checkVelocity(coOwner, charge("ban"));
+    await expect(checkVelocity(coOwner, charge("ban"))).rejects.toMatchObject({ code: "held" });
+  });
+
+  it("refuses when it can't check", async () => {
+    vi.spyOn(w.store.velocity, "sum").mockRejectedValue(new Error("down"));
+    await expect(checkVelocity(mod, charge("ban"))).rejects.toMatchObject({ code: "limit" });
+    vi.spyOn(w.store.holds, "active").mockRejectedValue(new Error("down"));
+    await expect(checkVelocity(mod, [])).rejects.toMatchObject({ code: "limit" });
+  });
+});
+
+describe("checkPlanVelocity", () => {
+  const deletes = (n: number) => Array.from({ length: n }, () => charge("channel_delete")[0]!);
+
+  it("refuses 3 channel deletes after 3 earlier ones in the hour", async () => {
+    for (let i = 0; i < 3; i++) {
+      await checkVelocity(mod, charge("channel_delete"));
+      wait(61_000);
+    }
+    await expect(checkPlanVelocity(mod, deletes(3))).rejects.toMatchObject({ code: "limit", reason: expect.stringMatching(/3 channel deletes and you had 3 channel deletes in the last hour/) });
+    await checkPlanVelocity(mod, deletes(2));
+  });
+
+  it("refuses a plan that alone passes a per-minute limit", async () => {
+    await expect(checkPlanVelocity(mod, Array.from({ length: 5 }, () => charge("ban")[0]!))).rejects.toMatchObject({ code: "limit", reason: expect.stringContaining("5 bans") });
+    await checkPlanVelocity(mod, Array.from({ length: 4 }, () => charge("ban")[0]!));
+  });
+
+  it("refuses a held requester, passes the owner and records nothing", async () => {
+    await checkPlanVelocity(owner, deletes(20));
+    await checkPlanVelocity(mod, deletes(5));
+    expect(await sums(mod)).toEqual({});
+    await w.store.holds.add({ guildId: w.guild.id, userId: mod.member.id, reason: "x" });
+    await expect(checkPlanVelocity(mod, [])).rejects.toMatchObject({ code: "held" });
+  });
+});

@@ -61,7 +61,8 @@ import { AGENT_PREFIX, PERMISSION_FOR, RANK_FOR, SCAM_EVERYWHERE, channelPermiss
 import { NO_BOT_PERMISSION, botPermissionLine, deniedByRank } from "./discord-perm.js";
 import { MAX_EMOJI_BYTES, safeImage } from "./image.js";
 import { isOwnerMod, isOwnerRole, ownerRolePeerBan } from "./owner-mod.js";
-import { resolveCategory, resolveChannel, resolveMember, resolveRole, type Created } from "./resolve.js";
+import type { CreatedKind } from "../agent/types.js";
+import { resolveCategory, resolveChannel, resolveMember as findMember, resolveRole as findRole, type Created } from "./resolve.js";
 import { SETTINGS, TOGGLES, applySetting, applyText, applyToggle, normalize, settingLabel } from "./settings-map.js";
 
 export type Outcome = { ok: boolean; line: string };
@@ -163,7 +164,53 @@ export async function executePlan(client: KnoxClient, guild: Guild, invoker: Gui
   return outcomes;
 }
 
-type Ctx = { client: KnoxClient; guild: Guild; invoker: GuildMember; origin: GuildTextBasedChannel; me: GuildMember; created: Created; why: string; settings: GuildSettings; attachments: string[]; askedAt: number };
+type Ctx = { client: KnoxClient; guild: Guild; invoker: GuildMember; origin: GuildTextBasedChannel; me: GuildMember; created: Created; why: string; settings: GuildSettings; attachments: string[]; askedAt: number; agent?: AgentRun };
+
+/** set only by runLegacyAction: the AI agent's call, with strict hierarchy, tag-first audit reasons and a record of what it touched */
+type AgentRun = { strictHierarchy: true; tag: string; created: Array<{ kind: CreatedKind; id: string }>; touched: Set<string>; signal?: AbortSignal };
+
+/** Discord's own limit on an audit-log reason */
+const MAX_REASON = 512;
+
+/** the agent tag always comes first, so nothing a person typed can push it past Discord's cut or imitate it */
+function taggedReason(tag: string, reason?: string | null): string {
+  const own = (reason ?? "").replace(/\s+/g, " ").trim();
+  return (own ? `${tag} · ${own}` : tag).slice(0, MAX_REASON);
+}
+
+/**
+ * One planner action for the AI agent's tools (design.md §2.0 "Legacy bridge"). The agent's gate has already checked
+ * rank, /safety and server permissions, and its ledger and mod log record the step, so this skips executePlan's
+ * checks and log line and keeps run()'s own (channel permissions, hierarchy, protected roles, ZARU's reach). The
+ * owner-mod exceptions don't apply here. Throws an Error with a plain line when the action can't be done.
+ */
+export async function runLegacyAction(
+  client: KnoxClient,
+  guild: Guild,
+  invoker: GuildMember,
+  origin: GuildTextBasedChannel,
+  action: Action,
+  opts: { tag: string; reason?: string; askedAt: number; attachments?: string[]; created?: Created; signal?: AbortSignal },
+): Promise<{ line: string; created: Array<{ kind: CreatedKind; id: string }>; touchedIds: string[] }> {
+  const me = guild.members.me ?? (await guild.members.fetchMe());
+  const cached = await client.guildConfig.get(guild.id);
+  if (cached.degraded) fail(SETTINGS_LOADING_REASON);
+  const agent: AgentRun = { strictHierarchy: true, tag: opts.tag, created: [], touched: new Set(), signal: opts.signal };
+  const line = await run(action, {
+    client,
+    guild,
+    invoker,
+    origin,
+    me,
+    created: opts.created ?? new Map(),
+    why: taggedReason(opts.tag, opts.reason),
+    settings: cached.settings,
+    attachments: opts.attachments ?? [],
+    askedAt: opts.askedAt,
+    agent,
+  });
+  return { line, created: agent.created, touchedIds: [...agent.touched] };
+}
 
 const TEXTISH = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const VOICEISH = [ChannelType.GuildVoice, ChannelType.GuildStageVoice];
@@ -374,17 +421,30 @@ async function caseNote(
 }
 
 async function run(action: Action, ctx: Ctx): Promise<string> {
-  const { client, guild, invoker, created, why, me, origin } = ctx;
+  const { client, guild, invoker, created, why, me, origin, agent } = ctx;
   const g = action.args;
+  if (agent?.signal?.aborted) fail("stopped before it ran");
+  /** the agent's record of what this action acted on (nothing is kept without an agent) */
+  const touch = <T extends { id: string } | null>(x: T): T => {
+    if (x) agent?.touched.add(x.id);
+    return x;
+  };
+  const made = (kind: CreatedKind, id: string) => {
+    agent?.created.push({ kind, id });
+  };
+  const resolveMember = async (...args: Parameters<typeof findMember>) => touch(await findMember(...args));
+  const resolveRole = (...args: Parameters<typeof findRole>) => touch(findRole(...args));
+  /** the audit-log reason of a punishment: the agent's tag first, or today's "reason (who asked)" */
+  const because = (reason: string) => (agent ? taggedReason(agent.tag, reason) : `${reason} (${why})`);
   /** punishments, deletes and role grants only take an id, a mention or the exact name */
   const exact = needsExactTarget(action);
   /** the channel this action touches, if the asker may do it there */
-  const reach = <T extends GuildBasedChannel>(ch: T): T => within(invoker, action.type, ch);
+  const reach = <T extends GuildBasedChannel>(ch: T): T => touch(within(invoker, action.type, ch));
 
   /** a member the asker may act on; voice moves and nickname changes may target the asker too */
   const subject = async (allowSelf = false, ownerRoleBan = false) => {
     const member = (await resolveMember(guild, g.member, exact)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
-    const peer = ownerRoleBan && ownerRolePeerBan(invoker.id, member, guild.ownerId);
+    const peer = ownerRoleBan && !agent?.strictHierarchy && ownerRolePeerBan(invoker.id, member, guild.ownerId);
     if (!(allowSelf && member.id === invoker.id) && !outranks(invoker, member) && !peer) fail("they outrank you (or it's you, or the owner)");
     return member;
   };
@@ -408,6 +468,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const name = g.name ?? fail("no name given");
       const ch = await guild.channels.create({ name, type: ChannelType.GuildCategory, reason: why });
       created.set(plainName(name), ch.id);
+      made("category", ch.id);
       return `created **${ch.name}**`;
     }
     case "create_channel": {
@@ -422,6 +483,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const voice = type === ChannelType.GuildVoice || type === ChannelType.GuildStageVoice;
       const ch = await guild.channels.create({ name, type, parent: category ?? undefined, topic: type === ChannelType.GuildText ? g.topic : undefined, permissionOverwrites: role && role.id !== guild.id ? privateOverwrites(guild, me, role.id, voice) : [], reason: why });
       created.set(plainName(name), ch.id);
+      made("channel", ch.id);
       return `created <#${ch.id}>${role && role.id !== guild.id ? `, only <@&${role.id}> can see and ${voice ? "join" : "chat in"} it` : ""}`;
     }
     case "rename_channel": {
@@ -449,6 +511,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       const copy = await ch.clone({ name: g.name ?? undefined, reason: why });
       if (g.name) created.set(plainName(g.name), copy.id);
+      made(copy.type === ChannelType.GuildCategory ? "category" : "channel", copy.id);
       return `created <#${copy.id}> as a copy of <#${ch.id}>`;
     }
     case "set_topic": {
@@ -560,6 +623,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const name = (g.name ?? (g.text ?? "").slice(0, 60)).trim();
       if (!name) fail("what should the thread be called?");
       const thread = await ch.threads.create({ name, autoArchiveDuration: ThreadAutoArchiveDuration.OneDay, reason: why });
+      made("thread", thread.id);
       if (g.text) await thread.send({ content: g.text, allowedMentions: { parse: [] } }).catch(() => undefined);
       return `started <#${thread.id}>`;
     }
@@ -569,6 +633,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const name = g.name ?? fail("no name given");
       const role = await guild.roles.create({ name, color: parseColor(g.color), hoist: g.hoist ?? false, mentionable: g.mentionable ?? false, reason: why });
       created.set(`role:${plainName(name)}`, role.id);
+      made("role", role.id);
       return `created <@&${role.id}>`;
     }
     case "edit_role": {
@@ -602,7 +667,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     case "remove_role": {
       const member = (await resolveMember(guild, g.member, exact)) ?? fail(`I can't find a member called ${g.member ?? "?"}`);
       const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
-      const strippingOwner = action.type === "remove_role" && isOwnerMod(invoker.id) && isOwnerRole(role) && member.roles.cache.has(role.id);
+      const strippingOwner = !agent?.strictHierarchy && action.type === "remove_role" && isOwnerMod(invoker.id) && isOwnerRole(role) && member.roles.cache.has(role.id);
       if (strippingOwner && member.id === guild.ownerId && invoker.id !== guild.ownerId) fail("I can't take roles off the server owner");
       if (strippingOwner && (role.managed || !role.editable)) fail("that Owner role is above me, so I can't take it off");
       if (!strippingOwner && !roleWithinReach(invoker, role)) fail("that role is above you or me, or belongs to an integration");
@@ -656,20 +721,20 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     case "timeout":
     case "untimeout": {
       const member = await subject(false, action.type === "ban");
-      const peerBan = action.type === "ban" && ownerRolePeerBan(invoker.id, member, guild.ownerId);
+      const peerBan = action.type === "ban" && !agent?.strictHierarchy && ownerRolePeerBan(invoker.id, member, guild.ownerId);
       if (action.type !== "untimeout" && !peerBan) shielded(member);
       const reason = g.reason ?? `asked by ${invoker.user.tag}`;
       if (action.type === "kick") {
         if (!member.kickable) fail("I can't kick them: their top role is above mine");
         await notifyTarget(member.user, guild, "kicked", reason);
-        await member.kick(`${reason} (${why})`);
+        await member.kick(because(reason));
         const note = await caseNote(client, guild, ctx.settings, { type: "kick", title: "Member kicked", target: member.user, moderator: invoker.user, reason, active: false });
         return `kicked <@${member.id}>${note}`;
       }
       if (action.type === "ban") {
         if (!member.bannable) fail("I can't ban them: their top role is above mine");
         await notifyTarget(member.user, guild, "banned", reason);
-        await member.ban({ reason: `${reason} (${why})` });
+        await member.ban({ reason: because(reason) });
         const note = await caseNote(client, guild, ctx.settings, { type: "ban", title: "Member banned", target: member.user, moderator: invoker.user, reason, active: true });
         return `banned <@${member.id}>${note}`;
       }
@@ -682,7 +747,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       }
       const minutes = g.minutes || 10;
       await notifyTarget(member.user, guild, "timed out", reason, minutes * 60_000);
-      await member.timeout(minutes * 60_000, `${reason} (${why})`);
+      await member.timeout(minutes * 60_000, because(reason));
       const note = await caseNote(client, guild, ctx.settings, {
         type: "mute",
         title: "Member muted",
@@ -703,7 +768,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const named = (n: string | null) => want !== "" && plainName(n ?? "") === want;
       const hit = bans.find((b) => b.user.id === id || named(b.user.username) || named(b.user.tag) || named(b.user.globalName));
       if (!hit) fail(`nobody on the ban list matches ${ref}`);
-      await guild.bans.remove(hit.user, `${g.reason ?? "unbanned"} (${why})`);
+      await guild.bans.remove(touch(hit.user), because(g.reason ?? "unbanned"));
       await deactivateActiveBans(client.db, guild.id, hit.user.id).catch(() => undefined);
       const note = await caseNote(client, guild, ctx.settings, {
         type: "unban",
@@ -801,6 +866,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         let removed = 0;
         const names: string[] = [];
         for (const c of allowed) {
+          if (agent?.signal?.aborted) break;
           const hits = await doomed(c).catch(() => []);
           if (!hits.length) continue;
           const n = await deleteMessages(c, hits).catch(() => 0);
@@ -860,7 +926,8 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       // @everyone and any role only for someone who could ping them by hand in that channel
       const pingAll = invoker.permissionsIn(ch).has(P.MentionEveryone);
       const files = g.url && isHttp(g.url) ? [await safeImage(g.url, ctx.attachments)] : ctx.attachments.slice(0, 5);
-      await ch.send({ content: text || undefined, files, allowedMentions: postMentions(text, pingAll, (id) => guild.roles.cache.get(id)?.mentionable === true) });
+      const sent = await ch.send({ content: text || undefined, files, allowedMentions: postMentions(text, pingAll, (id) => guild.roles.cache.get(id)?.mentionable === true) });
+      made("message", sent.id);
       return `posted in <#${ch.id}>`;
     }
     case "send_embed": {
@@ -871,7 +938,8 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       if (g.text) embed.setDescription(g.text);
       const picture = isHttp(g.url) ? g.url : ctx.attachments[0];
       if (picture) embed.setImage(picture);
-      await ch.send({ embeds: [embed] });
+      const sent = await ch.send({ embeds: [embed] });
+      made("message", sent.id);
       return `posted in <#${ch.id}>`;
     }
     case "send_poll": {
@@ -884,7 +952,8 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         .slice(0, 10);
       const answers = options.length >= 2 ? options : ["Yes", "No"];
       const hours = Math.min(768, Math.max(1, Math.round((g.minutes || 1440) / 60)));
-      await ch.send({ poll: { question: { text: question }, answers: answers.map((text) => ({ text: text.slice(0, 55) })), duration: hours, allowMultiselect: false } });
+      const sent = await ch.send({ poll: { question: { text: question }, answers: answers.map((text) => ({ text: text.slice(0, 55) })), duration: hours, allowMultiselect: false } });
+      made("message", sent.id);
       return `poll is up in <#${ch.id}> (${answers.length} options, ${hours} h)`;
     }
     case "create_invite": {
@@ -892,6 +961,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       if (!("createInvite" in ch)) fail("pick a channel, not a category");
       const maxAge = Math.min(7 * 86_400, (g.minutes ?? 1440) * 60);
       const invite = await ch.createInvite({ maxAge, maxUses: g.amount ?? 0, unique: true, reason: why });
+      made("invite", invite.code);
       return `${invite.url} (${maxAge ? `expires in ${Math.round(maxAge / 60)} min` : "never expires"}${g.amount ? `, ${plural(g.amount, "use")}` : ""})`;
     }
     case "create_event": {
@@ -924,6 +994,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
               description: g.text?.slice(0, 1000),
               reason: why,
             });
+      made("event", event.id);
       return `**${event.name}** is on the calendar for ${stamp(start)} ${event.url}`;
     }
     case "schedule_message": {
@@ -957,6 +1028,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         embeds: [knoxEmbed(ctx.settings.embedColor).setTitle("Giveaway").setDescription(`**${prize}**\nWinners: **${winnerCount}**\nEnds ${stamp(endsAt, "R")}`).setFooter({ text: "Click Join to enter" })],
         components: [new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setCustomId(GIVEAWAY_JOIN_ID).setLabel("Join").setStyle(ButtonStyle.Success))],
       });
+      made("message", message.id);
       await client.db.insert(giveaways).values({ guildId: guild.id, channelId: ch.id, messageId: message.id, prize, winnerCount, hostId: invoker.id, endsAt, entries: [] });
       return `giveaway for **${prize}** is live in <#${ch.id}>, ends ${stamp(endsAt, "R")}`;
     }
@@ -987,10 +1059,11 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const ch = reach(textChannel(guild, target(g.channel, origin), created, exact));
       const topics = ctx.settings.features.ticketTopics;
       if (!topics.length) fail("no ticket topics yet: /ticket topics add, or /setup auto installs the defaults");
-      await ch.send({
+      const sent = await ch.send({
         embeds: [knoxEmbed(ctx.settings.embedColor).setTitle("Need help?").setDescription("Pick what your ticket is about and tell us a little; a private channel with staff opens for you.")],
         components: panelComponents(topics),
       });
+      made("message", sent.id);
       return `ticket panel posted in <#${ch.id}>`;
     }
     case "create_tag":
@@ -1111,13 +1184,14 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const name = (g.name ?? "").replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32).padEnd(2, "_");
       if (!g.name) fail("what should the emoji be called?");
       const emoji = await guild.emojis.create({ attachment: await image(MAX_EMOJI_BYTES), name, reason: why });
+      made("emoji", emoji.id);
       return `added ${emoji.toString()} (:${emoji.name}:)`;
     }
     case "delete_emoji": {
       const want = plainName((g.name ?? "").replace(/:/g, ""));
       const emoji = guild.emojis.cache.find((e) => e.name !== null && plainName(e.name) === want) ?? fail(`there's no emoji called ${g.name ?? "?"}`);
       const label = emoji.name;
-      await emoji.delete(why);
+      await touch(emoji).delete(why);
       return `deleted :${label}:`;
     }
     case "lockdown_server":

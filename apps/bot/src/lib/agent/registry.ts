@@ -147,6 +147,20 @@ export function readTool<I extends JsonValue>(
   };
 }
 
+/**
+ * What a JSON round trip would lose or change (a plan is stored and read back before Approve): undefined, bigints,
+ * dates, NaN, class instances. Empty when prepare()'s result survives. For tool tests.
+ */
+export function jsonRoundTripProblems(value: unknown, path = "$"): string[] {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return [];
+  if (typeof value === "number") return Number.isFinite(value) ? [] : [`${path} is ${value}`];
+  if (Array.isArray(value)) return value.flatMap((v, i) => jsonRoundTripProblems(v, `${path}[${i}]`));
+  if (typeof value !== "object") return [`${path} is ${typeof value}`];
+  const proto = Object.getPrototypeOf(value) as unknown;
+  if (proto !== Object.prototype && proto !== null) return [`${path} is a ${(value as object).constructor?.name ?? "class instance"}`];
+  return Object.entries(value).flatMap(([k, v]) => jsonRoundTripProblems(v, `${path}.${k}`));
+}
+
 // ───────────────────────────────────────────────────────────── validation
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

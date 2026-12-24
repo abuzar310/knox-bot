@@ -200,8 +200,9 @@ function joinAnd(items: string[]): string {
  * Manage Messages in 2026." For the asker: "You need **Ban Members** for that."
  */
 export function missingPermsLine(who: "bot" | "asker", missing: readonly PermissionKey[], where: GuildBasedChannel | "server"): string {
-  const keys = [...new Set(missing)];
-  const names = joinAnd(keys.map((key) => `**${permissionWord(key)}**`)) || "a permission";
+  // discord.js lists Manage Expressions twice (its old name is an alias of the same bit)
+  const keys = [...new Set(missing.map((key): PermissionKey => (key === "ManageEmojisAndStickers" ? "ManageGuildExpressions" : key)))];
+  const names = joinAnd([...new Set(keys.map((key) => `**${permissionWord(key)}**`))]) || "a permission";
   if (who === "asker") return where === "server" ? `You need ${names} for that.` : `You need ${names} in <#${where.id}> for that.`;
   const it = keys.length > 1 ? "them" : "it";
   const place = where === "server" ? "on this server" : `in <#${where.id}>`;
@@ -221,6 +222,9 @@ function isMfaTool(tool: AnyAgentTool): boolean {
   return tool.mfa ?? tool.askerPerms.some((perm) => MFA_PERMS.includes(perm));
 }
 
+/** the commands for talking to ZARU, not for doing something through it */
+const TALKING: ReadonlySet<string> = new Set([...COMMAND_FAMILIES.zaru, ...COMMAND_FAMILIES.ask]);
+
 /** checks 1-7 of §1.2 with ctx.rank and ctx.mode (live); throws ToolRefusal */
 export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readonly CommandOverrideRow[]): void {
   const write = tool.risk !== "read";
@@ -234,13 +238,15 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
   // 2. stand-in settings (or an unknown staff mapping or overrides) refuse every write
   if (write && (ctx.degraded || isConfigUnknown(overrides))) throw new ToolRefusal("settings_loading", SETTINGS_LOADING_REASON);
 
-  // 3. /safety access: a deny on any command of the family refuses (not the guild owner); an allow on the whole family lifts check 4
+  // 3. /safety access: a deny on any command of the family refuses (not the guild owner); an allow on the whole family
+  // lifts check 4. An allow on /zaru or /ask only lets someone talk to ZARU: it never raises their rank
   let lifted = false;
   if (!isOwner && tool.commands.length) {
     const decisions = tool.commands.map((name) => overrideDecision(ctx.member, name, overrides as CommandOverrideRow[]));
     const denied = tool.commands.find((_, i) => decisions[i] === "deny");
     if (denied) throw new ToolRefusal("rank", `You're blocked from /${denied} on this server, so I can't do that for you.`);
-    lifted = decisions.every((decision) => decision === "allow");
+    const own = decisions.filter((_, i) => !TALKING.has(tool.commands[i]!));
+    lifted = own.length > 0 && own.every((decision) => decision === "allow");
   }
 
   // 4. the live agent rank

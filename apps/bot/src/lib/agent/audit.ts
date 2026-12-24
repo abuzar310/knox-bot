@@ -47,6 +47,44 @@ export function requesterFromAuditReason(reason: string | null): string | null {
   return TAG_AT_START.exec(reason)?.[1] ?? null;
 }
 
+// The agent's Discord writes under way. A tag is only text, so an audit-log entry counts as the agent's only when it
+// matches a write the agent is really making.
+type AgentWrite = { tag: string; ids: Set<string>; endedAt: number | null };
+const agentWrites = new Set<AgentWrite>();
+/** Discord reports a write a moment after it ran */
+const WRITE_ECHO_MS = 30_000;
+
+function dropOldWrites(now: number): void {
+  for (const write of agentWrites) if (write.endedAt !== null && now - write.endedAt > WRITE_ECHO_MS) agentWrites.delete(write);
+}
+
+/** a step starts writing to Discord with this tag, on these targets; call the returned function when it ends, with the ids it created */
+export function beginAgentWrite(tag: string, targetIds: Iterable<string>): (createdIds?: Iterable<string>) => void {
+  dropOldWrites(Date.now());
+  const write: AgentWrite = { tag, ids: new Set(targetIds), endedAt: null };
+  agentWrites.add(write);
+  return (createdIds = []) => {
+    for (const id of createdIds) write.ids.add(id);
+    write.endedAt = Date.now();
+  };
+}
+
+/**
+ * Whose authority made this audit-log entry of ZARU's: the tag's first id, when an agent write with that tag is under
+ * way (or ended under 30 seconds ago) and acts on the entry's target. Null for every other entry. `creates`: the entry
+ * reports something new, whose id nobody knows before Discord answers, so the write itself is enough.
+ */
+export function requesterOfAgentWrite(entry: { reason: string | null; targetId?: string | null; creates?: boolean }, now = Date.now()): string | null {
+  const { reason, targetId } = entry;
+  if (!reason || !requesterFromAuditReason(reason)) return null;
+  dropOldWrites(now);
+  for (const write of agentWrites) {
+    if (reason !== write.tag && !reason.startsWith(`${write.tag} · `)) continue;
+    if (!targetId || entry.creates || write.ids.has(targetId)) return requesterFromAuditReason(write.tag);
+  }
+  return null;
+}
+
 /** the agent tag a reason starts with (everything before the step's own " · reason"), or null */
 export function tagOfAuditReason(reason: string | null): string | null {
   if (!reason || !TAG_AT_START.test(reason)) return null;

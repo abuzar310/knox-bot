@@ -5,6 +5,7 @@
 import type { Collection, Guild, GuildMember } from "discord.js";
 import { isDiscordPermissionError } from "../assistant/discord-perm.js";
 import { ToolRefusal } from "./errors.js";
+import type { ToolContext } from "./types.js";
 import { aiDiscordPausedUntil, pausedLine } from "./rest-guard.js";
 
 export type BatchResult = { done: number; failed: number; skipped: number; firstError: string | null; doneIds: string[] };
@@ -82,6 +83,22 @@ export async function runBatch<T>(
   result.skipped += items.length - index;
   report(true);
   return result;
+}
+
+// the ledger row of the step a context is running, so a mass step can save which ids it has done
+const actionIds = new WeakMap<ToolContext, number>();
+
+/** executeStep records the running row's id here before it calls execute() or undo() */
+export function bindActionId(ctx: ToolContext, actionId: number | null): void {
+  if (actionId === null) actionIds.delete(ctx);
+  else actionIds.set(ctx, actionId);
+}
+
+/** saves a mass step's ids done so far on its ledger row (ai_actions.progress_ids); call it every chunk. Never throws */
+export async function saveProgress(ctx: ToolContext, doneIds: readonly string[]): Promise<void> {
+  const actionId = actionIds.get(ctx);
+  if (actionId === undefined) return;
+  await ctx.store.actions.progress(actionId, ctx.guild.id, [...doneIds]).catch((err: unknown) => ctx.log.warn({ err, actionId }, "could not save a mass step's progress"));
 }
 
 // ───────────────────────────────────────────────────────────── members

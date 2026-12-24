@@ -1,0 +1,777 @@
+// Test doubles for the agent packages (design.md §6): real discord.js structures built from raw API payloads, so
+// permissionsIn, role hierarchy and thread permissions are discord.js's own math, plus a recording REST that answers
+// like Discord and moves the caches the way the gateway would. Nothing here ever touches the network. Tests only.
+import {
+  ChannelType,
+  ClientUser,
+  DiscordAPIError,
+  GuildMFALevel,
+  OverwriteType,
+  PermissionFlagsBits,
+  type Guild,
+  type GuildBasedChannel,
+  type GuildMember,
+  type GuildTextBasedChannel,
+  type Message,
+  type NonThreadGuildBasedChannel,
+  type Role,
+} from "discord.js";
+import { z } from "zod";
+import { parseGuildSettings, type GuildSettings } from "@knox/config";
+import type { KnoxRank } from "@knox/shared";
+import { KnoxClient } from "../../../client.js";
+import type { GuildConfigCache } from "../../../config/guild-cache.js";
+import type { CommandOverrideRow, PermissionRoleRow } from "../../../types.js";
+import { stepEffect } from "../policy.js";
+import { contextBaseFor, createdRegistry, makeToolContext } from "../step.js";
+import type { AgentStore, AgentTool, AttachmentRef, CreatedRegistry, JsonValue, PermissionKey, ToolContext, ToolContextBase } from "../types.js";
+import { snowflake } from "./ids.js";
+import { createMemoryStore } from "./memory-store.js";
+
+export { snowflake };
+
+type Raw = Record<string, any>;
+
+let counter = 1_000;
+/** a new unique id made at `at` (default: now) */
+export function nextId(at: number = Date.now()): string {
+  return snowflake(counter++ % 4_000_000, at);
+}
+
+/** permission names → the decimal string Discord sends */
+export function bits(...perms: PermissionKey[]): string {
+  return perms.reduce((sum, key) => sum | PermissionFlagsBits[key], 0n).toString();
+}
+
+/** the error discord.js throws when Discord refuses a call: 50013, 50001, 10007… */
+export function discordError(code: number, message = `Discord error ${code}`, status = code >= 50000 ? 403 : 404): DiscordAPIError {
+  return new DiscordAPIError({ code, message }, code, status, "GET", "https://discord.test/", { files: undefined, body: undefined });
+}
+
+// ───────────────────────────────────────────────────────────── REST
+
+export type RestCall = { method: string; route: string; body: any; reason: string | null; query: URLSearchParams | null };
+type RestHandler = (call: RestCall, match: RegExpExecArray) => unknown;
+
+export type FakeRest = {
+  /** every call, in order */
+  calls: RestCall[];
+  /** answers matching calls instead of the default; the newest handler wins; throw discordError(…) to refuse */
+  on(method: string, route: RegExp, handler: RestHandler): void;
+  /** every matching call is refused with this Discord code */
+  fail(method: string, route: RegExp, code: number, message?: string): void;
+  /** the calls that change something (everything but GET), optionally only on matching routes */
+  writes(route?: RegExp): RestCall[];
+  find(method: string, route: RegExp): RestCall | undefined;
+  clear(): void;
+};
+
+const plainJson = (value: unknown): any => (value === undefined ? undefined : JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v))));
+
+// ───────────────────────────────────────────────────────────── the database
+
+/** a drizzle stand-in: records every call; select() resolves to the rows given for the table (conditions are not applied) */
+export type FakeDb = {
+  db: KnoxClient["db"];
+  /** table object → the rows select().from(table) resolves to */
+  rows: Map<unknown, unknown[]>;
+  writes: Array<{ op: "insert" | "update" | "delete"; table: unknown; values: any }>;
+  /** the next queries reject (a database that is down) */
+  failing: { on: boolean };
+};
+
+export function fakeDb(): FakeDb {
+  const rows = new Map<unknown, unknown[]>();
+  const writes: FakeDb["writes"] = [];
+  const failing = { on: false };
+  const chain = (resolve: () => unknown, onCall?: (name: string, args: unknown[]) => void): any =>
+    new Proxy(() => undefined, {
+      get(_t, name) {
+        if (name === "then") {
+          return (ok: (v: unknown) => unknown, bad: (e: unknown) => unknown) => (failing.on ? Promise.reject(new Error("database down")) : Promise.resolve().then(resolve)).then(ok, bad);
+        }
+        return (...args: unknown[]) => {
+          onCall?.(String(name), args);
+          return chain(resolve, onCall);
+        };
+      },
+    });
+  const write = (op: "insert" | "update" | "delete") => (table: unknown) => {
+    const entry = { op, table, values: undefined as any };
+    writes.push(entry);
+    return chain(
+      () => (entry.values === undefined ? [] : [{ id: writes.length, ...(Array.isArray(entry.values) ? entry.values[0] : entry.values) }]),
+      (name, args) => {
+        if (name === "values" || name === "set") entry.values = args[0];
+      },
+    );
+  };
+  const db: any = {
+    select: () => {
+      let table: unknown;
+      return chain(
+        () => [...(rows.get(table) ?? [])],
+        (name, args) => {
+          if (name === "from") table = args[0];
+        },
+      );
+    },
+    insert: write("insert"),
+    update: write("update"),
+    delete: write("delete"),
+    execute: () => chain(() => ({ rows: [] })),
+    transaction: (fn: (tx: unknown) => unknown) => Promise.resolve(fn(db)),
+  };
+  return { db, rows, writes, failing };
+}
+
+// ───────────────────────────────────────────────────────────── guild config
+
+type Config = { settings: GuildSettings; permissionRows: PermissionRoleRow[]; overrides: CommandOverrideRow[]; degraded?: boolean };
+
+// ───────────────────────────────────────────────────────────── the server
+
+export type RoleSpec = { id?: string; name: string; perms?: PermissionKey[]; position?: number; managed?: boolean; botId?: string; mentionable?: boolean };
+export type OverwriteSpec = { id: string; type?: "role" | "member"; allow?: PermissionKey[]; deny?: PermissionKey[] };
+export type ChannelSpec = { id?: string; name: string; type?: ChannelType; parentId?: string | null; position?: number; overwrites?: OverwriteSpec[]; topic?: string; slowmode?: number; userLimit?: number };
+export type MemberSpec = { id?: string; username: string; nick?: string | null; globalName?: string | null; roles?: string[]; bot?: boolean; joinedAt?: number };
+export type ThreadSpec = { id?: string; name: string; parentId: string; private?: boolean; ownerId?: string; memberIds?: string[] };
+export type MessageSpec = { id?: string; authorId: string; content?: string; at?: number; embeds?: Raw[]; components?: Raw[]; webhookId?: string };
+
+export type FakeServer = {
+  guild: Guild;
+  /** the raw rows, as Discord holds them */
+  raw: { roles: Map<string, Raw>; channels: Map<string, Raw>; members: Map<string, Raw>; bans: Map<string, Raw> };
+  addRole(spec: RoleSpec): Role;
+  addChannel(spec: ChannelSpec): NonThreadGuildBasedChannel;
+  addThread(spec: ThreadSpec): GuildTextBasedChannel;
+  /** cached: false = on the server, but not in ZARU's cache yet */
+  addMember(spec: MemberSpec, opts?: { cached?: boolean }): GuildMember;
+  /** a user who is banned here */
+  addBan(user: { id?: string; username: string }, reason?: string | null): string;
+  /** puts a message in a channel (fetched over REST, never in the cache) and returns its id */
+  addMessage(channelId: string, spec: MessageSpec): string;
+  /** replaces a member's roles, as a gateway update would */
+  setRoles(memberId: string, roleIds: string[]): GuildMember;
+  /** replaces what a role (or @everyone, by the server's id) may do, as a gateway update would */
+  setPerms(roleId: string, perms: PermissionKey[]): void;
+  /** the member leaves: gone from the server and the cache */
+  removeMember(memberId: string): void;
+  setOverwrites(channelId: string, overwrites: OverwriteSpec[]): void;
+  /** the server's ZARU config, changed in place */
+  settings: GuildSettings;
+  setConfig(patch: Partial<Omit<Config, "settings">>): void;
+  mapRank(roleId: string, rank: KnoxRank): void;
+  /** a /safety override */
+  override(command: string, effect: "allow" | "deny", target: { roleId?: string; userId?: string }): void;
+};
+
+export type FakeDiscord = {
+  client: KnoxClient;
+  rest: FakeRest;
+  db: FakeDb;
+  botId: string;
+  addServer(spec: { id?: string; name: string; ownerId?: string; mfa?: boolean }): FakeServer;
+  /** a Discord account that is on no server here */
+  addUser(spec: { id?: string; username: string; bot?: boolean }): string;
+  /** the texts ZARU sent this person as direct messages */
+  dmsTo(userId: string): Array<{ content: string; body: any }>;
+  /** what ZARU posted in a channel */
+  postsIn(channelId: string): any[];
+};
+
+function rawUser(id: string, username: string, bot = false, globalName: string | null = null): Raw {
+  return { id, username, global_name: globalName, discriminator: "0", avatar: null, bot, public_flags: 0 };
+}
+
+const rawOverwrite = (o: OverwriteSpec): Raw => ({ id: o.id, type: o.type === "member" ? OverwriteType.Member : OverwriteType.Role, allow: bits(...(o.allow ?? [])), deny: bits(...(o.deny ?? [])) });
+
+export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
+  const client = new KnoxClient();
+  const botId = opts.botId ?? snowflake(1, Date.UTC(2020, 0, 1));
+  const internals = client as any;
+  internals.user = Reflect.construct(ClientUser, [client, rawUser(botId, "ZARU", true)]);
+  client.users.cache.set(botId, internals.user);
+
+  const servers = new Map<string, FakeServer>();
+  const users = new Map<string, Raw>([[botId, rawUser(botId, "ZARU", true)]]);
+  const messages = new Map<string, Raw[]>();
+  const dms = new Map<string, string>();
+  const configs = new Map<string, Config>();
+  const database = fakeDb();
+  client.db = database.db;
+  client.guildConfig = {
+    peek: (id: string) => configs.get(id),
+    get: async (id: string) => {
+      const found = configs.get(id);
+      if (!found) throw new Error(`no fake config for guild ${id}`);
+      return found;
+    },
+    invalidate: () => undefined,
+  } as unknown as GuildConfigCache;
+
+  // ── REST
+  const handlers: Array<{ method: string; route: RegExp; handler: RestHandler }> = [];
+  const calls: RestCall[] = [];
+  const serverOf = (id: string) => servers.get(id) ?? raise(10004, "Unknown Guild");
+  const channelOf = (id: string): { server: FakeServer; raw: Raw } => {
+    for (const server of servers.values()) {
+      const raw = server.raw.channels.get(id);
+      if (raw) return { server, raw };
+    }
+    return raise(10003, "Unknown Channel");
+  };
+  const newMessage = (channelId: string, body: Raw, extra: Raw = {}): Raw => {
+    const guildId = [...servers.values()].find((s) => s.raw.channels.has(channelId))?.guild.id;
+    const raw: Raw = {
+      id: nextId(),
+      channel_id: channelId,
+      ...(guildId ? { guild_id: guildId } : {}),
+      author: users.get(botId),
+      content: "",
+      timestamp: new Date().toISOString(),
+      edited_timestamp: null,
+      tts: false,
+      mention_everyone: false,
+      mentions: [],
+      mention_roles: [],
+      attachments: [],
+      embeds: [],
+      components: [],
+      pinned: false,
+      type: 0,
+      flags: 0,
+      ...Object.fromEntries(Object.entries(body ?? {}).filter(([k, v]) => v !== undefined && v !== null && ["content", "embeds", "components", "flags"].includes(k))),
+      ...extra,
+    };
+    messages.set(channelId, [...(messages.get(channelId) ?? []), raw]);
+    return raw;
+  };
+  const patchCachedMember = (server: FakeServer, raw: Raw) => {
+    const cached = server.guild.members.cache.get(raw.user.id);
+    if (cached) (cached as any)._patch(raw);
+  };
+  const memberOf = (server: FakeServer, id: string): Raw => server.raw.members.get(id === "@me" ? botId : id) ?? raise(10007, "Unknown Member");
+  const def = (method: string, route: RegExp, handler: RestHandler) => handlers.push({ method, route, handler });
+
+  // defaults: what Discord does when nothing is wrong
+  def("GET", /^\/users\/(\d+)$/, (_c, m) => users.get(m[1]!) ?? raise(10013, "Unknown User"));
+  def("POST", /^\/users\/@me\/channels$/, (c) => {
+    const user = users.get(c.body.recipient_id) ?? raise(10013, "Unknown User");
+    const id = dms.get(user.id) ?? nextId();
+    dms.set(user.id, id);
+    return { id, type: ChannelType.DM, recipients: [user], last_message_id: null };
+  });
+  def("GET", /^\/guilds\/(\d+)\/members\/(\d+|@me)$/, (_c, m) => memberOf(serverOf(m[1]!), m[2]!));
+  def("GET", /^\/guilds\/(\d+)\/members\/search$/, (c, m) => {
+    const query = (c.query?.get("query") ?? "").toLowerCase();
+    return [...serverOf(m[1]!).raw.members.values()].filter((r) => [r.user.username, r.user.global_name, r.nick].some((n) => n?.toLowerCase().startsWith(query))).slice(0, Number(c.query?.get("limit") ?? 1));
+  });
+  def("PATCH", /^\/guilds\/(\d+)\/members\/(\d+|@me)$/, (c, m) => {
+    const server = serverOf(m[1]!);
+    const raw = memberOf(server, m[2]!);
+    for (const key of ["nick", "roles", "communication_disabled_until", "mute", "deaf", "channel_id"]) if (c.body?.[key] !== undefined) raw[key] = c.body[key];
+    patchCachedMember(server, raw);
+    return raw;
+  });
+  def("PUT", /^\/guilds\/(\d+)\/members\/(\d+)\/roles\/(\d+)$/, (_c, m) => {
+    const server = serverOf(m[1]!);
+    const raw = memberOf(server, m[2]!);
+    raw.roles = [...new Set([...raw.roles, m[3]!])];
+    patchCachedMember(server, raw);
+  });
+  def("DELETE", /^\/guilds\/(\d+)\/members\/(\d+)\/roles\/(\d+)$/, (_c, m) => {
+    const server = serverOf(m[1]!);
+    const raw = memberOf(server, m[2]!);
+    raw.roles = raw.roles.filter((id: string) => id !== m[3]);
+    patchCachedMember(server, raw);
+  });
+  def("DELETE", /^\/guilds\/(\d+)\/members\/(\d+)$/, (_c, m) => {
+    const server = serverOf(m[1]!);
+    memberOf(server, m[2]!);
+    server.removeMember(m[2]!);
+  });
+  def("GET", /^\/guilds\/(\d+)\/bans$/, (_c, m) => [...serverOf(m[1]!).raw.bans.values()]);
+  def("GET", /^\/guilds\/(\d+)\/bans\/(\d+)$/, (_c, m) => serverOf(m[1]!).raw.bans.get(m[2]!) ?? raise(10026, "Unknown Ban"));
+  def("PUT", /^\/guilds\/(\d+)\/bans\/(\d+)$/, (c, m) => {
+    const server = serverOf(m[1]!);
+    server.raw.bans.set(m[2]!, { reason: c.reason, user: users.get(m[2]!) ?? raise(10013, "Unknown User") });
+    server.removeMember(m[2]!);
+  });
+  def("DELETE", /^\/guilds\/(\d+)\/bans\/(\d+)$/, (_c, m) => {
+    if (!serverOf(m[1]!).raw.bans.delete(m[2]!)) raise(10026, "Unknown Ban");
+  });
+  def("GET", /^\/guilds\/(\d+)\/roles\/member-counts$/, (_c, m) => {
+    const counts: Record<string, number> = {};
+    for (const raw of serverOf(m[1]!).raw.members.values()) for (const id of raw.roles) counts[id] = (counts[id] ?? 0) + 1;
+    return counts;
+  });
+  def("POST", /^\/guilds\/(\d+)\/roles$/, (c, m) => {
+    const server = serverOf(m[1]!);
+    // Discord puts a new role just above @everyone
+    const raw = { id: nextId(), name: "new role", permissions: "0", position: 1, color: 0, colors: { primary_color: 0 }, hoist: false, managed: false, mentionable: false, flags: 0, ...plainJson(c.body) };
+    server.raw.roles.set(raw.id, raw);
+    return raw;
+  });
+  def("PATCH", /^\/guilds\/(\d+)\/roles\/(\d+)$/, (c, m) => {
+    const server = serverOf(m[1]!);
+    const raw = server.raw.roles.get(m[2]!) ?? raise(10011, "Unknown Role");
+    Object.assign(raw, c.body);
+    (server.guild.roles.cache.get(raw.id) as any)?._patch(raw);
+    return raw;
+  });
+  def("DELETE", /^\/guilds\/(\d+)\/roles\/(\d+)$/, (_c, m) => {
+    const server = serverOf(m[1]!);
+    if (!server.raw.roles.delete(m[2]!)) raise(10011, "Unknown Role");
+    for (const raw of server.raw.members.values()) {
+      if (!raw.roles.includes(m[2]!)) continue;
+      raw.roles = raw.roles.filter((id: string) => id !== m[2]);
+      patchCachedMember(server, raw);
+    }
+  });
+  def("PATCH", /^\/guilds\/(\d+)$/, (c, m) => ({ ...(serverOf(m[1]!) as any).rawGuild(), ...c.body }));
+  def("GET", /^\/guilds\/(\d+)\/channels$/, (_c, m) => [...serverOf(m[1]!).raw.channels.values()].filter((r) => !r.thread_metadata));
+  def("POST", /^\/guilds\/(\d+)\/channels$/, (c, m) => {
+    const server = serverOf(m[1]!);
+    const raw = { id: nextId(), guild_id: m[1], position: server.raw.channels.size, permission_overwrites: [], parent_id: null, ...c.body };
+    server.raw.channels.set(raw.id, raw);
+    return raw;
+  });
+  def("GET", /^\/channels\/(\d+)$/, (_c, m) => channelOf(m[1]!).raw);
+  def("PATCH", /^\/channels\/(\d+)$/, (c, m) => {
+    const { raw } = channelOf(m[1]!);
+    const { archived, locked, ...rest } = c.body ?? {};
+    Object.assign(raw, rest);
+    if (raw.thread_metadata) Object.assign(raw.thread_metadata, archived === undefined ? {} : { archived }, locked === undefined ? {} : { locked });
+    return raw;
+  });
+  def("DELETE", /^\/channels\/(\d+)$/, (_c, m) => {
+    const { server, raw } = channelOf(m[1]!);
+    server.raw.channels.delete(raw.id);
+    return raw;
+  });
+  def("PUT", /^\/channels\/(\d+)\/permissions\/(\d+)$/, (c, m) => {
+    const { raw } = channelOf(m[1]!);
+    raw.permission_overwrites = [...raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]), { id: m[2], type: c.body.type, allow: String(c.body.allow), deny: String(c.body.deny) }];
+    internals.actions.ChannelUpdate.handle(raw);
+  });
+  def("DELETE", /^\/channels\/(\d+)\/permissions\/(\d+)$/, (_c, m) => {
+    const { raw } = channelOf(m[1]!);
+    raw.permission_overwrites = raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]);
+    internals.actions.ChannelUpdate.handle(raw);
+  });
+  def("POST", /^\/channels\/(\d+)\/messages$/, (c, m) => newMessage(m[1]!, c.body));
+  def("GET", /^\/channels\/(\d+)\/messages$/, (c, m) => {
+    const before = c.query?.get("before");
+    const after = c.query?.get("after");
+    return [...(messages.get(m[1]!) ?? [])]
+      .filter((r) => (!before || BigInt(r.id) < BigInt(before)) && (!after || BigInt(r.id) > BigInt(after)))
+      .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? 1 : -1))
+      .slice(0, Number(c.query?.get("limit") ?? 50));
+  });
+  const messageOf = (channelId: string, id: string) => (messages.get(channelId) ?? []).find((r) => r.id === id) ?? raise(10008, "Unknown Message");
+  def("GET", /^\/channels\/(\d+)\/messages\/(\d+)$/, (_c, m) => messageOf(m[1]!, m[2]!));
+  def("PATCH", /^\/channels\/(\d+)\/messages\/(\d+)$/, (c, m) => {
+    const raw = messageOf(m[1]!, m[2]!);
+    for (const key of ["content", "embeds", "components"]) if (c.body?.[key] !== undefined) raw[key] = c.body[key];
+    return raw;
+  });
+  def("DELETE", /^\/channels\/(\d+)\/messages\/(\d+)$/, (_c, m) => {
+    messageOf(m[1]!, m[2]!);
+    messages.set(m[1]!, messages.get(m[1]!)!.filter((r) => r.id !== m[2]));
+  });
+  def("POST", /^\/channels\/(\d+)\/messages\/bulk-delete$/, (c, m) => {
+    const gone = new Set<string>(c.body.messages);
+    messages.set(m[1]!, (messages.get(m[1]!) ?? []).filter((r) => !gone.has(r.id)));
+  });
+  def("PUT", /^\/channels\/\d+\/messages\/(?:pins\/)?\d+/, () => undefined);
+  def("GET", /^\/channels\/(\d+)\/thread-members\/(\d+)$/, (_c, m) => {
+    const { raw } = channelOf(m[1]!);
+    if (!raw.fakeMembers?.includes(m[2]!)) raise(10007, "Unknown Member");
+    return { id: m[1], user_id: m[2], join_timestamp: new Date().toISOString(), flags: 0 };
+  });
+  def("POST", /^\/channels\/(\d+)(?:\/messages\/\d+)?\/threads$/, (c, m) => {
+    const { server, raw: parent } = channelOf(m[1]!);
+    const raw = rawThread({ name: c.body.name, parentId: parent.id, private: c.body.type === ChannelType.PrivateThread, ownerId: botId }, server.guild.id);
+    server.raw.channels.set(raw.id!, raw);
+    return raw;
+  });
+  def("POST", /^\/channels\/(\d+)\/invites$/, (c, m) => {
+    const { server, raw } = channelOf(m[1]!);
+    return { code: `inv${nextId().slice(-6)}`, type: 0, channel: { id: raw.id, name: raw.name, type: raw.type }, guild: { id: server.guild.id, name: server.guild.name }, max_age: c.body?.max_age ?? 0, max_uses: c.body?.max_uses ?? 0, uses: 0, temporary: false, created_at: new Date().toISOString() };
+  });
+  def("POST", /^\/channels\/\d+\/typing$/, () => undefined);
+
+  internals.rest.request = async (options: Raw) => {
+    const call: RestCall = { method: options.method, route: options.fullRoute, body: plainJson(options.body), reason: options.reason ?? null, query: options.query ?? null };
+    calls.push(call);
+    for (let i = handlers.length - 1; i >= 0; i--) {
+      const h = handlers[i]!;
+      const match = h.method === call.method ? h.route.exec(call.route) : null;
+      // answers are copies: discord.js must never share an object with the raw rows
+      if (match) return plainJson(await h.handler(call, match));
+    }
+    throw new Error(`the fake REST has no answer for ${call.method} ${call.route}: add one with rest.on()`);
+  };
+  const rest: FakeRest = {
+    calls,
+    on: def,
+    fail: (method, route, code, message) => {
+      def(method, route, () => {
+        throw discordError(code, message);
+      });
+    },
+    writes: (route) => calls.filter((c) => c.method !== "GET" && (!route || route.test(c.route))),
+    find: (method, route) => calls.find((c) => c.method === method && route.test(c.route)),
+    clear: () => {
+      calls.length = 0;
+    },
+  };
+
+  function rawThread(spec: ThreadSpec, guildId: string): Raw {
+    const memberIds = [...new Set([...(spec.memberIds ?? []), botId])];
+    return {
+      id: spec.id ?? nextId(),
+      guild_id: guildId,
+      parent_id: spec.parentId,
+      owner_id: spec.ownerId ?? botId,
+      name: spec.name,
+      type: spec.private ? ChannelType.PrivateThread : ChannelType.PublicThread,
+      message_count: 0,
+      member_count: memberIds.length,
+      total_message_sent: 0,
+      rate_limit_per_user: 0,
+      thread_metadata: { archived: false, locked: false, invitable: false, auto_archive_duration: 1440, archive_timestamp: new Date().toISOString(), create_timestamp: new Date().toISOString() },
+      fakeMembers: memberIds,
+    };
+  }
+
+  const addServer: FakeDiscord["addServer"] = (spec) => {
+    const id = spec.id ?? nextId(Date.UTC(2021, 0, 1));
+    const ownerId = spec.ownerId ?? nextId(Date.UTC(2021, 0, 1));
+    const raw: FakeServer["raw"] = { roles: new Map(), channels: new Map(), members: new Map(), bans: new Map() };
+    const everyone: Raw = {
+      id,
+      name: "@everyone",
+      permissions: bits("ViewChannel", "SendMessages", "ReadMessageHistory", "Connect", "Speak", "CreateInstantInvite", "AddReactions", "ChangeNickname"),
+      position: 0,
+      color: 0,
+      colors: { primary_color: 0 },
+      hoist: false,
+      managed: false,
+      mentionable: false,
+      flags: 0,
+    };
+    raw.roles.set(id, everyone);
+    const rawGuild = (): Raw => ({
+      id,
+      name: spec.name,
+      owner_id: ownerId,
+      icon: null,
+      features: [],
+      mfa_level: spec.mfa ? GuildMFALevel.Elevated : GuildMFALevel.None,
+      verification_level: 1,
+      explicit_content_filter: 0,
+      default_message_notifications: 0,
+      premium_tier: 0,
+      premium_subscription_count: 0,
+      preferred_locale: "en-US",
+      member_count: raw.members.size,
+      afk_timeout: 300,
+      nsfw_level: 0,
+      system_channel_flags: 0,
+      emojis: [],
+      stickers: [],
+    });
+    const guild = (client.guilds as any)._add({ ...rawGuild(), roles: [everyone], channels: [], threads: [], members: [] }) as Guild;
+    // the whole member list would come over the gateway
+    (guild.members as any)._fetchMany = async (options: { users?: string | string[] } = {}) => {
+      for (const row of raw.members.values()) if (!guild.members.cache.has(row.user.id)) (guild.members as any)._add(plainJson(row));
+      const wanted = options.users === undefined ? null : new Set([options.users].flat());
+      return guild.members.cache.filter((m) => !wanted || wanted.has(m.id));
+    };
+    const config: Config = { settings: parseGuildSettings({}), permissionRows: [], overrides: [] };
+    configs.set(id, config);
+    const update = (channelId: string) => internals.actions.ChannelUpdate.handle(plainJson(raw.channels.get(channelId)));
+
+    const server: FakeServer & { rawGuild(): Raw } = {
+      guild,
+      raw,
+      rawGuild,
+      settings: config.settings,
+      addRole(r) {
+        const row: Raw = {
+          id: r.id ?? nextId(Date.UTC(2021, 0, 1)),
+          name: r.name,
+          permissions: bits(...(r.perms ?? [])),
+          position: r.position ?? raw.roles.size,
+          color: 0,
+          colors: { primary_color: 0 },
+          hoist: false,
+          managed: r.managed ?? !!r.botId,
+          mentionable: r.mentionable ?? false,
+          flags: 0,
+          ...(r.botId ? { tags: { bot_id: r.botId } } : {}),
+        };
+        raw.roles.set(row.id, row);
+        return (guild.roles as any)._add(plainJson(row)) as Role;
+      },
+      addChannel(c) {
+        const type = c.type ?? ChannelType.GuildText;
+        const row: Raw = {
+          id: c.id ?? nextId(Date.UTC(2021, 0, 1)),
+          guild_id: id,
+          name: c.name,
+          type,
+          position: c.position ?? raw.channels.size,
+          parent_id: c.parentId ?? null,
+          permission_overwrites: (c.overwrites ?? []).map(rawOverwrite),
+          topic: c.topic ?? null,
+          nsfw: false,
+          rate_limit_per_user: c.slowmode ?? 0,
+          ...(type === ChannelType.GuildVoice || type === ChannelType.GuildStageVoice ? { bitrate: 64000, user_limit: c.userLimit ?? 0, rtc_region: null } : {}),
+          ...(type === ChannelType.GuildForum ? { available_tags: [], default_reaction_emoji: null, default_sort_order: null, default_forum_layout: 0 } : {}),
+        };
+        raw.channels.set(row.id, row);
+        return (client.channels as any)._add(plainJson(row), guild) as NonThreadGuildBasedChannel;
+      },
+      addThread(t) {
+        const row = rawThread(t, id);
+        raw.channels.set(row.id, row);
+        const thread = (client.channels as any)._add(plainJson(row), guild) as GuildTextBasedChannel;
+        return thread;
+      },
+      addMember(m, o = {}) {
+        const user = users.get(m.id ?? "") ?? rawUser(m.id ?? nextId(Date.UTC(2021, 0, 1)), m.username, m.bot, m.globalName ?? null);
+        users.set(user.id, user);
+        const row: Raw = { user, nick: m.nick ?? null, roles: [...(m.roles ?? [])], joined_at: new Date(m.joinedAt ?? Date.UTC(2022, 0, 1)).toISOString(), premium_since: null, deaf: false, mute: false, flags: 0, pending: false, communication_disabled_until: null, avatar: null };
+        raw.members.set(user.id, row);
+        guild.memberCount = raw.members.size;
+        return (guild.members as any)._add(plainJson(row), o.cached ?? true) as GuildMember;
+      },
+      addBan(user, reason = null) {
+        const banned = rawUser(user.id ?? nextId(Date.UTC(2021, 0, 1)), user.username);
+        users.set(banned.id, banned);
+        raw.bans.set(banned.id, { reason, user: banned });
+        return banned.id;
+      },
+      addMessage(channelId, m) {
+        const at = m.at ?? Date.now() - 60_000;
+        const author = m.webhookId ? { ...rawUser(m.webhookId, "hook", true) } : (users.get(m.authorId) ?? rawUser(m.authorId, `user${m.authorId.slice(-4)}`));
+        return newMessage(channelId, { content: m.content ?? "hello", embeds: m.embeds, components: m.components }, { id: m.id ?? nextId(at), author, timestamp: new Date(at).toISOString(), ...(m.webhookId ? { webhook_id: m.webhookId } : {}) }).id;
+      },
+      setRoles(memberId, roleIds) {
+        const row = raw.members.get(memberId)!;
+        row.roles = [...roleIds];
+        patchCachedMember(server, plainJson(row));
+        return guild.members.cache.get(memberId)!;
+      },
+      setPerms(roleId, perms) {
+        const row = raw.roles.get(roleId)!;
+        row.permissions = bits(...perms);
+        (guild.roles.cache.get(roleId) as any)._patch(plainJson(row));
+      },
+      removeMember(memberId) {
+        raw.members.delete(memberId);
+        guild.members.cache.delete(memberId);
+        guild.memberCount = raw.members.size;
+      },
+      setOverwrites(channelId, overwrites) {
+        raw.channels.get(channelId)!.permission_overwrites = overwrites.map(rawOverwrite);
+        update(channelId);
+      },
+      setConfig(patch) {
+        Object.assign(config, patch);
+      },
+      mapRank(roleId, rank) {
+        config.permissionRows.push({ guildId: id, roleId, rank } as unknown as PermissionRoleRow);
+      },
+      override(command, effect, target) {
+        config.overrides.push({
+          guildId: id,
+          commandName: command,
+          allowType: target.userId ? "user" : "role",
+          allowId: target.userId ?? target.roleId ?? "",
+          effect,
+        } as unknown as CommandOverrideRow);
+      },
+    };
+    servers.set(id, server);
+    server.addMember({ id: ownerId, username: "theowner" });
+    server.addMember({ id: botId, username: "ZARU", bot: true });
+    return server;
+  };
+
+  return {
+    client,
+    rest,
+    db: database,
+    botId,
+    addServer,
+    addUser(spec) {
+      const raw = rawUser(spec.id ?? nextId(Date.UTC(2021, 0, 1)), spec.username, spec.bot);
+      users.set(raw.id, raw);
+      return raw.id;
+    },
+    dmsTo(userId) {
+      const channelId = dms.get(userId);
+      return calls.filter((c) => c.method === "POST" && channelId && c.route === `/channels/${channelId}/messages`).map((c) => ({ content: c.body.content ?? "", body: c.body }));
+    },
+    postsIn: (channelId) => calls.filter((c) => c.method === "POST" && c.route === `/channels/${channelId}/messages`).map((c) => c.body),
+  };
+}
+
+function raise(code: number, message: string): never {
+  throw discordError(code, message);
+}
+
+// ───────────────────────────────────────────────────────────── a standard world
+
+/** what ZARU's own role may do in the standard world: plenty, but not Administrator, so missing permissions can be tested */
+export const ZARU_PERMS: PermissionKey[] = [
+  "ViewChannel", "SendMessages", "SendMessagesInThreads", "ReadMessageHistory", "EmbedLinks", "AttachFiles", "ManageMessages", "PinMessages", "ManageChannels", "ManageRoles", "ManageGuild",
+  "ManageThreads", "ManageNicknames", "ManageWebhooks", "ManageGuildExpressions", "CreateGuildExpressions", "ManageEvents", "CreateEvents", "KickMembers", "BanMembers", "ModerateMembers",
+  "MoveMembers", "MuteMembers", "DeafenMembers", "ViewAuditLog", "MentionEveryone", "Connect", "Speak", "CreateInstantInvite", "CreatePublicThreads", "CreatePrivateThreads", "AddReactions",
+];
+
+const MOD_PERMS: PermissionKey[] = ["KickMembers", "BanMembers", "ModerateMembers", "ManageMessages", "ManageThreads", "ManageNicknames", "MoveMembers", "MuteMembers", "ManageChannels", "ManageRoles"];
+
+export type World = ReturnType<typeof createWorld>;
+
+/**
+ * Two servers. The first has, from the top: Boss (above ZARU), ZARU, Admin, Mod, VIP, Member. Channels: #general,
+ * #staff (Mod and up), #vault (nobody but Boss and the owner), #mod-log (staff), a voice room, a public and a private
+ * thread under #general. The second belongs to someone else.
+ */
+export function createWorld(opts: { mfa?: boolean } = {}) {
+  const discord = createFakeDiscord();
+  const home = discord.addServer({ name: "Home", mfa: opts.mfa });
+  const { guild } = home;
+  const everyoneId = guild.id;
+  const roles = {
+    member: home.addRole({ name: "Member", position: 1 }),
+    vip: home.addRole({ name: "VIP", position: 2 }),
+    mod: home.addRole({ name: "Mod", position: 5, perms: MOD_PERMS }),
+    admin: home.addRole({ name: "Admin", position: 8, perms: ["Administrator"] }),
+    zaru: home.addRole({ name: "ZARU", position: 10, perms: ZARU_PERMS, botId: discord.botId }),
+    boss: home.addRole({ name: "Boss", position: 12, perms: ["Administrator"] }),
+  };
+  home.mapRank(roles.mod.id, "mod");
+  home.mapRank(roles.admin.id, "admin");
+  const me = home.setRoles(discord.botId, [roles.zaru.id]);
+  const staffOnly: OverwriteSpec[] = [
+    { id: everyoneId, deny: ["ViewChannel"] },
+    { id: roles.mod.id, allow: ["ViewChannel"] },
+    { id: roles.zaru.id, allow: ["ViewChannel"] },
+  ];
+  const category = home.addChannel({ name: "Main", type: ChannelType.GuildCategory });
+  const general = home.addChannel({ name: "general", parentId: category.id, topic: "talk" }) as GuildTextBasedChannel & NonThreadGuildBasedChannel;
+  const channels = {
+    category,
+    general,
+    staff: home.addChannel({ name: "staff", overwrites: staffOnly }) as GuildTextBasedChannel & NonThreadGuildBasedChannel,
+    vault: home.addChannel({ name: "vault", overwrites: [{ id: everyoneId, deny: ["ViewChannel"] }, { id: roles.zaru.id, allow: ["ViewChannel"] }] }) as GuildTextBasedChannel & NonThreadGuildBasedChannel,
+    log: home.addChannel({ name: "mod-log", overwrites: staffOnly }) as GuildTextBasedChannel & NonThreadGuildBasedChannel,
+    voice: home.addChannel({ name: "Lounge", type: ChannelType.GuildVoice }),
+  };
+  home.settings.logChannelId = channels.log.id;
+  const members = {
+    owner: guild.members.cache.get(guild.ownerId)!,
+    boss: home.addMember({ username: "bigboss", roles: [roles.boss.id] }),
+    admin: home.addMember({ username: "adminuser", roles: [roles.admin.id] }),
+    mod: home.addMember({ username: "moduser", roles: [roles.mod.id] }),
+    mod2: home.addMember({ username: "secondmod", roles: [roles.mod.id] }),
+    member: home.addMember({ username: "plainuser", globalName: "Plain", roles: [roles.member.id] }),
+    vip: home.addMember({ username: "vipuser", nick: "Very Important", roles: [roles.vip.id] }),
+    bot: home.addMember({ username: "otherbot", bot: true }),
+  };
+  const threads = {
+    open: home.addThread({ name: "open-thread", parentId: general.id }),
+    secret: home.addThread({ name: "secret-thread", parentId: general.id, private: true, memberIds: [members.admin.id] }),
+  };
+  const away = discord.addServer({ name: "Elsewhere" });
+  const foreign = {
+    role: away.addRole({ name: "Foreign", position: 1 }),
+    channel: away.addChannel({ name: "foreign-room" }) as GuildTextBasedChannel & NonThreadGuildBasedChannel,
+    member: away.addMember({ username: "stranger" }),
+  };
+  const store: AgentStore = createMemoryStore();
+  return { discord, client: discord.client, rest: discord.rest, db: discord.db, home, guild, me, roles, channels, threads, members, away, foreign, store, settings: home.settings };
+}
+
+export type ContextOptions = {
+  channel?: GuildTextBasedChannel;
+  store?: AgentStore;
+  planId?: string | null;
+  approverId?: string | null;
+  undoOf?: number | null;
+  step?: number;
+  created?: CreatedRegistry;
+  seenIds?: ReadonlySet<string> | null;
+  tainted?: boolean;
+  signal?: AbortSignal;
+  attachments?: readonly AttachmentRef[];
+  askedAt?: number;
+  turnId?: string;
+  replyVisibility?: "public" | "private";
+  onProgress?: (line: string) => void;
+};
+
+/** the turn-level context for someone asking in #general */
+export function baseFor(world: World, member: GuildMember, opts: ContextOptions = {}): Promise<ToolContextBase> {
+  return contextBaseFor({
+    client: world.client,
+    guild: world.guild,
+    channel: opts.channel ?? world.channels.general,
+    member,
+    turnId: opts.turnId ?? "t0testturn",
+    instruction: "do the thing",
+    replyVisibility: opts.replyVisibility ?? "public",
+    attachments: opts.attachments,
+    askedAt: opts.askedAt,
+  });
+}
+
+/** a real ToolContext (makeToolContext) for this member; tainted() starts as given and follows taint() */
+export async function contextFor(world: World, member: GuildMember, opts: ContextOptions = {}): Promise<ToolContext> {
+  let tainted = opts.tainted ?? false;
+  return makeToolContext(await baseFor(world, member, opts), {
+    actorId: member.id,
+    planId: opts.planId ?? null,
+    approverId: opts.approverId ?? null,
+    undoOf: opts.undoOf ?? null,
+    step: opts.step ?? 1,
+    created: opts.created ?? createdRegistry(),
+    signal: opts.signal ?? new AbortController().signal,
+    taint: () => {
+      tainted = true;
+    },
+    tainted: () => tainted,
+    progress: opts.onProgress ?? (() => undefined),
+    store: opts.store ?? world.store,
+    seenIds: opts.seenIds ?? null,
+  });
+}
+
+/** a small valid write tool ("poke" one thing by id); override whatever the test is about */
+export function fakeTool(overrides: Partial<AgentTool<any, any>> = {}): AgentTool<any, any> {
+  return {
+    name: "fake_poke",
+    group: "channels",
+    description: "Pokes one thing. For tests.",
+    inputSchema: { type: "object", properties: { id: { type: "string", description: "what to poke" } }, required: ["id"], additionalProperties: false },
+    input: z.object({ id: z.string().min(1) }).strict(),
+    modes: ["agent"],
+    minRank: "mod",
+    askerPerms: [],
+    botPerms: [],
+    risk: "low",
+    commands: [],
+    targetRule: "none",
+    prepare: async (input: { id: string }) => ({ input: { id: input.id } as JsonValue, summary: `poke ${input.id}`, risk: "low", targets: [{ kind: "zaru_row", id: input.id, label: input.id }], effect: stepEffect({}) }),
+    execute: async (prepared) => ({ ok: true, summary: `poked ${(prepared.input as { id: string }).id}` }),
+    ...overrides,
+  };
+}
+
+export type { GuildBasedChannel, Message };

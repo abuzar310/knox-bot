@@ -5,6 +5,7 @@ import { AuditLogEvent, PermissionFlagsBits, type Guild, type GuildAuditLogsEntr
 import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../client.js";
 import { logger } from "../logger.js";
+import { requesterOfAgentWrite } from "./agent/audit.js";
 import { logLine } from "../modules/moderation/lib/modlog.js";
 
 type Kind = "channel" | "role" | "ban" | "kick" | "webhook";
@@ -20,6 +21,9 @@ const KIND_OF: Partial<Record<AuditLogEvent, Kind>> = {
   [AuditLogEvent.WebhookCreate]: "webhook",
 };
 
+/** entries about something that didn't exist before the write */
+const CREATES: ReadonlySet<AuditLogEvent> = new Set([AuditLogEvent.ChannelCreate, AuditLogEvent.RoleCreate, AuditLogEvent.WebhookCreate]);
+
 const limitFor = (mod: GuildSettings["moderation"], kind: Kind): number =>
   kind === "channel" ? mod.antiNukeChannelLimit : kind === "role" ? mod.antiNukeRoleLimit : kind === "ban" ? mod.antiNukeBanLimit : kind === "kick" ? mod.antiNukeKickLimit : mod.antiNukeWebhookLimit;
 
@@ -32,7 +36,12 @@ export async function guardAgainstNuke(client: KnoxClient, entry: GuildAuditLogs
   if (!mod.antiNuke) return;
   const kind = KIND_OF[entry.action as AuditLogEvent];
   if (!kind) return;
-  const executorId = entry.executorId;
+  // what ZARU's AI did for someone counts against that person: the id its audit reason starts with (the asker, the
+  // requester who approved the card, or whoever pressed Undo). Only ZARU's own entries about a write the agent is
+  // really making are read that way; any other entry of ZARU's is ZARU's own, whatever its reason says.
+  const byZaru = !!client.user && entry.executorId === client.user.id;
+  const asker = byZaru ? requesterOfAgentWrite({ reason: entry.reason, targetId: entry.targetId, creates: CREATES.has(entry.action as AuditLogEvent) }) : null;
+  const executorId = asker ?? entry.executorId;
   if (!executorId) return;
   // never act on the server owner, ZARU itself, or trusted accounts
   if (executorId === guild.ownerId || executorId === client.user?.id || mod.antiNukeWhitelist.includes(executorId)) return;

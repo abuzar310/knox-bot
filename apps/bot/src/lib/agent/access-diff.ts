@@ -104,20 +104,32 @@ function host(data: AccessData, channelId: string): ChannelData {
   return parent;
 }
 
-/** Discord's math for a role alone (with @everyone), as discord.js's rolePermissions; null channel = server-wide */
-export function rolePermissionsIn(data: AccessData, roleId: string, channelId: string | null): bigint {
-  const role = data.roles.get(roleId);
-  const everyone = data.roles.get(data.guildId);
-  if (!role || !everyone) throw new Unevaluable(`role ${roleId} is not cached`);
-  let bits = role.permissions | everyone.permissions;
+/** Discord's math for someone holding exactly these roles (and @everyone), with no overwrite of their own; null channel = server-wide */
+export function rolesPermissionsIn(data: AccessData, roleIds: readonly string[], channelId: string | null): bigint {
+  let bits = 0n;
+  for (const id of [data.guildId, ...roleIds]) {
+    const role = data.roles.get(id);
+    if (!role) throw new Unevaluable(`role ${id} is not cached`);
+    bits |= role.permissions;
+  }
   if ((bits & P.Administrator) === P.Administrator) return ALL;
   if (channelId === null) return bits;
   const channel = host(data, channelId);
   const everyoneOw = channel.overwrites.get(data.guildId);
-  const roleOw = channel.overwrites.get(roleId);
   bits = (bits & ~(everyoneOw?.deny ?? 0n)) | (everyoneOw?.allow ?? 0n);
-  bits = (bits & ~(roleOw?.deny ?? 0n)) | (roleOw?.allow ?? 0n);
-  return bits;
+  let deny = 0n;
+  let allow = 0n;
+  for (const id of roleIds) {
+    const ow = id === data.guildId ? undefined : channel.overwrites.get(id);
+    deny |= ow?.deny ?? 0n;
+    allow |= ow?.allow ?? 0n;
+  }
+  return (bits & ~deny) | allow;
+}
+
+/** Discord's math for a role alone (with @everyone), as discord.js's rolePermissions; null channel = server-wide */
+export function rolePermissionsIn(data: AccessData, roleId: string, channelId: string | null): bigint {
+  return rolesPermissionsIn(data, [roleId], channelId);
 }
 
 /** Discord's math for a member: the owner, roles, Administrator, then @everyone, role and member overwrites */
@@ -214,6 +226,72 @@ function applyChange(data: AccessData, change: AccessChange): AccessData {
   }
 }
 
+// ───────────────────────────────────────────────────────────── what a channel's new overwrites do to roles
+
+type Delta = { gained: bigint; lost: bigint };
+
+function delta(was: bigint, now: bigint): Delta {
+  return { gained: now & ~was, lost: was & ~now };
+}
+
+/**
+ * What new overwrites on one channel do to the holders of each role, named in them or not. Overwrites work on what
+ * people hold elsewhere: in a server where @everyone sees nothing and a Member role does, lifting @everyone's deny
+ * opens the channel to every Member, and lifting one role's deny opens it to its holders who are also Members. Every
+ * change shows on @everyone, on one role, or on a role whose overwrite changed together with one other role.
+ */
+function roleChanges(before: AccessData, after: AccessData, channelId: string) {
+  const [old, now] = [host(before, channelId).overwrites, host(after, channelId).overwrites];
+  const changed = (id: string) => (old.get(id)?.allow ?? 0n) !== (now.get(id)?.allow ?? 0n) || (old.get(id)?.deny ?? 0n) !== (now.get(id)?.deny ?? 0n);
+  const people = [...before.roles.values()].filter((r) => r.id !== before.guildId && !r.botRole).map((r) => r.id);
+  const alone = new Map<string, Delta>();
+  /** the role by itself, with @everyone */
+  const own = (roleId: string): Delta => {
+    let d = alone.get(roleId);
+    if (!d) alone.set(roleId, (d = delta(rolePermissionsIn(before, roleId, channelId), rolePermissionsIn(after, roleId, channelId))));
+    return d;
+  };
+  /** the roles people hold beside this one; null while some members aren't cached */
+  const heldBeside = (roleId: string): ReadonlySet<string> | null => {
+    if (before.members.size < before.memberCount) return null;
+    const ids = new Set<string>();
+    for (const member of before.members.values()) if (member.roleIds.has(roleId)) for (const id of member.roleIds) ids.add(id);
+    return ids;
+  };
+  /** what its holders gain or lose only together with another role; what either role does alone has its own line */
+  const together = (roleId: string): Delta => {
+    const sum: Delta = { gained: 0n, lost: 0n };
+    if (roleId === before.guildId || !changed(roleId)) return sum;
+    // lifting a deny opens what any other role gives, and a new deny closes it, whoever holds both. An allow beating
+    // another role's deny matters only where someone holds both: ZARU's quarantine role denies View in every
+    // channel and nobody keeps a role beside it, so making a channel private to Mods must not read as a grant
+    const [was, is] = [old.get(roleId), now.get(roleId)];
+    const lifted = (was?.deny ?? 0n) & ~(is?.deny ?? 0n);
+    const closed = (is?.deny ?? 0n) & ~(was?.deny ?? 0n);
+    /** bits this role's overwrite changed; the other role's own changes are reported with that role */
+    const touched = lifted | closed | ((was?.allow ?? 0n) ^ (is?.allow ?? 0n));
+    let beside: ReadonlySet<string> | null | undefined;
+    const someoneHolds = (other: string) => {
+      if (beside === undefined) beside = heldBeside(roleId);
+      return beside === null || beside.has(other);
+    };
+    const [everyone, mine] = [own(before.guildId), own(roleId)];
+    for (const other of people) {
+      if (other === roleId) continue;
+      const pair = delta(rolesPermissionsIn(before, [roleId, other], channelId), rolesPermissionsIn(after, [roleId, other], channelId));
+      const theirs = own(other);
+      const gained = pair.gained & touched & ~(everyone.gained | mine.gained | theirs.gained);
+      const lost = pair.lost & touched & ~(everyone.lost | mine.lost | theirs.lost);
+      const unsure = (gained & ~lifted) | (lost & ~closed);
+      const all = unsure !== 0n && someoneHolds(other);
+      sum.gained |= all ? gained : gained & lifted;
+      sum.lost |= all ? lost : lost & closed;
+    }
+    return sum;
+  };
+  return { everyoneChanged: changed(before.guildId), people, own, together };
+}
+
 // ───────────────────────────────────────────────────────────── holder counts
 
 const COUNT_TTL_MS = 5 * 60_000;
@@ -243,8 +321,11 @@ function holders(guild: Guild, data: AccessData, roleId: string): number {
 // ───────────────────────────────────────────────────────────── lines
 
 type Subject = { type: "role" | "member"; id: string };
+/** roles the change doesn't name that gain or lose the same share a line */
+type Subjects = Subject | { type: "roles"; ids: string[] };
 
-function who(data: AccessData, subject: Subject): string {
+function who(data: AccessData, subject: Subjects): string {
+  if (subject.type === "roles") return mentionList(subject.ids, "@&");
   if (subject.type === "member") return `<@${subject.id}>`;
   return subject.id === data.guildId ? "@everyone" : `<@&${subject.id}>`;
 }
@@ -256,14 +337,14 @@ function permList(bits: bigint): string {
   return keys.length > 4 ? `${names.join(", ")} (and ${keys.length - 4} more)` : names.join(", ");
 }
 
-function channelList(ids: string[]): string {
-  const shown = ids.slice(0, 3).map((id) => `<#${id}>`);
+function mentionList(ids: string[], sigil: "#" | "@&"): string {
+  const shown = ids.slice(0, 3).map((id) => `<${sigil}${id}>`);
   const text = shown.length <= 1 ? (shown[0] ?? "") : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
   return ids.length > 3 ? `${text} (and ${ids.length - 3} more)` : text;
 }
 
-function lineFor(data: AccessData, subject: Subject, gained: boolean, bits: bigint, channels: string[] | null): string {
-  const where = channels ? `in ${channelList(channels)}` : "server-wide";
+function lineFor(data: AccessData, subject: Subjects, gained: boolean, bits: bigint, channels: string[] | null): string {
+  const where = channels ? `in ${mentionList(channels, "#")}` : "server-wide";
   if (subject.type === "role" && subject.id === data.guildId) {
     const words = permissionKeysOf(bits).map((key) => (key === "ViewChannel" ? "see" : permissionWord(key).toLowerCase()));
     const list = words.length > 4 ? `${words.slice(0, 4).join(", ")} (and ${words.length - 4} more)` : words.join(", ");
@@ -296,8 +377,10 @@ export function accessDiff(guild: Guild, change: AccessChange, rows: readonly Pe
     // who and where to compare
     const subjects: Subject[] = [];
     let channelIds: Array<string | null>;
+    let roles: ReturnType<typeof roleChanges> | null = null;
     if (change.kind === "overwrites" || change.kind === "sync") {
       channelIds = [change.channelId];
+      roles = roleChanges(before, after, change.channelId);
       const ids = new Map<string, "role" | "member">([[before.guildId, "role"]]);
       for (const data of [before, after]) for (const ow of host(data, change.channelId).overwrites.values()) ids.set(ow.id, ow.type);
       for (const [id, type] of ids) subjects.push({ type, id });
@@ -311,7 +394,9 @@ export function accessDiff(guild: Guild, change: AccessChange, rows: readonly Pe
     });
 
     const result: AccessDiff = { grants: false, lowers: false, raises: false, membersLosing: 0, lines: [] };
-    const lines: string[] = [];
+    // gains first: what the lines have no room for is never a gain while a loss is shown
+    const gainLines: string[] = [];
+    const lossLines: string[] = [];
     const extra: string[] = [];
     let anyGain = false;
     let anyLoss = false;
@@ -321,78 +406,111 @@ export function accessDiff(guild: Guild, change: AccessChange, rows: readonly Pe
       if (!staffCache.has(id)) staffCache.set(id, staffOnly(before, id));
       return staffCache.get(id)!;
     };
+    /** the flags one subject's change sets */
+    const note = (subject: Subject, channelId: string | null, { gained, lost }: Delta) => {
+      if (gained) {
+        anyGain = true;
+        if (subject.type === "role") result.lowers = true;
+        if ((gained & DANGER_BITS) !== 0n) result.grants = true;
+        if (channelId !== null && (gained & P.ViewChannel) !== 0n && (roles || isStaffOnly(channelId))) result.grants = true;
+      }
+      if (lost) {
+        anyLoss = true;
+        if (subject.type === "member") memberLoss = true;
+      }
+    };
+    const loses = (roleId: string) => {
+      result.membersLosing += holders(guild, before, roleId);
+    };
 
     for (const subject of subjects) {
       // an overwrite left behind by a deleted role affects nobody
       if (subject.type === "role" && !before.roles.has(subject.id)) continue;
+      const isEveryone = subject.type === "role" && subject.id === before.guildId;
       const perms = (data: AccessData, channelId: string | null) =>
         subject.type === "role" ? rolePermissionsIn(data, subject.id, channelId) : memberPermissionsIn(data, subject.id, channelId);
       const gains = new Map<string, { bits: bigint; channels: string[] }>();
       const losses = new Map<string, { bits: bigint; channels: string[] }>();
+      const group = (into: typeof gains, bits: bigint, channelId: string) => {
+        const entry = into.get(bits.toString()) ?? { bits, channels: [] };
+        entry.channels.push(channelId);
+        into.set(bits.toString(), entry);
+      };
       let serverGain = 0n;
       let serverLoss = 0n;
       let lost = false;
       let evaluated = true;
       for (const channelId of channelIds) {
-        let was: bigint;
-        let now: bigint;
+        let d: Delta;
         try {
-          was = perms(before, channelId);
-          now = perms(after, channelId);
+          d = delta(perms(before, channelId), perms(after, channelId));
         } catch (err) {
           if (!(err instanceof Unevaluable)) throw err;
           evaluated = false;
           break;
         }
-        const gained = now & ~was;
-        const removed = was & ~now;
-        if (gained) {
-          anyGain = true;
-          if (subject.type === "role") result.lowers = true;
-          if ((gained & DANGER_BITS) !== 0n) result.grants = true;
-          if (channelId !== null && (gained & P.ViewChannel) !== 0n) {
-            if (change.kind === "overwrites" || change.kind === "sync" || isStaffOnly(channelId)) result.grants = true;
-          }
-          if (channelId === null) serverGain |= gained;
-          else {
-            const key = gained.toString();
-            const entry = gains.get(key) ?? { bits: gained, channels: [] };
-            entry.channels.push(channelId);
-            gains.set(key, entry);
-          }
-        }
-        if (removed) {
-          anyLoss = true;
-          lost = true;
-          if (subject.type === "member") memberLoss = true;
-          if (channelId === null) serverLoss |= removed;
-          else {
-            const key = removed.toString();
-            const entry = losses.get(key) ?? { bits: removed, channels: [] };
-            entry.channels.push(channelId);
-            losses.set(key, entry);
-          }
+        note(subject, channelId, d);
+        // "@everyone can now see it" already says so for every role
+        const said = roles && subject.type === "role" && !isEveryone ? roles.own(before.guildId) : { gained: 0n, lost: 0n };
+        const [gained, removed] = [d.gained & ~said.gained, d.lost & ~said.lost];
+        if (removed) lost = true;
+        if (channelId === null) {
+          serverGain |= gained;
+          serverLoss |= removed;
+        } else {
+          if (gained) group(gains, gained, channelId);
+          if (removed) group(losses, removed, channelId);
         }
       }
       if (!evaluated) {
         // this subject can't be judged: treat it as gaining
         result.grants = true;
         anyGain = true;
-        lines.push(`I couldn't work out what ${who(before, subject)} gains or loses, so this counts as a grant.`);
+        gainLines.push(`I couldn't work out what ${who(before, subject)} gains or loses, so this counts as a grant.`);
         continue;
       }
-      if (serverGain) lines.push(lineFor(before, subject, true, serverGain, null));
-      for (const entry of gains.values()) lines.push(lineFor(before, subject, true, entry.bits, entry.channels));
-      if (serverLoss) lines.push(lineFor(before, subject, false, serverLoss, null));
-      for (const entry of losses.values()) lines.push(lineFor(before, subject, false, entry.bits, entry.channels));
-      if (lost) result.membersLosing += subject.type === "member" ? 1 : holders(guild, before, subject.id);
+      if (serverGain) gainLines.push(lineFor(before, subject, true, serverGain, null));
+      for (const entry of gains.values()) gainLines.push(lineFor(before, subject, true, entry.bits, entry.channels));
+      if (serverLoss) lossLines.push(lineFor(before, subject, false, serverLoss, null));
+      for (const entry of losses.values()) lossLines.push(lineFor(before, subject, false, entry.bits, entry.channels));
+
+      if (roles && subject.type === "role") {
+        const d = roles.together(subject.id);
+        note(subject, channelIds[0]!, d);
+        if (d.gained) gainLines.push(`${lineFor(before, subject, true, d.gained, [channelIds[0]!])} (with their other roles)`);
+        if (d.lost) lossLines.push(`${lineFor(before, subject, false, d.lost, [channelIds[0]!])} (with their other roles)`);
+        if (d.lost) lost = true;
+      }
+      if (lost && subject.type === "member") result.membersLosing += 1;
+      else if (lost) loses(subject.id);
+
+      if (isEveryone && roles?.everyoneChanged) {
+        // the roles the change doesn't name, right after @everyone: lowest first, where the roles most people hold sit
+        const named = new Set(subjects.map((s) => s.id));
+        const same = { gained: new Map<string, string[]>(), lost: new Map<string, string[]>() };
+        const others = roles.people.filter((id) => !named.has(id)).sort((a, b) => before.roles.get(a)!.position - before.roles.get(b)!.position || (a < b ? -1 : 1));
+        const said = roles.own(before.guildId);
+        for (const id of others) {
+          const d = roles.own(id);
+          note({ type: "role", id }, channelIds[0]!, d);
+          for (const side of ["gained", "lost"] as const) {
+            const bits = (d[side] & ~said[side]).toString();
+            if (bits !== "0") same[side].set(bits, [...(same[side].get(bits) ?? []), id]);
+          }
+          if (d.lost & ~said.lost) loses(id);
+        }
+        for (const [bits, ids] of same.gained) gainLines.push(lineFor(before, { type: "roles", ids }, true, BigInt(bits), [channelIds[0]!]));
+        for (const [bits, ids] of same.lost) lossLines.push(lineFor(before, { type: "roles", ids }, false, BigInt(bits), [channelIds[0]!]));
+      }
       if (change.kind === "role_permissions" && subject.type === "role" && (lost || gains.size || serverGain)) {
         const n = holders(guild, before, subject.id);
         extra.push(`held by about ${n} member${n === 1 ? "" : "s"}`);
       }
     }
+    // people hold several of these roles: never more than the whole server
+    result.membersLosing = Math.min(result.membersLosing, Math.max(before.memberCount, before.members.size));
     result.raises = !anyGain && anyLoss && !memberLoss;
-    const all = [...lines, ...extra];
+    const all = [...gainLines, ...lossLines, ...extra];
     result.lines = all.length > MAX_LINES ? [...all.slice(0, MAX_LINES - 1), `(and ${all.length - MAX_LINES + 1} more changes)`] : all;
     return result;
   } catch {
