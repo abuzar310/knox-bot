@@ -24,7 +24,7 @@ const DESCRIPTION_MAX = 4_096;
 /** Claude's prose inside a card; longer prose is posted as its own message */
 const PROSE_MAX = 1_500;
 /** a Done block may share its message with a card, and Discord allows 6,000 characters of embeds in one message */
-const DONE_MAX = 1_700;
+const DONE_MAX = 1_300;
 export const TEXT_PREVIEW = 300;
 const SAMPLE_MAX = 10;
 const ROW_BUTTONS = 5;
@@ -430,10 +430,13 @@ const customIdOf = (b: ButtonBuilder): string => (b.data as { custom_id?: string
 const isPlanEmbed = (embed: { footer: { text: string } | null }, planId: string): boolean => embed.footer?.text === planFooter(planId);
 const isDoneEmbed = (embed: { title: string | null; footer: unknown }): boolean => !embed.footer && (DONE_TITLES as readonly string[]).includes(embed.title ?? "");
 
+/** the embeds ZARU wrote: Discord adds the previews of links itself, and sent back they would stay as copies */
+const ownEmbeds = (message: Message) => message.embeds.filter((embed) => (embed.data.type ?? "rich") === "rich");
+
 /** a message with one plan's card and buttons replaced; an answer's Done block, [Undo] and [Show me] stay as they are */
 export function withPlanCard(message: Message, planId: string, card: { embed: EmbedBuilder; buttons: ButtonBuilder[] }): MessagePatch {
   let placed = false;
-  const embeds = message.embeds.map((embed) => {
+  const embeds = ownEmbeds(message).map((embed) => {
     if (!isPlanEmbed(embed, planId)) return EmbedBuilder.from(embed);
     placed = true;
     return card.embed;
@@ -446,12 +449,12 @@ export function withPlanCard(message: Message, planId: string, card: { embed: Em
 /** a message without some of its buttons */
 export function withoutButtons(message: Message, customIds: readonly string[]): MessagePatch {
   const gone = new Set(customIds);
-  return { embeds: message.embeds.map((embed) => EmbedBuilder.from(embed)), components: rowsOf(buttonsOf(message).filter((b) => !gone.has(customIdOf(b)))), allowedMentions: NO_PINGS };
+  return { embeds: ownEmbeds(message).map((embed) => EmbedBuilder.from(embed)), components: rowsOf(buttonsOf(message).filter((b) => !gone.has(customIdOf(b)))), allowedMentions: NO_PINGS };
 }
 
 /** a message whose undone steps say so: on a plan's card, or in the Done block of a turn; `done` drops the Undo button, and the one `pressed` always goes */
 export function withUndone(message: Message, where: { planId: string } | { turnId: string }, steps: ReadonlySet<number>, by: string, done: boolean, pressed: string | null = null): MessagePatch {
-  const embeds = message.embeds.map((embed) => {
+  const embeds = ownEmbeds(message).map((embed) => {
     const mine = "planId" in where ? isPlanEmbed(embed, where.planId) : isDoneEmbed(embed);
     const copy = EmbedBuilder.from(embed);
     return mine && embed.description ? copy.setDescription(markUndone(embed.description, steps, by)) : copy;
@@ -462,7 +465,7 @@ export function withUndone(message: Message, where: { planId: string } | { turnI
 
 /** adds one line under an alert's text, without its button ("Lifted by <@owner>") */
 export function withNote(message: Message, note: string): MessagePatch & { content?: string } {
-  const [first, ...rest] = message.embeds.map((embed) => EmbedBuilder.from(embed));
+  const [first, ...rest] = ownEmbeds(message).map((embed) => EmbedBuilder.from(embed));
   const patch = { components: [], allowedMentions: NO_PINGS };
   if (!first) return { ...patch, embeds: [], content: cut(`${message.content}\n${note}`, 2_000) };
   const text = first.data.description ?? "";

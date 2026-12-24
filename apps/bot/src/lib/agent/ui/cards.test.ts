@@ -1,9 +1,9 @@
-import { ButtonStyle, type EmbedBuilder, type Message } from "discord.js";
+import { ButtonStyle, Embed, type EmbedBuilder, type Message } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stepEffect } from "../policy.js";
 import { createWorld, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlannedStep, PlanRecord, Prepared } from "../types.js";
-import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, progressCard, resultCard, rowsOf, safeLine, showButton, undoButton, withNote, withPlanCard, withUndone } from "./cards.js";
+import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, progressCard, resultCard, rowsOf, safeLine, showButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
 const ASKER = "500000000000000001";
@@ -267,6 +267,19 @@ describe("editing a posted card", () => {
     expect(patch.embeds[1]!.data.description).toBe(`✅ did it · ↩️ undone by <@${THEM}>`);
     expect(patch.embeds[0]!.data.description).not.toContain("undone by");
     expect(ids(patch)).toEqual([...approveButtons(p.id).map((b) => (b.toJSON() as { custom_id: string }).custom_id), "knox:ai:show:turn1"]);
+  });
+
+  it("leaves out the link previews Discord added", () => {
+    (message.embeds as unknown[]).push(Reflect.construct(Embed, [{ type: "article", title: "a preview", url: "https://example.org" }]));
+    const patches = [withPlanCard(message, p.id, closedCard(p.id, "Cancelled.")), withUndone(message, { turnId: "turn1" }, new Set([1]), THEM, false), withoutButtons(message, []), withNote(message, "note")];
+    for (const patch of patches) expect(patch.embeds).toHaveLength(2);
+  });
+
+  it("stays within Discord's 6,000 characters with every line marked undone", () => {
+    const steps = Array.from({ length: 12 }, (_, i) => ({ step: i + 1, tool: "t", summary: "s", ok: true, line: `✅ ${"x".repeat(90)}`, actionId: i + 1, undoable: true }));
+    const marked = markUndone(doneBlock(steps, { turnId: "t" })!.embed.data.description!, new Set(steps.map((s) => s.step)), THEM);
+    // beside the fullest card there can be
+    expect(marked.length + "Done".length + 4_096 + CARD_TITLE.length + 40).toBeLessThanOrEqual(6_000);
   });
 
   it("adds a note to an alert and takes its button away", async () => {
