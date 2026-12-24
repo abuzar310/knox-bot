@@ -27,10 +27,10 @@ const mine = (content: string, to?: Message) => post({ authorId: asker().id, con
 const chain = (message: Message) => readReplyChain({ message, channel, askerId: asker().id, botId: w.discord.botId, store: w.store });
 
 /** an answer of ZARU's that belongs to an AI turn */
-async function answer(content: string, turn: { userId?: string; mode?: AgentMode; tainted?: boolean; status?: TurnStatus | null } = {}, to?: Message, spec: Partial<MessageSpec> = {}) {
+async function answer(content: string, turn: { userId?: string; mode?: AgentMode; tainted?: boolean; status?: TurnStatus | null; question?: string } = {}, to?: Message, spec: Partial<MessageSpec> = {}) {
   const message = await post({ authorId: w.discord.botId, content, ...spec }, to);
   const id = `t${nextId()}`;
-  await w.store.turns.start({ id, guildId: w.guild.id, channelId: channel.id, userId: turn.userId ?? asker().id, mode: turn.mode ?? "agent", entry: "zaru_word", parentTurnId: null, question: "q" });
+  await w.store.turns.start({ id, guildId: w.guild.id, channelId: channel.id, userId: turn.userId ?? asker().id, mode: turn.mode ?? "agent", entry: "zaru_word", parentTurnId: null, question: turn.question ?? "" });
   if (turn.status !== null) await w.store.turns.finish(id, w.guild.id, { status: turn.status ?? "answered", tainted: turn.tainted ?? false } as never);
   await w.store.turns.linkMessages(id, w.guild.id, channel.id, [message.id]);
   return { message, id };
@@ -76,6 +76,35 @@ describe("readReplyChain", () => {
       expect(result.hops, JSON.stringify(turn)).toMatchObject([{ kind: "zaru_answer" }]);
       expect(result.parentTurnId).toBe(id);
     }
+  });
+
+  it("says what the asker had asked when the answer itself replies to nothing: a command's, or a further part of a long one", async () => {
+    const asked = { question: "who is on the staff?" };
+    const { message } = await answer("Bob and Eve.", { mode: "answer", ...asked });
+    expect((await chain(await mine("and who joined last?", message))).hops).toMatchObject([
+      { kind: "asker", text: asked.question, authorId: asker().id },
+      { kind: "zaru_answer", text: "Bob and Eve." },
+    ]);
+    // the message it answered says it already
+    const under = await answer("Bob and Eve.", asked, await mine("zaru who is on the staff?"));
+    expect((await chain(await mine("and who joined last?", under.message))).hops).toMatchObject([{ kind: "asker", text: "zaru who is on the staff?" }, { kind: "zaru" }]);
+    // what somebody else asked is not the asker's
+    const other = await answer("Bob and Eve.", { userId: w.members.mod2.id, ...asked });
+    expect((await chain(await mine("and who joined last?", other.message))).hops).toMatchObject([{ kind: "zaru_answer" }]);
+  });
+
+  it("keeps the files of the asker's message that ZARU answered apart, and says that a message had a picture", async () => {
+    const first = await mine("what does this say?");
+    first.attachments.set("1", { contentType: "image/png" } as never);
+    const { message } = await answer("It says hello.", { mode: "answer" }, first);
+    const found = await chain(await mine("and the second line?", message));
+    expect(found).toMatchObject({ attachments: [], askedAbout: [{ contentType: "image/png" }], hops: [{ kind: "asker", text: "what does this say? [picture]" }, { kind: "zaru_answer" }] });
+    // not one further up, nor another person's
+    const further = await answer("Goodbye.", { mode: "answer" }, await mine("and the second line?", message));
+    expect((await chain(await mine("thanks", further.message))).askedAbout).toEqual([]);
+    const theirs = await post({ authorId: w.members.member.id, content: "look" });
+    theirs.attachments.set("1", { contentType: "image/png" } as never);
+    expect((await chain(await mine("what is it?", (await answer("A cat.", { userId: w.members.member.id }, theirs)).message))).askedAbout).toEqual([]);
   });
 
   it("does not trust an answer whose turn was cut off by a restart", async () => {

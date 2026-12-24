@@ -31,9 +31,14 @@ export type ReplyChain = {
   parentTurnId: string | null;
   /** the replied-to message's files */
   attachments: Attachment[];
+  /** for a reply to ZARU's answer: the files of the asker's own message it answered */
+  askedAbout: Attachment[];
 };
 
-const NONE: ReplyChain = { replied: null, repliedText: null, hops: [], parentTurnId: null, attachments: [] };
+const NONE: ReplyChain = { replied: null, repliedText: null, hops: [], parentTurnId: null, attachments: [], askedAbout: [] };
+
+/** "[picture]" for each picture a message carries and "[file]" for each other file: "what is this?" may mean one */
+export const filesOf = (message: Message | undefined): string => [...(message?.attachments.values() ?? [])].slice(0, 5).map((file) => (file.contentType?.startsWith("image/") ? "[picture]" : "[file]")).join(" ");
 
 /** the message this one replies to, in the same channel; a forward or a thread's first message is not a reply */
 function parentOf(message: Message): string | null {
@@ -81,10 +86,11 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
   const firstId = parentOf(message);
   if (!firstId) return NONE;
   const guildId = channel.guild.id;
-  const out: ReplyChain = { replied: { messageId: firstId, authorId: null }, repliedText: null, hops: [], parentTurnId: null, attachments: [] };
+  const out: ReplyChain = { replied: { messageId: firstId, authorId: null }, repliedText: null, hops: [], parentTurnId: null, attachments: [], askedAbout: [] };
   const seen = new Set<string>([message.id]);
 
   let next: string | null = firstId;
+  let answered = false;
   for (let hop = 0; next && hop < MAX_HOPS && !seen.has(next); hop++) {
     seen.add(next);
     const current: Message | null = await read(channel, next);
@@ -97,7 +103,9 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
     const base = { authorId, messageId: current.id };
     if (authorId === askerId && !current.webhookId) {
       // only what they typed: an embed under their message is the linked page's words
-      out.hops.push({ kind: "asker", text: current.content.trim().slice(0, HOP_MAX) || "(no text)", ...base });
+      out.hops.push({ kind: "asker", text: `${current.content.trim().slice(0, HOP_MAX)} ${filesOf(current)}`.trim() || "(no text)", ...base });
+      // "and what does the second line in it say?"
+      if (answered) out.askedAbout = [...current.attachments.values()];
     } else if (authorId === botId) {
       const turn = await soon(store.turns.byMessage(guildId, current.id)).catch((err: unknown) => {
         logger.warn({ err, guildId }, "the AI turn behind a replied-to answer could not be read: it counts as other people's words");
@@ -107,11 +115,14 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
       const own = turn?.mode === "agent" && turn.userId === askerId && !!turn.status && turn.tainted === false && !isCard(current);
       if (own) out.hops.push({ kind: "zaru", text: current.content.trim().slice(0, HOP_MAX) || "(no text)", ...base });
       else out.hops.push({ kind: "zaru_answer", text: visibleText(current, HOP_MAX), ...base });
+      // an answer to a command, and each further part of a long one, replies to nothing: what they had asked is kept with the turn
+      if (turn?.userId === askerId && !parentOf(current) && turn.question.trim()) out.hops.push({ kind: "asker", text: turn.question.trim().slice(0, HOP_MAX), ...base, authorId: askerId });
     } else if (hop === 0) {
       out.repliedText = { kind: "replied_message", text: visibleText(current, REPLIED_MAX), ...base };
     } else {
       out.hops.push({ kind: "reply_chain", text: visibleText(current, HOP_MAX), ...base });
     }
+    answered = hop === 0 && authorId === botId;
     next = parentOf(current);
   }
   out.hops.reverse();

@@ -15,7 +15,7 @@ import { cleanText, cut, newNonce, oneLine, stripTrustedTags, untrustedBlock } f
 import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedSource, UntrustedText } from "../types.js";
 import { buildHeader } from "./header.js";
 import { imageBlocks } from "./images.js";
-import { readReplyChain, type ChainHop, type ReplyChain } from "./reply-chain.js";
+import { filesOf, readReplyChain, type ChainHop, type ReplyChain } from "./reply-chain.js";
 import { soon } from "./soon.js";
 
 export type TurnSource = { kind: "message"; message: Message } | { kind: "interaction"; interaction: ChatInputCommandInteraction; attachment: Attachment | null };
@@ -86,9 +86,6 @@ async function placeOf(client: KnoxClient, source: TurnSource, userId: string): 
 /** authorIds: who wrote those lines, as Discord says, so a lookup may use them */
 type RecentChat = { text: string; authorIds: string[] };
 const NO_CHAT: RecentChat = { text: "", authorIds: [] };
-
-/** "[picture]" for each picture a message carries and "[file]" for each other file: a member's "what is this?" may mean one */
-const filesOf = (message: Message | undefined): string => [...(message?.attachments.values() ?? [])].slice(0, 5).map((file) => (file.contentType?.startsWith("image/") ? "[picture]" : "[file]")).join(" ");
 
 /** the last messages of the channel, for a member's "this" and "that"; empty when they (or ZARU) can't read back */
 async function recentChat(client: KnoxClient, member: GuildMember, channel: GuildTextBasedChannel, excludeId?: string): Promise<RecentChat> {
@@ -185,7 +182,9 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
       logger.warn({ err, guildId: asker.guildId }, "what a member asked ZARU to remember could not be read");
       return [];
     }),
-    imageBlocks({ own, replied: chain?.attachments ?? [], text: input.text, mode: asker.mode }),
+    // "and what does the second line in it say?" still means the picture they had asked about. Staff send it again: a
+    // picture would put every step of the turn on a card
+    imageBlocks({ own, replied: chain?.attachments ?? [], earlier: agent ? [] : (chain?.askedAbout ?? []), text: input.text, mode: asker.mode }),
     agent ? Promise.resolve(NO_CHAT) : recentChat(client, member, channel, message?.id),
   ]);
 
@@ -199,9 +198,12 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
   const from = publicReply && nonStaffCanView(channel, input.rows) ? "from the server owner, staff only" : "from the server owner";
   const notes = [...kept.map((row) => `- the asker asked you to remember: ${oneLine(row.text, 300)}`), ...lessons.map((lesson) => `- ${from}: ${oneLine(lesson.text, 400)}`)];
   if (notes.length) say(`<notes>\n${notes.join("\n")}\n</notes>`);
-  const doubtful = memories.filter((row) => row.originTainted);
+  // saved while others' words were in view, so perhaps not the asker's idea. Staff turns leave them out: one such note would
+  // put every step on a card and refuse some for good. my_memory still lists them
+  const doubtful = agent ? [] : memories.filter((row) => row.originTainted);
   if (doubtful.length) say(untrusted("memory", { text: doubtful.map((row) => `- ${oneLine(row.text, 300)}`).join("\n") }, "a saved note"));
-  if (memories.length) void store.memories.touch(asker.guildId, memories.map((row) => row.id)).catch(() => undefined);
+  const used = [...kept, ...doubtful];
+  if (used.length) void store.memories.touch(asker.guildId, used.map((row) => row.id)).catch(() => undefined);
 
   // 2. pictures come before the question
   content.push(...pictures.blocks);
