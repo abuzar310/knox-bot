@@ -10,7 +10,7 @@ import { permissionKeysOf, permissionWord } from "../../perm-words.js";
 import { p, readTool, toolSchema } from "../../registry.js";
 import { resolveRole } from "../../resolve.js";
 import type { AnyAgentTool, JsonObject, ToolContext } from "../../types.js";
-import { BOTH_MODES, Places, blocksOf, count, discordRead, flat, found, iso, lean, nameLabel, ofGuild, optional, peopleBlock, placeFinder, staffTurn } from "./common.js";
+import { BOTH_MODES, Places, blocksOf, count, discordRead, flat, found, lean, nameLabel, ofGuild, optional, peopleBlock, placeFinder, staffTurn, timeOf } from "./common.js";
 
 const P = PermissionFlagsBits;
 const MAX_ROLES = 100;
@@ -182,7 +182,7 @@ const roleInfo = readTool<{ role: string }>({
       colour: hex(role),
       members: counts.of(role),
       membersMayBeLow: counts.exact ? undefined : true,
-      created: iso(role.createdTimestamp),
+      created: timeOf(role.createdTimestamp),
       shownSeparately: role.hoist || undefined,
       mentionable: role.mentionable || undefined,
       managedBy: managedBy(role),

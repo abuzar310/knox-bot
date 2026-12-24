@@ -34,7 +34,6 @@ import {
   count,
   flat,
   found,
-  iso,
   lean,
   nameField,
   ofGuild,
@@ -42,6 +41,7 @@ import {
   peopleBlock,
   placeFinder,
   placeNames,
+  timeOf,
 } from "./common.js";
 
 // ───────────────────────────────────────────────────────────── get_settings
@@ -194,7 +194,7 @@ async function aiSection(ctx: ToolContext): Promise<{ data: JsonObject; line: st
   const held: JsonObject[] = [];
   for (const id of askers) {
     const hold = await optional(ctx, "holds", ctx.store.holds.active(ctx.guild.id, id), null);
-    if (hold) held.push(lean({ id: hold.id, who: `<@${id}>`, since: iso(hold.createdAt) }));
+    if (hold) held.push(lean({ id: hold.id, who: `<@${id}>`, since: timeOf(hold.createdAt) }));
   }
   const { antiNuke, aiModeration } = ctx.settings.moderation;
   const usd = (value: number) => Math.round(value * 10_000) / 10_000;
@@ -326,14 +326,14 @@ async function managedItems(ctx: ToolContext, kind: Managed): Promise<Item[]> {
     case "scheduled_posts":
       return ofGuild(ctx, await db.select().from(scheduledPosts).where(eq(scheduledPosts.guildId, guildId)).orderBy(asc(scheduledPosts.nextRunAt)).limit(FETCH)).map((row) => ({
         channelId: row.channelId,
-        row: lean({ id: row.id, repeats: describeRule(row as unknown as ScheduleRule), next: iso(row.nextRunAt), by: who(row.createdBy) }),
+        row: lean({ id: row.id, repeats: describeRule(row as unknown as ScheduleRule), next: timeOf(row.nextRunAt), by: who(row.createdBy) }),
         text: `scheduled post ${row.id}: ${flat(row.content, 300)}`,
         people: [row.createdBy],
       }));
     case "stickies":
       return ofGuild(ctx, await db.select().from(stickyMessages).where(eq(stickyMessages.guildId, guildId)).limit(FETCH)).map((row) => ({
         channelId: row.channelId,
-        row: lean({ since: iso(row.createdAt), by: who(row.createdBy) }),
+        row: lean({ since: timeOf(row.createdAt), by: who(row.createdBy) }),
         text: `sticky note in <#${row.channelId}>: ${flat(row.content, 300)}`,
         people: [row.createdBy],
       }));
@@ -342,7 +342,7 @@ async function managedItems(ctx: ToolContext, kind: Managed): Promise<Item[]> {
         .filter((row) => !row.ended)
         .map((row) => ({
           channelId: row.channelId,
-          row: lean({ id: row.id, messageId: row.messageId, ends: iso(row.endsAt), winners: row.winnerCount, entries: row.entries.length, needsRole: row.requiredRoleId ? `<@&${row.requiredRoleId}>` : undefined, host: who(row.hostId) }),
+          row: lean({ id: row.id, messageId: row.messageId, ends: timeOf(row.endsAt), winners: row.winnerCount, entries: row.entries.length, needsRole: row.requiredRoleId ? `<@&${row.requiredRoleId}>` : undefined, host: who(row.hostId) }),
           text: `giveaway ${row.id} prize: ${flat(row.prize, 200)}`,
           people: [row.hostId],
         }));
@@ -354,13 +354,13 @@ async function managedItems(ctx: ToolContext, kind: Managed): Promise<Item[]> {
     }
     case "temp_roles":
       return ofGuild(ctx, await db.select().from(tempRoles).where(eq(tempRoles.guildId, guildId)).orderBy(asc(tempRoles.expiresAt)).limit(FETCH)).map((row) => ({
-        row: lean({ id: row.id, who: `<@${row.userId}>`, role: `<@&${row.roleId}>`, until: iso(row.expiresAt), by: who(row.grantedBy) }),
+        row: lean({ id: row.id, who: `<@${row.userId}>`, role: `<@&${row.roleId}>`, until: timeOf(row.expiresAt), by: who(row.grantedBy) }),
         text: row.reason ? `temporary role ${row.id} reason: ${flat(row.reason, 200)}` : undefined,
         people: [row.userId, row.grantedBy],
       }));
     case "quarantines":
       return ofGuild(ctx, await db.select().from(quarantines).where(eq(quarantines.guildId, guildId)).orderBy(asc(quarantines.createdAt)).limit(FETCH)).map((row) => ({
-        row: lean({ id: row.id, who: `<@${row.userId}>`, since: iso(row.createdAt), until: iso(row.until), case: row.caseNumber, rolesKept: row.roleIds.length }),
+        row: lean({ id: row.id, who: `<@${row.userId}>`, since: timeOf(row.createdAt), until: timeOf(row.until), case: row.caseNumber, rolesKept: row.roleIds.length }),
         people: [row.userId],
       }));
     case "open_tickets":
@@ -368,7 +368,7 @@ async function managedItems(ctx: ToolContext, kind: Managed): Promise<Item[]> {
         .filter((row) => row.open)
         .map((row) => ({
           channelId: row.channelId,
-          row: lean({ id: row.id, openedBy: `<@${row.openerId}>`, claimedBy: who(row.claimedBy), opened: iso(row.createdAt) }),
+          row: lean({ id: row.id, openedBy: `<@${row.openerId}>`, claimedBy: who(row.claimedBy), opened: timeOf(row.createdAt) }),
           text: row.topic || row.reason ? `ticket ${row.id}: ${[row.topic && `topic ${flat(row.topic, 60)}`, row.reason && flat(row.reason, 300)].filter(Boolean).join(" - ")}` : undefined,
           people: [row.openerId, row.claimedBy],
         }));

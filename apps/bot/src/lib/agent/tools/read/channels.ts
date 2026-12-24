@@ -19,7 +19,6 @@ import {
   flat,
   found,
   isNsfw,
-  iso,
   kindOf,
   lean,
   madeAt,
@@ -36,6 +35,7 @@ import {
   subjectMention,
   subjectSees,
   type Subject,
+  timeOf,
 } from "./common.js";
 
 const P = PermissionFlagsBits;
@@ -206,14 +206,14 @@ const channelInfo = readTool<{ channel: string }>({
     const shownParent = channel.isThread() && parent && (await mayOpen(ctx, parent)) ? parent : null;
     if (shownParent) places.add(shownParent);
 
-    const last = "lastMessageId" in channel && channel.lastMessageId ? iso(madeAt(channel.lastMessageId)) : undefined;
+    const last = "lastMessageId" in channel && channel.lastMessageId ? timeOf(madeAt(channel.lastMessageId)) : undefined;
     const data = lean({
       id: channel.id,
       kind: kindOf(channel),
       ...named,
       topic: "name" in named && topic ? flat(topic, TOPIC_MAX) : undefined,
       category: shownCategory ? { id: shownCategory.id, name: nameLabel(shownCategory.name) } : undefined,
-      created: iso(channel.createdTimestamp),
+      created: timeOf(channel.createdTimestamp),
       lastMessage: last,
       slowmodeSeconds: channel.type === ChannelType.GuildCategory ? undefined : slowmodeOf(channel),
       ageRestricted: isNsfw(channel) || undefined,
@@ -523,7 +523,7 @@ const permissionsView = readTool<{ subject: string; channel: string }>({
     const notes: string[] = [];
     if (subject.kind === "member") {
       const until = subject.holder.communicationDisabledUntilTimestamp;
-      if (until && until > Date.now()) notes.push(`${who} is timed out until ${iso(until)}: until then they can only read, whatever the list says.`);
+      if (until && until > Date.now()) notes.push(`${who} is timed out until ${timeOf(until)}: until then they can only read, whatever the list says.`);
       if (subject.holder.pending) notes.push(`${who} hasn't passed the server's membership screening yet, so they can't write anywhere.`);
     }
     const names = subject.kind === "member" ? peopleBlock(ctx, [subject.holder]) : [];

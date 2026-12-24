@@ -21,7 +21,6 @@ import {
   discordRead,
   flat,
   found,
-  iso,
   lean,
   mayOpen,
   ofGuild,
@@ -32,6 +31,7 @@ import {
   resolvePlace,
   seesEverything,
   warnState,
+  timeOf,
 } from "./common.js";
 
 const P = PermissionFlagsBits;
@@ -315,7 +315,7 @@ const auditLog = readTool<{ action: AuditAction; user: string; target: string; l
       rows.push(
         lean({
           n: i + 1,
-          at: iso(entry.createdTimestamp),
+          at: timeOf(entry.createdTimestamp),
           did: actionWord(entry),
           by: entry.executorId ? `<@${entry.executorId}>` : undefined,
           to: targetWord(ctx.guild, entry, visible),
@@ -388,7 +388,7 @@ const listCases = readTool<{ member: string; type: CaseType; limit: number }>({
             type: row.type,
             member: `<@${row.targetId}>`,
             by: `<@${row.moderatorId}>`,
-            at: iso(row.createdAt),
+            at: timeOf(row.createdAt),
             minutes: row.durationMs ? Math.round(row.durationMs / 60_000) : undefined,
             active: row.active,
             voided: warnState(row) === "voided" || undefined,
@@ -429,7 +429,7 @@ async function newestActions(ctx: ToolContext, filter: { requesterId?: string; c
 function undoWord(row: ActionRow): JsonObject {
   if (row.undoState === "available" && row.undoExpiresAt && row.undoExpiresAt.getTime() > Date.now()) {
     // an Undo that didn't work is offered again, and only its note says that someone tried
-    return { undo: "possible", undoUntil: iso(row.undoExpiresAt)!, ...(row.undoNote ? { lastUndoTry: "failed" } : {}) };
+    return { undo: "possible", undoUntil: timeOf(row.undoExpiresAt)!, ...(row.undoNote ? { lastUndoTry: "failed" } : {}) };
   }
   if (row.undoState === "done") return { undo: "already undone" };
   if (row.undoState === "running") return { undo: "being undone" };
@@ -520,7 +520,7 @@ const recentActions = readTool<{ scope: Scope; hours: number; requester: string 
       shown.push(
         lean({
           id: row.id,
-          at: iso(row.createdAt),
+          at: timeOf(row.createdAt),
           tool: row.tool,
           did: flat(summary, 300),
           made: made.length ? made : undefined,

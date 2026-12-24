@@ -45,6 +45,7 @@ import {
   tryDiscordRead,
   userLine,
   warnState,
+  timeOf,
 } from "./common.js";
 import { lastActiveDays } from "./server.js";
 
@@ -81,7 +82,7 @@ function publicCard(ctx: ToolContext, member: GuildMember, profile: ProfileRow |
     accountDays: daysSince(member.user.createdTimestamp),
     topRoles: roles.slice(0, TOP_ROLES).map((role) => ({ id: role.id, name: nameLabel(role.name) })),
     moreRoles: roles.length > TOP_ROLES ? roles.length - TOP_ROLES : undefined,
-    boostingSince: iso(member.premiumSinceTimestamp),
+    boostingSince: timeOf(member.premiumSinceTimestamp),
     level: levelsEnabled ? (profile?.level ?? 0) : undefined,
     rep: profile?.rep ?? 0,
     birthday: birthdayOf(profile),
@@ -130,7 +131,7 @@ async function staffCard(ctx: ToolContext, userId: string, member: GuildMember |
     card: lean({
       zaruRank: member ? agentRankOf(member, contextConfig(ctx)?.rows ?? []) : undefined,
       hasNickname: member?.nickname ? true : undefined,
-      timedOutUntil: until && until > Date.now() ? iso(until) : undefined,
+      timedOutUntil: until && until > Date.now() ? timeOf(until) : undefined,
       notPastScreening: member?.pending || undefined,
       voice: inRoom ? lean({ channel: { id: inRoom.id, ...nameField(lines, inRoom) }, mutedByStaff: member?.voice.serverMute || undefined, deafenedByStaff: member?.voice.serverDeaf || undefined }) : undefined,
       warnings: warns.length,
@@ -139,9 +140,9 @@ async function staffCard(ctx: ToolContext, userId: string, member: GuildMember |
       filterWarnings: inState("noted"),
       cases: cases.length,
       casesMayBeMore: cases.length >= HISTORY || undefined,
-      recentCases: recent.map((row) => lean({ number: row.caseNumber, type: row.type, at: iso(row.createdAt), by: `<@${row.moderatorId}>`, minutes: row.durationMs ? Math.round(row.durationMs / 60_000) : undefined, active: row.active, voided: warnState(row) === "voided" || undefined })),
-      quarantined: quarantine ? lean({ since: iso(quarantine.createdAt), until: iso(quarantine.until), case: quarantine.caseNumber }) : undefined,
-      temporaryRoles: roles.length ? roles.map((row) => lean({ id: row.id, role: `<@&${row.roleId}>`, until: iso(row.expiresAt), by: `<@${row.grantedBy}>` })) : undefined,
+      recentCases: recent.map((row) => lean({ number: row.caseNumber, type: row.type, at: timeOf(row.createdAt), by: `<@${row.moderatorId}>`, minutes: row.durationMs ? Math.round(row.durationMs / 60_000) : undefined, active: row.active, voided: warnState(row) === "voided" || undefined })),
+      quarantined: quarantine ? lean({ since: timeOf(quarantine.createdAt), until: timeOf(quarantine.until), case: quarantine.caseNumber }) : undefined,
+      temporaryRoles: roles.length ? roles.map((row) => lean({ id: row.id, role: `<@&${row.roleId}>`, until: timeOf(row.expiresAt), by: `<@${row.grantedBy}>` })) : undefined,
       lastActiveDay: active.get(userId) ?? "not in the last 90 days",
       invitedBy: inviter ? `<@${inviter}>` : join?.inviterId === "vanity" ? "the server's vanity link" : undefined,
       inviteCode: join?.code ?? undefined,
@@ -178,7 +179,7 @@ const memberInfo = readTool<{ member: string }>({
     }
     const userId = member?.id ?? outsider!.id;
     const profile = await profileOf(ctx, userId);
-    const card = member ? publicCard(ctx, member, profile) : lean({ who: `<@${userId}>`, onThisServer: false, accountMade: iso(outsider!.createdAt), accountDays: daysSince(outsider!.createdAt.getTime()), level: profile?.level, rep: profile?.rep });
+    const card = member ? publicCard(ctx, member, profile) : lean({ who: `<@${userId}>`, onThisServer: false, accountMade: timeOf(outsider!.createdAt), accountDays: daysSince(outsider!.createdAt.getTime()), level: profile?.level, rep: profile?.rep });
     const places = new Places(ctx);
     const untrusted: UntrustedText[] = [];
     if (!staff) {
@@ -438,7 +439,7 @@ const myStatus = readTool<Record<string, never>>({
         ...data,
         record: {
           warnings,
-          cases: shown.map((row) => ({ ...lean({ number: row.caseNumber, type: row.type, at: iso(row.createdAt), minutes: row.durationMs ? Math.round(row.durationMs / 60_000) : undefined }), ...standing(row) })),
+          cases: shown.map((row) => ({ ...lean({ number: row.caseNumber, type: row.type, at: timeOf(row.createdAt), minutes: row.durationMs ? Math.round(row.durationMs / 60_000) : undefined }), ...standing(row) })),
           more: own.length - shown.length,
           appealChannelId: appeal?.id ?? null,
         },

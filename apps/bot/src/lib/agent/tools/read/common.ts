@@ -339,6 +339,12 @@ export function shortStamp(at: number): string {
   return `<t:${Math.floor(at / 1000)}:f>`;
 }
 
+/** a time in a tool's data: the code to write in an answer, and the ISO time to count with. Claude makes mistakes when it works out a code itself */
+export function timeOf(at: number | Date | string | null | undefined): string | undefined {
+  const plain = iso(at);
+  return plain && `${shortStamp(Date.parse(plain))} = ${plain}`;
+}
+
 /** the first message id of the millisecond `ms` */
 export function snowflakeAt(ms: number): string {
   const delta = BigInt(Math.max(0, Math.floor(ms))) - DISCORD_EPOCH;

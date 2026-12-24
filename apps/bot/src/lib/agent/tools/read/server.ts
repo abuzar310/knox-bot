@@ -46,6 +46,7 @@ import {
   staffTurn,
   stamp,
   userLine,
+  timeOf,
 } from "./common.js";
 
 const P = PermissionFlagsBits;
@@ -97,7 +98,7 @@ const serverOverview = readTool<Record<string, never>>({
       members: guild.memberCount,
       boosts: guild.premiumSubscriptionCount ?? 0,
       boostTier: TIER[guild.premiumTier] ?? 0,
-      created: iso(guild.createdTimestamp),
+      created: timeOf(guild.createdTimestamp),
       verification: VERIFICATION[guild.verificationLevel],
       rulesChannel: await spot(settings.features.rulesChannelId ?? guild.rulesChannelId),
       systemChannel: await spot(guild.systemChannelId),
@@ -384,8 +385,8 @@ async function itemsOf(kind: ItemKind, query: string, ctx: ToolContext, places: 
           by: invite.inviterId ? `<@${invite.inviterId}>` : undefined,
           uses: invite.uses ?? 0,
           maxUses: invite.maxUses || undefined,
-          created: iso(invite.createdTimestamp),
-          expires: invite.maxAge === 0 ? "never" : iso(invite.expiresTimestamp),
+          created: timeOf(invite.createdTimestamp),
+          expires: invite.maxAge === 0 ? "never" : timeOf(invite.expiresTimestamp),
           temporaryMembership: invite.temporary || undefined,
         }),
       );
@@ -407,7 +408,7 @@ async function itemsOf(kind: ItemKind, query: string, ctx: ToolContext, places: 
       }
       // picked field by field: a webhook's token and address let anyone post as it, so they never leave this loop
       push(
-        lean({ id: hook.id, channel: { id: channel.id, ...nameField(lines, channel) }, type: types[hook.type], by: maker ? `<@${maker}>` : undefined, created: iso(hook.createdTimestamp) }),
+        lean({ id: hook.id, channel: { id: channel.id, ...nameField(lines, channel) }, type: types[hook.type], by: maker ? `<@${maker}>` : undefined, created: timeOf(hook.createdTimestamp) }),
         `webhook ${hook.id} = ${flat(hook.name, 80)}`,
       );
     }

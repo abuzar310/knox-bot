@@ -9,7 +9,7 @@ import { checkPostText, commandFamily, contextConfig, memberCanView, nonStaffCan
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import type { AgentTool, AnyAgentTool, JsonObject, JsonValue, MemoryAudience, MemoryRow, Prepared, TargetRef, ToolContext, ToolOutcome, UntrustedText } from "../../types.js";
-import { BOTH_MODES, DAY_MS, Places, STAFF_ONLY, blocksOf, cachedMembers, count, flat, found, iso, lean, ofGuild, peopleBlock, placeFinder, stamp } from "./common.js";
+import { BOTH_MODES, DAY_MS, Places, STAFF_ONLY, blocksOf, cachedMembers, count, flat, found, iso, lean, ofGuild, peopleBlock, placeFinder, stamp, timeOf } from "./common.js";
 
 const P = PermissionFlagsBits;
 
@@ -191,7 +191,7 @@ const myReminders: AgentTool<RemindersInput, RemindersStep> = {
       return {
         ok: true,
         summary: `Reminder #${id} is set for ${stamp(fireAt)}, ${placeOf(input.channelId)}.`,
-        data: { id, at: iso(fireAt)!, byDirectMessage: input.channelId === REMINDER_DM_CHANNEL },
+        data: { id, at: timeOf(fireAt)!, byDirectMessage: input.channelId === REMINDER_DM_CHANNEL },
         undo: { tool: "my_reminders", data: { op: "drop", userId: me, id }, summary: `cancel reminder #${id}`, fidelity: "full" },
       };
     }
@@ -412,7 +412,7 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
     return {
       ...found({
         summary: rows.length ? `${count(rows.length, "note")} about <@${me}>, newest first (at most ${MAX_MEMORIES}).` : `There are no notes about <@${me}>.${ONLY_NOTES}`,
-        data: { notes: plain.map((row) => lean({ id: row.id, text: flat(row.text, MEMORY_TEXT), saved: iso(row.createdAt) })), ...(others.length ? { inTheUntrustedText: others.map((row) => row.id) } : {}) },
+        data: { notes: plain.map((row) => lean({ id: row.id, text: flat(row.text, MEMORY_TEXT), saved: timeOf(row.createdAt) })), ...(others.length ? { inTheUntrustedText: others.map((row) => row.id) } : {}) },
         untrusted: blocksOf("memory", others.map((row) => `note ${row.id}: ${flat(row.text, MEMORY_TEXT)}`)),
       }),
       // an empty list tells nobody anything
@@ -564,7 +564,7 @@ const serverFacts: AgentTool<FactsInput, FactsStep> = {
     return {
       ...found({
         summary: rows.length ? `${count(rows.length, "server fact")}, newest first (at most ${MAX_FACTS}).${short ? " Long ones are shortened here." : ""}` : "No server facts are saved yet.",
-        data: { facts: rows.map((row) => lean({ id: row.id, audience: row.audience, by: `<@${row.authorId}>`, saved: iso(row.createdAt), text: own(row) ? flat(row.text, size) : undefined, textIn: own(row) ? undefined : "untrusted" })) },
+        data: { facts: rows.map((row) => lean({ id: row.id, audience: row.audience, by: `<@${row.authorId}>`, saved: timeOf(row.createdAt), text: own(row) ? flat(row.text, size) : undefined, textIn: own(row) ? undefined : "untrusted" })) },
         untrusted,
       }),
       sensitive: rows.some((row) => row.audience === "staff"),

@@ -37,6 +37,7 @@ import {
   snowflakeAt,
   staffTurn,
   peopleBlock,
+  timeOf,
 } from "./common.js";
 
 const P = PermissionFlagsBits;
@@ -416,7 +417,7 @@ const searchMessages = readTool<SearchInput>({
           id: line.id,
           channel: { id: place.id, ...nameField(names, place) },
           by: `<@${line.authorId}>`,
-          at: iso(madeAt(line.id)),
+          at: timeOf(madeAt(line.id)),
           daysAgo: daysSince(madeAt(line.id)),
           forwarded: line.forwarded || undefined,
           link: `https://discord.com/channels/${ctx.guild.id}/${line.channelId}/${line.id}`,
