@@ -49,7 +49,7 @@ describe("a raid of 40 new accounts", () => {
     raiders = joins(40);
     // all of these joined in the same ten minutes
     w.home.addMember({ username: "newmod", roles: [w.roles.mod.id], joinedAt: Date.now() - MINUTE });
-    w.home.addMember({ username: "newbot", bot: true, joinedAt: Date.now() - MINUTE });
+    w.home.addMember({ username: "newbot", bot: true, joinedAt: Date.now() - MINUTE - 500 });
     bulkBanRights();
   });
 
