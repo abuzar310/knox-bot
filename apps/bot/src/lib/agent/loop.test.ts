@@ -569,6 +569,15 @@ describe("the approval card", () => {
     expect(toolResults(claude.requests[1]!)[0]).toMatchObject({ failed: false, text: `Queued as step 1 for <@${w.members.mod.id}>'s approval: poke a. It has NOT run yet.` });
   });
 
+  it("names a channel some of the card's readers can't open by its id only", async () => {
+    const { staff, general } = w.channels;
+    const targets = [staff, general].map((c) => ({ kind: "channel" as const, id: c.id, label: `#${c.name}` }));
+    const drop = () => [calls(toolUse("fake_drop", { id: "1" })), says("Queued.")];
+    const labels = (r: { result: TurnResult }) => r.result.plan!.steps[0]!.prepared.targets.map((t) => t.label);
+    expect(labels(await turn(drop(), { tools: [confirmTool({ targets })] }))).toEqual([staff.id, "#general"]);
+    expect(labels(await turn(drop(), { tools: [confirmTool({ targets })], channel: staff }))).toEqual(["#staff", "#general"]);
+  });
+
   it("queues every write after the first queued one, in order", async () => {
     const { result } = await turn([calls(toolUse("fake_poke", { id: "a" }), toolUse("fake_drop", { id: "b" }), toolUse("fake_poke", { id: "c" })), says("ok")]);
     expect(result.executed.map((s) => s.summary)).toEqual(["poke a"]);

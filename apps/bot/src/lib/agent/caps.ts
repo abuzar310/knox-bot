@@ -151,10 +151,10 @@ export function capLine(reason: CapReason, retryAt: number | null): string {
 /** these say nothing to a message: a raider learns nothing, and a busy channel gets no extra lines */
 const SILENT: ReadonlySet<CapReason> = new Set(["new_member", "raid", "channel_rate"]);
 
-/** true the first time in an hour for this person */
-function tellOnce(key: string, at: number): boolean {
+/** true the first time in an hour for this person, or again once it is worth asking (retryAt) */
+function tellOnce(key: string, at: number, retryAt: number | null = null): boolean {
   if (ahead(told.get(key), at)) return false;
-  told.set(key, at + HOUR);
+  told.set(key, Math.min(at + HOUR, retryAt ?? Infinity));
   return true;
 }
 
@@ -190,7 +190,7 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
 
   const no = (reason: CapReason, retryAt: number | null): CapDecision => {
     // staff asked for something to be done: they always hear why it wasn't
-    const speak = mode === "agent" || (!SILENT.has(reason) && tellOnce(who, at));
+    const speak = mode === "agent" || (!SILENT.has(reason) && tellOnce(`${who}:${reason}`, at, retryAt));
     return { ok: false, reason, message: speak ? capLine(reason, retryAt) : null, retryAt };
   };
 

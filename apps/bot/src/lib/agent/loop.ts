@@ -824,7 +824,12 @@ class Turn {
     const sooner = this.queued.find((earlier) => changesPowersOf(earlier.prepared, prepared));
     if (sooner) return [`Not on the card: step ${sooner.step} changes what that role may do, so who gets or loses it has to be judged after that. Tell the asker to approve the card first and then ask for this again.`, true];
     const step = this.queued.length + 1;
-    this.queued.push({ step, tool: tool.name, rawInput, prepared, why });
+    // everyone in the channel reads the card: a place some of them can't open is on it by id only (the asker still sees its name)
+    const targets = prepared.targets.map((target) => {
+      const place = this.base.guild.channels.cache.get(target.id);
+      return place && !audienceCovers(place, this.base.channel) ? { ...target, label: target.id } : target;
+    });
+    this.queued.push({ step, tool: tool.name, rawInput, prepared: { ...prepared, targets }, why });
     // later steps of this plan may name what this one will create
     for (const made of prepared.creates ?? []) if (!this.created.get(made.kind, made.name)) this.created.set(made.kind, made.name, "pending");
     return [`Queued as step ${step} for <@${this.base.asker.userId}>'s approval: ${prepared.summary}. It has NOT run yet.`, false];

@@ -130,6 +130,18 @@ describe("running turns", () => {
     for (const turn of [...open, again]) turn.release();
   });
 
+  it("says it is busy again once it was worth asking again, and names each reason once", async () => {
+    vi.stubEnv("AI_ANSWERS_PER_GUILD", "1");
+    const open = ok(await ask({ member: w.members.vip }));
+    expect(no(await ask()).message).toContain("busy");
+    expect(no(await ask()).message).toBeNull();
+    at += 30_000;
+    expect(no(await ask()).message).toContain("busy");
+    open.release();
+    await pastTurns(40);
+    expect(no(await ask())).toMatchObject({ reason: "member_daily", message: expect.stringContaining("today") });
+  });
+
   it("holds the place from the first moment, so a burst can't slip past", async () => {
     const all = await Promise.all(Array.from({ length: 6 }, () => ask()));
     expect(all.filter((d) => d.ok)).toHaveLength(3);
