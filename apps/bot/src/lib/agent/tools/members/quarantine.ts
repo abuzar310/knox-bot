@@ -35,11 +35,10 @@ async function heldRecord(ctx: ToolContext, userId: string): Promise<Held | null
 /** letting them out gives every kept role back, so the releaser must outrank each of them; and what that gives */
 function releaseEffect(ctx: ToolContext, userId: string, record: Held, member: GuildMember | null, restores: boolean): StepEffect {
   const roles = record.roleIds.flatMap((id) => ctx.guild.roles.cache.get(id) ?? []);
-  if (member) {
-    const top = isServerOwner(ctx) ? Number.POSITIVE_INFINITY : ctx.member.roles.highest.position;
-    const above = rolesAboveReleaser(record.roleIds, (id) => ctx.guild.roles.cache.get(id)?.position ?? null, top);
-    if (above.length) throw new ToolRefusal("hierarchy", `Releasing <@${userId}> gives back ${mentions(above, "@&")}, at or above your own top role. Someone higher has to release them.`);
-  }
+  // also for someone who left: the record is what keeps them quarantined when they return
+  const top = isServerOwner(ctx) ? Number.POSITIVE_INFINITY : ctx.member.roles.highest.position;
+  const above = rolesAboveReleaser(record.roleIds, (id) => ctx.guild.roles.cache.get(id)?.position ?? null, top);
+  if (above.length) throw new ToolRefusal("hierarchy", `Releasing <@${userId}> gives back ${mentions(above, "@&")}, at or above your own top role. Someone higher has to release them.`);
   const back = member ? roles.filter((role) => !role.managed && role.editable) : [];
   return stepEffect({
     lowers: true,

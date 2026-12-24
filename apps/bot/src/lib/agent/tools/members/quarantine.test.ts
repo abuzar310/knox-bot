@@ -104,6 +104,15 @@ describe("release_member", () => {
     expect(rolesOf(w.members.member)).toEqual([cage]);
   });
 
+  it("ending it for someone who left takes the same rank, as they come back quarantined", async () => {
+    const senior = w.home.addRole({ name: "Senior", position: 6 });
+    w.home.setRoles(w.members.member.id, [senior.id]);
+    await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    w.guild.members.cache.delete(w.members.member.id);
+    w.rest.fail("GET", new RegExp(`/members/${w.members.member.id}$`), 10007);
+    expect(await w.refusalCode("release_member", { member: at(w.members.member), reason: "" }, w.members.mod)).toBe("hierarchy");
+  });
+
   it("Approve refuses when a role that comes back can do more than when the card was made", async () => {
     const helper = w.home.addRole({ name: "Helper", position: 3 });
     w.home.setRoles(w.members.member.id, [helper.id]);
