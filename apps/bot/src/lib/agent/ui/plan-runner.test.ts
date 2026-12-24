@@ -130,6 +130,23 @@ describe("Approve", () => {
     expect(logs[0].embeds[0].description).toContain("log b");
   });
 
+  it("leaves the requester's own notes and reminders out of the mod log", async () => {
+    use(poke(), poke({ name: "fake_note", targetRule: "self_only" }));
+    const note = (n: number): PlannedStep => ({ ...stepOf(n, "note"), tool: "fake_note" });
+    const own = await card([note(1)]);
+    expect(await approve(w.members.mod, own.message, own.plan.id)).toEqual([]);
+    expect(lastCard().embeds[0].description).toContain("✅ poked note");
+    expect(await stored(own.plan)).toMatchObject({ status: "done" });
+    expect(w.discord.postsIn(w.channels.log.id)).toEqual([]);
+
+    const both = await card([note(1), stepOf(2, "a")]);
+    await approve(w.members.mod, both.message, both.plan.id);
+    const logs = w.discord.postsIn(w.channels.log.id);
+    expect(logs).toHaveLength(1);
+    expect(logs[0].embeds[0].description).toContain("log a");
+    expect(logs[0].embeds[0].description).not.toContain("note");
+  });
+
   it("runs a plan once when Approve is pressed twice", async () => {
     const { plan, message } = await card([stepOf(1, "a")]);
     const said = await Promise.all([approve(w.members.mod, message, plan.id), approve(w.members.mod, message, plan.id)]);

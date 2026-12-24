@@ -220,7 +220,8 @@ const myReminders: AgentTool<RemindersInput, RemindersStep> = {
         untrusted: blocksOf("memory", rows.map((row) => `reminder ${row.id}: ${flat(row.text, REMINDER_TEXT)}`)),
         places,
       }),
-      ...(rows.length ? { sensitive: true } : {}),
+      // an empty list tells nobody anything
+      sensitive: rows.length > 0,
     };
   },
   async prepareUndo(raw, ctx): Promise<Prepared> {
@@ -382,7 +383,8 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
         data: { notes: plain.map((row) => lean({ id: row.id, text: flat(row.text, MEMORY_TEXT), saved: iso(row.createdAt) })), ...(others.length ? { inTheUntrustedText: others.map((row) => row.id) } : {}) },
         untrusted: blocksOf("memory", others.map((row) => `note ${row.id}: ${flat(row.text, MEMORY_TEXT)}`)),
       }),
-      ...(rows.length ? { sensitive: true } : {}),
+      // an empty list tells nobody anything
+      sensitive: rows.length > 0,
     };
   },
   async prepareUndo(raw, ctx): Promise<Prepared> {

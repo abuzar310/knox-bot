@@ -11,7 +11,7 @@ import { agentRuntime } from "../runtime.js";
 import { contextBaseFor, createdRegistry, makeToolContext, recheckAndExecute } from "../step.js";
 import type { ActionRow, AgentRuntime, PlanRecord, StepResult, ToolContextBase, ToolRegistry } from "../types.js";
 import { checkPlanVelocity } from "../velocity.js";
-import { cardColor, closedCard, editMessage, progressCard, resultCard, safeLine, tell, withPlanCard, type StepView } from "./cards.js";
+import { cardColor, closedCard, editMessage, isPersonal, progressCard, resultCard, safeLine, tell, withPlanCard, type StepView } from "./cards.js";
 import { registerRunningPlan } from "./running.js";
 import { markUndone } from "./undo-runner.js";
 
@@ -175,7 +175,7 @@ export async function runPlan(input: { client: KnoxClient; guild: Guild; runtime
         }
         const { executed, outcome } = await recheckAndExecute({ tool, step, base, requesterId: plan.requesterId, approverId, planId: plan.id, created, signal, progress: (line) => show(step.step, line), store });
         results.push({ step: step.step, ok: executed.ok, line: executed.line, actionId: executed.actionId, detail: outcome?.cardLine ?? null });
-        logLines.push(executed.line, ...(outcome?.logLines ?? []));
+        if (!isPersonal(step.tool)) logLines.push(executed.line, ...(outcome?.logLines ?? []));
         undoable ||= executed.undoable;
         if (!executed.ok) return;
       }
@@ -251,10 +251,7 @@ async function close(input: {
   const title = input.stopped ? "Stopped" : titleFor(plan, results);
   const card = resultCard({ ...plan, decidedBy: approverId }, { title, note, results, undoable: input.undoable, color });
 
-  await runtime.store.plans.finish(plan.id, guild.id, ok ? "done" : "failed", stored).catch((err: unknown) => logger.error({ err, planId: plan.id }, "could not store how an approved plan ended"));
-  await Promise.all([
-    editCard(message, plan.id, card),
-    markReversed(guild, runtime, plan, results, approverId).catch((err: unknown) => logger.debug({ err, planId: plan.id }, "could not mark undone steps")),
+  const log = (): Promise<void> =>
     client.guildConfig
       .get(guild.id)
       .then(({ settings }) =>
@@ -267,6 +264,12 @@ async function close(input: {
           lines: [...input.logLines.map(safeLine), ...(note ? [safeLine(note)] : [])],
         }),
       )
-      .catch((err: unknown) => logger.debug({ err, planId: plan.id }, "could not log an approved plan")),
+      .catch((err: unknown) => logger.debug({ err, planId: plan.id }, "could not log an approved plan"));
+
+  await runtime.store.plans.finish(plan.id, guild.id, ok ? "done" : "failed", stored).catch((err: unknown) => logger.error({ err, planId: plan.id }, "could not store how an approved plan ended"));
+  await Promise.all([
+    editCard(message, plan.id, card),
+    markReversed(guild, runtime, plan, results, approverId).catch((err: unknown) => logger.debug({ err, planId: plan.id }, "could not mark undone steps")),
+    ...(plan.steps.every((step) => isPersonal(step.tool)) ? [] : [log()]),
   ]);
 }

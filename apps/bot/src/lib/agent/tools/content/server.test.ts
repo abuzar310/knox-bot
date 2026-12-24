@@ -63,6 +63,17 @@ describe("server_setting", () => {
     expect(await press(w, again.row!.id, w.members.admin)).toMatchObject({ ok: false, error: expect.stringContaining("Changed since") });
   });
 
+  it("shows a typed name in quotes that nothing in it can end", async () => {
+    const old = w.guild.name;
+    const done = await perform(w, "server_setting", w.members.admin, change("name", 'The "Night" Owls'));
+    expect(done.prepared.summary).toBe(`set the server name to "The 'Night' Owls"`);
+    expect(done.outcome!.summary).toBe(`the server name is now "The 'Night' Owls"`);
+    // the name itself is saved as it was typed
+    expect(w.guildRaw.name).toBe('The "Night" Owls');
+    const back = await takeBack(w, done.row!.id, w.members.admin);
+    expect([back.prepared.summary, back.outcome!.summary]).toEqual([`put the server name back to "${old}"`, `put the server name back to "${old}"`]);
+  });
+
   it("checks every value", async () => {
     expect(await refusal(w, "server_setting", w.members.admin, change("name", "x"))).toMatch(/2 to 100/);
     expect(await refusal(w, "server_setting", w.members.admin, change("name", "Free https://dlscord-gift.com"))).toMatch(/scam/);
@@ -90,6 +101,13 @@ describe("block_words", () => {
     now().push("later");
     await takeBack(w, done.row!.id, w.members.admin);
     expect(now()).toEqual(["alpha", "beta", "*gamma*", "later"]);
+  });
+
+  it("writes Discord's own rule in the asker's name", async () => {
+    await perform(w, "block_words", w.members.admin, words("add", "delta"));
+    const rule = w.rest.find("POST", /\/auto-moderation\/rules$/)!;
+    expect(rule.body.trigger_metadata.keyword_filter).toContain("delta");
+    expect(rule.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.admin.id} · `));
   });
 
   it("removes and clears on a card that lists every word that goes", async () => {

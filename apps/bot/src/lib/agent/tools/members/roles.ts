@@ -11,6 +11,7 @@ import { bitsOf, permissionKeysOf } from "../../perm-words.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveRole, targetOf } from "../../resolve.js";
+import { quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, type FieldUndoData } from "../../undo-kit.js";
 import type { AgentTool, JsonObject, JsonValue, PermissionKey, TargetRef, ToolContext } from "../../types.js";
 import { permissionList, permissionWords, requireNoOverlap } from "./access.js";
@@ -85,7 +86,7 @@ const createRole: AgentTool<z.infer<typeof createInput>, { name: string; color: 
     const looks = [...(color ? [color] : []), ...(input.hoist ? ["shown separately"] : []), ...(input.mentionable ? ["mentionable"] : [])];
     return {
       input: { name, color, hoist: input.hoist, mentionable: input.mentionable },
-      summary: `create a role called "${name}"${looks.length ? ` (${looks.join(", ")})` : ""}`,
+      summary: `create a role called ${quoted(name)}${looks.length ? ` (${looks.join(", ")})` : ""}`,
       risk: rank ? "confirm" : "low",
       targets: [],
       creates: [{ kind: "role", name }],
@@ -97,7 +98,7 @@ const createRole: AgentTool<z.infer<typeof createInput>, { name: string; color: 
   async execute({ input }, ctx) {
     const { line, createdId } = await legacy(ctx, { type: "create_role", args: { name: input.name, ...(input.color ? { color: input.color } : {}), hoist: input.hoist, mentionable: input.mentionable } });
     const role = createdId ? ctx.guild.roles.cache.get(createdId) : undefined;
-    if (!role) return { ok: true, summary: `created the role "${input.name}"`, cardLine: line };
+    if (!role) return { ok: true, summary: `created the role ${quoted(input.name)}`, cardLine: line };
     return {
       ok: true,
       summary: `created <@&${role.id}>`,
@@ -225,7 +226,7 @@ const editRole: AgentTool<z.infer<typeof editInput>, RoleEdit> = {
     switch (setting) {
       case "name":
         after = value = roleName(ctx, input.value);
-        what = `rename <@&${role.id}> to "${value}"`;
+        what = `rename <@&${role.id}> to ${quoted(value)}`;
         break;
       case "color":
         // no colour is black to Discord
@@ -372,6 +373,7 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
         raises: everyone && !added.length,
         fanout: several ? 2 : 1,
         access: diff.lines,
+        gains: diff.gains,
       }),
       ...(grantsDanger(added).length ? { velocity: [charge("grant")] } : {}),
     };
@@ -405,7 +407,7 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
       summary: `put the permissions of ${roleRef(ctx, role.id)} back as they were`,
       risk: "low",
       targets: role.id === ctx.guild.id ? [] : [targetOf(role)],
-      effect: stepEffect({ restores: true, lowers: returning.length > 0, raises: role.id === ctx.guild.id && !returning.length, grants: danger.length > 0, access: diff.lines }),
+      effect: stepEffect({ restores: true, lowers: returning.length > 0, raises: role.id === ctx.guild.id && !returning.length, grants: danger.length > 0, access: diff.lines, gains: diff.gains }),
       ...(danger.length ? { velocity: [charge("grant")] } : {}),
     };
   },

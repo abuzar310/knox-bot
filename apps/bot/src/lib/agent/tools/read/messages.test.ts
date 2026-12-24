@@ -138,7 +138,9 @@ describe("search_messages", () => {
     expect(outcome.data).toMatchObject({ count: 1, total: null });
     expect(everything(outcome)).not.toMatch(/secret walnut|doom walnut/);
     expect(everything(outcome)).not.toContain(world.places.whisper.id);
-    expect(everything(outcome)).not.toContain("40");
+    // the number itself appears nowhere; ids and times are left out of the check, since a random one may hold "40"
+    expect(Object.values(outcome.data as object)).not.toContain(40);
+    expect(outcome.summary).not.toMatch(/\b40\b|in all/);
   });
 
   it("drops them for the owner's private threads only when even the owner can't open them", async () => {

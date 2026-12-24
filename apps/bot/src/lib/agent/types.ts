@@ -210,6 +210,9 @@ export type UntrustedText = {
   url?: string;
 };
 
+/** every source an <untrusted> block can name: a tool's, or one the turn's own context adds, which no tool returns */
+export type UntrustedSource = UntrustedText["source"] | "replied_message" | "reply_chain" | "recent_chat";
+
 export type ImageInput = {
   mediaType: "image/jpeg" | "image/png" | "image/gif" | "image/webp";
   /** base64 of bytes downloaded safely (never a Discord CDN URL: they expire) */
@@ -418,6 +421,8 @@ export type ExecutedStep = {
   /** ai_actions row, null if recording failed */
   actionId: number | null;
   undoable: boolean;
+  /** who gained or lost what: its effect's access lines, on a step that worked and had any */
+  access?: string[];
 };
 
 /** why a step waits for the card: its risk, the turn read others' text, an earlier step already waits, or the turn forces cards */
@@ -553,7 +558,10 @@ export type TurnFinish = {
   ms: number;
 };
 
-/** a running turn has no status yet and counts as tainted when another turn continues it */
+/**
+ * A running turn has no status yet and counts as tainted when another turn continues it; one a restart cut off reads
+ * back as failed, tainted and sensitive
+ */
 export type TurnRow = NewTurn & Partial<TurnFinish> & { createdAt: Date };
 
 export type MemoryScope = "self" | "server";
@@ -592,7 +600,7 @@ export interface AgentStore {
     countToday(guildId: string, userId: string, mode: AgentMode): Promise<{ turns: number; searchTurns: number }>;
     /** UTC day totals for the guild */
     guildToday(guildId: string): Promise<{ costUsd: number; webSearches: number }>;
-    /** turns with no status that started before `before` (a restart) become "failed" */
+    /** turns with no status that started before `before` (a restart) become "failed", and count as tainted and sensitive */
     failInterrupted(before: Date): Promise<number>;
   };
   plans: {

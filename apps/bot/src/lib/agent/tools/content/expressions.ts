@@ -13,7 +13,7 @@ import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { discordCode } from "../../resolve.js";
 import { label } from "../../sanitize.js";
 import type { AgentTool, JsonObject, JsonValue, Prepared, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { P, RESTORES, changedSince, readUndo, requireLatest, requireSeenId, requireServerPerms, settingTarget } from "./shared.js";
+import { P, RESTORES, driftSince, readUndo, requireLatest, requireSeenId, requireServerPerms, settingTarget } from "./shared.js";
 
 type EmojiInput = { action: "add" | "delete"; name: string; image_url: string };
 type EmojiPlan = { action: "add"; name: string; image: string } | { action: "delete"; emojiId: string };
@@ -138,7 +138,7 @@ export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
       if (discordCode(err) === 10014) throw new ToolRefusal("drift", "That emoji is already gone.");
       throw new ToolRefusal("not_found", "I couldn't check that emoji right now; try again in a moment.");
     }
-    if (live.name !== name) throw changedSince("someone renamed that emoji");
+    if (live.name !== name) throw driftSince("someone renamed that emoji");
     await requireLatest(ctx, [emojiId]);
     return { input: { emojiId } as JsonObject, summary: `delete the emoji ${live.toString()} ZARU added`, risk: "low", targets: [emojiTarget(live)], effect: RESTORES() };
   },

@@ -728,7 +728,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       await member.user
         .send({ embeds: [knoxEmbed(ctx.settings.embedColor).setTitle(`Warned in ${guild.name}`).setDescription(reason).setFooter({ text: `Case #${modCase.caseNumber}` })] })
         .catch(() => undefined);
-      const escalation = await applyWarnEscalation(client, guild, member, ctx.settings);
+      const escalation = await applyWarnEscalation(client, guild, member, ctx.settings, agent?.tag);
       return `warned <@${member.id}> · case #${modCase.caseNumber}${escalation ? ` ${escalation}` : ""}`;
     }
     case "kick":
@@ -1241,13 +1241,16 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "lockdown_server":
     case "end_lockdown": {
-      const result = await lockdownGuild(client, guild, action.type === "lockdown_server" ? "on" : "off", g.reason ?? null, invoker.user.tag);
+      // for the agent, only the channels the person asking could lock or open themselves
+      const own = agent && { include: (ch: GuildBasedChannel) => invoker.permissionsIn(ch).has([P.ViewChannel, P.ManageRoles]), auditReason: why };
+      const result = await lockdownGuild(client, guild, action.type === "lockdown_server" ? "on" : "off", g.reason ?? null, invoker.user.tag, own);
       if (!result.ok) fail(result.error);
       return result.message;
     }
     case "raid_mode": {
       const on = g.enabled ?? true;
-      const ok = on ? await enableRaidMode(client, guild, g.minutes || 30, why) : await disableRaidMode(client, guild, why);
+      const auditReason = agent ? why : undefined;
+      const ok = on ? await enableRaidMode(client, guild, g.minutes || 30, why, false, auditReason) : await disableRaidMode(client, guild, why, auditReason);
       if (!ok) fail(on ? "raid mode is already on" : "raid mode wasn't on");
       return on ? `raid mode is on for ${g.minutes || 30} min` : "raid mode is off";
     }
@@ -1265,7 +1268,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       if (block && !typed.length) fail("which words?");
       await save({ ...ctx.settings, moderation: { ...ctx.settings.moderation, blockedWords: next } });
       const rows = await client.guildConfig.get(guild.id);
-      const outcome = await syncBlockedWordsRule(guild, ctx.settings, rows.permissionRows, invoker.user.tag).catch((err) => `saved, but Discord refused the rule: ${err instanceof Error ? err.message.slice(0, 120) : "unknown error"}`);
+      const outcome = await syncBlockedWordsRule(guild, ctx.settings, rows.permissionRows, invoker.user.tag, agent ? why : undefined).catch((err) => `saved, but Discord refused the rule: ${err instanceof Error ? err.message.slice(0, 120) : "unknown error"}`);
       return `${next.length} blocked words now. ${outcome}`;
     }
     case "configure": {

@@ -173,11 +173,6 @@ export function nameLabel(name: string, max = 100): string {
   return oneLine(name, max);
 }
 
-/** a label in quotes, for summaries */
-export function quoted(name: string, max = 100): string {
-  return `"${nameLabel(name, max).replace(/"/g, "'")}"`;
-}
-
 /** collects the member-made names a result mentions: "<#id> = title", one per line */
 export class NameLines {
   private readonly lines = new Map<string, string>();

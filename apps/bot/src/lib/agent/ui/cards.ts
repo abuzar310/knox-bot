@@ -7,6 +7,7 @@ import { knoxEmbed } from "../../../interactions/embed.js";
 import { logger } from "../../../logger.js";
 import { TICKET_OPEN_ID } from "../../../modules/community/lib/ticket-open.js";
 import { AI_BUTTON_PREFIX } from "../resolve.js";
+import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
 import type { AgentStore, ExecutedStep, PlannedStep, PlanRecord, StepResult, TargetRef } from "../types.js";
 import { scheduleEdit } from "./scheduler.js";
@@ -55,10 +56,13 @@ function codeLine(text: string): string {
   return text.replace(/\s+/g, " ").trim().replace(/\]\(/g, "]\u200b(");
 }
 
-/** cut without leaving half a mention, a lone backslash or an open spoiler behind */
+/** cut without leaving half a mention, a lone backslash, an open spoiler or an open quote behind */
 export function cutLine(text: string, max: number): string {
   if (text.length <= max) return text;
+  const quotes = (of: string): number => of.match(/"/g)?.length ?? 0;
   let out = cut(text, max - 3).slice(0, -1).replace(/<[^>]*$/, "").replace(/\\+$/, "").trimEnd();
+  // a summary puts typed names in quotes: where one ends must stay clear when more follows
+  if (quotes(out) % 2 && quotes(text) % 2 === 0) out += '"';
   if ((out.match(/(?<!\\)\|\|/g)?.length ?? 0) % 2) out += "||";
   return `${out}…`;
 }
@@ -298,11 +302,8 @@ export function closedCard(planId: string, text: string, color?: string): { embe
 
 // ───────────────────────────────────────────────────────────── steps that ran at once
 
-/** an immediate step; `access` holds its effect's access lines when the caller has them */
-export type DoneStep = ExecutedStep & { access?: readonly string[] };
-
 /** the "Done" block under an answer: ✅ and ❌ lines, with [Undo] when any step can be undone */
-export function doneBlock(executed: readonly DoneStep[], opts: { turnId: string; color?: string }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } | null {
+export function doneBlock(executed: readonly ExecutedStep[], opts: { turnId: string; color?: string }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } | null {
   if (!executed.length) return null;
   const numbered = executed.length > 1;
   const worked = executed.filter((step) => step.ok).length;
@@ -387,6 +388,11 @@ export async function findMessage(guild: Guild, channelId: string | null, messag
     logger.debug({ err, guildId: guild.id, channelId, messageId }, "an AI card's message can't be read");
     return null;
   }
+}
+
+/** a tool that only writes the asker's own notes or reminders: nobody else's business, so the mod log leaves its steps out */
+export function isPersonal(tool: string): boolean {
+  return agentRuntime()?.registry.get(tool)?.targetRule === "self_only";
 }
 
 /** the server's embed colour; undefined (the default) while its settings can't be read */

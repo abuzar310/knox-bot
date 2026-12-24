@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { AuditLogEvent } from "discord.js";
 import type { NewActionRow } from "../../types.js";
+import { quoted } from "../../sanitize.js";
 import { snowflake } from "../../testing/fakes.js";
 import { SAID, callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
@@ -185,6 +186,15 @@ describe("recent_actions", () => {
       summary: `warn <@${world.members.member.id}>, reason: a private thought`, risk: "medium", status: "done", error: null, resultSummary: null, undo: { tool: "warn_member", data: null, summary: "remove the warning", fidelity: "full" }, auditReason: "x", targetIds: [world.members.member.id], createdIds: [], ...over,
     } as NewActionRow);
   const actions = (data: unknown) => (data as { actions: Array<Record<string, unknown>> }).actions;
+  let turns = 0;
+  /** a turn someone asked something in; without `tainted` it is still running */
+  const turnOf = async (userId: string, tainted?: boolean): Promise<string> => {
+    const { turns: stored } = world.store;
+    const id = `t0earlier${++turns}`;
+    await stored.start({ id, guildId: world.guild.id, channelId: world.channels.general.id, userId, mode: "agent", entry: "message", parentTurnId: null, question: "do the thing" });
+    if (tainted !== undefined) await stored.finish(id, world.guild.id, { status: "answered", answer: "ok", model: null, requests: 1, tools: [], webSearches: 0, costUsd: 0, tainted, sensitive: false, planId: null, ms: 1 });
+    return id;
+  };
 
   it("filters by requester, scope and age, and only in this server", async () => {
     const { mod, mod2 } = world.members;
@@ -202,7 +212,7 @@ describe("recent_actions", () => {
   });
 
   it("shows what was done and whether it can be undone, without another staff member's reason or input", async () => {
-    await record();
+    await record({ turnId: await turnOf(world.members.mod2.id, false) });
     const outcome = await callAs(world, world.members.mod, "recent_actions", all);
     expect(actions(outcome.data)[0]).toMatchObject({ did: `warn <@${world.members.member.id}>`, by: `<@${world.members.mod2.id}>`, in: `<#${world.channels.general.id}>`, undo: "possible" });
     expect(everything(outcome)).not.toContain("private thought");
@@ -239,10 +249,11 @@ describe("recent_actions", () => {
   it("leaves the words another staff member typed out, but says what was done and made", async () => {
     const { general } = world.channels;
     const made = world.home.addChannel({ name: "fresh" });
+    const turnId = await turnOf(world.members.mod2.id, false);
     await record({ tool: "set_nickname", summary: `set the nickname of <@${world.members.vip.id}> to "sir "quote" lord" (reason: he "asked")` });
     await record({ tool: "create_channel", summary: 'create the text channel "fresh" with the topic "read "this" or else" in the category "Main"', createdIds: [made.id] });
     await record({ tool: "set_topic", summary: `set the topic of <#${general.id}> to "unfinished busi…`, targetIds: [general.id] });
-    await record({ tool: "rename_channel", summary: `rename <#${general.id}> to "loud place" and lock it`, targetIds: [general.id] });
+    await record({ tool: "rename_channel", summary: `rename <#${general.id}> to "loud place" and lock it`, targetIds: [general.id], turnId });
     const outcome = await callAs(world, world.members.mod, "recent_actions", all);
     expect(actions(outcome.data).map((row) => row.did)).toEqual([
       `rename <#${general.id}> to "..." and lock it`,
@@ -255,6 +266,65 @@ describe("recent_actions", () => {
     expect(outcome.sourceChannelIds).toContain(made.id);
     // whoever asked for it sees it whole
     expect(everything(await callAs(world, world.members.mod2, "recent_actions", all))).toContain("loud place");
+  });
+
+  it("leaves the typed words out of the summaries the tools write, and keeps the rest", async () => {
+    const { general } = world.channels;
+    await record({ tool: "purge", summary: `delete 3 messages containing ${quoted('the "walnut" plan')} in <#${general.id}>, keeping the newest 2` });
+    await record({ tool: "server_tag", summary: `save the tag ${quoted("walnut plan", 40)}` });
+    await record({ tool: "post_message", summary: `post a message in ${quoted("#walnut-plan", 60)} (made by an earlier step) with an image` });
+    await record({ tool: "emoji", summary: "delete the emoji <:walnutplan:900000000000000001>" });
+    await record({ tool: "emoji", summary: "add the emoji :walnutplan:" });
+    const outcome = await callAs(world, world.members.mod, "recent_actions", all);
+    expect(actions(outcome.data).map((row) => row.did)).toEqual([
+      "add an emoji",
+      "delete emoji 900000000000000001",
+      'post a message in "..." (made by an earlier step) with an image',
+      "save a tag",
+      `delete 3 messages containing "..." in <#${general.id}>, keeping the newest 2`,
+    ]);
+    expect(everything(outcome)).not.toContain("walnut");
+  });
+
+  it("shows the asker their own words only from a turn that read nobody else's", async () => {
+    const { mod } = world.members;
+    const { general } = world.channels;
+    const rename = (turnId: string | null, over: Partial<NewActionRow> = {}) => record({ tool: "rename_channel", requesterId: mod.id, turnId, summary: `rename <#${general.id}> to "loud place"`, targetIds: [general.id], ...over });
+    await rename(await turnOf(mod.id, false));
+    await rename("t0testturn");
+    await rename(await turnOf(mod.id, true));
+    await rename(await turnOf(mod.id));
+    await rename("t0nobodyknows");
+    await rename(null, { status: "failed", undo: null, error: 'There is already a channel called "loud place".' });
+    const rows = actions((await callAs(world, mod, "recent_actions", all, { turnId: "t0testturn" })).data);
+    const [whole, without] = [`rename <#${general.id}> to "loud place"`, `rename <#${general.id}> to "..."`];
+    expect(rows.map((row) => row.did)).toEqual([without, without, without, without, whole, whole]);
+    expect(rows[0]!.error).toBe('There is already a channel called "...".');
+  });
+
+  it("says what a step did before it stopped, and that its Undo is still there", async () => {
+    const { store, guild, members } = world;
+    const undo = { tool: "mass_role", data: null, summary: "take it back", fidelity: "partial" as const };
+    const half = await record({ tool: "mass_role", summary: "give a role to 3 members", status: "running", undo: null });
+    await store.actions.progress(half, guild.id, [members.member.id, members.vip.id]);
+    await store.actions.finish(half, guild.id, { status: "failed", error: "Discord stopped answering", resultSummary: null, undo, createdIds: [], snapshot: null });
+    const never = await record({ status: "failed", undo: null });
+    const rows = async () => actions((await callAs(world, members.mod, "recent_actions", all)).data);
+    const [second, first] = await rows();
+    expect(first).toMatchObject({ id: half, status: "failed", doneBeforeItStopped: 2, undo: "possible" });
+    expect(second).toMatchObject({ id: never, status: "failed" });
+    for (const key of ["undo", "doneBeforeItStopped", "lastUndoTry"]) expect(second).not.toHaveProperty(key);
+    expect(first).not.toHaveProperty("lastUndoTry");
+
+    // an Undo that didn't work can be tried again
+    await store.actions.claimUndo(guild.id, half, members.mod2.id);
+    expect((await rows())[1]).toMatchObject({ undo: "being undone" });
+    await store.actions.finishUndo(guild.id, half, false, "Changed since");
+    expect((await rows())[1]).toMatchObject({ undo: "possible", undoUntil: expect.any(String), lastUndoTry: "failed" });
+    await store.actions.claimUndo(guild.id, half, members.mod2.id);
+    await store.actions.finishUndo(guild.id, half, true, "undone");
+    expect((await rows())[1]).toMatchObject({ undo: "already undone" });
+    expect((await rows())[1]).not.toHaveProperty("lastUndoTry");
   });
 
   it("leaves out another person's action on a place that is gone", async () => {
@@ -271,5 +341,14 @@ describe("recent_actions", () => {
     expect(mod.data).toMatchObject({ total: 0, notShown: 1, actions: [] });
     expect(everything(mod)).not.toContain(world.places.lair.id);
     expect((await callAs(world, world.members.owner, "recent_actions", all)).sourceChannelIds).toContain(world.places.lair.id);
+  });
+
+  it("leaves out a step over many places when one it already did is hidden from the asker", async () => {
+    const { store, guild, channels, places, members } = world;
+    const many = await record({ tool: "lockdown", summary: "lock 2 channels", status: "running", undo: null, targetIds: [channels.general.id] });
+    await store.actions.progress(many, guild.id, [channels.general.id, places.lair.id]);
+    await store.actions.finish(many, guild.id, { status: "done", error: null, resultSummary: null, undo: null, createdIds: [], snapshot: null });
+    expect((await callAs(world, members.mod, "recent_actions", all)).data).toMatchObject({ total: 0, notShown: 1 });
+    expect((await callAs(world, members.owner, "recent_actions", all)).data).toMatchObject({ total: 1 });
   });
 });

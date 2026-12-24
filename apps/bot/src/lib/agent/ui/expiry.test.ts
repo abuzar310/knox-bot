@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
-import { createWorld, type World } from "../testing/fakes.js";
+import { createWorld, fakeTool, type World } from "../testing/fakes.js";
 import { approvalCard, doneBlock, rowsOf } from "./cards.js";
 import { sweepExpiredPlans } from "./expiry.js";
 import { resetSchedulerForTests } from "./scheduler.js";
@@ -19,7 +19,7 @@ afterEach(() => {
   clearAgentRuntimeForTests();
 });
 
-async function card(id: string, ttlMinutes: number) {
+async function card(id: string, ttlMinutes: number, tools = ["t"]) {
   const plan = await w.store.plans.create({
     id,
     guildId: w.guild.id,
@@ -27,7 +27,7 @@ async function card(id: string, ttlMinutes: number) {
     requesterId: w.members.mod.id,
     turnId: "turn1",
     instruction: "x",
-    steps: [{ step: 1, tool: "t", rawInput: {}, prepared: { input: {}, summary: "poke a", risk: "confirm", targets: [] }, why: "risk" }],
+    steps: tools.map((tool, i) => ({ step: i + 1, tool, rawInput: {}, prepared: { input: {}, summary: tool === "t" ? "poke a" : "keep my note", risk: "confirm", targets: [] }, why: "risk" })),
     tainted: false,
     taintSources: [],
     askedAt: 0,
@@ -63,6 +63,20 @@ describe("expired cards", () => {
     await card("old", -1);
     await sweepExpiredPlans(w.client);
     expect(w.discord.postsIn(w.channels.log.id)).toHaveLength(1);
+  });
+
+  it("are logged without the requester's own notes and reminders", async () => {
+    process.env.AI_LOG_EXPIRED = "on";
+    setAgentRuntime({ registry: createRegistry([fakeTool({ name: "fake_note", targetRule: "self_only" })], { env: {} }), store: w.store });
+    await card("own", -1, ["fake_note"]);
+    expect(await sweepExpiredPlans(w.client)).toBe(1);
+    expect(w.discord.postsIn(w.channels.log.id)).toEqual([]);
+    await card("both", -1, ["fake_note", "t"]);
+    await sweepExpiredPlans(w.client);
+    const logs = w.discord.postsIn(w.channels.log.id);
+    expect(logs).toHaveLength(1);
+    expect(logs[0].embeds[0].description).toContain("poke a");
+    expect(logs[0].embeds[0].description).not.toContain("my note");
   });
 
   it("survive a deleted message and a missing channel", async () => {

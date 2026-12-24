@@ -9,7 +9,7 @@ import { canPingRole, checkPostText, mentionsFor, requireChannelPerms } from "..
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
 import { channelKind, pendingTarget, resolveChannel, resolveMessage } from "../../resolve.js";
-import { label } from "../../sanitize.js";
+import { label, quoted } from "../../sanitize.js";
 import type { AgentTool, AttachmentRef, PermissionKey, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
 import { P, POST_KINDS, boundTextChannel, placeTarget, plural, postUndo, preparePostUndo, runPostUndo, type TextChannelLike } from "./shared.js";
 
@@ -30,7 +30,7 @@ type Place = { channel: TextChannelLike; target: TargetRef; where: string } | { 
 function pendingPlace(ctx: ToolContext, ref: string): Place | null {
   const name = ref.trim().replace(/^#/, "");
   for (const kind of ["channel", "thread"] as const) {
-    if (name && ctx.created.get(kind, name) === "pending") return { channel: null, target: pendingTarget(kind, name), where: `#${label(name, 60)} (made by an earlier step)` };
+    if (name && ctx.created.get(kind, name) === "pending") return { channel: null, target: pendingTarget(kind, name), where: `${quoted(`#${name}`, 60)} (made by an earlier step)` };
   }
   return null;
 }

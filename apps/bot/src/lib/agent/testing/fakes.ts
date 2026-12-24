@@ -337,9 +337,18 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     server.raw.channels.set(raw.id, raw);
     return raw;
   });
+  /** Discord changes no channel the bot can't see, and only what its permissions there allow; threads have rules of their own */
+  const mustHold = ({ server, raw }: { server: FakeServer; raw: Raw }, ...perms: PermissionKey[]) => {
+    const channel = server.guild.channels.cache.get(raw.id);
+    if (!channel || channel.isThread()) return;
+    const held = channel.permissionsFor(botId);
+    if (!held?.has("ViewChannel")) raise(50001, "Missing Access");
+    if (!held?.has(perms)) raise(50013, "Missing Permissions");
+  };
   def("GET", /^\/channels\/(\d+)$/, (_c, m) => channelOf(m[1]!).raw);
   def("PATCH", /^\/channels\/(\d+)$/, (c, m) => {
     const { raw } = channelOf(m[1]!);
+    mustHold(channelOf(m[1]!), "ManageChannels", ...(c.body?.permission_overwrites === undefined ? [] : (["ManageRoles"] as const)));
     const { archived, locked, ...rest } = c.body ?? {};
     Object.assign(raw, rest);
     if (raw.thread_metadata) Object.assign(raw.thread_metadata, archived === undefined ? {} : { archived }, locked === undefined ? {} : { locked });
@@ -347,23 +356,19 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
   });
   def("DELETE", /^\/channels\/(\d+)$/, (_c, m) => {
     const { server, raw } = channelOf(m[1]!);
+    mustHold({ server, raw }, "ManageChannels");
     server.raw.channels.delete(raw.id);
     return raw;
   });
-  /** Discord changes no overwrite in a channel the bot can't see */
-  const mustSee = ({ server, raw }: { server: FakeServer; raw: Raw }) => {
-    const channel = server.guild.channels.cache.get(raw.id);
-    if (channel && !channel.permissionsFor(botId)?.has("ViewChannel")) raise(50001, "Missing Access");
-  };
   def("PUT", /^\/channels\/(\d+)\/permissions\/(\d+)$/, (c, m) => {
     const { raw } = channelOf(m[1]!);
-    mustSee(channelOf(m[1]!));
+    mustHold(channelOf(m[1]!), "ManageRoles");
     raw.permission_overwrites = [...raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]), { id: m[2], type: c.body.type, allow: String(c.body.allow), deny: String(c.body.deny) }];
     internals.actions.ChannelUpdate.handle(raw);
   });
   def("DELETE", /^\/channels\/(\d+)\/permissions\/(\d+)$/, (_c, m) => {
     const { raw } = channelOf(m[1]!);
-    mustSee(channelOf(m[1]!));
+    mustHold(channelOf(m[1]!), "ManageRoles");
     raw.permission_overwrites = raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]);
     internals.actions.ChannelUpdate.handle(raw);
   });

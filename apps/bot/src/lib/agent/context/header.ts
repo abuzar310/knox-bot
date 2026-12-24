@@ -12,7 +12,7 @@ import type { PermissionRoleRow } from "../../../types.js";
 import { AGENT_LIMITS } from "../flags.js";
 import { MODERATION_POWERS, audienceCovers, nonStaffCanView } from "../gate.js";
 import { canView, channelKind } from "../resolve.js";
-import { oneLine } from "../sanitize.js";
+import { oneLine, quoted as inQuotes } from "../sanitize.js";
 import type { ActionRow, AgentStore, Asker, TurnEntry } from "../types.js";
 
 const MAX_CHANNELS = 60;
@@ -58,7 +58,7 @@ function isoWithOffset(d: Date): string {
 }
 
 /** a name staff gave something, as a one-line label in quotes */
-const quoted = (name: string): string => `"${oneLine(name, 100).replace(/"/g, "'")}"`;
+const quoted = (name: string): string => inQuotes(oneLine(name, 100));
 
 /** which channels carry a name a member chose: threads and forum posts, join-to-create rooms, ticket channels */
 async function memberNamedPlaces(client: KnoxClient, guildId: string, settings: GuildSettings): Promise<(channel: GuildBasedChannel) => boolean> {

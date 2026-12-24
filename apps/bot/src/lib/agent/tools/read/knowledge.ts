@@ -8,6 +8,7 @@ import { COMMAND_ALIASES } from "../../../command-aliases.js";
 import { ToolRefusal } from "../../errors.js";
 import { contextConfig, nonStaffCanView } from "../../gate.js";
 import { p, readTool, toolSchema } from "../../registry.js";
+import { quoted } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, ToolContext, UntrustedText } from "../../types.js";
 import { BOTH_MODES, Places, count, flat, found, lean, mayRead, openPlace, optional, staffTurn, tryDiscordRead } from "./common.js";
 
@@ -194,7 +195,7 @@ async function readWelcome(ctx: ToolContext): Promise<Kept["welcome"]> {
   const onboarding = await tryDiscordRead(ctx, "the onboarding questions", () => guild.fetchOnboarding());
   for (const prompt of onboarding?.enabled ? onboarding.prompts.values() : []) {
     const options = [...prompt.options.values()].slice(0, 15).map((option) => `${flat(option.title, 60)}${option.description ? ` (${flat(option.description, 100)})` : ""}${option.roles.size ? ` gives ${[...option.roles.keys()].map((id) => `<@&${id}>`).join(", ")}` : ""}`);
-    out.push({ text: `When joining, "${flat(prompt.title, 100)}": ${options.join("; ")}`.slice(0, 600), channelIds: [], about: "onboarding role roles choose pick start new customize" });
+    out.push({ text: `When joining, ${quoted(flat(prompt.title, 100))}: ${options.join("; ")}`.slice(0, 600), channelIds: [], about: "onboarding role roles choose pick start new customize" });
   }
   return out;
 }

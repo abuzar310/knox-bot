@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { discordError } from "../../testing/fakes.js";
 import { toolNamed, toolWorld, type ToolWorld } from "./testing/world.js";
 
 let w: ToolWorld;
@@ -49,10 +50,14 @@ describe("purge_messages", () => {
       say("pinned", { at: ago(9), pinned: true }),
       say("", { authorId: w.me.id, at: ago(8), components: [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: "zaru:plan:x" }] }] }),
       say("", { authorId: w.me.id, at: ago(7), embeds: [{ title: "Member banned", fields: [{ name: "Moderator", value: "x" }] }] }),
+      say("", { authorId: w.me.id, at: ago(7), embeds: [{ title: "You were warned", footer: { text: "Case #12" } }] }),
+      say("", { authorId: w.me.id, at: ago(7), embeds: [{ title: "ZARU AI did 2 things" }] }),
     ];
     say("hello", { at: ago(6) });
+    // what someone else writes doesn't become a log post by its looks
+    say("", { at: ago(6), embeds: [{ title: "ZARU AI did 2 things" }] });
     const step = await w.prepare("purge_messages", purge(), w.members.mod);
-    expect(step.prepared.count).toBe(1);
+    expect(step.prepared.count).toBe(2);
     await w.approve(step);
     expect(await w.left(general)).toEqual(stays);
   });
@@ -105,6 +110,25 @@ describe("purge_messages", () => {
     expect(await w.left(general)).toHaveLength(3);
   });
 
+  it("one message goes in a request of its own, with the audit reason too", async () => {
+    const id = say("only one");
+    expect(await w.run("purge_messages", purge(), w.members.mod)).toMatchObject({ ok: true, outcome: { data: { deleted: 1, bound: 1 } } });
+    expect(w.rest.writes(/\/messages\//)).toMatchObject([{ method: "DELETE", route: `/channels/${general}/messages/${id}`, reason: expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.mod.id} .* · purge$`)) }]);
+  });
+
+  it("says how many went when Discord refuses the rest", async () => {
+    for (let i = 0; i < 130; i++) say(`m${i}`, { at: ago(200 - i) });
+    const step = await w.prepare("purge_messages", purge({ count: 130 }), w.members.mod);
+    const bulk = /\/bulk-delete$/;
+    let sent = 0;
+    w.rest.on("POST", bulk, () => {
+      if (++sent > 1) throw discordError(50013, "Missing Permissions");
+    });
+    const ran = await w.approve(step);
+    expect(ran.outcome).toMatchObject({ ok: true, data: { deleted: 100, bound: 130 } });
+    expect(ran.line).toContain("30 not deleted: Discord refused the rest");
+  });
+
   it("goes past one page of 100", async () => {
     for (let i = 0; i < 130; i++) say(`m${i}`, { at: ago(200 - i) });
     const step = await w.prepare("purge_messages", purge({ count: 120 }), w.members.mod);
@@ -114,6 +138,9 @@ describe("purge_messages", () => {
     expect(ran.outcome!.data).toEqual({ deleted: 120, bound: 120 });
     expect(await w.left(general)).toHaveLength(10);
     expect(progress).toEqual(["Deleted 100/120 messages", "Deleted 120/120 messages"]);
+    const requests = w.rest.writes(/\/bulk-delete$/);
+    expect(requests.map((call) => call.body.messages.length)).toEqual([100, 20]);
+    for (const { reason } of requests) expect(reason).toMatch(new RegExp(`^ZARU AI · ${w.members.mod.id} .* · purge$`));
   });
 });
 

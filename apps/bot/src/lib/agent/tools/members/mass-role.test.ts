@@ -74,7 +74,8 @@ describe("mass_role", () => {
     const ran = await w.run("mass_role", mass({ joined_within_hours: 24 }), w.members.admin);
     const { id: _id, undoState: _state, undoExpiresAt: _expires, undoneBy: _by, undoneAt: _at, undoNote: _note, progressIds, snapshot: _snapshot, createdAt: _created, ...row } = ran.row!;
     expect([...progressIds].sort()).toEqual([first.id, last.id].sort());
-    const newer = await w.store.actions.record({ ...row, targetIds: [newbie], undo: null });
+    // also when it stopped half-way: whom it reached is what counts
+    const newer = await w.store.actions.record({ ...row, status: "failed", targetIds: [newbie], undo: null });
     await w.store.actions.progress(newer, w.guild.id, [last.id]);
     expect((await w.prepareUndo(ran, w.members.admin)).prepared.targets.map((t) => t.id)).toEqual([newbie, first.id]);
   });
@@ -131,6 +132,27 @@ describe("mass_role", () => {
     const ran = await w.approve(step);
     expect(ran.ok).toBe(false);
     expect(ran.line).toContain("changed since the card was made");
+    expect(holders()).toEqual([]);
+  });
+
+  it("Approve refuses when the role opens something else by then, also where the lines look the same", async () => {
+    w.home.setPerms(newbie, ["AttachFiles"]);
+    const refused = async (change: () => void) => {
+      const step = await w.prepare("mass_role", mass({ has_role: `<@&${w.roles.member.id}>` }), w.members.admin);
+      change();
+      const { effect } = (await w.prepare("mass_role", mass({ has_role: `<@&${w.roles.member.id}>` }), w.members.admin)).prepared;
+      expect(effect!.access).toEqual(step.prepared.effect!.access);
+      const ran = await w.approve(step);
+      expect(ran.ok).toBe(false);
+      expect(ran.line).toContain("isn't what the card showed");
+    };
+    // one more place, one place less: the lines count them and name the first few
+    await refused(() => {
+      w.home.setOverwrites(w.channels.voice.id, [{ id: newbie, deny: ["AttachFiles"] }]);
+      w.home.addChannel({ name: "another" });
+    });
+    // a way past another role's deny, which not everyone on the list has
+    await refused(() => w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.vip.id, deny: ["ReadMessageHistory"] }, { id: newbie, allow: ["ReadMessageHistory"] }]));
     expect(holders()).toEqual([]);
   });
 

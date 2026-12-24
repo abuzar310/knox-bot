@@ -85,6 +85,15 @@ describe("contexts", () => {
     expect(base.asker).toMatchObject({ userId: w.members.mod.id, rank: "mod", mode: "agent" });
   });
 
+  it("answers staff as anyone else where everyone only gets answers", async () => {
+    const base = (member: typeof w.members.mod, mode: "answer" | "agent") =>
+      contextBaseFor({ client: w.client, guild: w.guild, channel: w.channels.general, member, turnId: "t", instruction: "x", replyVisibility: "public", mode });
+    expect((await base(w.members.mod, "answer")).asker).toMatchObject({ rank: "mod", mode: "answer" });
+    // it takes away, and never adds
+    expect((await base(w.members.mod, "agent")).asker.mode).toBe("agent");
+    expect((await base(w.members.member, "agent")).asker.mode).toBe("answer");
+  });
+
   it("takes rank and mode from the live member, not from the snapshot", async () => {
     const base = await baseFor(w, w.members.mod);
     w.home.setRoles(w.members.mod.id, []);
@@ -281,6 +290,14 @@ describe("executeStep", () => {
     id = "b";
     const result = await executeStep({ tool: t, rawInput: p.rawInput, prepared: p.prepared, ctx, requesterId: ctx.member.id });
     expect(result.executed).toMatchObject({ ok: false, line: expect.stringContaining("something else") });
+  });
+
+  it("says who gained or lost what, on a step that worked", async () => {
+    const access = ["@everyone can now send messages in <#1>"];
+    const effect = stepEffect({ raises: true, access });
+    expect((await runNow(tool({ effect }))).executed).toMatchObject({ ok: true, access });
+    expect((await runNow(tool({ effect }, { execute: async () => ({ ok: false, summary: "Discord said no" }) }))).executed).not.toHaveProperty("access");
+    expect((await runNow(tool({}))).executed).not.toHaveProperty("access");
   });
 
   it("refuses an alarm change of a tainted plan, and tells the owner when one ran", async () => {

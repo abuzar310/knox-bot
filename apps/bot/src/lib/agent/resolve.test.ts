@@ -5,6 +5,7 @@ import {
   canRead,
   canView,
   channelKind,
+  isCaseOrLogEmbed,
   isFresh,
   isZaruCard,
   parsePendingTargetId,
@@ -391,6 +392,12 @@ describe("ZARU's own posts", () => {
     expect(await zaruPostRefusal(ctx, card)).toMatch(/cards or panels/);
     expect(await zaruPostRefusal(ctx, await own(w.channels.log.id))).toMatch(/log channels/);
     expect(await zaruPostRefusal(ctx, await own(undefined, { embeds: [{ type: "rich", title: "Ban", fields: [{ name: "Case", value: "#3" }] }] }))).toMatch(/case or log/);
+  });
+
+  it("tells a case or log post from any other embed", async () => {
+    const isLog = async (embed: object) => (await own(undefined, { embeds: [{ type: "rich", ...embed }] })).embeds.some(isCaseOrLogEmbed);
+    for (const embed of [{ fields: [{ name: "Moderator", value: "x" }] }, { footer: { text: "Case #12" } }, { title: "ZARU AI · 2 steps" }]) expect(await isLog(embed), JSON.stringify(embed)).toBe(true);
+    for (const embed of [{ title: "Rules" }, { title: "Just in case", footer: { text: "in any case" } }]) expect(await isLog(embed), JSON.stringify(embed)).toBe(false);
   });
 });
 

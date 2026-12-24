@@ -17,7 +17,7 @@ import { audienceCovers } from "./gate.js";
 import { checkAnswer, citedSources, collectUrls, rememberUrls, type Source } from "./output.js";
 import { jsonRoundTripProblems } from "./registry.js";
 import { agentRuntime } from "./runtime.js";
-import { cut, oneLine, untrustedBlock } from "./sanitize.js";
+import { cleanText, cut, oneLine, stripTrustedTags, untrustedBlock } from "./sanitize.js";
 import { createdRegistry, executeStep, makeToolContext, prepareCall } from "./step.js";
 import type {
   AgentMode,
@@ -58,6 +58,8 @@ const TOO_MANY_STEPS = "too many steps; ask for fewer at a time";
 const MAX_SOURCES = 10;
 /** the most text one tool result gives the model */
 const RESULT_TEXT_MAX = 24_000;
+/** untrusted text that people posted in a channel */
+const WRITTEN = new Set<UntrustedText["source"]>(["message", "search", "attachment", "embed", "forum_post"]);
 /** what a picture is counted as, in tokens */
 const IMAGE_TOKENS = 1_600;
 
@@ -502,13 +504,14 @@ class Turn {
     return !this.sensitive && !(this.mode === "agent" && this.spec.publicReply);
   }
 
-  private judgeAudience(outcome: Pick<ToolOutcome, "sensitive" | "sourceChannelIds">, isRead: boolean): void {
+  private judgeAudience(outcome: Pick<ToolOutcome, "sensitive" | "sourceChannelIds" | "untrusted" | "images">, isRead: boolean): void {
     if (this.sensitive || this.base.replyVisibility === "private") return;
     // staff-only unless it says otherwise; a write's result is only what its Done line says anyway
     const staffOnly = outcome.sensitive ?? (this.mode === "agent" && isRead);
+    const wrote = whatWasWritten(outcome);
     const narrower = (outcome.sourceChannelIds ?? []).some((id) => {
       const source: GuildBasedChannel | undefined = this.base.guild.channels.cache.get(id);
-      return !source || !audienceCovers(source, this.base.channel);
+      return !source || !audienceCovers(source, this.base.channel, wrote(id) ? "messages" : "place");
     });
     if (!narrower && !(staffOnly && this.spec.publicReply)) return;
     this.sensitive = true;
@@ -564,7 +567,7 @@ class Turn {
   private async runCalls(calls: readonly ToolUse[]): Promise<ToolResult[]> {
     const results = new Map<string, ToolResult>();
     const settle = (call: ToolUse, parts: string | ResultPart[], failed = false) => {
-      const content = typeof parts === "string" ? parts || "Done." : parts;
+      const content = typeof parts === "string" ? withoutTags(parts) || "Done." : parts;
       this.resultTokens += estimateTokens(content);
       results.set(call.id, { type: "tool_result", tool_use_id: call.id, content, ...(failed ? { is_error: true } : {}) });
     };
@@ -590,8 +593,8 @@ class Turn {
         settle(
           call,
           [
-            { type: "text", text: JSON.stringify({ INVALID_JSON: cut(JSON.stringify(call.input) ?? "", 2_000) }) },
-            { type: "text", text: `Fix the input and call ${tool.name} again: ${parsed.error.issues.slice(0, 8).map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}` },
+            { type: "text", text: JSON.stringify({ INVALID_JSON: cut(dataText(call.input), 2_000) }) },
+            { type: "text", text: withoutTags(`Fix the input and call ${tool.name} again: ${parsed.error.issues.slice(0, 8).map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}`) },
           ],
           true,
         );
@@ -639,7 +642,7 @@ class Turn {
 
   /** a refusal as the model reads it; what a name could have meant are other people's names */
   private refused(tool: AnyAgentTool, reason: string, candidates: ReadonlyArray<{ id: string; label: string }>): [ResultPart[], boolean] {
-    const parts: ResultPart[] = [{ type: "text", text: reason }];
+    const parts: ResultPart[] = [{ type: "text", text: withoutTags(reason) }];
     if (candidates.length) {
       const names: UntrustedText = { source: "names", text: candidates.map((c) => `${c.id} = ${oneLine(c.label, 120)}`).join("\n") };
       parts.push({ type: "text", text: untrustedBlock(names, this.spec.nonce) });
@@ -661,12 +664,12 @@ class Turn {
   /** what a finished tool gives the model, and what the turn learns from it */
   private take(outcome: ToolOutcome, isRead: boolean): [ResultPart[], boolean] {
     const parts: ResultPart[] = [];
-    const data = outcome.data === undefined ? "" : JSON.stringify(outcome.data);
+    const data = dataText(outcome.data);
     this.seeIds(outcome.summary);
-    if (data) this.seeIds(data);
+    if (data) this.seeIds(outcome.data);
     for (const made of outcome.created ?? []) this.seeIds(made.id);
     rememberUrls(this.seenUrls, ...collectUrls(outcome.summary), ...collectDataUrls(outcome.data));
-    parts.push({ type: "text", text: cut([outcome.summary, data].filter(Boolean).join("\n") || (outcome.ok ? "Done." : "It didn't work."), RESULT_TEXT_MAX) });
+    parts.push({ type: "text", text: cut([withoutTags(outcome.summary), data].filter(Boolean).join("\n") || (outcome.ok ? "Done." : "It didn't work."), RESULT_TEXT_MAX) });
     let room = RESULT_TEXT_MAX;
     for (const piece of outcome.untrusted ?? []) {
       this.taint(taintSourceOf(piece));
@@ -732,6 +735,7 @@ class Turn {
       const prepared = await prepareCall(tool, call.input, ctx);
       if (!prepared.ok) return this.refused(tool, prepared.error, prepared.candidates);
       this.seePrepared(prepared.prepared);
+      if (changesNothing(prepared.prepared)) return await this.look(tool, prepared.prepared, ctx);
 
       const why = this.queueReason(prepared.prepared);
       if (why) return this.queue(tool, prepared.rawInput, prepared.prepared, why, ctx);
@@ -757,6 +761,12 @@ class Turn {
     } catch (err) {
       return this.fromError(err, tool);
     }
+  }
+
+  /** the list action of a tool that can also write: a lookup, so it needs no card, no ledger row and no Done line */
+  private async look(tool: AnyAgentTool, prepared: Prepared, ctx: ToolContext): Promise<[ResultPart[] | string, boolean]> {
+    if (this.resultTokens >= this.spec.limits.maxToolResultTokens) return [TOO_MUCH_READ, true];
+    return this.take(await this.untilStopped(tool.execute(prepared, ctx)), true);
   }
 
   private queue(tool: AnyAgentTool, rawInput: JsonValue, prepared: Prepared, why: QueueReason, ctx: ToolContext): [string, boolean] {
@@ -901,6 +911,35 @@ function imageParts(image: ImageInput): ResultPart[] {
   const picture: ResultPart = { type: "image", source: { type: "base64", media_type: image.mediaType, data: image.base64 } };
   const note = oneLine(image.note, 200);
   return note ? [{ type: "text", text: note }, picture] : [picture];
+}
+
+/** the tools clean what they return themselves; this takes out any of ZARU's own context tags that still got through */
+function withoutTags(text: string): string {
+  // judged without characters nobody sees, which could hide a tag; a text without one stays exactly as it was
+  const clean = cleanText(text, Infinity);
+  const safe = stripTrustedTags(clean);
+  return safe === clean ? text : safe;
+}
+
+/** a tool's data as the model reads it, every text in it cleaned before JSON escapes its line breaks */
+function dataText(data: unknown): string {
+  if (data === undefined) return "";
+  return withoutTags(JSON.stringify(data, (_key, value: unknown) => (typeof value === "string" ? withoutTags(value) : value)) ?? "");
+}
+
+/** whether a result carries what was written in a channel, and not only the channel's name */
+function whatWasWritten(outcome: Pick<ToolOutcome, "untrusted" | "images">): (channelId: string) => boolean {
+  const pieces = outcome.untrusted ?? [];
+  // a search names its channels in the text, a picture names none: then every source counts
+  const all = !!outcome.images?.length || pieces.some((piece) => WRITTEN.has(piece.source));
+  const named = new Set(pieces.map((piece) => piece.channelId));
+  return (channelId) => all || named.has(channelId);
+}
+
+/** a step that touches nothing, whatever its tool could do otherwise */
+function changesNothing({ risk, effect, targets, count, creates, velocity, irreversible, text }: Prepared): boolean {
+  if (risk !== "low" || !effect || effect.fanout !== 0 || targets.length || count || creates?.length || velocity?.length || irreversible || text) return false;
+  return ![effect.grants, effect.lowers, effect.raises, effect.destroys, effect.punishes, effect.restores, effect.alarm].some(Boolean) && !effect.access.length;
 }
 
 /** web addresses anywhere in a tool's code-built data */

@@ -11,7 +11,7 @@ import { loadRecentChat } from "../../assistant/chat.js";
 import { aiReadSlot } from "../batch.js";
 import { canRead } from "../resolve.js";
 import { cleanText, newNonce, oneLine, stripTrustedTags, untrustedBlock } from "../sanitize.js";
-import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedText } from "../types.js";
+import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedSource, UntrustedText } from "../types.js";
 import { buildHeader } from "./header.js";
 import { imageBlocks } from "./images.js";
 import { readReplyChain, type ChainHop, type ReplyChain } from "./reply-chain.js";
@@ -51,9 +51,6 @@ export type ContentInput = {
 const REQUEST_MAX = 4_000;
 const MAX_NOTES = 10;
 const MAX_LESSONS = 20;
-
-/** the blocks this file writes, beside the tools' own */
-type ContextSource = "memory" | "replied_message" | "reply_chain" | "zaru_answer" | "recent_chat";
 
 const idsIn = (text: string): string[] => text.match(/(?<!\d)\d{17,20}(?!\d)/g) ?? [];
 
@@ -103,11 +100,10 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
 
   const taints = new Set<string>();
   const seen = new Set<string>();
-  const untrusted = (kind: ContextSource, u: Omit<UntrustedText, "source">, taint: string): string => {
+  const untrusted = (source: UntrustedSource, u: Omit<UntrustedText, "source">, taint: string): string => {
     taints.add(taint);
     for (const id of [u.authorId, u.channelId, u.messageId]) if (id) seen.add(id);
-    // core's list of sources covers the tools' blocks; these are the context's own
-    return untrustedBlock({ ...u, source: kind as UntrustedText["source"] }, nonce);
+    return untrustedBlock({ ...u, source }, nonce);
   };
 
   const chain: ReplyChain | null = message ? await readReplyChain({ message, channel, askerId: asker.userId, botId: client.user!.id, store }) : null;
@@ -191,6 +187,6 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
     // ZARU's own words to this same asker; the ids in them were Claude's to type, so they still need a lookup
     if (hop.kind === "zaru") return `you, earlier: ${ownWords(hop.text, REQUEST_MAX)}`;
     const { text, authorId, messageId } = hop;
-    return untrusted(hop.kind as ContextSource, { text, authorId, messageId }, hop.kind === "zaru_answer" ? "an earlier answer of mine" : `messages by <@${authorId}> in <#${channelId}>`);
+    return untrusted(hop.kind, { text, authorId, messageId }, hop.kind === "zaru_answer" ? "an earlier answer of mine" : `messages by <@${authorId}> in <#${channelId}>`);
   }
 }

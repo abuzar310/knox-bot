@@ -9,6 +9,22 @@ describe("phishing detection", () => {
       { host: "scam-nitro.gift", explicit: true },
       { host: "example.com", explicit: false },
     ]);
+    // bare or as a link, in either order, it is the same host
+    expect(extractHosts("example.com is at https://www.example.com/start, see also example.org")).toEqual([
+      { host: "example.com", explicit: true },
+      { host: "example.org", explicit: false },
+    ]);
+  });
+
+  it("reads runs of any length quickly, by the end that names the site", () => {
+    const start = performance.now();
+    const long = `${"a.".repeat(40_000)}scam-nitro.gift`;
+    expect(isListedHost(long, list)).toBe(true);
+    expect(isListedHost(`${"a.".repeat(40_000)}example.com`, list)).toBe(false);
+    expect(findPhishingHost(`see https://${long}/x`, list)?.reason).toBe("listed");
+    expect(extractHosts(`https://${long} ok`).map((h) => h.host.length <= 253 && h.explicit)).toEqual([true]);
+    expect(extractHosts(`${"a.".repeat(40_000)}!`)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1_000);
   });
 
   it("matches listed domains and their subdomains however they were typed", () => {

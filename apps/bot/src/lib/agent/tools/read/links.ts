@@ -7,7 +7,7 @@ import { aiReadSlot } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
 import { p, readTool, toolSchema } from "../../registry.js";
 import { discordCode } from "../../resolve.js";
-import { defangUrls } from "../../sanitize.js";
+import { defangUrls, quoted } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, ToolContext, ToolOutcome } from "../../types.js";
 import { BOTH_MODES, flat, found, iso, lean } from "./common.js";
 
@@ -93,7 +93,7 @@ async function inviteVerdict(ctx: ToolContext, code: string): Promise<ToolOutcom
       ? "That is an invite to this server."
       : `That is a Discord invite that works${target ? " and leads to another server; its name and size are in the untrusted part" : " and leads to a group chat"}. A real invite can still lead to a scam server: never scan a QR code or enter a password there.`,
     data: lean({ verdict: "invite", works: true, leadsHere: here, serverMade: target ? iso(target.createdTimestamp) : undefined, verifiedOrPartnered: target ? target.verified || target.partnered : undefined, expires: iso(invite.expiresTimestamp) }),
-    untrusted: target && !here ? [{ source: "other", text: `the invite leads to the server "${flat(target.name, 100)}"${members === null ? "" : ` with about ${members} members`}` }] : [],
+    untrusted: target && !here ? [{ source: "other", text: `the invite leads to the server ${quoted(flat(target.name, 100))}${members === null ? "" : ` with about ${members} members`}` }] : [],
     open: true,
   });
 }

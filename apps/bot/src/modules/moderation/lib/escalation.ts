@@ -8,8 +8,17 @@ import type { KnoxClient } from "../../../client.js";
 import { createCase } from "./cases.js";
 import { logLine, notifyTarget, protectedBlock } from "./modlog.js";
 
-/** returns a short note to append to the warn reply, or null when nothing was triggered */
-export async function applyWarnEscalation(client: KnoxClient, guild: Guild, member: GuildMember | null, settings: GuildSettings): Promise<string | null> {
+/**
+ * Returns a short note to append to the warn reply, or null when nothing was triggered. With `auditTag`, the reason in
+ * Discord's audit log starts with it; the member's DM and the case keep the plain reason.
+ */
+export async function applyWarnEscalation(
+  client: KnoxClient,
+  guild: Guild,
+  member: GuildMember | null,
+  settings: GuildSettings,
+  auditTag?: string,
+): Promise<string | null> {
   const mod = settings.moderation;
   if (!mod.warnEscalation || !member) return null;
 
@@ -30,23 +39,24 @@ export async function applyWarnEscalation(client: KnoxClient, guild: Guild, memb
   }
 
   const reason = `Auto: reached ${count} warns in ${mod.warnWindowDays} days`;
+  const auditReason = auditTag ? `${auditTag} · ${reason}` : reason;
   const by = client.user?.id ?? "knox";
   try {
     if (action === "ban") {
       if (!member.bannable) return `· reached ${count} warns but I couldn't auto-ban (their role is above mine)`;
       await notifyTarget(member.user, guild, "banned", reason);
-      await member.ban({ reason });
+      await member.ban({ reason: auditReason });
       await createCase(client.db, { guildId: guild.id, type: "ban", targetId: member.id, moderatorId: by, reason });
     } else if (action === "kick") {
       if (!member.kickable) return `· reached ${count} warns but I couldn't auto-kick (their role is above mine)`;
       await notifyTarget(member.user, guild, "kicked", reason);
-      await member.kick(reason);
+      await member.kick(auditReason);
       await createCase(client.db, { guildId: guild.id, type: "kick", targetId: member.id, moderatorId: by, reason });
     } else {
       if (!member.moderatable) return `· reached ${count} warns but I couldn't auto-mute (their role is above mine)`;
       const ms = mod.warnMuteMinutes * 60_000;
       await notifyTarget(member.user, guild, "timed out", reason, ms);
-      await member.timeout(ms, reason);
+      await member.timeout(ms, auditReason);
       await createCase(client.db, { guildId: guild.id, type: "mute", targetId: member.id, moderatorId: by, reason, durationMs: ms, active: true });
     }
   } catch {

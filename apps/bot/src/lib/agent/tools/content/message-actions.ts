@@ -9,7 +9,7 @@ import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { discordCode, resolveMessage, targetOf } from "../../resolve.js";
 import type { AgentTool, JsonObject, PermissionKey, Prepared, ToolContext, ToolOutcome } from "../../types.js";
-import { RESTORES, boundMessage, boundTextChannel, changedSince, readUndo, requireLatest } from "./shared.js";
+import { RESTORES, boundMessage, boundTextChannel, driftSince, readUndo, requireLatest } from "./shared.js";
 
 const ACTIONS = ["pin", "unpin", "publish", "react", "unreact", "end_poll"] as const;
 type MessageActionName = (typeof ACTIONS)[number];
@@ -190,7 +190,7 @@ export const messageAction: AgentTool<MessageActionInput, MessageActionPlan> = {
     await requireChannelPerms(ctx, channel, ASKER_PERMS[plan.action], "asker");
     await requireChannelPerms(ctx, channel, botPerms(plan.action, message, ctx.me.id), "bot");
     const problem = already(plan.action, message, plan.emoji, ctx.me.id);
-    if (problem) throw changedSince(problem.replace(/\.$/, "").replace(/^That/, "that").replace(/^This/, "this"));
+    if (problem) throw driftSince(problem.replace(/\.$/, "").replace(/^That/, "that").replace(/^This/, "this"));
     await requireLatest(ctx, [plan.messageId]);
     return { input: plan as JsonObject, summary: `${DO[plan.action]} message ${plan.messageId} in <#${plan.channelId}>`, risk: "low", targets: [targetOf(message)], effect: RESTORES() };
   },

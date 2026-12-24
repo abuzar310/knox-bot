@@ -467,7 +467,8 @@ function requireChannelPowers(ctx: ToolContext, role: Role, to: GuildMember | "a
 }
 
 /**
- * A role being given: never managed, above the asker or ZARU; rank-mapped and protected roles only by the guild owner;
+ * A role being given: never managed, above the asker or ZARU; rank-mapped and protected roles only by the guild owner,
+ * to one member at a time;
  * a self-grant only for roles the server's own self-role panels offer; the asker holds every permission it carries, on
  * the server and in single channels;
  * automatic grants (auto role, verify role, everyone at once) must also pass roleGrantProblem.
@@ -475,19 +476,22 @@ function requireChannelPowers(ctx: ToolContext, role: Role, to: GuildMember | "a
 export function requireGrantable(ctx: ToolContext, role: Role, to: GuildMember | "automatic" | "many"): void {
   requireRoleInReach(ctx, role);
   const isOwner = ctx.member.id === ctx.guild.ownerId;
-  if (!isOwner) {
+  const inBulk = typeof to === "string";
+  if (!isOwner || inBulk) {
     const config = contextConfig(ctx);
     if (!config || isConfigUnknown(config.rows)) throw new ToolRefusal("settings_loading", SETTINGS_LOADING_REASON);
     const mapped = config.rows.find((row) => row.roleId === role.id);
-    if (mapped) throw new ToolRefusal("protected", `<@&${role.id}> is mapped to ZARU rank **${mapped.rank}**, so only the server owner can give it.`);
-    if (ctx.settings.features.protectedRoleIds.includes(role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is a protected role, so only the server owner can give it.`);
-    if (typeof to === "object" && to.id === ctx.member.id && !selfRolePanelRoleIds(ctx).has(role.id)) {
-      throw new ToolRefusal("asker_permission", "You can only give yourself roles the server's self-role panels offer.");
-    }
+    // the owner may give a staff role to someone, but nobody hands one to everyone who joins or fits a filter
+    const who = inBulk ? "ZARU won't hand it out automatically" : "only the server owner can give it";
+    if (mapped) throw new ToolRefusal("protected", `<@&${role.id}> is mapped to ZARU rank **${mapped.rank}**, so ${who}.`);
+    if (ctx.settings.features.protectedRoleIds.includes(role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is a protected role, so ${who}.`);
+  }
+  if (!isOwner && !inBulk && to.id === ctx.member.id && !selfRolePanelRoleIds(ctx).has(role.id)) {
+    throw new ToolRefusal("asker_permission", "You can only give yourself roles the server's self-role panels offer.");
   }
   requireHoldsPerms(ctx, role.permissions.bitfield);
   if (!isOwner) requireChannelPowers(ctx, role, to);
-  if (to === "automatic" || to === "many") {
+  if (inBulk) {
     const problem = roleGrantProblem(role);
     if (problem) throw new ToolRefusal("protected", `ZARU won't hand out <@&${role.id}> automatically: ${problem}.`);
   }

@@ -372,6 +372,21 @@ describe("requireGrantable", () => {
     for (const to of ["automatic", "many"] as const) expectCode(refusal(() => requireGrantable(owner, strong, to)), "protected", /automatically/);
     expect(() => requireGrantable(owner, w.roles.vip, "automatic")).not.toThrow();
   });
+
+  it("never hands out a staff or protected role automatically, whoever asks", async () => {
+    // a rank-mapped role without any power of its own
+    w.home.mapRank(w.roles.member.id, "mod");
+    w.settings.features.protectedRoleIds = [w.roles.vip.id];
+    for (const role of [w.roles.member, w.roles.vip]) {
+      for (const to of ["automatic", "many"] as const) for (const who of [owner, mod]) expectCode(refusal(() => requireGrantable(who, role, to)), "protected", /automatically/);
+      expect(() => requireGrantable(owner, role, w.members.bot)).not.toThrow();
+    }
+    // while ZARU doesn't know the staff roles, it can't tell
+    w.home.setConfig({ permissionRows: markConfigUnknown([]) });
+    const late = await contextFor(w, w.members.owner);
+    expectCode(refusal(() => requireGrantable(late, w.roles.vip, "many")), "settings_loading");
+    expect(() => requireGrantable(late, w.roles.vip, w.members.bot)).not.toThrow();
+  });
 });
 
 describe("audiences", () => {

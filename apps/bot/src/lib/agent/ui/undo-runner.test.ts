@@ -7,13 +7,13 @@ import { createRegistry, jsonRoundTripProblems, validateToolDefinition } from ".
 import { resetRestGuardForTests } from "../rest-guard.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { executeStep, prepareCall } from "../step.js";
-import { contextFor, createWorld, fakeTool, type World } from "../testing/fakes.js";
+import { baseFor, contextFor, createWorld, fakeTool, type World } from "../testing/fakes.js";
 import type { ActionRow, JsonValue, Prepared, RiskClass, VelocityCharge } from "../types.js";
 import { requireNoNewerAction } from "../undo-kit.js";
 import { doneBlock, resultCard, rowsOf } from "./cards.js";
 import { approvePlan } from "./plan-runner.js";
 import { resetSchedulerForTests } from "./scheduler.js";
-import { pressUndo, type UndoScope } from "./undo-runner.js";
+import { pressUndo, runUndo, type UndoScope } from "./undo-runner.js";
 import { UNDO_TOOLS } from "./undo-tools.js";
 
 let w: World;
@@ -25,6 +25,8 @@ let risks: Record<string, RiskClass>;
 let charge: VelocityCharge[];
 /** what else the reverse of a thing says on a card */
 let extras: Record<string, Partial<Prepared>>;
+/** what its tool says instead when it can't be put back */
+let refusals: Record<string, string>;
 const [undoRecent] = UNDO_TOOLS;
 
 type Change = { id: string; before: number; after: number };
@@ -32,6 +34,7 @@ const setTool = fakeTool({
   name: "fake_set",
   prepareUndo: async (data, ctx) => {
     const { id, before, after } = data as Change;
+    if (refusals[id]) throw new ToolRefusal("drift", refusals[id]!);
     if (state.get(id) !== after) throw new ToolRefusal("drift", `Changed since: ${id} is ${state.get(id)} now.`);
     // as the real tools do: a newer action on the same thing refuses the undo
     const row = (await ctx.store.actions.get(ctx.guild.id, ctx.undoOf!))!;
@@ -54,6 +57,7 @@ beforeEach(() => {
   risks = {};
   charge = [];
   extras = {};
+  refusals = {};
   resetRestGuardForTests();
   resetBatchStateForTests();
   resetSchedulerForTests();
@@ -66,7 +70,7 @@ afterEach(() => {
 });
 
 /** ZARU set something for someone, as the ledger has it */
-async function did(id: string, over: { by?: GuildMember; step?: number; turnId?: string; planId?: string; undo?: boolean; ttlHours?: number; on?: GuildMember } = {}): Promise<ActionRow> {
+async function did(id: string, over: { by?: GuildMember; step?: number; turnId?: string; planId?: string; undo?: boolean; ttlHours?: number; on?: GuildMember; at?: string; also?: string; made?: string; tool?: string } = {}): Promise<ActionRow> {
   const before = state.get(id) ?? 0;
   const change: Change = { id, before, after: before + 1 };
   state.set(id, change.after);
@@ -76,7 +80,7 @@ async function did(id: string, over: { by?: GuildMember; step?: number; turnId?:
     turnId: over.turnId ?? "turn1",
     planId: over.planId ?? null,
     step: over.step ?? 1,
-    tool: "fake_set",
+    tool: over.tool ?? "fake_set",
     requesterId: (over.by ?? w.members.mod).id,
     approverId: null,
     input: { id },
@@ -87,11 +91,11 @@ async function did(id: string, over: { by?: GuildMember; step?: number; turnId?:
     resultSummary: null,
     undo: null,
     auditReason: "x",
-    targetIds: [over.on?.id ?? id],
+    targetIds: over.made ? [] : [over.on?.id ?? over.at ?? id, ...(over.also ? [over.also] : [])],
     createdIds: [],
   });
-  const undo = over.undo === false ? null : { tool: "fake_set", data: change as unknown as JsonValue, summary: `set ${id} back`, fidelity: "full" as const, ...(over.ttlHours === undefined ? {} : { ttlHours: over.ttlHours }) };
-  await w.store.actions.finish(actionId, w.guild.id, { status: "done", error: null, resultSummary: "ok", undo, createdIds: [], snapshot: null });
+  const undo = over.undo === false ? null : { tool: over.tool ?? "fake_set", data: change as unknown as JsonValue, summary: `set ${id} back`, fidelity: "full" as const, ...(over.ttlHours === undefined ? {} : { ttlHours: over.ttlHours }) };
+  await w.store.actions.finish(actionId, w.guild.id, { status: "done", error: null, resultSummary: "ok", undo, createdIds: over.made ? [over.made] : [], snapshot: null });
   return (await w.store.actions.get(w.guild.id, actionId))!;
 }
 /** the answer that did it, with its Done block and Undo */
@@ -197,8 +201,42 @@ describe("the Undo button", () => {
     const message = await doneMessage([await did("a")]);
     const said = await Promise.all([press(w.members.mod, message, TURN), press(w.members.mod, message, TURN)]);
     expect(undone).toEqual(["a"]);
-    expect(said.filter((s) => s.includes("Undone"))).toHaveLength(1);
+    expect(said.sort()).toEqual(["It was already undone, or its Undo has expired.", "↩️ Undone: set a back to 0."]);
     expect(await press(w.members.mod, message, TURN)).toMatch(/already undone/);
+  });
+
+  it("takes the Undo only once it runs, so one that is refused can be tried again", async () => {
+    const row = await did("a");
+    const message = await doneMessage([row]);
+    const claim = vi.spyOn(w.store.actions, "claimUndo");
+    const hold = await w.store.holds.add({ guildId: w.guild.id, userId: w.members.mod.id, reason: "burst" });
+    expect(await press(w.members.mod, message, TURN)).toMatch(/^Your AI actions are paused since/);
+    await w.store.holds.lift(w.guild.id, hold.id, w.guild.ownerId);
+    // someone changes it between the press and the step's turn
+    const real = setTool.prepareUndo!;
+    const prepareUndo = vi.spyOn(setTool, "prepareUndo").mockImplementationOnce(async (data, ctx) => {
+      const prepared = await real(data, ctx);
+      state.set("a", 99);
+      return prepared;
+    });
+    expect(await press(w.members.mod, message, TURN)).toBe("Changed since: a is 99 now.");
+    prepareUndo.mockRestore();
+    expect(claim).not.toHaveBeenCalled();
+    expect(await w.store.actions.get(w.guild.id, row.id)).toMatchObject({ undoState: "available", undoneBy: null });
+
+    state.set("a", 1);
+    expect(await press(w.members.mod, message, TURN)).toBe("↩️ Undone: set a back to 0.");
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(await w.store.actions.get(w.guild.id, row.id)).toMatchObject({ undoState: "done", undoNote: "set a back to 0" });
+  });
+
+  it("offers it again when putting it back failed", async () => {
+    const row = await did("a");
+    const message = await doneMessage([row]);
+    vi.spyOn(setTool, "undo").mockRejectedValueOnce(new ToolRefusal("bot_permission", "ZARU lacks Manage Roles."));
+    expect(await press(w.members.mod, message, TURN)).toBe("ZARU lacks Manage Roles.");
+    expect(await w.store.actions.get(w.guild.id, row.id)).toMatchObject({ undoState: "available", undoneBy: null });
+    expect(await press(w.members.mod, message, TURN)).toMatch(/^↩️ Undone/);
   });
 
   it("says it expired after 24 hours and takes the button away", async () => {
@@ -240,6 +278,74 @@ describe("the Undo button", () => {
     expect(undone).toEqual(["c"]);
     const steps = cardsIn()[0].embeds[0].description.match(/^\d\. .*$/gm);
     expect(steps).toEqual([`1. ⛔ set b back to 0 · undoes action #${rows[1]!.id}`, `2. 🔶 set a back to 0 · undoes action #${rows[0]!.id}`]);
+  });
+
+  describe("an older step on the same thing as a newer one on the card", () => {
+    const first = (row: ActionRow) => `a newer step here (action #${row.id}) touches the same thing and must be undone first; ask again after that`;
+
+    it("says which one goes first, not that someone changed it", async () => {
+      risks = { a: "confirm" };
+      const rows = [await did("a"), await did("a", { step: 2 })];
+      const said = await press(w.members.mod, await doneMessage(rows), TURN);
+      expect(said).toContain(`Skipped: set a (action #${rows[0]!.id}): ${first(rows[1]!)}.`);
+      const text: string = cardsIn()[0].embeds[0].description;
+      expect(text).toContain(`Left out: set a (action #${rows[0]!.id}): ${first(rows[1]!)}`);
+      expect(said + text).not.toContain("Changed since");
+      // and it is so: once the card ran, the older one can be undone
+      await approve(w.members.mod, cardsIn()[0]);
+      expect(state.get("a")).toBe(1);
+      await press(w.members.mod, await doneMessage(rows), TURN);
+      await approve(w.members.mod, cardsIn().at(-1));
+      expect(state.get("a")).toBe(0);
+    });
+
+    it("also when they changed different sides of one member, and keeps what the tool says otherwise", async () => {
+      risks = { "their nickname": "confirm" };
+      refusals = { "their role": "They don't have it any more." };
+      const on = w.members.member;
+      const rows = [await did("their role", { on }), await did("their color", { on, step: 2 }), await did("their nickname", { on, step: 3 })];
+      const said = await press(w.members.mod, await doneMessage(rows), TURN);
+      expect(said).toContain(`set their color (action #${rows[1]!.id}): ${first(rows[2]!)}`);
+      expect(said).toContain(`set their role (action #${rows[0]!.id}): They don't have it any more; a newer step here (action #${rows[2]!.id}) touches the same thing, so this may change once that one is undone.`);
+    });
+
+    it("promises nothing for an older one whose Undo is gone", async () => {
+      risks = { "their nickname": "confirm" };
+      const on = w.members.member;
+      const rows = [await did("their color", { on, ttlHours: -1 }), await did("their nickname", { on, step: 2 })];
+      const report = await runUndo({ actions: rows, base: await baseFor(w, w.members.mod), presserId: w.members.mod.id, store: w.store, signal: new AbortController().signal, mode: "run", instruction: "undo" });
+      expect(report.skipped).toEqual([{ action: rows[0], reason: "Undo has expired for this." }]);
+    });
+
+    it("knows a thing an older step made by its id", async () => {
+      risks = { "its color": "confirm" };
+      refusals = { "the new role": "Changed since: it isn't the way ZARU made it any more." };
+      const role = w.roles.member.id;
+      const made = await did("the new role", { made: role });
+      const colored = await did("its color", { at: role, step: 2 });
+      const said = await press(w.members.mod, await doneMessage([made, colored]), TURN);
+      expect(said).toContain(`set the new role (action #${made.id}): ${first(colored)}`);
+    });
+
+    it("also when the newer one touched only a part of what the older one did", async () => {
+      risks = { "their nickname": "confirm" };
+      const on = w.members.member;
+      const both = await did("two roles", { on, also: w.members.mod2.id });
+      const one = await did("their nickname", { on, step: 2 });
+      const said = await press(w.members.mod, await doneMessage([both, one]), TURN);
+      expect(said).toContain(`set two roles (action #${both.id}): ${first(one)}`);
+    });
+
+    it("leaves it at changed since when the newer action isn't one of these, or is on something else", async () => {
+      risks = { b: "confirm" };
+      const on = w.members.member;
+      const rows = [await did("their color", { on }), await did("a"), await did("b", { step: 2 })];
+      const theirs = await did("their nickname", { on, by: w.members.mod2, turnId: "turn2" });
+      state.set("a", 99);
+      const said = await press(w.members.mod, await doneMessage(rows), TURN);
+      expect(said).toContain(`set their color (action #${rows[0]!.id}): Changed since: a newer ZARU action (#${theirs.id}) touched it`);
+      expect(said).toContain(`set a (action #${rows[1]!.id}): Changed since: a is 99 now`);
+    });
   });
 
   describe("when the card can't be kept", () => {
@@ -319,6 +425,24 @@ describe("the Undo button", () => {
   });
 });
 
+describe("a member's own notes and reminders", () => {
+  const noteTool = fakeTool({ ...setTool, name: "fake_note", targetRule: "self_only" });
+
+  it("are undone without a word in the mod log", async () => {
+    setAgentRuntime({ registry: createRegistry([setTool, noteTool], { env: {} }), store: w.store });
+    const note = await did("my note", { tool: "fake_note" });
+    expect(await press(w.members.mod, await doneMessage([note]), TURN)).toBe("↩️ Undone: set my note back to 0.");
+    expect(w.discord.postsIn(w.channels.log.id)).toEqual([]);
+
+    const both = [await did("my note", { tool: "fake_note" }), await did("a", { step: 2 })];
+    await press(w.members.mod, await doneMessage(both), TURN);
+    const logs = w.discord.postsIn(w.channels.log.id);
+    expect(logs).toHaveLength(1);
+    expect(logs[0].embeds[0].description).toContain("set a back to 0");
+    expect(logs[0].embeds[0].description).not.toContain("my note");
+  });
+});
+
 describe("undo_recent", () => {
   const args = (over: Record<string, unknown> = {}) => ({ scope: "last", action_id: 0, requester: "", hours: 0, ...over });
   async function run(member: GuildMember, input: Record<string, unknown>, tainted = false) {
@@ -356,6 +480,41 @@ describe("undo_recent", () => {
     expect(undone).toEqual(["b", "a"]);
   });
 
+  it("turn: puts back in turn what the request changed twice, as the button does", async () => {
+    const [older] = [await did("a"), await did("a", { step: 2 }), await did("b", { step: 3 })];
+    const { prepared, step } = await run(w.members.mod, { scope: "turn" });
+    expect(undone).toEqual(["b", "a", "a"]);
+    expect(state.get("a")).toBe(0);
+    expect(step!.outcome!.summary).toBe("↩️ Undone: set b back to 0; set a back to 1; set a back to 0.");
+    expect((await w.store.actions.get(w.guild.id, older!.id))!.undoState).toBe("done");
+    // were this step on a card, the card would say what stays
+    expect(prepared!.warnings).toEqual([expect.stringMatching(/^Not undone: set a \(action #\d+\): a newer step here \(action #\d+\) touches the same thing and must be undone first/)]);
+  });
+
+  it("turn: an older one that needs an OK by then stays, and so does what a card left out", async () => {
+    const rows = [await did("a"), await did("a", { step: 2 })];
+    const real = setTool.prepareUndo!;
+    const prepareUndo = vi.spyOn(setTool, "prepareUndo").mockImplementation(async (data, ctx) => {
+      const prepared = await real(data, ctx);
+      return ctx.undoOf === rows[0]!.id ? { ...prepared, risk: "confirm" as const, effect: stepEffect({ punishes: true }) } : prepared;
+    });
+    const { step } = await run(w.members.mod, { scope: "turn" });
+    prepareUndo.mockRestore();
+    expect(undone).toEqual(["a"]);
+    expect(step!.outcome!.summary).toContain(`Skipped: set a (action #${rows[0]!.id}): it needs your OK on a card now; ask for it again.`);
+
+    // the same request, waiting on the turn's card: only what the card showed
+    await did("c", { turnId: "turn3" });
+    await did("c", { turnId: "turn3", step: 2 });
+    const ctx = await contextFor(w, w.members.mod, { planId: "plan1", tainted: true });
+    const made = await prepareCall(undoRecent!, args({ scope: "turn" }), ctx);
+    if (!made.ok) throw new Error(made.error);
+    undone = [];
+    await executeStep({ tool: undoRecent!, rawInput: made.rawInput, prepared: made.prepared, ctx, requesterId: w.members.mod.id });
+    expect(undone).toEqual(["c"]);
+    expect(state.get("c")).toBe(1);
+  });
+
   it("action: by number, only on this server and only when allowed", async () => {
     const row = await did("a", { by: w.members.admin });
     expect((await run(w.members.mod, { scope: "action", action_id: row.id })).refused).toBe(`Only <@${w.members.admin.id}>, or someone of higher rank, can undo that.`);
@@ -371,6 +530,40 @@ describe("undo_recent", () => {
     // an immediate run refuses a confirm step: it belongs on the card
     expect(step!.riskRose).toBe(true);
     expect(undone).toEqual([]);
+  });
+
+  describe("a reverse that switches off an alarm", () => {
+    const alerts = () => w.discord.postsIn(w.channels.log.id).filter((post) => post.embeds[0].title === "⚠️ ZARU AI changed an alarm");
+    beforeEach(() => {
+      risks = { "the phishing filter": "confirm" };
+      extras = { "the phishing filter": { effect: stepEffect({ lowers: true, alarm: true, restores: true }) } };
+    });
+
+    it("gets a card of its own, and the owner hears of it once", async () => {
+      const row = await did("the phishing filter");
+      const { prepared, step } = await run(w.members.mod, {});
+      expect(prepared).toMatchObject({ risk: "low", summary: "post one card for undoing 1 step, newest first" });
+      expect(step!.executed.ok).toBe(true);
+      expect(undone).toEqual([]);
+      const text: string = cardsIn()[0].embeds[0].description;
+      expect(text).toContain(`1. ⛔ set the phishing filter back to 0 · undoes action #${row.id}`);
+      expect(text).toContain("switches off or moves an alarm");
+      expect(alerts()).toEqual([]);
+      await approve(w.members.mod, cardsIn()[0]);
+      expect(undone).toEqual(["the phishing filter"]);
+      expect(alerts()).toHaveLength(1);
+      expect(w.discord.dmsTo(w.guild.ownerId)).toHaveLength(1);
+    });
+
+    it("window: stays off the card of a conversation that read others' text", async () => {
+      const rows = [await did("a"), await did("the phishing filter")];
+      await run(w.members.admin, { scope: "window", requester: `<@${w.members.mod.id}>`, hours: 6 }, true);
+      const text: string = cardsIn()[0].embeds[0].description;
+      expect(text.match(/^\d\. .*$/gm)).toEqual([`1. 🔶 set a back to 0 · undoes action #${rows[0]!.id}`]);
+      expect(text).toContain(`Left out: set the phishing filter (action #${rows[1]!.id}): it switches off or moves an alarm, and I read other people's text in this conversation; ask again in a new message`);
+      await approve(w.members.admin, cardsIn()[0]);
+      expect(undone).toEqual(["a"]);
+    });
   });
 
   it("window: one card with a mod's actions of the last hours, newest first, naming what stays", async () => {
@@ -551,6 +744,40 @@ describe("undo_recent", () => {
       extras = { a: { effect: stepEffect({ grants: true, access: gains(12) }) } };
       expect((await go()).executed.ok).toBe(true);
       expect(undone).toEqual(["a"]);
+    });
+
+    describe("what they give, where the lines leave it out", () => {
+      const giving = (gains: string) => ({ effect: stepEffect({ grants: true, access: ["@everyone and 40 more"], gains }) });
+      async function queued() {
+        risks = { a: "confirm", b: "confirm" };
+        extras = { a: giving("aaaa"), b: giving("bbbb") };
+        const rows = [await did("a"), await did("b", { step: 2 })];
+        const ctx = await contextFor(w, w.members.mod);
+        const made = await prepareCall(undoRecent!, args({ scope: "turn" }), ctx);
+        if (!made.ok) throw new Error(made.error);
+        expect(jsonRoundTripProblems(made.prepared)).toEqual([]);
+        for (const [i, gains] of [[1, "bbbb"], [0, "aaaa"]] as const) expect(made.prepared.effect!.gains).toContain(`${rows[i]!.id}:${gains}`);
+        return () => executeStep({ tool: undoRecent!, rawInput: made.rawInput, prepared: made.prepared, ctx, requesterId: w.members.mod.id, queuedRisk: "confirm" });
+      }
+
+      it("is refused when one of them would give something else than the card showed", async () => {
+        const go = await queued();
+        extras = { a: giving("cccc"), b: giving("bbbb") };
+        expect((await go()).executed.line).toMatch(/the access it gives isn't what the card showed/);
+        expect(undone).toEqual([]);
+        extras = { a: giving("aaaa"), b: giving("bbbb") };
+        expect((await go()).executed.ok).toBe(true);
+        expect(undone).toEqual(["b", "a"]);
+      });
+
+      it("still undoes the rest when one of them can't be undone any more", async () => {
+        const go = await queued();
+        state.set("b", 99);
+        const { executed, outcome } = await go();
+        expect(executed.ok).toBe(true);
+        expect(undone).toEqual(["a"]);
+        expect(outcome!.summary).toContain("Changed since: b is 99 now");
+      });
     });
 
     it("counts the warnings and the steps left out that one step can't show", async () => {

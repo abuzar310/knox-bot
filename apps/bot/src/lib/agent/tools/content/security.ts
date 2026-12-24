@@ -9,11 +9,11 @@ import { MAX_LOCKDOWN_CHANNELS, lockdownGuild, openChannels } from "../../../../
 import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, commandFamily } from "../../gate.js";
-import { stepEffect, zaruLogChannelIds } from "../../policy.js";
+import { logChannelReached, stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { oneLine } from "../../sanitize.js";
 import type { AgentTool, JsonObject, PermissionKey, Prepared, TargetRef, ToolContext, ToolOutcome, UndoPlan } from "../../types.js";
-import { changedSince, legacy, plural, readUndo, requireLatest, requireServerPerms, settingTarget, stamp } from "./shared.js";
+import { driftSince, legacy, plural, readUndo, requireLatest, requireServerPerms, settingTarget, shortHash, stamp } from "./shared.js";
 
 const ACTIONS = ["lockdown", "end_lockdown", "raid_mode_on", "raid_mode_off", "pause_invites", "resume_invites", "pause_dms", "resume_dms"] as const;
 type SecurityName = (typeof ACTIONS)[number];
@@ -54,12 +54,11 @@ function requireActor(ctx: ToolContext, action: SecurityName): void {
   requireServerPerms(ctx, PERMS[action]);
 }
 
-/** the asker and ZARU can see this channel and edit its permissions, and ZARU doesn't log there */
+/** the asker and ZARU can see this channel and edit its permissions, and no log of ZARU's is in it */
 function manageable(ctx: ToolContext): (channel: GuildBasedChannel) => boolean {
-  const logs = zaruLogChannelIds(ctx.settings);
   const need = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ManageRoles;
   return (channel) => {
-    if (logs.has(channel.id)) return false;
+    if (logChannelReached(channel, ctx.settings)) return false;
     const owner = ctx.member.id === ctx.guild.ownerId;
     return (owner || !!channel.permissionsFor(ctx.member)?.has(need)) && !!channel.permissionsFor(ctx.me)?.has(need);
   };
@@ -107,7 +106,8 @@ function prepareLockdown(ctx: ToolContext, action: "lockdown" | "end_lockdown", 
     if (skipped.length) throw new ToolRefusal("asker_permission", `There's no channel left that you and ZARU can both see and manage (Manage Permissions): ${skippedLine(ctx, skipped)}.`);
     throw new ToolRefusal("invalid", on ? (active ? "A lockdown is already on." : "No public channel is open, so there's nothing to lock.") : "The locked channels are all gone; /raidmode lockdown off clears the record.");
   }
-  const access = ids.slice(0, ACCESS_LINES).map((id) => `@everyone can now send messages in <#${id}>`);
+  const lines = ids.slice(0, ACCESS_LINES).map((id) => `@everyone can now send messages in <#${id}>`);
+  const access = ids.length > ACCESS_LINES ? [...lines, `(and ${ids.length - ACCESS_LINES} more changes)`] : lines;
   return {
     input: { action, reason, minutes: 0, until: null, before: null, only },
     summary: on ? `lock ${plural(ids.length, "public channel")}` : `end the lockdown: open ${plural(ids.length, "channel")} again`,
@@ -118,7 +118,8 @@ function prepareLockdown(ctx: ToolContext, action: "lockdown" | "end_lockdown", 
     warnings: skipped.length ? [`${on ? "Not locked" : "Still locked"}, because you or ZARU can't manage them (or ZARU logs there): ${skippedLine(ctx, skipped)}.`] : [],
     effect: on
       ? stepEffect({ raises: true, fanout: ids.length })
-      : stepEffect({ lowers: true, restores: true, fanout: ids.length, access: ids.length > ACCESS_LINES ? [...access, `(and ${ids.length - ACCESS_LINES} more changes)`] : access }),
+      : // the lines name only the first channels; gains stands for every one that opens
+        stepEffect({ lowers: true, restores: true, fanout: ids.length, access, gains: shortHash([...ids].sort().join(",")) }),
   };
 }
 
@@ -328,11 +329,11 @@ export const securityAction: AgentTool<SecurityInput, SecurityPlan> = {
     await requireLatest(ctx, [target(ctx, action).id]);
     let prepared: Prepared<SecurityPlan>;
     if (action === "lockdown" || action === "end_lockdown") {
-      if (action === "end_lockdown" && !plan.channelIds.some((id) => mod.lockdownChannelIds.includes(id))) throw changedSince("that lockdown has already ended");
+      if (action === "end_lockdown" && !plan.channelIds.some((id) => mod.lockdownChannelIds.includes(id))) throw driftSince("that lockdown has already ended");
       prepared = prepareLockdown(ctx, action, "", plan.channelIds);
     } else if (action === "raid_mode_off") {
-      if (!mod.raidMode) throw changedSince("raid mode is already off");
-      if (plan.until !== mod.raidModeUntil) throw changedSince("raid mode was set again");
+      if (!mod.raidMode) throw driftSince("raid mode is already off");
+      if (plan.until !== mod.raidModeUntil) throw driftSince("raid mode was set again");
       prepared = prepareRaid(ctx, action, 0, "");
     } else if (action === "raid_mode_on") {
       const left = plan.until ? Math.ceil((Date.parse(plan.until) - Date.now()) / 60_000) : DEFAULT_RAID_MINUTES;
@@ -346,7 +347,7 @@ export const securityAction: AgentTool<SecurityInput, SecurityPlan> = {
     } else {
       prepared = await preparePause(ctx, action, { hours: 0, reason: "" });
       const live = Date.parse(prepared.input.before ?? "");
-      if (!plan.until || Math.abs(live - Date.parse(plan.until)) > CLOCK_SLACK_MS) throw changedSince("the pause was set to another time");
+      if (!plan.until || Math.abs(live - Date.parse(plan.until)) > CLOCK_SLACK_MS) throw driftSince("the pause was set to another time");
       const earlier = plan.before && Date.parse(plan.before) > Date.now() ? plan.before : null;
       if (earlier) prepared = { ...prepared, input: { ...prepared.input, until: earlier }, summary: `pause ${pauseWord(action)} only until ${stamp(new Date(earlier))} again` };
     }

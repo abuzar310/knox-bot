@@ -10,7 +10,7 @@ import { checkPostText, commandFamily, requireChannelPerms } from "../../gate.js
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { channelKind, pendingTarget, resolveChannel, targetOf } from "../../resolve.js";
-import { cut, label } from "../../sanitize.js";
+import { label, quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, snapshotOverwrites, type FieldUndoData, type OverwriteSnapshot } from "../../undo-kit.js";
 import type { AgentTool, CreatedKind, StepEffect, TargetRef, ToolContext } from "../../types.js";
 import { createdChannelUndo, prepareCreatedChannelUndo, undoCreatedChannel } from "./created.js";
@@ -121,11 +121,11 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
       targets.push("pending" in role ? pendingTarget("role", role.pending) : targetOf(role));
     }
     const what = kind === "category" ? "category" : `${kind} channel`;
-    const inside = category ? ` in ${"pending" in category ? `the new category "${category.pending}"` : `<#${category.id}>`}` : "";
-    const only = role ? `, only for ${"pending" in role ? `the new role "${role.pending}"` : `<@&${role.id}>`}` : "";
+    const inside = category ? ` in ${"pending" in category ? `the new category ${quoted(category.pending)}` : `<#${category.id}>`}` : "";
+    const only = role ? `, only for ${"pending" in role ? `the new role ${quoted(role.pending)}` : `<@&${role.id}>`}` : "";
     return {
       input: { name, kind, category: category && !("pending" in category) ? category.id : null, role: role && !("pending" in role) ? role.id : null, topic },
-      summary: `create ${kind === "announcement" ? "an" : "a"} ${what} called "${name}"${inside}${only}${topic ? ` with the topic "${cut(topic, 100)}"` : ""}`,
+      summary: `create ${kind === "announcement" ? "an" : "a"} ${what} called ${quoted(name)}${inside}${only}${topic ? ` with the topic ${quoted(topic)}` : ""}`,
       risk: "low",
       targets,
       creates: [{ kind: kind === "category" ? "category" : "channel", name }],
@@ -140,7 +140,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
     const { line, createdId } = await legacy(ctx, action);
     const made: CreatedKind = kind === "category" ? "category" : "channel";
     const channel = createdId ? ctx.guild.channels.cache.get(createdId) : undefined;
-    if (!channel || channel.isThread()) return { ok: true, summary: `created the ${kind} "${name}"`, cardLine: line };
+    if (!channel || channel.isThread()) return { ok: true, summary: `created the ${kind} ${quoted(name)}`, cardLine: line };
     const notes: string[] = [];
     const note = (what: string) => (err: unknown) => {
       ctx.log.warn({ err, channelId: channel.id }, "a new channel is missing something");
@@ -157,7 +157,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
         const gone = await channel.delete(auditReason(ctx.auditReason, "it couldn't get its category's permissions")).then(() => true, () => false);
         const why = "I couldn't give the new channel its category's permissions";
         if (gone) return { ok: false, summary: `${why}, so I removed it again`, created: [{ kind: made, name, id: channel.id }], cardLine: line };
-        return { ok: false, summary: `${why} or remove it again, so more people can see <#${channel.id}> than its category`, created: [{ kind: made, name, id: channel.id }], cardLine: line, undo: createdChannelUndo("create_channel", channel) };
+        return { ok: false, summary: `${why} or remove it again, so more people can see <#${channel.id}> than its category`, created: [{ kind: made, name, id: channel.id }], cardLine: line, undo: await createdChannelUndo("create_channel", channel) };
       }
     }
     if (topic && kind !== "text") await writeSetting(channel, "topic", topic, auditReason(ctx.auditReason)).catch(note("I couldn't set the topic"));
@@ -167,7 +167,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
       data: { channel: channel.id, kind },
       created: [{ kind: made, name, id: channel.id }],
       cardLine: line,
-      undo: createdChannelUndo("create_channel", channel),
+      undo: await createdChannelUndo("create_channel", channel),
     };
   },
   prepareUndo: prepareCreatedChannelUndo,
@@ -276,9 +276,9 @@ function describe(channelId: string, setting: Setting, value: Scalar): string {
   const where = `<#${channelId}>`;
   switch (setting) {
     case "name":
-      return `rename ${where} to "${value}"`;
+      return `rename ${where} to ${quoted(String(value))}`;
     case "topic":
-      return value ? `set the topic of ${where} to "${cut(String(value), 200)}"` : `clear the topic of ${where}`;
+      return value ? `set the topic of ${where} to ${quoted(String(value), 200)}` : `clear the topic of ${where}`;
     case "slowmode_seconds":
       return value ? `set the slowmode in ${where} to ${formatDuration(Number(value) * 1000)}` : `turn slowmode off in ${where}`;
     case "nsfw":
@@ -536,7 +536,7 @@ const cloneChannel: AgentTool<z.infer<typeof cloneInput>, { channel: string; nam
     const name = input.name.trim() ? channelName(ctx, input.name) : channel.name;
     return {
       input: { channel: channel.id, name },
-      summary: `copy <#${channel.id}> as a new channel${input.name.trim() ? ` called "${name}"` : ""}`,
+      summary: `copy <#${channel.id}> as a new channel${input.name.trim() ? ` called ${quoted(name)}` : ""}`,
       risk: "low",
       targets: [targetOf(channel)],
       creates: [{ kind: channelKind(channel) === "category" ? "category" : "channel", name }],
@@ -554,7 +554,7 @@ const cloneChannel: AgentTool<z.infer<typeof cloneInput>, { channel: string; nam
       data: { channel: copy.id },
       created: [{ kind: channelKind(copy) === "category" ? "category" : "channel", name: input.name, id: copy.id }],
       cardLine: line,
-      undo: createdChannelUndo("clone_channel", copy),
+      undo: await createdChannelUndo("clone_channel", copy),
     };
   },
   prepareUndo: prepareCreatedChannelUndo,

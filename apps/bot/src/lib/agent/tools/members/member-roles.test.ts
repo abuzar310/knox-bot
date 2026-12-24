@@ -53,6 +53,18 @@ describe("member_role", () => {
     expect((await w.prepare("member_role", change(w.members.member, powerful), w.members.admin)).prepared).toMatchObject({ risk: "confirm", effect: { grants: true } });
   });
 
+  it("Approve refuses when the role opens something else by then, also where the lines look the same", async () => {
+    const helper = w.home.addRole({ name: "Helper", position: 3, perms: ["ManageMessages"] });
+    const step = await w.prepare("member_role", change(w.members.member, helper), w.members.admin);
+    w.home.setOverwrites(w.channels.voice.id, [{ id: helper.id, deny: ["ManageMessages"] }]);
+    w.home.addChannel({ name: "another" });
+    expect((await w.prepare("member_role", change(w.members.member, helper), w.members.admin)).prepared.effect!.access).toEqual(step.prepared.effect!.access);
+    const ran = await w.approve(step);
+    expect(ran.ok).toBe(false);
+    expect(ran.line).toContain("isn't what the card showed");
+    expect(has(w.members.member, helper)).toBe(false);
+  });
+
   it("taking a role is a punishment on a card; the Undo gives it back at once unless it is powerful", async () => {
     const ran = await w.run("member_role", change(w.members.vip, w.roles.vip, "remove"), w.members.admin);
     expect(ran.ok).toBe(true);
@@ -113,6 +125,13 @@ describe("temp_role", () => {
     expect(await w.undo(ran, w.members.mod)).toMatchObject({ ok: true, risk: "low" });
     expect(has(w.members.member, w.roles.vip)).toBe(false);
     expect(w.tables.rows(tempRoles)).toEqual([]);
+  });
+
+  it("says what the role lets them do", async () => {
+    w.home.setPerms(w.roles.vip.id, ["AttachFiles"]);
+    const { effect } = (await w.prepare("temp_role", temp(w.roles.vip), w.members.admin)).prepared;
+    expect(effect).toMatchObject({ grants: false, gains: expect.stringMatching(/^.+$/) });
+    expect(effect!.access[0]).toBe(`${at(w.members.member)} gain Attach Files server-wide`);
   });
 
   it("giving it again moves the end; the Undo puts the first end back", async () => {

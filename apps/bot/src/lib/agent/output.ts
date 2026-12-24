@@ -78,12 +78,9 @@ export function linkAllowlist(env: Env = process.env): string[] {
     .filter((host) => /^[a-z0-9.-]+\.[a-z]{2,}$/.test(host));
 }
 
-/** the longest name DNS has; the host checks would take seconds on a much longer one, and only its end says whose it is */
-const HOST_MAX = 253;
-
 function hostOf(url: string): string {
   try {
-    return normalizeHost(new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `https://${url}`).hostname).slice(-HOST_MAX);
+    return normalizeHost(new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `https://${url}`).hostname);
   } catch {
     return "";
   }
@@ -91,9 +88,7 @@ function hostOf(url: string): string {
 
 const badHost = (host: string): boolean => host !== "" && (isListedHost(host) || lookalikeReason(host) !== null);
 
-/** the text as the host checks get it: long unbroken runs cut to what a host can be */
-const forHostChecks = (text: string): string => text.replace(/(?<![a-z0-9.-])[a-z0-9.-]{254,}/gi, (run) => run.slice(-HOST_MAX));
-const hasScamHost = (text: string): boolean => findPhishingHost(forHostChecks(text)) !== null;
+const hasScamHost = (text: string): boolean => findPhishingHost(text) !== null;
 
 /** an address on the reader's own computer, as code answers use: it leads nowhere else */
 const isLocal = (host: string): boolean => host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0";
@@ -277,7 +272,7 @@ export function checkAnswer(raw: string, options: AnswerOptions): CheckedAnswer 
     return verdict.keep ? body : `${verdict.instead}${body.slice(url.length)}`;
   });
   // a scam host named without https:// or a path is still something people type
-  for (const { host } of extractHosts(forHostChecks(text))) {
+  for (const { host } of extractHosts(text)) {
     if (!isListedHost(host)) continue;
     changed.add("scam link");
     text = text.replace(new RegExp(String.raw`(?:www\.)?${host.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&")}[^\s)>\]]*`, "gi"), SCAM_LINK_REMOVED);

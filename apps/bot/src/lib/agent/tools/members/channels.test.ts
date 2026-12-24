@@ -45,6 +45,27 @@ describe("create_channel", () => {
     expect(await w.undoRefusal(other, w.members.admin)).toContain("Changed since");
   });
 
+  it("the Undo knows the channel as Discord has it, also what ZARU hasn't heard of yet", async () => {
+    // Discord gave it permissions that the answer to ZARU's request doesn't show
+    const deny = { id: w.guild.id, type: 0, allow: "0", deny: bits("AttachFiles") };
+    w.rest.on("POST", /^\/guilds\/\d+\/channels$/, (call) => {
+      const raw = { id: `${BigInt(w.channels.general.id) + 5_000n}`, guild_id: w.guild.id, position: 9, parent_id: null, ...call.body, permission_overwrites: [deny] };
+      w.home.raw.channels.set(raw.id, raw);
+      return { ...raw, permission_overwrites: [] };
+    });
+    const ran = await w.run("create_channel", create(), w.members.admin);
+    expect(ran.row!.undo!.data).toMatchObject({ name: "plans", overwrites: [{ id: w.guild.id, allow: "0", deny: bits("AttachFiles") }] });
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
+    expect(named("plans")).toBeUndefined();
+  });
+
+  it("can still be undone when Discord doesn't answer about the new channel", async () => {
+    w.rest.fail("GET", /^\/channels\/\d+$/, 0);
+    const ran = await w.run("create_channel", create(), w.members.admin);
+    expect(ran).toMatchObject({ ok: true, undoable: true });
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
+  });
+
   it("private to a role: hidden from everyone else, for a category too", async () => {
     await w.run("create_channel", create({ private_to_role: `<@&${w.roles.vip.id}>` }), w.members.admin);
     expect(overwrite(named("plans").id, w.guild.id)).toEqual(["0", bits("ViewChannel")]);

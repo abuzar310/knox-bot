@@ -64,6 +64,35 @@ describe("a lockdown", () => {
     expect(recorded()).toEqual([news.id]);
   });
 
+  it("leaves a channel alone while ZARU logs there or in one of its threads", async () => {
+    w.live().logChannelId = w.threads.open.id;
+    const done = await perform(w, "security_action", w.members.admin, act("lockdown"));
+    expect(done.prepared.warnings).toEqual([expect.stringContaining(`<#${w.channels.general.id}>`)]);
+    expect(isOpen(w.channels.general.id)).toBe(true);
+    expect(recorded()).not.toContain(w.channels.general.id);
+    expect(recorded()).toContain(news.id);
+  });
+
+  it("opens exactly the channels its card was made for, also those the card only counts", async () => {
+    const more = Array.from({ length: 9 }, (_, i) => w.home.addChannel({ name: `room-${i}` }).id);
+    await perform(w, "security_action", w.members.admin, act("lockdown"));
+    const all = [...recorded()];
+    const spare = all.pop()!;
+    w.live().moderation.lockdownChannelIds = all;
+    const swap = () => {
+      w.live().moderation.lockdownChannelIds = [...all.slice(0, -1), spare];
+    };
+    const other = await perform(w, "security_action", w.members.admin, act("end_lockdown"), {}, swap);
+    expect(other.prepared.effect!.access).toHaveLength(8);
+    expect(other.prepared.effect!.access.at(-1)).toMatch(/more changes\)$/);
+    expect(other.prepared.effect!.access.join()).not.toContain(all.at(-1));
+    expect(other.executed.ok).toBe(false);
+    expect(more.filter(isOpen)).toEqual([]);
+    // asked again, the card is for these and they open
+    expect((await perform(w, "security_action", w.members.admin, act("end_lockdown"))).executed.ok).toBe(true);
+    expect(isOpen(spare)).toBe(true);
+  });
+
   it("needs a channel both can manage, and safe words", async () => {
     w.home.setPerms(w.roles.mod.id, ["ManageGuild", "ManageMessages"]);
     expect(await refusal(w, "security_action", w.members.mod, act("lockdown"))).toMatch(/Manage Channels/);
@@ -84,6 +113,14 @@ describe("raid mode", () => {
     expect(reverse).toMatchObject({ ok: true, prepared: { risk: "confirm", effect: { lowers: true } } });
     await takeBack(w, done.row!.id, w.members.admin);
     expect(w.live().moderation.raidMode).toBe(false);
+  });
+
+  it("pauses invites and lets them work again in the asker's name", async () => {
+    const edits = () => w.rest.calls.filter((c) => c.method === "PATCH" && /^\/guilds\/\d+$/.test(c.route)).map((c) => ({ features: c.body.features, reason: c.reason }));
+    const done = await perform(w, "security_action", w.members.mod, act("raid_mode_on", { reason: "bots joining" }));
+    expect(edits()).toEqual([{ features: ["INVITES_DISABLED"], reason: expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.mod.id} · .*bots joining`)) }]);
+    await takeBack(w, done.row!.id, w.members.admin);
+    expect(edits().slice(1)).toEqual([{ features: [], reason: expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.admin.id} · `)) }]);
   });
 
   it("defaults to 30 minutes, and isn't undone once it was set again", async () => {

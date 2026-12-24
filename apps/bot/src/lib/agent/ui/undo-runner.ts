@@ -11,13 +11,12 @@ import { ToolRefusal } from "../errors.js";
 import { AGENT_LIMITS, agentCaps } from "../flags.js";
 import { agentRankOf, outranksRank } from "../gate.js";
 import { discordCode } from "../resolve.js";
-import { aiDiscordPausedUntil, pausedLine } from "../rest-guard.js";
 import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
 import { contextBaseFor, executeStep, prepareUndoStep } from "../step.js";
-import { RISK_ORDER, type ActionRow, type AgentStore, type PlanRecord, type PlannedStep, type RiskClass, type ToolContextBase } from "../types.js";
+import { RISK_ORDER, type ActionRow, type AgentStore, type ExecutedStep, type PlanRecord, type PlannedStep, type RiskClass, type ToolContextBase } from "../types.js";
 import { checkPlanVelocity } from "../velocity.js";
-import { NO_PINGS, approvalCard, bindCard, cardColor, closedCard, editMessage, findMessage, rowsOf, safeLine, tell, undoButtonId, withPlanCard, withUndone, withoutButtons } from "./cards.js";
+import { NO_PINGS, approvalCard, bindCard, cardColor, closedCard, editMessage, findMessage, isPersonal, rowsOf, safeLine, tell, undoButtonId, withPlanCard, withUndone, withoutButtons } from "./cards.js";
 
 const EXPIRED = "Undo has expired for this.";
 const ALREADY = "That was already undone, or an undo is running.";
@@ -25,7 +24,8 @@ const NEEDS_CARD = "it needs your OK on a card now; ask for it again";
 const CARD_FULL = `one card holds ${AGENT_LIMITS.agent.maxQueuedSteps} steps; undo the rest after this one`;
 const NO_CARD_NOW = "I can't keep an approval card right now; try again in a minute";
 const CARD_NOT_POSTED = "I couldn't post its card in this channel";
-const NOTE_MAX = 500;
+const TAINTED_ALARM = "it switches off or moves an alarm, and I read other people's text in this conversation; ask again in a new message";
+const INSTRUCTION_MAX = 500;
 
 export type UndoReport = {
   undone: Array<{ action: ActionRow; line: string }>;
@@ -46,36 +46,35 @@ const hasExpired = (action: ActionRow): boolean => action.undoState === "expired
 
 // ───────────────────────────────────────────────────────────── one reverse, now
 
-async function reverseNow(action: ActionRow, prep: Prepared, input: { store: AgentStore; presserId: string; cleared: RiskClass }): Promise<{ line: string } | { reason: string }> {
-  const { store, presserId } = input;
-  const guildId = prep.ctx.guild.id;
-  try {
-    // a claimed undo can't be offered again, so the brakes that have nothing to do with it are checked first
-    if (prep.ctx.signal.aborted) return { reason: "stopped before it ran" };
-    const paused = aiDiscordPausedUntil();
-    if (paused) return { reason: pausedLine(paused) };
-    await checkPlanVelocity(prep.ctx, prep.prepared.velocity ?? []);
-    const claimed = await store.actions.claimUndo(guildId, action.id, presserId);
-    if (!claimed?.undo) return { reason: ALREADY };
-    const { executed, outcome, riskRose } = await executeStep({
-      tool: prep.tool,
-      rawInput: claimed.undo.data,
-      prepared: prep.prepared,
-      ctx: prep.ctx,
-      requesterId: presserId,
-      queuedRisk: input.cleared,
-      undo: { actionId: action.id, data: claimed.undo.data },
-    });
-    await store.actions
-      .finishUndo(guildId, action.id, executed.ok, cut(executed.ok ? (outcome?.summary ?? "undone") : executed.line, NOTE_MAX))
-      .catch((err: unknown) => logger.error({ err, actionId: action.id }, "could not finish an undo's state"));
-    if (executed.ok) return { line: outcome?.summary ?? executed.summary };
-    return { reason: riskRose ? NEEDS_CARD : executed.line.replace(/^❌ /, "") };
-  } catch (err) {
-    if (err instanceof ToolRefusal) return { reason: err.reason };
-    logger.error({ err, actionId: action.id }, "an undo broke off");
-    return { reason: "something went wrong" };
-  }
+/** why a step didn't work: its line without the mark and the summary in front */
+function whyOf({ line, summary }: ExecutedStep): string {
+  const head = `❌ ${summary}: `;
+  return line.startsWith(head) ? line.slice(head.length) : line.replace(/^❌ /, "");
+}
+
+/** core takes the Undo itself, once nothing else speaks against it, and gives it back when it fails */
+async function reverseNow(action: ActionRow, prep: Prepared, presserId: string, cleared: RiskClass): Promise<{ line: string } | { reason: string }> {
+  const { data } = action.undo!;
+  const { executed, outcome, riskRose } = await executeStep({ tool: prep.tool, rawInput: data, prepared: prep.prepared, ctx: prep.ctx, requesterId: presserId, queuedRisk: cleared, undo: { actionId: action.id, data, claim: true } });
+  if (executed.ok) return { line: outcome?.summary ?? executed.summary };
+  return { reason: riskRose ? NEEDS_CARD : whyOf(executed) };
+}
+
+/**
+ * The reason to give for an older action that can't be undone while a newer one here, which touched what its undo acts
+ * on, still stands: that one goes first. The tool compares with what the newer one left behind, so its own "Changed
+ * since" would read as if someone else had changed it. Any other reason stays, as it may have nothing to do with that
+ */
+export function orUndoFirst(reason: string, action: ActionRow, newer: readonly ActionRow[]): string {
+  // core names the action it found; a tool that looked at the live state first doesn't
+  const named = /^Changed since: a newer ZARU action \(#(\d+)\)/.exec(reason)?.[1];
+  const ids = action.createdIds.length ? action.createdIds : action.targetIds;
+  const covers = (row: ActionRow): boolean => ids.length > 0 && ids.every((id) => row.targetIds.includes(id) || row.progressIds.includes(id));
+  const first = newer.find((row) => (named ? row.id === Number(named) : covers(row)));
+  if (!first || !canUndoNow(action)) return reason;
+  const newerStep = `a newer step here (action #${first.id}) touches the same thing`;
+  if (/^Changed since\b/.test(reason)) return `${newerStep} and must be undone first; ask again after that`;
+  return `${reason.replace(/\.$/, "")}; ${newerStep}, so this may change once that one is undone`;
 }
 
 // ───────────────────────────────────────────────────────────── the card for the others
@@ -169,7 +168,7 @@ async function postUndoCard(
       channelId: base.channel.id,
       requesterId: presserId,
       turnId: base.turnId,
-      instruction: cut(input.instruction, NOTE_MAX),
+      instruction: cut(input.instruction, INSTRUCTION_MAX),
       steps,
       tainted: input.tainted,
       taintSources: [],
@@ -207,8 +206,9 @@ async function takeBack(message: Message, plan: string): Promise<void> {
 
 /**
  * Undoes these actions for the presser, newest first. "run": low reverses run at once and the rest goes on a card;
- * "card": all of them go on one card (a time window, or more than one step can show); "cleared": an approved undo_recent step, whose card showed them,
- * so everything up to `cleared` runs. Ids of another guild are never here: the store looked them up with this one.
+ * "card": all of them go on one card (a time window, an alarm, or more than one step can show); "cleared": an
+ * undo_recent step that may run, so everything up to `cleared` runs and nothing new goes on a card. Ids of another
+ * guild are never here: the store looked them up with this one.
  */
 export async function runUndo(input: {
   actions: readonly ActionRow[];
@@ -235,7 +235,12 @@ export async function runUndo(input: {
     }
     const prep = await prepareUndoStep({ action, base, presserId, signal, store });
     if (!prep.ok) {
-      report.skipped.push({ action, reason: prep.error });
+      report.skipped.push({ action, reason: orUndoFirst(prep.error, action, queued.map((q) => q.action)) });
+      continue;
+    }
+    // core would refuse it on Approve, and with it everything after it on the card
+    if (input.tainted && prep.prepared.effect?.alarm) {
+      report.skipped.push({ action, reason: TAINTED_ALARM });
       continue;
     }
     const waits = RISK_ORDER[prep.prepared.risk] > RISK_ORDER[cleared];
@@ -247,7 +252,7 @@ export async function runUndo(input: {
       queued.push({ action, prep });
       continue;
     }
-    const result = await reverseNow(action, prep, { store, presserId, cleared });
+    const result = await reverseNow(action, prep, presserId, cleared);
     if ("line" in result) report.undone.push({ action, line: result.line });
     else report.skipped.push({ action, reason: result.reason });
   }
@@ -361,17 +366,21 @@ export async function pressUndo(interaction: ButtonInteraction<"cached">, client
 
   const reasons = new Set(report.skipped.map((s) => s.reason));
   const refusedAll = !undone.length && !report.card && reasons.size === 1;
-  await answer(refusedAll ? [...reasons][0]! : reportLines(report).map(safeLine).join("\n"));
+  await answer(refusedAll ? asSentence([...reasons][0]!) : reportLines(report).map(safeLine).join("\n"));
 }
+
+const asSentence = (reason: string): string => `${reason.charAt(0).toUpperCase()}${reason.slice(1)}`;
 
 /** one mod-log embed for one press */
 async function logUndo(guild: Guild, client: KnoxClient, input: { presserId: string; turnId: string; report: UndoReport }): Promise<void> {
   try {
     const { settings } = await client.guildConfig.get(guild.id);
+    const forStaff = ({ action }: { action: ActionRow }): boolean => !isPersonal(action.tool);
     const lines = [
-      ...input.report.undone.map(({ action, line }) => `↩️ ${safeLine(line)} (action #${action.id}, asked by <@${action.requesterId}>)`),
-      ...input.report.skipped.map(({ action, reason }) => `⏭ ${safeLine(action.summary)}: ${safeLine(reason)}`),
+      ...input.report.undone.filter(forStaff).map(({ action, line }) => `↩️ ${safeLine(line)} (action #${action.id}, asked by <@${action.requesterId}>)`),
+      ...input.report.skipped.filter(forStaff).map(({ action, reason }) => `⏭ ${safeLine(action.summary)}: ${safeLine(reason)}`),
     ];
+    if (!lines.length) return;
     await postAuditLog(guild, settings, { title: "undo", askerId: input.presserId, turnId: input.turnId, lines });
   } catch (err) {
     logger.debug({ err, guildId: guild.id }, "could not log an undo");

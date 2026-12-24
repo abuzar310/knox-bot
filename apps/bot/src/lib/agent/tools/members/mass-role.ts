@@ -1,10 +1,7 @@
 // mass_role (design.md §2.3, RA6): one role for many members, chosen by filters. The filters run once, when the card
 // is made, and bind the exact member ids; Approve changes those and nobody else, even if more people fit by then.
-import { createHash } from "node:crypto";
 import type { GuildMember, Role } from "discord.js";
-import { and, eq, gt, inArray } from "drizzle-orm";
 import { z } from "zod";
-import { modCases } from "@knox/db";
 import { isQuarantined } from "../../../role-guard.js";
 import { accessDataOf, accessDiff, refreshRoleCounts, rolesPermissionsIn } from "../../access-diff.js";
 import { auditReason } from "../../audit.js";
@@ -14,8 +11,9 @@ import { requireGrantable, requireRoleInReach } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { isFresh, resolveMember, resolveRole, targetOf } from "../../resolve.js";
-import type { ActionRow, AgentTool, JsonValue, Prepared, TargetRef, ToolContext, VelocityCharge } from "../../types.js";
-import { MODES, ROLE_REF, isServerOwner, mentions, plural, roleCarriesDanger, roleStillHere, rowsOf, stamp, undoData, undoneRow } from "./shared.js";
+import { changedSince } from "../../undo-kit.js";
+import type { AgentTool, JsonValue, Prepared, TargetRef, ToolContext, VelocityCharge } from "../../types.js";
+import { MODES, ROLE_REF, fingerprint, isServerOwner, mentions, plural, roleCarriesDanger, roleStillHere, rowsOf, stamp, undoData, undoneRow } from "./shared.js";
 import { refuseQuarantine } from "./member-roles.js";
 
 const HOUR_MS = 3_600_000;
@@ -60,15 +58,19 @@ function checkRole(ctx: ToolContext, role: Role, action: MassAction): void {
   refuseQuarantine(ctx, role, null, false);
 }
 
-/** what someone with no other role gains from this one, channel by channel; steady whoever is on the list */
+/**
+ * What the role lets people do where, steady whoever is on the list; "" for nothing: what someone with no other role
+ * gains from it, and what its own overwrites allow, since that also beats a deny another role of theirs has there
+ */
 function roleOpens(ctx: ToolContext, roleId: string): string {
   const data = accessDataOf(ctx.guild, rowsOf(ctx));
   const parts: string[] = [];
   for (const id of [null, ...[...data.channels.values()].filter((c) => !c.thread).map((c) => c.id).sort()]) {
-    const gained = rolesPermissionsIn(data, [roleId], id) & ~rolesPermissionsIn(data, [], id);
-    if (gained) parts.push(`${id ?? "server"}:${gained}`);
+    const allowed = (id && data.channels.get(id)?.overwrites.get(roleId)?.allow) || 0n;
+    const gives = allowed | (rolesPermissionsIn(data, [roleId], id) & ~rolesPermissionsIn(data, [], id));
+    if (gives) parts.push(`${id ?? "server"}:${gives}`);
   }
-  return createHash("sha256").update(parts.join("|")).digest("hex").slice(0, 16);
+  return fingerprint(parts);
 }
 
 /** the channels the role opens, from the member with the fewest roles: they gain the most */
@@ -104,7 +106,7 @@ function massStep(input: Bound, role: Role, members: readonly GuildMember[], acc
     targets: [targetOf(role), ...members.map(memberTarget)],
     count: members.length,
     ...(left.length ? { warnings: left.map((line) => `ℹ️ ${line}`) } : {}),
-    effect: stepEffect({ grants: access.grants, punishes: !adding, fanout: members.length, access: access.lines }),
+    effect: stepEffect({ grants: access.grants, punishes: !adding, fanout: members.length, access: access.lines, ...(adding ? { gains: input.opens } : {}) }),
     velocity: [membersCharge(members)],
   };
 }
@@ -171,41 +173,6 @@ async function runMass(ctx: ToolContext, roleId: string, action: MassAction, ids
       },
     },
   );
-}
-
-/** how many ledger rows an Undo looks through, as core's requireNoNewerAction does */
-const SCAN_LIMIT = 500;
-
-/**
- * Whom a newer action reached since this row: another ZARU step that wasn't itself undone, or a mod case. The rule of
- * requireNoNewerAction, read once for up to 500 members, so the Undo can leave them out and still do the rest. A mass
- * step's row names the role and its first members as targets, and everyone it changed in progressIds.
- */
-async function reachedSince(ctx: ToolContext, row: ActionRow, roleId: string, ids: readonly string[]): Promise<ReadonlySet<string>> {
-  const { actions } = ctx.store;
-  const guildId = ctx.guild.id;
-  const cantCheck = () => new ToolRefusal("drift", "I can't check who was changed since, so I won't undo it right now; try again in a minute.");
-  const reached = new Set<string>();
-  try {
-    if (await actions.newerTouching(guildId, row.id, [roleId, ...ids])) {
-      const rows = await actions.recent(guildId, { sinceHours: Math.ceil((Date.now() - row.createdAt.getTime()) / HOUR_MS) + 1, limit: SCAN_LIMIT });
-      if (rows.length >= SCAN_LIMIT) throw cantCheck();
-      const undone = new Set(rows.filter((r) => r.undoState === "done").map((r) => r.id));
-      for (const newer of rows) {
-        const ran = newer.id > row.id && (newer.status === "done" || newer.status === "undo");
-        const cancelledOut = undone.has(newer.id) || (newer.undoesActionId != null && newer.undoesActionId > row.id && undone.has(newer.undoesActionId));
-        if (ran && !cancelledOut) for (const id of [...newer.targetIds, ...newer.progressIds]) reached.add(id);
-      }
-    }
-    const cases = await ctx.client.db
-      .select({ targetId: modCases.targetId })
-      .from(modCases)
-      .where(and(eq(modCases.guildId, guildId), inArray(modCases.targetId, [...ids]), gt(modCases.createdAt, row.createdAt)));
-    for (const { targetId } of cases) reached.add(targetId);
-  } catch {
-    throw cantCheck();
-  }
-  return reached;
 }
 
 const reverse = z.object({ role: z.string(), action: z.enum(ACTIONS), ids: z.array(z.string()) }).strict();
@@ -308,8 +275,8 @@ const massRole: AgentTool<MassInput, Bound> = {
     refuseQuarantine(ctx, role, null, false);
     // exactly the members it changed, and only those still the way it left them. "add" is the skip rule both ways: a
     // member protected since still loses the role ZARU gave them
-    const reached = await reachedSince(ctx, row, role.id, plan.ids);
-    const members = (await liveMembers(ctx, plan.ids)).filter((m) => m.roles.cache.has(role.id) !== (action === "add") && !reached.has(m.id) && skipReason(ctx, m, "add", true) === null);
+    const changed = await changedSince(ctx, row, plan.ids);
+    const members = (await liveMembers(ctx, plan.ids)).filter((m) => m.roles.cache.has(role.id) !== (action === "add") && !changed.has(m.id) && skipReason(ctx, m, "add", true) === null);
     if (!members.length) throw new ToolRefusal("drift", "None of those members are still the way ZARU left them.");
     const out = plan.ids.length - members.length;
     if (action === "add") requireGrantable(ctx, role, members[0]!);

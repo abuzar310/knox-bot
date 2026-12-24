@@ -67,6 +67,19 @@ describe("plain text", () => {
     expect((cut.match(/\|\|/g) ?? []).length % 2).toBe(0);
     expect(cut.length).toBeLessThanOrEqual(18);
   });
+  it("closes a quote it cut, and leaves a lone quote mark alone", () => {
+    const text = 'rename the role "Night Shift Crew" to "Early Birds"';
+    for (let max = 8; max <= text.length; max++) {
+      const cut = cutLine(text, max);
+      expect((cut.match(/"/g) ?? []).length % 2).toBe(0);
+      expect(cut.length).toBeLessThanOrEqual(max);
+    }
+    expect(cutLine(text, 28)).toBe('rename the role "Night S"…');
+    expect(cutLine(text, text.length)).toBe(text);
+    expect(cutLine('a 5" pipe and more words', 14)).toBe('a 5" pipe…');
+    // quotes and spoilers together still fit
+    expect(cutLine('||"one two three four five"||', 16)).toBe('||"one two t"||…');
+  });
 });
 
 describe("the approval card", () => {
@@ -215,7 +228,7 @@ describe("the Done block", () => {
     const block = doneBlock([ran(1), ran(2, { ok: false, line: "❌ s2: no" })], { turnId: "turn1" })!;
     expect(block.embed.data).toMatchObject({ title: "Done, except for some", description: "1. ✅ did 1\n2. ❌ s2: no" });
     expect(block.buttons).toEqual([]);
-    const one = doneBlock([{ ...ran(1, { undoable: true }), access: ["@everyone can no longer speak"] }], { turnId: "turn1" })!;
+    const one = doneBlock([ran(1, { undoable: true, access: ["@everyone can no longer speak"] })], { turnId: "turn1" })!;
     expect(one.embed.data).toMatchObject({ title: "Done", description: "✅ did 1\n   ↳ @everyone can no longer speak" });
     expect(one.buttons.map((b) => (b.toJSON() as { custom_id: string }).custom_id)).toEqual(["knox:ai:undo:t:turn1"]);
     expect(doneBlock([], { turnId: "turn1" })).toBeNull();

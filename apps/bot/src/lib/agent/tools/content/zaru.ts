@@ -2,19 +2,18 @@
 // Moving or switching off something that watches the server (a log, modmail, a protection, the moderation or community
 // module) is an alarm: it needs the card, core refuses it once the turn read other people's text, and the server owner
 // is told.
-import type { Role } from "discord.js";
+import type { GuildBasedChannel, Role } from "discord.js";
 import { z } from "zod";
 import type { GuildSettings } from "@knox/config";
 import { SETTINGS, TEXT_SETTINGS, TOGGLES, applySetting, applyText, applyToggle, toggleState } from "../../../assistant/settings-map.js";
 import { isSafePublicUrl } from "../../../safe-url.js";
-import { SETTINGS_LOADING_REASON, isConfigUnknown } from "../../../../permissions/resolve.js";
 import { ToolRefusal } from "../../errors.js";
 import { canPingRole, checkPostText, contextConfig, nonStaffCanView, requireChannelPerms, requireGrantable } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveChannel, resolveRole, type ChannelKind } from "../../resolve.js";
 import type { AgentTool, JsonObject, PermissionKey, Prepared, StepEffect, ToolContext, ToolOutcome } from "../../types.js";
-import { P, TEXT_KINDS, changedSince, legacy, readUndo, requireLatest, saveSettings, settingTarget } from "./shared.js";
+import { P, TEXT_KINDS, driftSince, legacy, readUndo, requireLatest, saveSettings, settingTarget } from "./shared.js";
 
 const OFF = /^(?:off|none|disable|disabled)$/i;
 
@@ -67,7 +66,25 @@ type ChannelSettingInput = { name: string; value: string };
 /** toggled: the switch this also turned on, when it was off */
 type ChannelSettingPlan = { name: string; value: string | null; before: string | null; toggled: boolean };
 
-const channelUndo = z.object({ name: z.enum(CHANNEL_SETTINGS), before: z.string().nullable(), after: z.string().nullable(), toggled: z.boolean() }).strict();
+/** pinged: the role ZARU pinged in the channel it was before; the same role there again gives nothing new */
+const channelUndo = z.object({ name: z.enum(CHANNEL_SETTINGS), before: z.string().nullable(), after: z.string().nullable(), toggled: z.boolean(), pinged: z.string().nullable() }).strict();
+
+/** the features that ping a role in their channel, by the setting that names the role; bump reminders go wherever /bump was used */
+const PINGS_THERE: Readonly<Record<string, RoleSettingName>> = { modmail_channel: "modmail_ping_role", event_reminder_channel: "event_reminder_role" };
+
+/** the role this setting's feature pings in its channel now; null for none, or one that is gone */
+function pingedRole(ctx: ToolContext, name: string): Role | null {
+  const setting = PINGS_THERE[name];
+  const roleId = setting ? fieldValue(ctx.settings, SETTINGS[setting]!) : null;
+  return (roleId && ctx.guild.roles.cache.get(roleId)) || null;
+}
+
+/** a feature that pings a role goes only where the asker could ping that role by hand, as when the role itself is set */
+function requirePingThere(ctx: ToolContext, name: string, channel: GuildBasedChannel): void {
+  const role = pingedRole(ctx, name);
+  if (!role || canPingRole(ctx, role, channel)) return;
+  throw new ToolRefusal("asker_permission", `ZARU would ping <@&${role.id}> in <#${channel.id}>, and you can't ping that role there yourself. Switch ZARU's ${SETTINGS[PINGS_THERE[name]!]!.label} off first, or let someone who can ping it there do this.`);
+}
 
 /** the switch a channel setting turns on with it ("send welcomes in #hello" also turns welcomes on) */
 function switchOf(settings: GuildSettings, name: string): boolean | null {
@@ -112,7 +129,7 @@ export const zaruChannelSetting: AgentTool<ChannelSettingInput, ChannelSettingPl
   name: "zaru_channel_setting",
   group: "zaru",
   description:
-    "Point one of ZARU's features at a channel or category (welcome, goodbye, logs, level-ups, starboard, tickets, counting, voice hub, music, AI chat channel, modmail, digest, events, confessions, rules, announcements, free games, birthdays and more), or switch it off with value off. Setting a log, ticket-log or modmail channel where there was none runs at once; moving one or switching it off goes on the approval card, is refused right after ZARU read other people's messages, and tells the server owner. Sending logs, modmail or ticket logs where non-staff members can read them, and choosing the AI chat channel, also go on the card.",
+    "Point one of ZARU's features at a channel or category (welcome, goodbye, logs, level-ups, starboard, tickets, counting, voice hub, music, AI chat channel, modmail, digest, events, confessions, rules, announcements, free games, birthdays and more), or switch it off with value off. Setting a log, ticket-log or modmail channel where there was none runs at once; moving one (also out of the shared log channel) or switching it off goes on the approval card, is refused right after ZARU read other people's messages, and tells the server owner. Sending logs, modmail or ticket logs where non-staff members can read them, and choosing the AI chat channel, also go on the card.",
   inputSchema: toolSchema({
     name: p.str("Which feature's channel", CHANNEL_SETTINGS),
     value: p.str("The channel (for ticket_category a category): a mention, id or name, or here for this channel. off switches it off"),
@@ -134,6 +151,7 @@ export const zaruChannelSetting: AgentTool<ChannelSettingInput, ChannelSettingPl
     if (!OFF.test(input.value)) {
       const channel = await resolveChannel(ctx, input.value, { kinds: KINDS_FOR[kind] });
       await requireChannelPerms(ctx, channel, BOT_NEEDS[kind], "bot");
+      requirePingThere(ctx, input.name, channel);
       value = channel.id;
     }
     const turnsOn = value !== null && switchOf(ctx.settings, input.name) === false;
@@ -158,17 +176,19 @@ export const zaruChannelSetting: AgentTool<ChannelSettingInput, ChannelSettingPl
       sensitive: false,
       undo: {
         tool: "zaru_channel_setting",
-        data: { name: input.name, before: input.before, after: input.value, toggled: input.toggled },
+        data: { name: input.name, before: input.before, after: input.value, toggled: input.toggled, pinged: pingedRole(ctx, input.name)?.id ?? null },
         summary: undoText(input.name, input.before, input.toggled),
         fidelity: "full",
       },
     };
   },
   async prepareUndo(data, ctx): Promise<Prepared> {
-    const { name, before, after, toggled } = readUndo(channelUndo, data);
+    const { name, before, after, toggled, pinged } = readUndo(channelUndo, data);
     const def = SETTINGS[name]!;
-    if (fieldValue(ctx.settings, def) !== after) throw changedSince(`ZARU's ${def.label} is set to something else now`);
-    if (before !== null && !ctx.guild.channels.cache.has(before)) throw new ToolRefusal("drift", "The channel it was before is gone.");
+    if (fieldValue(ctx.settings, def) !== after) throw driftSince(`ZARU's ${def.label} is set to something else now`);
+    const earlier = before === null ? null : ctx.guild.channels.cache.get(before);
+    if (earlier === undefined) throw new ToolRefusal("drift", "The channel it was before is gone.");
+    if (earlier && pingedRole(ctx, name)?.id !== pinged) requirePingThere(ctx, name, earlier);
     await requireLatest(ctx, [zaruTarget(ctx, name, "").id]);
     // switching a log off again is an alarm, also when its channel stays the same
     const offAgain = toggled && LOG_SETTINGS.has(name);
@@ -205,9 +225,6 @@ type RoleSettingPlan = { name: RoleSettingName; value: string | null; before: st
 
 const roleUndo = z.object({ name: z.enum(ROLE_SETTINGS), before: z.string().nullable(), after: z.string().nullable() }).strict();
 
-/** where each ping role is pinged, when that is a set channel; bump reminders go wherever /bump was used */
-const PINGED_IN: Partial<Record<RoleSettingName, string>> = { modmail_ping_role: "modmail_channel", event_reminder_role: "event_reminder_channel" };
-
 /** the same rule as canPingRole, for a role pinged in a channel nobody knows yet: only the server-wide permission counts */
 function canPingAnywhere(ctx: ToolContext, role: Role): boolean {
   return (role.mentionable && role.id !== ctx.guild.id) || ctx.member.id === ctx.guild.ownerId || ctx.member.permissions.has(P.MentionEveryone);
@@ -219,15 +236,9 @@ function requireRoleFor(ctx: ToolContext, name: RoleSettingName, roleId: string)
   if (!role) throw new ToolRefusal("drift", "The role it was before is gone.");
   if (name === "auto_role" || name === "verify_role") {
     requireGrantable(ctx, role, "automatic");
-    // the server owner may give a staff role to someone, but nobody lets ZARU give one to everyone who joins
-    const config = contextConfig(ctx);
-    if (!config || isConfigUnknown(config.rows)) throw new ToolRefusal("settings_loading", SETTINGS_LOADING_REASON);
-    if (config.rows.some((row) => row.roleId === role.id) || ctx.settings.features.protectedRoleIds.includes(role.id)) {
-      throw new ToolRefusal("protected", `<@&${role.id}> is a staff or protected role, so ZARU won't give it to people by itself.`);
-    }
     return;
   }
-  const setting = PINGED_IN[name];
+  const setting = Object.keys(PINGS_THERE).find((key) => PINGS_THERE[key] === name);
   const channelId = setting ? fieldValue(ctx.settings, SETTINGS[setting]!) : null;
   const channel = channelId ? ctx.guild.channels.cache.get(channelId) : undefined;
   if (channel ? canPingRole(ctx, role, channel) : canPingAnywhere(ctx, role)) return;
@@ -281,7 +292,7 @@ export const zaruRoleSetting: AgentTool<RoleSettingInput, RoleSettingPlan> = {
   async prepareUndo(data, ctx): Promise<Prepared> {
     const { name, before, after } = readUndo(roleUndo, data);
     const def = SETTINGS[name]!;
-    if (fieldValue(ctx.settings, def) !== after) throw changedSince(`ZARU's ${def.label} is set to something else now`);
+    if (fieldValue(ctx.settings, def) !== after) throw driftSince(`ZARU's ${def.label} is set to something else now`);
     if (before !== null) requireRoleFor(ctx, name, before);
     await requireLatest(ctx, [zaruTarget(ctx, name, "").id]);
     return { input: { name, value: before } as JsonObject, summary: roleText(name, before), risk: "low", targets: [zaruTarget(ctx, name, def.label)], effect: stepEffect({ restores: true }) };
@@ -364,7 +375,7 @@ export const zaruSwitch: AgentTool<SwitchInput, SwitchInput> = {
   },
   async prepareUndo(data, ctx): Promise<Prepared> {
     const plan = readUndo(switchUndo, data);
-    if (toggleState(ctx.settings, plan.name) === plan.on) throw changedSince(`that is already ${plan.on ? "on" : "off"} again`);
+    if (toggleState(ctx.settings, plan.name) === plan.on) throw driftSince(`that is already ${plan.on ? "on" : "off"} again`);
     const step = switchStep(ctx, plan.name, plan.on, true);
     await requireLatest(ctx, step.targets.map((t) => t.id));
     return { ...step, input: plan as JsonObject };
@@ -443,7 +454,7 @@ export const zaruText: AgentTool<TextInput, TextPlan> = {
   async prepareUndo(data, ctx): Promise<Prepared> {
     const { name, before, after } = readUndo(textUndo, data);
     const def = TEXT_SETTINGS[name]!;
-    if (fieldValue(ctx.settings, def) !== after) throw changedSince(`ZARU's ${def.label} is different now`);
+    if (fieldValue(ctx.settings, def) !== after) throw driftSince(`ZARU's ${def.label} is different now`);
     const target = zaruTarget(ctx, `text:${name}`, def.label);
     await requireLatest(ctx, [target.id]);
     const background = name === "welcome_background" && before !== null;

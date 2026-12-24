@@ -105,6 +105,17 @@ describe("set_role_permissions", () => {
     expect((await w.prepare("set_role_permissions", perms(w.roles.vip, { add: ["embed"] }), w.members.admin)).prepared).toMatchObject({ risk: "confirm" });
   });
 
+  it("Approve refuses when it would open something else by then, also where the lines look the same", async () => {
+    const step = await w.prepare("set_role_permissions", perms(w.roles.vip, { add: ["attach"] }), w.members.admin);
+    w.home.setOverwrites(w.channels.voice.id, [{ id: w.roles.vip.id, deny: ["AttachFiles"] }]);
+    w.home.addChannel({ name: "another" });
+    expect((await w.prepare("set_role_permissions", perms(w.roles.vip, { add: ["attach"] }), w.members.admin)).prepared.effect!.access).toEqual(step.prepared.effect!.access);
+    const ran = await w.approve(step);
+    expect(ran.ok).toBe(false);
+    expect(ran.line).toContain("isn't what the card showed");
+    expect(w.roles.vip.permissions.has("AttachFiles")).toBe(false);
+  });
+
   it("taking from @everyone runs at once, from a role several hold on a card, from one holder at once", async () => {
     expect((await w.prepare("set_role_permissions", perms("everyone", { remove: ["invite"] }), w.members.admin)).prepared).toMatchObject({ risk: "low", effect: { raises: true } });
     const both = await w.prepare("set_role_permissions", perms(w.roles.mod, { remove: ["manage_messages"] }), w.members.admin);

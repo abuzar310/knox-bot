@@ -22,6 +22,7 @@ import { describeRule, type ScheduleRule } from "../../../schedule.js";
 import { agentCaps, agentFlag, guildAiPolicy } from "../../flags.js";
 import { commandFamily } from "../../gate.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
+import { quoted } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, JsonValue, ToolContext, UntrustedText } from "../../types.js";
 import {
   NameLines,
@@ -301,13 +302,13 @@ async function managedItems(ctx: ToolContext, kind: Managed): Promise<Item[]> {
     case "tags":
       return ofGuild(ctx, await db.select().from(customTags).where(eq(customTags.guildId, guildId)).orderBy(asc(customTags.name)).limit(FETCH)).map((row, i) => ({
         row: lean({ n: i + 1, by: who(row.authorId) }),
-        text: `tag ${i + 1} is called "${flat(row.name, 60)}": ${flat(row.content, 200)}`,
+        text: `tag ${i + 1} is called ${quoted(flat(row.name, 60))}: ${flat(row.content, 200)}`,
         people: [row.authorId],
       }));
     case "auto_responses":
       return ofGuild(ctx, await db.select().from(autoResponses).where(eq(autoResponses.guildId, guildId)).orderBy(asc(autoResponses.id)).limit(FETCH)).map((row) => ({
         row: lean({ id: row.id, match: row.match, by: who(row.createdBy) }),
-        text: `auto-response ${row.id} on "${flat(row.trigger, 80)}": ${flat(row.reply, 200)}`,
+        text: `auto-response ${row.id} on ${quoted(flat(row.trigger, 80))}: ${flat(row.reply, 200)}`,
         people: [row.createdBy],
       }));
     case "scheduled_posts":

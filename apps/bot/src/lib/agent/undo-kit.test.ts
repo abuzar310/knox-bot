@@ -1,6 +1,6 @@
 import { modCases } from "@knox/db";
-import { beforeEach, describe, expect, it } from "vitest";
-import { driftFields, fieldUndo, requireNoNewerAction, restoreOverwrites, sameJson, snapshotOverwrites, type FieldUndoData } from "./undo-kit.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { changedSince, driftFields, fieldUndo, requireNoNewerAction, restoreOverwrites, sameJson, snapshotOverwrites, type FieldUndoData } from "./undo-kit.js";
 import { bits, contextFor, createWorld, type World } from "./testing/fakes.js";
 import type { ActionRow, NewActionRow, ToolContext } from "./types.js";
 
@@ -193,5 +193,39 @@ describe("requireNoNewerAction", () => {
     const first = await act();
     w.db.failing.on = true;
     await expect(requireNoNewerAction(ctx, first, ["77"])).rejects.toMatchObject({ code: "drift" });
+  });
+
+  it("names the ones a newer step or case reached, for an undo that can leave them out", async () => {
+    const first = await act({ targetIds: ["5", "1", "2", "3", "4"] });
+    const members = ["1", "2", "3", "4", "6"];
+    expect(await changedSince(ctx, first, members)).toEqual(new Set());
+    expect(await changedSince(ctx, first, [])).toEqual(new Set());
+    // a mass step names only the first ones it was for; one that was undone since doesn't count
+    const mass = await w.store.actions.record(row({ targetIds: ["5", "1"] }));
+    await w.store.actions.progress(mass, w.guild.id, ["1", "6"]);
+    await w.store.actions.finish(mass, w.guild.id, { status: "done", error: null, resultSummary: null, undo: null, createdIds: [], snapshot: null });
+    const undone = await act({ targetIds: ["2"] });
+    await w.store.actions.claimUndo(w.guild.id, undone.id, "u");
+    await act({ targetIds: ["2"], undoesActionId: undone.id });
+    await w.store.actions.finishUndo(w.guild.id, undone.id, true, "");
+    // nor does an earlier go at undoing this one
+    await act({ targetIds: ["3"], undoesActionId: first.id });
+    const byHand = { guildId: w.guild.id, caseNumber: 9, moderatorId: w.members.admin.id, targetId: "4", createdAt: new Date(first.createdAt.getTime() + 400) };
+    w.db.rows.set(modCases, [byHand]);
+    expect(await changedSince(ctx, first, members)).toEqual(new Set(["1", "6", "4"]));
+    // the same answer as asking for each of them
+    for (const id of members) {
+      const refused = await requireNoNewerAction(ctx, first, [id]).then(() => false, () => true);
+      expect(refused, id).toBe(["1", "4", "6"].includes(id));
+    }
+  });
+
+  it("names nobody when it can't check", async () => {
+    const first = await act();
+    w.db.failing.on = true;
+    await expect(changedSince(ctx, first, ["77"])).rejects.toMatchObject({ code: "drift", reason: expect.stringContaining("can't check") });
+    w.db.failing.on = false;
+    vi.spyOn(w.store.actions, "newerTouching").mockRejectedValue(new Error("down"));
+    await expect(changedSince(ctx, first, ["77"])).rejects.toMatchObject({ code: "drift" });
   });
 });

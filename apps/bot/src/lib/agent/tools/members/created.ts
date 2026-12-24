@@ -17,7 +17,9 @@ const createdChannel = z
 
 const sorted = (list: readonly OverwriteSnapshot[]) => [...list].sort((a, b) => (a.id < b.id ? -1 : 1));
 
-export function createdChannelUndo(tool: string, channel: NonThreadGuildBasedChannel): UndoPlan {
+/** what ZARU made, as Discord has it now: the permissions it was given a moment ago may not be in ZARU's own list yet */
+export async function createdChannelUndo(tool: string, made: NonThreadGuildBasedChannel): Promise<UndoPlan> {
+  const channel = ((await made.guild.channels.fetch(made.id, { force: true }).catch(() => null)) ?? made) as NonThreadGuildBasedChannel;
   return {
     tool,
     data: { id: channel.id, name: channel.name, parent: channel.parentId, overwrites: sorted(snapshotOverwrites(channel)) } as unknown as JsonValue,

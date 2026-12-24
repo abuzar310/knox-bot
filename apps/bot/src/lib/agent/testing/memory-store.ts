@@ -78,7 +78,8 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async failInterrupted(before) {
         const rows = [...turns.values()].filter((t) => t.status === undefined && t.createdAt < before);
-        for (const row of rows) row.status = "failed";
+        // nobody knows what it had read by then
+        for (const row of rows) Object.assign(row, { status: "failed", tainted: true, sensitive: true });
         return rows.length;
       },
     },
@@ -144,18 +145,19 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       async record(row) {
         const id = ++ids;
         const undo = row.undo && row.status === "done" ? row.undo : null;
+        const at = now();
         actions.set(id, {
           ...copy(row),
           undoesActionId: row.undoesActionId ?? null,
           id,
           undoState: undo ? "available" : "none",
-          undoExpiresAt: undo ? new Date(now() + (undo.ttlHours ?? undoHours()) * HOUR_MS) : null,
+          undoExpiresAt: undo ? new Date(at + (undo.ttlHours ?? undoHours()) * HOUR_MS) : null,
           undoneBy: null,
           undoneAt: null,
           undoNote: null,
           progressIds: [],
           snapshot: null,
-          createdAt: new Date(now()),
+          createdAt: new Date(at),
         });
         return id;
       },

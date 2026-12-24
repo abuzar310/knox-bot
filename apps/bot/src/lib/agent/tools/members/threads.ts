@@ -7,6 +7,7 @@ import { checkPostText, requireChannelPerms } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
 import { resolveChannel, targetOf } from "../../resolve.js";
+import { quoted } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, ToolContext } from "../../types.js";
 import { channelName } from "./channels.js";
@@ -43,7 +44,7 @@ const createThread: AgentTool<z.infer<typeof threadInput>, { channel: string; na
     await requireThreads(ctx, channel, text !== "");
     return {
       input: { channel: channel.id, name, text },
-      summary: `start a thread called "${name}" in <#${channel.id}>${text ? " with a first message" : ""}`,
+      summary: `start a thread called ${quoted(name)} in <#${channel.id}>${text ? " with a first message" : ""}`,
       risk: "low",
       targets: [targetOf(channel)],
       creates: [{ kind: "thread", name }],

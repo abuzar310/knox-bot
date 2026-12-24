@@ -2,7 +2,7 @@ import { MessageFlags, PollLayoutType } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { createdRegistry } from "../../step.js";
-import { contextFor, nextId } from "../../testing/fakes.js";
+import { contextFor, discordError, nextId } from "../../testing/fakes.js";
 import { sendMessage } from "./post.js";
 import { contentWorld, perform, picture, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
 
@@ -104,6 +104,7 @@ describe("send_message", () => {
     created.set("channel", "news", "pending");
     const waiting = await step(w, "send_message", w.members.mod, message({ channel: "#news" }), { created });
     expect(waiting.targets[0]!.id).toMatch(/^pending:/);
+    expect(waiting.summary).toContain('"#news" (made by an earlier step)');
     expect(waiting.input).toMatchObject({ channelId: null });
     // the card runs: the channel is there, and the step is compared by its real id
     const room = w.home.addChannel({ name: "news" });
@@ -121,6 +122,27 @@ describe("send_message", () => {
     const done = await perform(w, "send_message", w.members.mod, message({ channel: "staff" }));
     w.live().logChannelId = w.channels.staff.id;
     expect(await press(w, done.row!.id, w.members.mod)).toMatchObject({ ok: false, error: expect.stringContaining("log channels") });
+  });
+
+  it("treats a thread of a log channel as part of it", async () => {
+    const done = await perform(w, "send_message", w.members.mod, message({ channel: "open-thread" }));
+    expect(done.outcome!.undo).toBeDefined();
+    w.live().logChannelId = w.channels.general.id;
+    expect(await press(w, done.row!.id, w.members.mod)).toMatchObject({ ok: false, error: expect.stringContaining("log channels") });
+    expect((await perform(w, "send_message", w.members.mod, message({ channel: "open-thread" }))).outcome!.undo).toBeUndefined();
+  });
+
+  it("can be taken back once, and tried again after Discord refused", async () => {
+    const done = await perform(w, "send_message", w.members.mod, message());
+    let refused = true;
+    w.rest.on("DELETE", /\/messages\/\d+$/, () => {
+      if (refused) throw discordError(50013, "Missing Permissions", 403);
+    });
+    expect((await takeBack(w, done.row!.id, w.members.mod)).executed.ok).toBe(false);
+    refused = false;
+    expect((await takeBack(w, done.row!.id, w.members.mod)).executed.ok).toBe(true);
+    expect(await w.store.actions.get(w.guild.id, done.row!.id)).toMatchObject({ undoState: "done", undoneBy: w.members.mod.id });
+    expect(await press(w, done.row!.id, w.members.mod)).toMatchObject({ ok: false });
   });
 
   it("says so when the message is already gone", async () => {

@@ -414,7 +414,8 @@ export function isZaruCard(message: Message): boolean {
   return false;
 }
 
-function isCaseOrLogEmbed(embed: Embed): boolean {
+/** one of ZARU's own case, mod-log or AI-log posts */
+export function isCaseOrLogEmbed(embed: Embed): boolean {
   if (embed.fields.some((field) => field.name === "Case" || field.name === "Moderator")) return true;
   if (/\bcase #\d+/i.test(embed.footer?.text ?? "")) return true;
   return /^(ZARU AI|🛡️ Anti-nuke|⚠️ ZARU AI)/.test(embed.title ?? "");

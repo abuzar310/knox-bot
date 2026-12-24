@@ -12,7 +12,7 @@ import { runLegacyAction } from "../../../assistant/execute.js";
 import { STEP_REASON_MAX } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, missingPermsLine, requireChannelPerms } from "../../gate.js";
-import { stepEffect, zaruLogChannelIds } from "../../policy.js";
+import { logChannelReached, stepEffect } from "../../policy.js";
 import { discordCode, resolveChannel, targetOf, type ChannelKind } from "../../resolve.js";
 import { cleanText, cut, label } from "../../sanitize.js";
 import type { CreatedKind, JsonObject, JsonValue, PermissionKey, Prepared, TargetRef, ToolContext, ToolOutcome, UndoPlan } from "../../types.js";
@@ -193,7 +193,7 @@ export async function requireLatest(ctx: ToolContext, ids: readonly string[]): P
 }
 
 /** changed since ZARU did it: the words every drift refusal starts with */
-export function changedSince(why: string): ToolRefusal {
+export function driftSince(why: string): ToolRefusal {
   return new ToolRefusal("drift", `Changed since: ${why}.`);
 }
 
@@ -204,9 +204,10 @@ export const RESTORES = () => stepEffect({ restores: true });
 
 export type PostUndo = { channelId: string; messageId: string };
 
-/** the Undo of a post, or nothing in a log channel: the AI never deletes there */
+/** the Undo of a post, or nothing where ZARU logs (a thread of a log channel included): the AI never deletes there */
 export function postUndo(ctx: ToolContext, tool: string, sent: PostUndo, summary: string, fidelity: "full" | "partial"): UndoPlan | undefined {
-  if (zaruLogChannelIds(ctx.settings).has(sent.channelId)) return undefined;
+  const channel = ctx.guild.channels.cache.get(sent.channelId);
+  if (!channel || logChannelReached(channel, ctx.settings)) return undefined;
   return { tool, data: { channelId: sent.channelId, messageId: sent.messageId }, summary, fidelity };
 }
 
@@ -214,8 +215,8 @@ export function postUndo(ctx: ToolContext, tool: string, sent: PostUndo, summary
 export async function preparePostUndo(data: JsonValue, ctx: ToolContext): Promise<Prepared> {
   const { channelId, messageId } = (data ?? {}) as Partial<PostUndo>;
   if (typeof channelId !== "string" || typeof messageId !== "string") throw new ToolRefusal("drift", "I can't read what that step posted, so I won't undo it.");
-  if (zaruLogChannelIds(ctx.settings).has(channelId)) throw new ToolRefusal("protected", "That's in one of ZARU's log channels now, where the AI never deletes anything.");
   const channel = await boundChannel(ctx, channelId);
+  if (logChannelReached(channel, ctx.settings)) throw new ToolRefusal("protected", "That's in one of ZARU's log channels now, where the AI never deletes anything.");
   await requireChannelPerms(ctx, channel, ["ViewChannel"], "asker");
   const message = await boundMessage(ctx, channelId, messageId, "That message is already gone.");
   if (message.author.id !== ctx.me.id) throw new ToolRefusal("drift", "That message isn't ZARU's.");

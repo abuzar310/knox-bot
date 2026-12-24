@@ -1,4 +1,4 @@
-import { feedSubscriptions } from "@knox/db";
+import { feedSubscriptions, modCases } from "@knox/db";
 import { ChannelType } from "discord.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { agentTag } from "../agent/audit.js";
@@ -10,6 +10,16 @@ import { OWNER_ROLE_ID } from "./owner-mod.js";
 
 // one of the two owner-mod accounts (already named in owner-mod.ts)
 const OWNER_MOD = "800265791043534848";
+
+// settings are kept in the fake config instead of the database
+vi.mock("../../config/save-settings.js", async (original) => ({
+  ...(await original<typeof import("../../config/save-settings.js")>()),
+  persistGuildSettings: async (client: any, guildId: string, next: any) => {
+    const config = await client.guildConfig.get(guildId);
+    config.settings = structuredClone(next);
+    return next;
+  },
+}));
 
 let w: World;
 const tag = () => agentTag({ askerId: w.members.mod.id, turnId: "t1" });
@@ -228,6 +238,66 @@ describe("strict hierarchy", () => {
     expect(peer.roles.cache.has(role.id)).toBe(true);
     const [outcome] = await executePlan(w.client, w.guild, boss, w.channels.general, [strip]);
     expect(outcome!.ok).toBe(true);
+  });
+});
+
+describe("what the server-wide actions say in the audit log", () => {
+  const AUTOMOD = /\/auto-moderation\/rules/;
+  const byHand = () => executePlan(w.client, w.guild, w.members.admin, w.channels.general, actions);
+  const actions: Action[] = [
+    { type: "raid_mode", args: { enabled: true, minutes: 5 } },
+    { type: "raid_mode", args: { enabled: false } },
+    { type: "block_words", args: { text: "badword" } },
+  ];
+  beforeEach(() => {
+    w.rest.on("GET", AUTOMOD, () => []);
+    w.rest.on("POST", AUTOMOD, (c) => ({ id: "900000000000000001", guild_id: w.guild.id, creator_id: w.me.id, trigger_metadata: {}, actions: [], exempt_roles: [], exempt_channels: [], enabled: true, ...c.body }));
+  });
+  const reasons = () => w.rest.writes(/^\/guilds\/\d+(\/auto-moderation\/rules)?$/).map((c) => c.reason);
+
+  it("names the agent's tag and the reason", async () => {
+    for (const action of actions) await run(action, { reason: "raid" }, w.members.admin);
+    expect(reasons()).toEqual([`${tag()} · raid`, `${tag()} · raid`, `${tag()} · raid`]);
+  });
+
+  it("is unchanged for the planner", async () => {
+    expect((await byHand()).map((o) => o.ok)).toEqual([true, true, true]);
+    expect(reasons()).toEqual([null, null, `Blocked words set by ${w.members.admin.user.tag}`]);
+  });
+
+  it("puts the tag before what counting warns did", async () => {
+    Object.assign(w.settings.moderation, { warnEscalation: true, warnMuteAt: 1, warnMuteMinutes: 5 });
+    w.db.rows.set(modCases, [{ id: 1, caseNumber: 1 }]);
+    const warn: Action = { type: "warn", args: { member: w.members.member.id, reason: "spam" } };
+    const muted = () => w.rest.writes(/\/members\//).at(-1)!.reason;
+    await run(warn);
+    expect(muted()).toMatch(new RegExp(`^${tag()} · Auto: reached 1 warns`));
+    await executePlan(w.client, w.guild, w.members.mod, w.channels.general, [warn]);
+    expect(muted()).toMatch(/^Auto: reached 1 warns/);
+  });
+});
+
+describe("a lockdown", () => {
+  const everyoneWrites = (id: string) => w.guild.channels.cache.get(id)!.permissionsFor(w.guild.roles.everyone)!.has("SendMessages");
+
+  it("reaches only the channels the person asking could lock and open themselves", async () => {
+    const { general } = w.channels;
+    const closedToMods = w.home.addChannel({ name: "owners-desk", overwrites: [{ id: w.roles.mod.id, deny: ["ManageRoles"] }] });
+    await run({ type: "lockdown_server", args: { reason: "raid" } }, { reason: "raid" });
+    expect([general.id, closedToMods.id].map(everyoneWrites)).toEqual([false, true]);
+    expect(w.rest.writes(/\/permissions\//).map((c) => c.reason)).toEqual([`${tag()} · raid`]);
+    // the planner locks every public channel, as before; ending it through the agent leaves what isn't theirs
+    w.rest.clear();
+    await run({ type: "end_lockdown", args: {} });
+    expect(everyoneWrites(general.id)).toBe(true);
+    const [outcome] = await executePlan(w.client, w.guild, w.members.admin, general, [{ type: "lockdown_server", args: { reason: "raid" } }]);
+    expect(outcome!.ok).toBe(true);
+    expect([general.id, closedToMods.id].map(everyoneWrites)).toEqual([false, false]);
+    expect(w.rest.writes(/\/permissions\//).at(-1)!.reason).toBe(`Lockdown by ${w.members.admin.user.tag}: raid`);
+    w.rest.clear();
+    await run({ type: "end_lockdown", args: {} });
+    expect([general.id, closedToMods.id].map(everyoneWrites)).toEqual([true, false]);
+    expect(w.rest.writes(/\/permissions\//).map((c) => c.reason)).toEqual([tag()]);
   });
 });
 

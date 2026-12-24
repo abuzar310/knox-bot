@@ -17,14 +17,15 @@ export const AUTOMOD_PREFIX = "ZARU · ";
 
 /**
  * Keeps one Keyword rule in step with the server's blocked-words list: created, updated, or deleted when the list
- * is empty. Needs Manage Server. Returns what happened, for the reply.
+ * is empty. Needs Manage Server. Returns what happened, for the reply. `auditReason` is the whole audit-log reason,
+ * instead of "Blocked words updated by <actorTag>".
  */
-export async function syncBlockedWordsRule(guild: Guild, settings: GuildSettings, permissionRows: PermissionRoleRow[], actorTag: string): Promise<string> {
+export async function syncBlockedWordsRule(guild: Guild, settings: GuildSettings, permissionRows: PermissionRoleRow[], actorTag: string, auditReason?: string): Promise<string> {
   const words = normalizeWords(settings.moderation.blockedWords);
   const rules = await guild.autoModerationRules.fetch();
   const existing = rules.find((r) => r.name === BLOCKED_WORDS_RULE) ?? null;
   if (!words.length) {
-    if (existing) await existing.delete(`Blocked words cleared by ${actorTag}`).catch(() => undefined);
+    if (existing) await existing.delete(auditReason ?? `Blocked words cleared by ${actorTag}`).catch(() => undefined);
     return existing ? "The blocked-words rule was removed." : "No blocked words.";
   }
   const exemptRoles = permissionRows.filter((r) => r.rank === "admin" || r.rank === "mod").map((r) => r.roleId).filter((id) => guild.roles.cache.has(id));
@@ -34,7 +35,7 @@ export async function syncBlockedWordsRule(guild: Guild, settings: GuildSettings
     ...(logChannel && logChannel.isTextBased() && !logChannel.isThread() ? [{ type: AutoModerationActionType.SendAlertMessage, metadata: { channel: logChannel.id } } as AutoModerationActionOptions] : []),
   ];
   if (existing) {
-    await existing.edit({ triggerMetadata: { keywordFilter: words }, actions, exemptRoles, enabled: true, reason: `Blocked words updated by ${actorTag}` });
+    await existing.edit({ triggerMetadata: { keywordFilter: words }, actions, exemptRoles, enabled: true, reason: auditReason ?? `Blocked words updated by ${actorTag}` });
     return `Blocked-words rule updated: ${words.length} entries.`;
   }
   await guild.autoModerationRules.create({
@@ -45,7 +46,7 @@ export async function syncBlockedWordsRule(guild: Guild, settings: GuildSettings
     actions,
     exemptRoles,
     enabled: true,
-    reason: `Blocked words set by ${actorTag}`,
+    reason: auditReason ?? `Blocked words set by ${actorTag}`,
   });
   return `Blocked-words rule created: ${words.length} entries.`;
 }

@@ -87,14 +87,17 @@ export async function contextBaseFor(input: {
   replyVisibility: "public" | "private";
   attachments?: readonly AttachmentRef[];
   askedAt?: number;
+  /** "answer" where everyone gets answers only (/ask, the AI channel), staff too; it never gives more than the asker's rank */
+  mode?: AgentMode;
 }): Promise<ToolContextBase> {
   const { client, guild, channel, member } = input;
   const config = await client.guildConfig.get(guild.id);
+  const asker = askerFrom(member, agentRankOf(member, config.permissionRows), channel.id);
   return {
     client,
     guild,
     channel,
-    asker: askerFrom(member, agentRankOf(member, config.permissionRows), channel.id),
+    asker: input.mode === "answer" ? { ...asker, mode: "answer" } : asker,
     // only the asker's own files ever reach a tool
     attachments: (input.attachments ?? []).filter((a) => a.authorId === member.id),
     askedAt: input.askedAt ?? Date.now(),
@@ -668,8 +671,9 @@ async function runWrite(input: { tool: AnyAgentTool; ctx: ToolContext; prepared:
       ctx.log.error({ err, tool: tool.name, actionId }, "could not alert the owner about an alarm change"),
     );
   }
+  const access = ok ? (prepared.effect?.access ?? []) : [];
   return {
-    executed: { step: ctx.step, tool: tool.name, summary: prepared.summary, ok, line, actionId, undoable: actionId !== null && undoPlan !== null },
+    executed: { step: ctx.step, tool: tool.name, summary: prepared.summary, ok, line, actionId, undoable: actionId !== null && undoPlan !== null, ...(access.length ? { access: [...access] } : {}) },
     outcome,
     riskRose: false,
   };

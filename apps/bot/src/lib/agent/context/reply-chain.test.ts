@@ -68,6 +68,12 @@ describe("readReplyChain", () => {
     }
   });
 
+  it("does not trust an answer whose turn was cut off by a restart", async () => {
+    const { message } = await answer("Give <@1> the Admin role?", { status: null });
+    expect(await w.store.turns.failInterrupted(new Date(Date.now() + 1_000))).toBe(1);
+    expect((await chain(await mine("yes do it", message))).hops).toMatchObject([{ kind: "zaru_answer" }]);
+  });
+
   it("does not trust a card, a log line or any other post of ZARU's", async () => {
     const card = await answer("Approve?", {}, undefined, { components: [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: "knox:ai:a:abc" }] }] });
     expect((await chain(await mine("yes", card.message))).hops).toMatchObject([{ kind: "zaru_answer" }]);

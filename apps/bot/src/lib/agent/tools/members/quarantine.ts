@@ -7,6 +7,7 @@ import { modCases, quarantines } from "@knox/db";
 import { formatDuration } from "../../../../modules/moderation/lib/duration.js";
 import { MAX_QUARANTINE_MS, rolesAboveReleaser } from "../../../../modules/moderation/lib/quarantine-kit.js";
 import { QuarantineError, ReleaseRefused, getQuarantineConfig, quarantineMember, quarantineRefusal, releaseMember } from "../../../../modules/moderation/lib/quarantine.js";
+import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { commandFamily, requireMemberTarget } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
@@ -14,7 +15,7 @@ import { p, toolSchema } from "../../registry.js";
 import { resolveMember, resolveUser, targetOf } from "../../resolve.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { MEMBER_REF, MODES, caseLine, caseNote, caseReason, charge, cleanReason, freshMember, isServerOwner, memberStillHere, mentions, roleCarriesDanger, stamp, undoData, undoneRow, withReason } from "./shared.js";
+import { MEMBER_REF, MODES, caseLine, caseNote, caseReason, charge, cleanReason, fingerprint, freshMember, isServerOwner, memberStillHere, mentions, roleCarriesDanger, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
 const NOT_SET_UP = "Quarantine isn't set up here yet: an admin runs /quarantine setup first.";
@@ -45,12 +46,14 @@ function releaseEffect(ctx: ToolContext, userId: string, record: Held, member: G
     restores,
     grants: back.some(roleCarriesDanger),
     access: back.length ? [`<@${userId}> will gain back ${mentions(back.map((r) => r.id), "@&", 10)}`] : [],
+    // the line names ten of them and none of their permissions
+    gains: fingerprint(back.map((r) => `${r.id}:${r.permissions.bitfield}`).sort()),
   });
 }
 
 async function runRelease(ctx: ToolContext, userId: string, reason: string): Promise<ToolOutcome> {
   try {
-    const result = await releaseMember(ctx.client, ctx.guild, userId, { moderator: ctx.member.user, reason, settings: ctx.settings });
+    const result = await releaseMember(ctx.client, ctx.guild, userId, { moderator: ctx.member.user, reason, settings: ctx.settings, auditReason: auditReason(ctx.auditReason, reason) });
     if (!result.ok) return { ok: false, summary: `<@${userId}> isn't quarantined any more` };
     const lost = result.lost.length ? `; ${result.lost.length} of their roles couldn't come back` : "";
     return {
@@ -68,7 +71,7 @@ async function runRelease(ctx: ToolContext, userId: string, reason: string): Pro
 
 async function runQuarantine(ctx: ToolContext, member: GuildMember, reason: string, ms: number | null) {
   try {
-    return await quarantineMember(ctx.client, ctx.guild, member, { moderator: ctx.member.user, reason, ms, settings: ctx.settings });
+    return await quarantineMember(ctx.client, ctx.guild, member, { moderator: ctx.member.user, reason, ms, settings: ctx.settings, auditReason: auditReason(ctx.auditReason, reason) });
   } catch (err) {
     if (err instanceof QuarantineError) throw new ToolRefusal("bot_permission", err.message.replace(/`/g, ""));
     throw err;

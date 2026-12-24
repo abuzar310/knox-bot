@@ -111,6 +111,18 @@ describe("server_faq", () => {
     expect(everything(vip)).not.toContain(rules.id);
   });
 
+  it("tells an onboarding question apart from its answers, all of it untrusted", async () => {
+    world.guild.features.push("COMMUNITY");
+    world.rest.on("GET", /\/welcome-screen$/, () => ({ description: null, welcome_channels: [] }));
+    world.rest.on("GET", /\/onboarding$/, () => ({
+      guild_id: world.guild.id, default_channel_ids: [], enabled: true, mode: 0,
+      prompts: [{ id: "850000000000000001", title: 'Which "team" do you want?', single_select: true, required: false, in_onboarding: true, type: 0, options: [{ id: "850000000000000002", title: "Turnips", description: "the calm ones", channel_ids: [], role_ids: [world.roles.vip.id], emoji: null }] }],
+    }));
+    const outcome = await ask("turnips");
+    expect(untrustedText(outcome)).toContain(`When joining, "Which 'team' do you want?": Turnips (the calm ones) gives <@&${world.roles.vip.id}>`);
+    expect(trustedText(outcome)).not.toMatch(/team|turnips/i);
+  });
+
   it("notes which facts were used", async () => {
     const row = await fact("walks happen on sunday");
     await ask("sunday walks");

@@ -1,21 +1,21 @@
 // purge_messages and delete_message (design.md §2.3). A purge finds its messages when the card is made and binds their
 // ids: Approve deletes those, or fewer when some are gone or were pinned since, and never a newer one. Pins, ZARU's
 // cards and its log and case posts stay, and channels ZARU logs to are off limits for both tools.
-import { Routes, type Embed, type GuildBasedChannel, type GuildTextBasedChannel, type Message } from "discord.js";
+import { Routes, type GuildBasedChannel, type GuildTextBasedChannel, type Message } from "discord.js";
 import { z } from "zod";
-import { deleteMessages, isScamImagePing } from "../../../../modules/moderation/lib/purge-messages.js";
+import { isScamImagePing } from "../../../../modules/moderation/lib/purge-messages.js";
 import { logLine } from "../../../../modules/moderation/lib/modlog.js";
 import { snowflakeAfter } from "../../../assistant/execute.js";
 import { auditReason } from "../../audit.js";
 import { aiReadSlot, saveProgress } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
 import { commandFamily, requireChannelPerms, requireMemberTarget } from "../../gate.js";
-import { stepEffect } from "../../policy.js";
+import { logChannelReached, stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
-import { discordCode, isZaruCard, resolveChannel, resolveMessage, resolveUser, targetOf, zaruPostRefusal } from "../../resolve.js";
-import { cut, label } from "../../sanitize.js";
+import { discordCode, isCaseOrLogEmbed, isZaruCard, resolveChannel, resolveMessage, resolveUser, targetOf, zaruPostRefusal } from "../../resolve.js";
+import { cut, label, quoted } from "../../sanitize.js";
 import type { AgentTool, JsonValue, PermissionKey, Prepared, TargetRef, ToolContext } from "../../types.js";
-import { CHANNEL_REF, MODES, cleanReason, logChannelIn, mentions, plural, refuseLogChannel, withReason } from "./shared.js";
+import { CHANNEL_REF, MODES, cleanReason, mentions, plural, refuseLogChannel, withReason } from "./shared.js";
 
 const DAY_MS = 86_400_000;
 /** Discord's bulk delete takes messages up to 14 days old; an hour is left for the card to wait */
@@ -39,10 +39,7 @@ const INVITE = /(?:discord\.gg|discord(?:app)?\.com\/invite)\/\S/i;
 function isZaruPost(ctx: ToolContext, message: Message): boolean {
   if (isZaruCard(message)) return true;
   if (message.author.id !== ctx.me.id) return false;
-  if (message.components.length) return true;
-  const record = (embed: Embed) =>
-    embed.fields.some((field) => field.name === "Case" || field.name === "Moderator") || /\bcase #\d+/i.test(embed.footer?.text ?? "") || /^(ZARU AI|🛡️ Anti-nuke|⚠️ ZARU AI)/.test(embed.title ?? "");
-  return message.embeds.some(record);
+  return message.components.length > 0 || message.embeds.some(isCaseOrLogEmbed);
 }
 
 function matches(ctx: ToolContext, message: Message, want: Match): boolean {
@@ -131,6 +128,17 @@ async function purgeable(ctx: ToolContext, channel: GuildBasedChannel | undefine
   return channel;
 }
 
+/**
+ * Deletes up to 100 messages in one request, with the audit reason discord.js's own bulk delete leaves out. All of them
+ * are under 14 days old, the oldest Discord takes this way
+ */
+async function deleteChunk(ctx: ToolContext, channelId: string, ids: readonly string[]): Promise<void> {
+  const { rest } = ctx.client;
+  const reason = auditReason(ctx.auditReason, "purge");
+  if (ids.length === 1) await rest.delete(Routes.channelMessage(channelId, ids[0]!), { reason });
+  else await rest.post(Routes.channelBulkDelete(channelId), { body: { messages: ids }, reason });
+}
+
 type PurgeInput = { areas: Area[]; match: Match; keep: number };
 
 const messageTarget = (id: string, channelId: string): TargetRef => ({ kind: "message", id, label: "message", channelId });
@@ -149,7 +157,7 @@ const FILTER_WORDS: Record<Filter, string> = {
 function purgeStep(input: PurgeInput, warnings: string[]): Prepared<PurgeInput> {
   const total = input.areas.reduce((n, area) => n + area.ids.length, 0);
   const { match } = input;
-  const what = `${plural(total, "message")}${FILTER_WORDS[match.filter]}${match.author ? ` by <@${match.author}>` : ""}${match.contains ? ` containing "${match.contains}"` : ""}`;
+  const what = `${plural(total, "message")}${FILTER_WORDS[match.filter]}${match.author ? ` by <@${match.author}>` : ""}${match.contains ? ` containing ${quoted(match.contains, CONTAINS_MAX)}` : ""}`;
   return {
     input,
     summary: `delete ${what} in ${mentions(input.areas.map((a) => a.channel), "#")}${input.keep ? `, keeping the newest ${input.keep}` : ""}`,
@@ -219,7 +227,7 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
         if (!channel.isTextBased() || channel.isThread()) continue;
         if (left <= 0) break;
         if (ctx.signal.aborted) throw new ToolRefusal("limit", "Stopped.");
-        const allowed = !logChannelIn(ctx, channel) && (await requireChannelPerms(ctx, channel, PURGE_PERMS).then(() => true, () => false));
+        const allowed = !logChannelReached(channel, ctx.settings) && (await requireChannelPerms(ctx, channel, PURGE_PERMS).then(() => true, () => false));
         if (!allowed) {
           skipped++;
           continue;
@@ -257,7 +265,7 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
     outer: for (const area of input.areas) {
       const channel = ctx.guild.channels.cache.get(area.channel);
       if (!channel?.isTextBased()) continue;
-      const known = new Map((await stillThere(ctx, channel, area.ids)).filter((m) => matches(ctx, m, input.match)).map((m) => [m.id, m]));
+      const known = new Set((await stillThere(ctx, channel, area.ids)).filter((m) => matches(ctx, m, input.match)).map((m) => m.id));
       const doomed = area.ids.filter((id) => known.has(id));
       for (let i = 0; i < doomed.length; i += PAGE) {
         if (ctx.signal.aborted) break outer;
@@ -265,8 +273,8 @@ const purgeMessages: AgentTool<z.infer<typeof purgeSchema>, PurgeInput> = {
         first = false;
         const chunk = doomed.slice(i, i + PAGE);
         try {
-          const n = await deleteMessages(channel, chunk.map((id) => known.get(id)!));
-          gone.push(...chunk.slice(0, n));
+          await deleteChunk(ctx, area.channel, chunk);
+          gone.push(...chunk);
         } catch (err) {
           if (discordCode(err) === 10008) continue;
           // some may be deleted already: say how many rather than fail as if nothing happened
