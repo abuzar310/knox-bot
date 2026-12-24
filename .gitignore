@@ -17,3 +17,7 @@ apps/bot/.commands-hash
 
 # TypeScript incremental build info
 *.tsbuildinfo
+
+# unpacked private notes (the encrypted copy is docs/private-notes.tar.gz.enc)
+private-notes/
+private-notes.tar.gz

@@ -86,3 +86,14 @@ ZARU went from a bot with a basic AI to a Claude-powered bot with about 170 bug 
 - **Local search:** web search uses India and Kolkata time.
 - **No undo for deletions yet:** the first version can't undo deleted channels, roles or emojis, and the card says so first.
 - **Design questions:** the full list of questions and answers is in §7 of `docs/ai-brain/design.md`.
+
+## Private notes (encrypted)
+
+`docs/private-notes.tar.gz.enc` holds what shouldn't be readable in a public repo: the detailed bug report, the design change logs, notes on today's weak spots, the bug-sweep scripts and the YouTube transcripts. It is AES-256 encrypted. The passphrase was given to the owner in the chat, not stored here. To open it:
+
+```
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in docs/private-notes.tar.gz.enc -out private-notes.tar.gz
+tar -xzf private-notes.tar.gz
+```
+
+Don't commit the unpacked folder to this public repo.
