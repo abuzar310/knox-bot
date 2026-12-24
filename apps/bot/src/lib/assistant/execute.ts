@@ -489,7 +489,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const type =
         g.kind === "voice" ? ChannelType.GuildVoice : g.kind === "stage" ? ChannelType.GuildStageVoice : g.kind === "forum" && community ? ChannelType.GuildForum : g.kind === "announcement" && community ? ChannelType.GuildAnnouncement : ChannelType.GuildText;
       const voice = type === ChannelType.GuildVoice || type === ChannelType.GuildStageVoice;
-      const ch = await guild.channels.create({ name, type, parent: category ?? undefined, topic: type === ChannelType.GuildText ? g.topic : undefined, permissionOverwrites: role && role.id !== guild.id ? privateOverwrites(guild, me, role.id, voice) : [], reason: why });
+      const ch = await guild.channels.create({ name, type, parent: category ?? undefined, topic: type === ChannelType.GuildText ? g.topic : undefined, permissionOverwrites: role && role.id !== guild.id ? privateOverwrites(guild, me, role.id, voice) : [...(category?.permissionOverwrites.cache.values() ?? [])], reason: why });
       created.set(plainName(name), ch.id);
       made("channel", ch.id);
       return `created <#${ch.id}>${role && role.id !== guild.id ? `, only <@&${role.id}> can see and ${voice ? "join" : "chat in"} it` : ""}`;
@@ -544,7 +544,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (ch.type !== ChannelType.GuildVoice && ch.type !== ChannelType.GuildStageVoice) fail("that isn't a voice channel");
       if (action.type === "set_user_limit") {
-        const limit = Math.min(99, g.amount ?? 0);
+        const limit = Math.min(ch.type === ChannelType.GuildStageVoice ? 10_000 : 99, g.amount ?? 0);
         await ch.setUserLimit(limit, why);
         return limit ? `<#${ch.id}> takes ${plural(limit, "person")} now` : `<#${ch.id}> has no user limit now`;
       }
@@ -560,8 +560,10 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "set_channel_position": {
       const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
-      const siblings = ch.parent ? ch.parent.children.cache.size : guild.channels.cache.filter((c) => !c.isThread() && c.parentId === null && c.type !== ChannelType.GuildCategory).size;
-      const position = g.name?.toLowerCase() === "bottom" ? Math.max(0, siblings - 1) : g.amount !== undefined ? g.amount : 0;
+      // Discord sorts categories, voice rooms and the rest apart; a place outside the list would move nothing
+      const group = (c: GuildBasedChannel) => (c.type === ChannelType.GuildCategory ? "category" : c.isVoiceBased() ? "voice" : "text");
+      const last = guild.channels.cache.filter((c) => !c.isThread() && group(c) === group(ch) && c.parentId === ch.parentId).size - 1;
+      const position = g.name?.toLowerCase() === "bottom" ? last : Math.min(g.amount ?? 0, last);
       await ch.setPosition(position, { reason: why });
       return `<#${ch.id}> is now at the ${position === 0 ? "top" : `position ${position}`}`;
     }
