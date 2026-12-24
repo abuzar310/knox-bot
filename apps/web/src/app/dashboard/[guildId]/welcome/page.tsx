@@ -4,8 +4,9 @@ import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
 import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
 import { ActionForm } from "@/components/action-form";
+import { LockedValue, SaveAccessNote } from "@/components/save-access-note";
 import { SavedSelect } from "@/components/saved-select";
 
 export default async function WelcomePage({ params }: { params: Promise<{ guildId: string }> }) {
@@ -17,6 +18,8 @@ export default async function WelcomePage({ params }: { params: Promise<{ guildI
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   const community = (await getGuildSettings(guildId)).community;
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -26,7 +29,8 @@ export default async function WelcomePage({ params }: { params: Promise<{ guildI
       </p>
       <h1>Welcome</h1>
       <p className="muted">The picture card can sit on top of an image you host. Use a direct https link to a png or jpg.</p>
-      <ActionForm action="saveWelcomeAction" className="panel grid">
+      <SaveAccessNote access={access} />
+      <ActionForm action="saveWelcomeAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label className="toggle">
           <span><strong>Welcome messages</strong></span>
@@ -62,6 +66,7 @@ export default async function WelcomePage({ params }: { params: Promise<{ guildI
         <label>
           Background image URL
           <input type="text" name="welcomeBackgroundUrl" defaultValue={community.welcomeBackgroundUrl ?? ""} placeholder="https://…" />
+          <LockedValue locked={locked} value={community.welcomeBackgroundUrl} />
         </label>
         <button type="submit">Save welcome</button>
       </ActionForm>

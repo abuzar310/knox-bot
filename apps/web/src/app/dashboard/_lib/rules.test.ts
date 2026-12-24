@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   FormError,
@@ -11,57 +12,60 @@ import {
   formRolePairs,
   formText,
   formWords,
-  rankMappingAccess,
+  saveAccess,
+  saveRefusal,
+  sharedLoad,
+  zaruAdminAnswer,
 } from "./rules.ts";
 
 const MANAGE_GUILD = String(0x20);
 const ADMINISTRATOR = String(0x8 | 0x20);
 const NOTHING = "0";
 
-describe("rankMappingAccess", () => {
+describe("zaruAdminAnswer", () => {
   const staff = [
     { rank: "admin", roleId: "111" },
     { rank: "mod", roleId: "222" },
   ];
 
   it("lets the server owner and Discord Administrators map ranks", () => {
-    assert.equal(rankMappingAccess({ owner: true, permissions: NOTHING, rankRoles: staff }), "allowed");
-    assert.equal(rankMappingAccess({ owner: false, permissions: ADMINISTRATOR, rankRoles: staff }), "allowed");
+    assert.equal(zaruAdminAnswer({ owner: true, permissions: NOTHING, rankRoles: staff }), "allowed");
+    assert.equal(zaruAdminAnswer({ owner: false, permissions: ADMINISTRATOR, rankRoles: staff }), "allowed");
   });
 
   it("lets Manage Server set ranks up only while no admin or mod role is saved", () => {
-    assert.equal(rankMappingAccess({ owner: false, permissions: MANAGE_GUILD, rankRoles: [] }), "allowed");
+    assert.equal(zaruAdminAnswer({ owner: false, permissions: MANAGE_GUILD, rankRoles: [] }), "allowed");
     assert.equal(
-      rankMappingAccess({ owner: false, permissions: MANAGE_GUILD, rankRoles: [{ rank: "dj", roleId: "333" }] }),
+      zaruAdminAnswer({ owner: false, permissions: MANAGE_GUILD, rankRoles: [{ rank: "dj", roleId: "333" }] }),
       "allowed",
     );
-    assert.equal(rankMappingAccess({ owner: false, permissions: NOTHING, rankRoles: [] }), "denied");
+    assert.equal(zaruAdminAnswer({ owner: false, permissions: NOTHING, rankRoles: [] }), "denied");
   });
 
   it("asks for roles once staff is mapped, and allows only holders of the admin role", () => {
-    assert.equal(rankMappingAccess({ owner: false, permissions: MANAGE_GUILD, rankRoles: staff }), "need-roles");
+    assert.equal(zaruAdminAnswer({ owner: false, permissions: MANAGE_GUILD, rankRoles: staff }), "need-roles");
     assert.equal(
-      rankMappingAccess({ owner: false, permissions: MANAGE_GUILD, rankRoles: staff, memberRoleIds: ["111"] }),
+      zaruAdminAnswer({ owner: false, permissions: MANAGE_GUILD, rankRoles: staff, memberRoleIds: ["111"] }),
       "allowed",
     );
     // a mod (or anyone else with Manage Server) can't promote themselves
     assert.equal(
-      rankMappingAccess({ owner: false, permissions: MANAGE_GUILD, rankRoles: staff, memberRoleIds: ["222"] }),
+      zaruAdminAnswer({ owner: false, permissions: MANAGE_GUILD, rankRoles: staff, memberRoleIds: ["222"] }),
       "denied",
     );
     assert.equal(
-      rankMappingAccess({ owner: false, permissions: MANAGE_GUILD, rankRoles: staff, memberRoleIds: [] }),
+      zaruAdminAnswer({ owner: false, permissions: MANAGE_GUILD, rankRoles: staff, memberRoleIds: [] }),
       "denied",
     );
   });
 
   it("denies when only a mod role is saved: nobody but the owner and Administrators is admin then", () => {
     const modOnly = [{ rank: "mod", roleId: "222" }];
-    assert.equal(rankMappingAccess({ owner: false, permissions: MANAGE_GUILD, rankRoles: modOnly }), "denied");
+    assert.equal(zaruAdminAnswer({ owner: false, permissions: MANAGE_GUILD, rankRoles: modOnly }), "denied");
   });
 
   it("treats unreadable permissions as none", () => {
-    assert.equal(rankMappingAccess({ owner: false, permissions: "not a number", rankRoles: [] }), "denied");
+    assert.equal(zaruAdminAnswer({ owner: false, permissions: "not a number", rankRoles: [] }), "denied");
   });
 });
 
@@ -154,5 +158,93 @@ describe("form fields", () => {
     assert.throws(() => formRolePairs(`x ${role}\ny nope`), says(/"y nope"/));
     assert.throws(() => formRolePairs(" "), says(/one pair per line/));
     assert.throws(() => formRolePairs(Array(21).fill(`x ${role}`).join("\n")), says(/20 is the limit/));
+  });
+});
+
+describe("who may save", () => {
+  const staff = [
+    { rank: "admin", roleId: "111" },
+    { rank: "mod", roleId: "222" },
+  ];
+  const ask = (
+    guild: { owner?: boolean; permissions?: string },
+    rankRoles: typeof staff | null,
+    memberRoleIds: string[] | null = [],
+  ) =>
+    saveAccess(
+      { owner: false, permissions: MANAGE_GUILD, ...guild },
+      { rankRoles: async () => rankRoles, memberRoleIds: async () => memberRoleIds },
+    );
+
+  it("lets the owner save, even while the database and Discord don't answer", async () => {
+    assert.equal(await ask({ owner: true, permissions: NOTHING }, staff), "allowed");
+    assert.equal(await ask({ owner: true }, null, null), "allowed");
+  });
+
+  it("lets a ZARU admin save: the admin role, or Discord Administrator", async () => {
+    assert.equal(await ask({}, staff, ["111"]), "allowed");
+    assert.equal(await ask({ permissions: ADMINISTRATOR }, staff, null), "allowed");
+  });
+
+  it("refuses someone with only a Discord permission once staff roles are set", async () => {
+    assert.equal(await ask({}, staff, ["999"]), "denied");
+    // before any are set, the bot counts Manage Server as ZARU admin
+    assert.equal(await ask({}, []), "allowed");
+    assert.equal(await ask({ permissions: NOTHING }, []), "denied");
+  });
+
+  it("refuses a mod", async () => {
+    assert.equal(await ask({}, staff, ["222"]), "denied");
+  });
+
+  it("refuses when the rank can't be worked out, and says so", async () => {
+    assert.equal(await ask({}, null, ["111"]), "unknown");
+    assert.equal(await ask({}, staff, null), "unknown");
+    assert.equal(saveRefusal("allowed"), null);
+    assert.match(saveRefusal("denied") ?? "", /server owner and ZARU admins/);
+    assert.match(saveRefusal("unknown") ?? "", /nothing was saved/);
+  });
+
+  it("notices a rank taken away while the page was open", async () => {
+    const cache = new TtlCache<Promise<string[]>>();
+    let onDiscord = ["111"];
+    const answer = (fresh: boolean) =>
+      saveAccess(
+        { owner: false, permissions: MANAGE_GUILD },
+        {
+          rankRoles: async () => staff,
+          memberRoleIds: () => sharedLoad(cache, "someone", 30_000, async () => onDiscord, fresh),
+        },
+      );
+    assert.equal(await answer(false), "allowed");
+    onDiscord = [];
+    assert.equal(await answer(true), "denied");
+    // the page picks the fresh answer up too
+    assert.equal(await answer(false), "denied");
+  });
+
+  it("is checked first by every action a browser can call", () => {
+    const source = readFileSync(new URL("../[guildId]/actions.ts", import.meta.url), "utf8");
+    const actions = source.split(/^export async function /m).slice(1);
+    assert.ok(actions.length > 20);
+    for (const action of actions) {
+      const name = action.slice(0, action.indexOf("("));
+      // runs the others by name
+      if (name === "submitDashboardForm") continue;
+      const statements = action.slice(action.indexOf("{\n") + 2).trim().split("\n");
+      assert.equal(statements[0], 'const guildId = String(formData.get("guildId") ?? "");', name);
+      assert.match(statements[1] ?? "", /^\s*(const \{.*\} = )?await requireSaveAccess\(guildId\);$/, name);
+    }
+  });
+});
+
+describe("sharedLoad", () => {
+  it("shares one request, and forgets a failed one", async () => {
+    const cache = new TtlCache<Promise<number>>();
+    let calls = 0;
+    const load = async () => ++calls;
+    assert.deepEqual(await Promise.all([sharedLoad(cache, "a", 1_000, load), sharedLoad(cache, "a", 1_000, load)]), [1, 1]);
+    await assert.rejects(sharedLoad(cache, "a", 1_000, () => Promise.reject(new Error("down")), true));
+    assert.equal(await sharedLoad(cache, "a", 1_000, load), 2);
   });
 });
