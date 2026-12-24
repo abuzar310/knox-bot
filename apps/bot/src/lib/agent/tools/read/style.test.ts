@@ -3,6 +3,7 @@ import { aiMemberPrefs } from "@knox/db";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AI_LANGUAGES } from "../../../ai-languages.js";
 import { resetPrefsForTests } from "../../../ai-prefs.js";
+import { SET_LANGUAGE } from "../../context/language.js";
 import { prepareCall } from "../../step.js";
 import { contextFor, createWorld, type ContextOptions, type World } from "../../testing/fakes.js";
 import type { JsonValue, ToolContext } from "../../types.js";
@@ -102,10 +103,10 @@ describe("the line for Claude", () => {
     expect(styleLine({ language: null, length: "detailed" })).toMatch(/^the asker set: detailed\./);
   });
 
-  it("puts the chosen language above the line about the request's own, and the request above both", () => {
+  it("puts the chosen language above the request's own, and what the request asks for above both", () => {
     const line = styleLine({ language: "hi", length: null })!;
-    expect(line).toContain('whatever a "language:" or "letters:" line below says');
-    expect(line).toContain("unless <request> itself asks for another language");
+    expect(line?.startsWith(SET_LANGUAGE)).toBe(true);
+    expect(line).toContain("whatever language <request> is in, unless it asks for another one");
     expect(line).toContain("never for text you post or save for them");
     expect(line).not.toContain("\n");
     expect(styleLine({ language: null, length: "short" })).not.toContain("language:");

@@ -11,6 +11,7 @@ vi.hoisted(() => {
 import { logger } from "../../logger.js";
 import { ClaudeError, type ToolJob } from "../claude.js";
 import { resetBatchStateForTests } from "./batch.js";
+import { SET_LANGUAGE } from "./context/language.js";
 import { ToolRefusal } from "./errors.js";
 import { AGENT_LIMITS } from "./flags.js";
 import { echoable, isPageEcho, runTurn } from "./loop.js";
@@ -289,6 +290,13 @@ describe("an answer in several blocks", () => {
         expect(result.text).toContain(page);
         expect(claude.requests).toHaveLength(1);
       }
+    });
+
+    it("stays when the asker chose a language for good: that one counts", async () => {
+      const { spec, claude, run } = await setup([first(), says(own)], { mode: "answer", instruction: "zaru game aa gaya kya" });
+      spec.system = [spec.system[0]!, { type: "text", text: `<zaru_context>\n${SET_LANGUAGE}English\n</zaru_context>` }];
+      expect((await run()).text).toContain(page);
+      expect(claude.requests).toHaveLength(1);
     });
 
     it("stays when the second try fails, says nothing or was cut off", async () => {

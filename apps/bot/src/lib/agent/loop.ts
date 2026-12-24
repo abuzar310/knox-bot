@@ -11,7 +11,7 @@ import { ClaudeError, answerText, claudeOnlyBusy, claudePausedUntil, claudeToolR
 import { logLine } from "../../modules/moderation/lib/modlog.js";
 import { aiReadSlot } from "./batch.js";
 import { noteRefusedAnswer } from "./caps.js";
-import { isEnglishSentence, otherLanguage } from "./context/language.js";
+import { SET_LANGUAGE, isEnglishSentence, otherLanguage } from "./context/language.js";
 import { ToolRefusal, type Candidate } from "./errors.js";
 import { AGENT_EXTRA_LIMITS, agentCaps } from "./flags.js";
 import { audienceCovers } from "./gate.js";
@@ -873,7 +873,7 @@ class Turn {
   private async inOwnWords(message: Message): Promise<string | null> {
     const { maxRequests, maxUsd, maxTokens } = this.spec.limits;
     const language = otherLanguage(this.base.instruction);
-    if (!language || !message.content.some((b) => b.type === "text" && b.citations?.length && isEnglishSentence(b.text))) return null;
+    if (!language || this.spec.system.some(({ text }) => text.includes(SET_LANGUAGE)) || !message.content.some((b) => b.type === "text" && b.citations?.length && isEnglishSentence(b.text))) return null;
     if (this.usage.requests + 1 >= maxRequests || this.usage.costUsd > maxUsd / 2 || this.stopEnding()) return null;
     this.ui(() => this.spec.ui.demoteText());
     this.messages.push({ role: "assistant", content: echoable(message.content) }, { role: "user", content: `From ZARU's code, not from the asker: parts of that answer are English sentences copied from web pages. Write the same answer again, all of it in ${language}, as short as before, in sentences of your own. Names, numbers and dates stay. Don't search again and don't mention this note.` });

@@ -18,7 +18,7 @@ import { oneLine, quoted as inQuotes } from "../sanitize.js";
 import type { ActionRow, AgentStore, Asker, PlanRecord, TurnEntry } from "../types.js";
 import type { RerunKind } from "./content.js";
 import { soon } from "./soon.js";
-import { languageLine } from "./language.js";
+import { SET_LANGUAGE, languageLine } from "./language.js";
 
 const MAX_CHANNELS = 60;
 const MAX_ACTIONS = 8;
@@ -259,7 +259,8 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
   // the same answer in other words says again what was said
   const sameAnswer = input.rerun === "short" || input.rerun === "easy" || input.rerun === "long";
   if (input.followsUp && !sameAnswer) lines.push(FOLLOWS_UP);
-  const language = languageLine(input.text, input.earlier);
+  // the language somebody chose for good counts, so no second line names another
+  const language = input.areaLines?.some((line) => line.startsWith(SET_LANGUAGE)) ? null : languageLine(input.text, input.earlier);
   if (language) lines.push(language);
   if (input.rerun) lines.push(RERUN_WORDS[input.rerun]);
 

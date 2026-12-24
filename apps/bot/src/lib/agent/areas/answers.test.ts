@@ -57,7 +57,7 @@ describe("its buttons", () => {
 describe("how somebody wants to be answered", () => {
   const turn = (): TurnStart => ({ client: w.client, guild: w.guild, member: w.members.member }) as TurnStart;
 
-  it("is one line for Claude, above the one about the language of the message", async () => {
+  it("is one line for Claude, in place of the one about the language of the message", async () => {
     expect(await headerLines(turn())).toEqual([]);
     resetPrefsForTests();
     w.db.rows.set(aiMemberPrefs, [{ language: "hi", answerLength: "short" }]);
@@ -66,7 +66,7 @@ describe("how somebody wants to be answered", () => {
     const asker = { guildId: w.guild.id, userId: w.members.member.id, username: "plainuser", rank: "member", mode: "answer", roleNames: [], isGuildOwner: false } as never;
     const { text } = await buildHeader({ client: w.client, channel: w.channels.general, member: w.members.member, asker, entry: "mention", replied: null, text: "what is the best laptop for me", settings: w.settings, rows: [], store: w.store, searchesLeft: 5, publicReply: true, areaLines, now: new Date() });
     expect(text.indexOf("the asker set:")).toBeGreaterThan(0);
-    expect(text.indexOf("the asker set:")).toBeLessThan(text.indexOf("language: the asker writes English"));
+    expect(text).not.toContain("language: the asker writes English");
   });
 
   it("is left out when it can't be read: the answer comes all the same", async () => {

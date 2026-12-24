@@ -51,8 +51,13 @@ export function tellLanguage(text: string): Told {
   return sure >= 1 && (english >= 2 || all <= 4) && english / all >= 0.25 ? "english" : "latin";
 }
 
-/** the language of a request that is surely not English, in the words Claude is told it with; null when code can't tell */
+/** how the line begins that says which language somebody chose for good (tools/read/style.ts) */
+export const SET_LANGUAGE = "the asker set: answer in ";
+const NAMES_A_LANGUAGE = /\b(?:english|angre[jz]i|hindi|hinglish|translate|bengali|bangla|tamil|telugu|kannada|marathi|gujarati|punjabi|urdu|malayalam)\b|अंग्रेज|अँग्रेज|इंग्लिश|हिंदी|हिन्दी|अनुवाद/i;
+
+/** the language of a request that is surely not English, in the words Claude is told it with; null when code can't tell, or when it names a language itself */
 export function otherLanguage(text: string): string | null {
+  if (NAMES_A_LANGUAGE.test(text)) return null;
   const told = tellLanguage(text);
   return told === "hinglish" ? "Hinglish, in Latin letters" : told === "other" ? "the language and letters of the request" : null;
 }

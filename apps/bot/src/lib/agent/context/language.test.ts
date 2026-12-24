@@ -41,7 +41,7 @@ describe("the language of a request", () => {
   it("says which language it is only when it surely is not English", () => {
     expect(otherLanguage("ipl me sabse mehnga kaun bika")).toBe("Hinglish, in Latin letters");
     expect(otherLanguage("नया अपडेट कब आएगा?")).toBe("the language and letters of the request");
-    for (const text of ["what's new in the update", "best phone under 20k?", "mods yaru idare illi", "👍"]) expect(otherLanguage(text), text).toBeNull();
+    for (const text of ["what's new in the update", "best phone under 20k?", "mods yaru idare illi", "👍", "english me bata gta 6 kab aaya", "इसका अनुवाद कर दो", "isko hindi me likh do"]) expect(otherLanguage(text), text).toBeNull();
   });
 
   it("tells an English sentence from names and terms in another language's sentence", () => {

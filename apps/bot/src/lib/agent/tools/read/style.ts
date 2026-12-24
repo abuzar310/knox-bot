@@ -32,7 +32,7 @@ export function styleLine({ language, length }: Pick<AiPrefs, "language" | "leng
   const set = [...(chosen ? [`answer in ${chosen.words ?? chosen.name}`] : []), ...(length ? [LENGTH_WORDS[length]] : [])].join(", ");
   return [
     `the asker set: ${set}. This is for what you say to the asker, never for text you post or save for them`,
-    ...(chosen ? [`Write in ${chosen.name} whatever a "language:" or "letters:" line below says, unless <request> itself asks for another language: then use that one, for this answer`] : []),
+    ...(chosen ? [`Write in ${chosen.name} whatever language <request> is in, unless it asks for another one: then use that one, for this answer`] : []),
     ...(length === "short" ? ["short: at most 3 short lines, unless <request> or a button asks for more"] : length === "detailed" ? ["detailed: with reasons, steps or an example"] : []),
   ].join(". ");
 }
