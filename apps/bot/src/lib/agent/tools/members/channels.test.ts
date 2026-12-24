@@ -165,7 +165,7 @@ describe("create_channel", () => {
   });
 
   it("refuses what Discord wouldn't do, and a mod", async () => {
-    expect(await w.refusalCode("create_channel", create({ kind: "forum" }), w.members.admin)).toBe("unsupported");
+    for (const kind of ["forum", "stage"]) expect(await w.refusalCode("create_channel", create({ kind }), w.members.admin)).toBe("unsupported");
     expect(await w.refusalCode("create_channel", create({ kind: "voice", topic: "x" }), w.members.admin)).toBe("invalid");
     expect(await w.refusalCode("create_channel", create({ kind: "category", category: "Main" }), w.members.admin)).toBe("invalid");
     expect(await w.refusalCode("create_channel", create({ name: "" }), w.members.admin)).toBe("invalid");
@@ -251,6 +251,33 @@ describe("edit_channel", () => {
     // five categories, and fewer or more loose channels than that
     for (const name of ["A", "B", "C", "D"]) w.home.addChannel({ name, type: ChannelType.GuildCategory });
     expect(await at(w.channels.category, "bottom")).toBe(4);
+  });
+
+  it("the Undo of a rename knows the name the way Discord writes it", async () => {
+    w.rest.on("PATCH", /^\/channels\/\d+$/, (call) => {
+      const raw = w.home.raw.channels.get(w.channels.general.id)!;
+      return Object.assign(raw, call.body, { name: call.body.name.toLowerCase().replaceAll(" ", "-") });
+    });
+    const ran = await w.run("edit_channel", edit(w.channels.general, "name", "New Room"), w.members.admin);
+    expect(w.channels.general.name).toBe("new-room");
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
+    expect(w.channels.general.name).toBe("general");
+  });
+
+  it("a stage holds more people and less bitrate than a voice room", async () => {
+    const stage = w.home.addChannel({ name: "Talks", type: ChannelType.GuildStageVoice });
+    expect((await w.run("edit_channel", edit(stage, "user_limit", "500"), w.members.admin)).ok).toBe(true);
+    expect((stage as any).userLimit).toBe(500);
+    expect(await w.refusalCode("edit_channel", edit(stage, "bitrate_kbps", "96"), w.members.admin)).toBe("invalid");
+    expect(await w.refusalCode("edit_channel", edit(w.channels.voice, "user_limit", "500"), w.members.admin)).toBe("invalid");
+  });
+
+  it("refuses an archived thread and a full category", async () => {
+    Object.assign(w.threads.open, { archived: true });
+    expect(await w.refusal("edit_channel", edit(w.threads.open, "slowmode_seconds", "10"), w.members.mod)).toContain("is archived");
+    for (let i = 0; i < 49; i++) w.home.addChannel({ name: `room-${i}`, parentId: w.channels.category.id });
+    expect(await w.refusalCode("edit_channel", edit(w.channels.log, "category", "Main"), w.members.admin)).toBe("limit");
+    expect(await w.refusalCode("create_channel", create({ category: "Main" }), w.members.admin)).toBe("limit");
   });
 
   it("refuses values Discord wouldn't take, settings the channel hasn't, and no change", async () => {
