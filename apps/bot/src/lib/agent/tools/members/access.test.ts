@@ -256,6 +256,14 @@ describe("set_channel_access", () => {
     expect(await w.refusalCode("set_channel_access", access("vipuser", { deny: ["send"] }), w.members.admin)).toBe("ambiguous");
   });
 
+  it("closing Connect in a voice channel lets ZARU in first: without Connect it couldn't change anything more there", async () => {
+    const room = w.home.addChannel({ name: "Den", type: ChannelType.GuildVoice });
+    const ran = await w.run("set_channel_access", access("everyone", { deny: ["connect"] }, room), w.members.admin);
+    expect(ran.ok).toBe(true);
+    const order = w.rest.writes(new RegExp(`^/channels/${room.id}/permissions/`)).map((call) => call.route.split("/").at(-1));
+    expect(order).toEqual([w.guild.members.me!.id, w.guild.id]);
+  });
+
   it("the Undo of a dangerous deny gives that power back: a card, and it counts as a grant", async () => {
     const ran = await w.run("set_channel_access", access(role(w.roles.mod), { deny: ["manage_messages"] }), w.members.admin);
     expect(can("ManageMessages", w.channels.general, w.members.mod)).toBe(false);

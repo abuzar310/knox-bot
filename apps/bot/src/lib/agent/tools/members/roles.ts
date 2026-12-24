@@ -3,7 +3,7 @@ import { PermissionFlagsBits, PermissionsBitField, type Role } from "discord.js"
 import { z } from "zod";
 import { guessRankFromRoleName } from "../../../../permissions/resolve.js";
 import { quarantineRoleOf } from "../../../role-guard.js";
-import { accessDiff, refreshRoleCounts } from "../../access-diff.js";
+import { accessDiff, hiddenChannels, refreshRoleCounts } from "../../access-diff.js";
 import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, grantsDanger, requireHoldsPerms, requireRoleInReach } from "../../gate.js";
@@ -126,10 +126,12 @@ const createRole: AgentTool<z.infer<typeof createInput>, { name: string; color: 
     const named = ctx.guild.channels.cache.some((channel) => !channel.isThread() && channel.permissionOverwrites.cache.has(role.id));
     if (named || mappedRank(ctx, role.id) || settingsKeysFor(ctx.settings, role.id).length) throw new ToolRefusal("drift", `I left <@&${role.id}> alone: channels or ZARU's settings use it now.`);
     await requireNoNewerAction(ctx, row, [role.id]);
+    const hidden = hiddenChannels(ctx.guild);
     return {
       input: data,
       summary: `delete <@&${role.id}>, which ZARU just made and nobody has`,
-      risk: "low",
+      risk: hidden ? "confirm" : "low",
+      ...(hidden ? { warnings: [`ZARU can't see ${plural(hidden, "channel")} here; if one of them uses this role, that is lost.`] } : {}),
       targets: [targetOf(role)],
       effect: stepEffect({ restores: true }),
       velocity: [charge("role_delete")],

@@ -7,6 +7,7 @@ import { logger } from "../../../logger.js";
 import { postable } from "../../ai-reply-guard.js";
 import { HELD_BACK } from "../../assistant/chat.js";
 import { findPhishingHost } from "../../safety/phish-list.js";
+import { discordCode } from "../resolve.js";
 import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
 import type { AgentMode, PlanRecord, TurnResult, TurnUi } from "../types.js";
@@ -58,6 +59,9 @@ function breakAt(text: string, max: number): number {
   const code = text.charCodeAt(max - 1);
   return code >= 0xd800 && code <= 0xdbff ? max - 1 : max;
 }
+
+/** Discord's "Cannot reply without permission to read message history" */
+const NO_HISTORY = 160002;
 
 /** the language of a code block still open at the end of this text, or null */
 function openFence(text: string): string | null {
@@ -169,7 +173,16 @@ export function createStreamer(
 
   async function sendFirst(payload: Payload): Promise<Message | null> {
     try {
-      if (target.kind === "reply") return await target.message.reply({ ...bodyOf(payload), failIfNotExists: false });
+      if (target.kind === "reply") {
+        const body = bodyOf(payload);
+        try {
+          return await target.message.reply({ ...body, failIfNotExists: false });
+        } catch (err) {
+          // where ZARU can't read the history Discord takes a message, but no reply
+          if (discordCode(err) !== NO_HISTORY || !channel) throw err;
+          return await channel.send(body);
+        }
+      }
       const { interaction } = target;
       if (!interaction.deferred && !interaction.replied) await interaction.deferReply(target.ephemeral ? { flags: MessageFlags.Ephemeral } : {});
       return await interaction.editReply(bodyOf(payload));
@@ -442,8 +455,10 @@ export function createStreamer(
       // a public "thinking…" can't be made private, so the answer follows on its own
       const head = await put({ content: SENT_PRIVATELY, ...end });
       const { pages, file } = checkedPages(answer, PAGES, null);
-      let sent = true;
-      for (const [i, page] of pages.entries()) sent = (await followUpPrivately({ content: page, file: i === pages.length - 1 ? file : null })) && sent;
+      // when that line failed, the first follow-up would take the public "thinking…" over, and Discord ignores its
+      // private flag: nothing follows then
+      let sent = head !== null;
+      if (head) for (const [i, page] of pages.entries()) sent = (await followUpPrivately({ content: page, file: i === pages.length - 1 ? file : null })) && sent;
       if (!sent) {
         hold(answer);
         await put({ content: HELD_NOTICE, embeds: end.embeds, buttons: [showButton(opts.turnId), ...end.buttons] });

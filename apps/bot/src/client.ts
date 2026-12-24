@@ -135,8 +135,11 @@ export class KnoxClient extends Client {
         GatewayIntentBits.GuildScheduledEvents,
         // audit-log entries (who deleted a channel, banned, made a webhook) power anti-nuke and the server log
         GatewayIntentBits.GuildModeration,
+        // without it the emoji and sticker lists stay as they were at login
+        GatewayIntentBits.GuildExpressions,
       ],
-      partials: [Partials.GuildMember, Partials.Message, Partials.Channel, Partials.Reaction],
+      // User: a reaction taken back by someone ZARU hasn't seen since it started is dropped without it
+      partials: [Partials.User, Partials.GuildMember, Partials.Message, Partials.Channel, Partials.Reaction],
       // nothing the bot repeats (tags, AFK reasons, reminders) can ping @everyone, a role or a user unless a
       // message says so explicitly with its own allowedMentions
       allowedMentions: { parse: [], repliedUser: false },

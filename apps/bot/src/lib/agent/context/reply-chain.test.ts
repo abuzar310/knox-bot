@@ -45,6 +45,16 @@ describe("readReplyChain", () => {
     expect((await chain(forward)).replied).toBeNull();
   });
 
+  it("reads a message ZARU only half knows from Discord", async () => {
+    const other = await post({ authorId: w.members.member.id, content: "the whole text" });
+    const ask = await mine("what does this say", other);
+    // what a reaction or an edit leaves behind for a message ZARU never saw
+    channel.messages.cache.delete(other.id);
+    (channel.messages as unknown as { _add(raw: object): Message })._add({ id: other.id, channel_id: channel.id });
+    expect(channel.messages.cache.get(other.id)!.partial).toBe(true);
+    expect((await chain(ask)).repliedText).toMatchObject({ text: "the whole text", authorId: w.members.member.id });
+  });
+
   it("gives someone else's message its own block, with what its embed says", async () => {
     const other = await post({ authorId: w.members.member.id, content: "FREE NITRO", embeds: [{ title: "Claim", description: "here" }] });
     const result = await chain(await mine("ban him", other));

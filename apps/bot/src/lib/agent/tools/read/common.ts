@@ -3,6 +3,7 @@
 import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type Role, type User } from "discord.js";
 import { and, eq } from "drizzle-orm";
 import { tempVoiceChannels, tickets } from "@knox/db";
+import { isObfuscated } from "../../access-diff.js";
 import { aiReadSlot } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
 import { contextConfig, memberCanView, nonStaffCanView } from "../../gate.js";
@@ -44,16 +45,6 @@ export function seesEverything(ctx: ToolContext): boolean {
 }
 
 // ───────────────────────────────────────────────────────────── places
-
-const OBFUSCATED_NAME = "___hidden___";
-/** CHANNEL_OBFUSCATED: Discord sends channels ZARU can't view this way since November 2026 */
-const OBFUSCATED_FLAG = 1n << 17n;
-
-/** a channel Discord only half shows ZARU: it never appears in a result */
-export function isObfuscated(channel: GuildBasedChannel): boolean {
-  const flags = (channel as { flags?: { bitfield?: number | bigint } | null }).flags?.bitfield ?? 0;
-  return channel.name === OBFUSCATED_NAME || (BigInt(flags) & OBFUSCATED_FLAG) !== 0n;
-}
 
 /** the asker (and ZARU) can open it, private threads included */
 export async function mayOpen(ctx: ToolContext, channel: GuildBasedChannel): Promise<boolean> {
