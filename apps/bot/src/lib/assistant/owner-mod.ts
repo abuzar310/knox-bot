@@ -111,9 +111,8 @@ export function findOwnerRoleId(roles: Iterable<RoleLike>): string | null {
 
 export function wearsOwnerRole(target: { roles: { cache: RoleCache } }): boolean {
   if (target.roles.cache.has(OWNER_ROLE_ID)) return true;
-  const values = target.roles.cache.values;
-  if (!values) return false;
-  for (const role of values()) {
+  // called on the cache itself: a Map's values() can't be taken off it
+  for (const role of target.roles.cache.values?.() ?? []) {
     if (isOwnerRole(role)) return true;
   }
   return false;
