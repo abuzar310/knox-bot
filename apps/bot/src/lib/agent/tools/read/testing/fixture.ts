@@ -32,8 +32,10 @@ import {
 import { resetBatchStateForTests } from "../../../batch.js";
 import { prepareCall } from "../../../step.js";
 import { contextFor, createWorld, type ContextOptions } from "../../../testing/fakes.js";
+import { useMemoryKb } from "../../../kb/testing/memory-kb.js";
 import type { AnyAgentTool, JsonValue, Prepared, ToolContext, ToolOutcome } from "../../../types.js";
 import { READ_TOOLS } from "../index.js";
+import { knowledge, knowledgeList } from "../kb.js";
 import { resetFaqCacheForTests } from "../knowledge.js";
 import { resetRoleCountsForTests } from "../roles.js";
 
@@ -79,6 +81,7 @@ export function createReadWorld() {
   resetFaqCacheForTests();
   resetRoleCountsForTests();
   const world = createWorld();
+  const kb = useMemoryKb();
   const { home, guild, roles, members, channels, rest, db } = world;
   const everyone = guild.id;
   const only = (...ids: string[]) => [{ id: everyone, deny: ["ViewChannel" as const] }, ...[...ids, roles.zaru.id].map((id) => ({ id, allow: ["ViewChannel" as const] }))];
@@ -170,13 +173,13 @@ export function createReadWorld() {
   home.addMessage(lair.id, { authorId: members.admin.id, content: "doom at dawn", at: Date.now() - 3_600_000 });
   home.addMessage(whisper.id, { authorId: members.admin.id, content: "psst", at: Date.now() - 3_600_000 });
 
-  return { ...world, places: { vipOnly, lair, obfuscated, tempRoom, lairRoom, ticketCategory, ticket, gossip, whisper, lairThread }, events: EVENTS };
+  return { ...world, kb, places: { vipOnly, lair, obfuscated, tempRoom, lairRoom, ticketCategory, ticket, gossip, whisper, lairThread }, events: EVENTS };
 }
 
 // ───────────────────────────────────────────────────────────── running tools the way the loop does
 
 export function toolNamed(name: string): AnyAgentTool {
-  const tool = READ_TOOLS.find((t) => t.name === name);
+  const tool = [...READ_TOOLS, knowledge, knowledgeList].find((t) => t.name === name);
   if (!tool) throw new Error(`no tool ${name}`);
   return tool;
 }

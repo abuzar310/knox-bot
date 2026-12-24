@@ -39,6 +39,8 @@ import {
   type ScriptedReply,
 } from "./testing/fake-claude.js";
 import { READ_TOOLS } from "./tools/read/index.js";
+import { knowledgeList } from "./tools/read/kb.js";
+import { useMemoryKb } from "./kb/testing/memory-kb.js";
 import { createReadWorld } from "./tools/read/testing/fixture.js";
 import type { AgentMode, AnyAgentTool, JsonValue, Prepared, ToolOutcome, TurnLimits, TurnResult, TurnSpec, TurnUi } from "./types.js";
 
@@ -776,14 +778,14 @@ describe("the approval card", () => {
     expect(result.plan!.steps[0]).toMatchObject({ why: "risk", prepared: { risk: "confirm" } });
   });
 
-  it("lists reminders, notes and server facts at once whatever the turn has read or queued, without a card or a ledger row", async () => {
-    await w.store.memories.add({ guildId: w.guild.id, scope: "server", subjectId: null, text: "movie night is on Friday", authorId: w.members.admin.id, audience: "public", originTainted: false, sourceMessageId: null });
+  it("lists reminders, notes and saved answers at once whatever the turn has read or queued, without a card or a ledger row", async () => {
+    await useMemoryKb().save({ guildId: w.guild.id, body: "movie night is on Friday", authorId: w.members.admin.id });
     const lists = [
       toolUse("my_reminders", { action: "list", text: "", when: "", minutes: 0, id: 0 }),
       toolUse("my_memory", { action: "list", text: "", id: 0 }),
-      toolUse("server_facts", { action: "list", text: "", audience: "public", id: 0 }),
+      toolUse("knowledge_list", { what: "entries", search: "", page: 1 }),
     ];
-    const s = await setup([calls(toolUse("fake_drop", { id: "a" }), ...lists), says("ok")], { tools: [...READ_TOOLS, confirmTool()], member: w.members.admin, tainted: true, forceCard: true, limits: { maxImmediateWrites: 0 } });
+    const s = await setup([calls(toolUse("fake_drop", { id: "a" }), ...lists), says("ok")], { tools: [...READ_TOOLS, knowledgeList, confirmTool()], member: w.members.admin, tainted: true, forceCard: true, limits: { maxImmediateWrites: 0 } });
     s.spec.toolset = s.registry.toolset("agent", "admin", { search: true, fetch: true }, s.spec.flags);
     const result = await s.run();
     const [, ...listed] = toolResults(s.claude.requests[1]!);

@@ -112,6 +112,7 @@ export const COMMAND_FAMILIES = {
   automod: ["automod"],
   case: ["case"],
   modmail: ["modmail"],
+  kb: ["kb"],
   zaru: ["zaru"],
   ask: ["ask"],
 } as const satisfies Record<string, readonly string[]>;

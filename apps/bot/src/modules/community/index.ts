@@ -2,6 +2,7 @@ import type { KnoxBoundEvent, KnoxModule } from "../../types.js";
 import { setupCommand } from "./commands/setup.js";
 import { invitesCommand } from "./commands/invites.js";
 import { ticketCommand } from "./commands/ticket.js";
+import { kbCommand } from "./commands/kb.js";
 import { giveawayCommand } from "./commands/giveaway.js";
 import { suggestionCommand } from "./commands/suggestion.js";
 import {
@@ -97,6 +98,7 @@ const module: KnoxModule = {
     delayRoleCommand,
     autoPurgeCommand,
     freeGamesCommand,
+    kbCommand,
   ],
   events: [
     aiChatEvent,

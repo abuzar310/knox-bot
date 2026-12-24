@@ -1,0 +1,46 @@
+{
+  "note": "Release set for the knowledge base (RA19). entries: a made-up community server. also: what the phrasing writer should come close to; written by hand here so CI needs no Claude call. ask: 50 questions in other words, English, Hinglish and Devanagari, and the entry each one means. quiet: messages in a help channel that no entry answers.",
+  "entries": [
+    {"id":1,"q":"How do I get verified?","a":"Press the button in #verify. If nothing happens, restart Discord and press it again.","also":["can't see any channels after joining","verify button not working","verification kaise kare","verify kaise hota hai","channels nahi dikh rahe","वेरिफाई कैसे करें","no access to the server","I only see one channel"]},
+    {"id":2,"q":"What is the Minecraft server IP?","a":"Java: play.example.net, version 1.21. Bedrock uses port 19132.","also":["mc server address","how to join the minecraft server","minecraft ka ip kya hai","server ka ip do","bedrock port","माइनक्राफ्ट सर्वर का आईपी","which version is the smp"]},
+    {"id":3,"q":"How do I get the VIP role?","a":"VIP is for members at level 30 or anyone who boosts the server.","also":["vip kaise bane","vip kaise milega","what do boosters get","level for vip","वीआईपी रोल कैसे मिलेगा","become vip"]},
+    {"id":4,"q":"How do I earn coins?","a":"Use /daily once a day, chat, and win games in #casino. Coins buy roles in /shop.","also":["how to get money fast","paise kaise kamaye","coins kaise milte hai","daily reward","सिक्के कैसे कमाएं","coins farm kaise kare","how do i get rich"]},
+    {"id":5,"q":"How do I level up?","a":"You get XP for messages and time in voice, at most once a minute. Spam does not count.","also":["xp kaise badhaye","level kaise badhta hai","how does xp work","fastest way to gain xp","रैंक कैसे बढ़ाएं","is spam counted for xp"]},
+    {"id":6,"q":"When is movie night?","a":"Every Friday at 21:00 IST in the Cinema voice channel.","also":["movie kab hai","what time is the film","friday movie timing","aaj movie hai kya","मूवी नाइट कब है","where do we watch the movie"]},
+    {"id":7,"q":"How do I appeal a ban or a mute?","a":"Open a ticket and pick Appeal. A mod other than the one who banned you reads it within two days.","also":["i was banned unfairly","mute hatwana hai","unmute me","ban appeal kaise kare","timeout galat laga","मेरा बैन हटाओ","unban request"]},
+    {"id":8,"q":"Can I post my YouTube or server link?","a":"Only in #promo, once a week. Links to other Discord servers are never allowed.","also":["self promotion rules","apna channel promote kar sakte hai","where can i advertise","youtube link kaha daalu","अपना चैनल प्रमोट","can i share my video"]},
+    {"id":9,"q":"How do I become a moderator?","a":"Applications open every three months. Use /apply when the form is open; you need to be level 20 and 16 or older.","also":["mod kaise bane","staff application","are you looking for staff","mod banna hai","मॉडरेटर कैसे बनें","when do mod applications open","i want to be staff"]},
+    {"id":10,"q":"How do I change my nickname?","a":"Type /nick with your new name. Names with ads or slurs are reset.","also":["naam change kaise kare","apna naam badalna hai","rename myself","नाम कैसे बदलें","why was my name reset"]},
+    {"id":11,"q":"How do I play music?","a":"Join a voice channel and type /play with a song name. Use /queue to see what is next.","also":["gaana kaise bajaye","song kaise chalaye","music bot not playing","गाना कैसे चलाएं","add song to queue"]},
+    {"id":12,"q":"Which languages may I use here?","a":"English and Hindi everywhere, other languages in #other-languages.","also":["can i talk in hindi","hindi allowed hai kya","tamil me baat kar sakte hai","speak my own language","कौन सी भाषा","english only server?"]},
+    {"id":13,"q":"How do I report someone?","a":"Right-click the message, choose Apps, then Report to staff, or open a ticket. Only staff see it.","also":["someone is harassing me","koi gaali de raha hai","complaint against a member","kisi ki shikayat karni hai","रिपोर्ट कैसे करें","he is spamming my dms"]},
+    {"id":14,"q":"How do giveaways work?","a":"Press Join under the giveaway. The bot picks winners when time is up; claim your prize in a ticket within 48 hours.","also":["giveaway me kaise join kare","i won, how do i claim","prize kaise milega","when are winners picked","गिवअवे कैसे जीतें","i won the giveaway what now"]},
+    {"id":15,"q":"Where do I choose my colour and ping roles?","a":"In #roles: pick a colour and the pings you want.","also":["name color change","rang kaise badle","stop getting pings","notification role","self roles kaha hai","नाम का रंग","how do i turn off event pings"]},
+    {"id":16,"q":"How old do I have to be to join?","a":"13 or older, as Discord requires. Members under 13 are removed.","also":["age limit","minimum umar kya hai","12 saal ka hu join kar sakta hu","उम्र कितनी होनी चाहिए","is there an age requirement"]},
+    {"id":17,"q":"How do I make a private voice channel?","a":"Join Create a room and ZARU makes one for you. Its buttons lock it, rename it or let a friend in.","also":["private vc kaise banaye","lock my room","make my own vc","apna room banana hai","प्राइवेट वीसी कैसे बनाएं","limit people in my voice"]},
+    {"id":18,"q":"When is the next tournament?","a":"The BGMI tournament starts on Sunday at 18:00 IST. Teams of four, sign up in #tournament.","also":["bgmi tournament kab hai","how do i register my team","tournament me kaise khele","squad registration","टूर्नामेंट कब है","sign up for sunday"]},
+    {"id":19,"q":"What do I get for boosting?","a":"The Booster role, a custom colour, double coins and access to #boosters.","also":["boost karne se kya milega","booster perks","nitro boost benefits","बूस्ट करने पर क्या मिलेगा","are there rewards for boosts"]},
+    {"id":20,"q":"Where can I see the rules?","a":"In #rules. The short version: be kind, no spam, no NSFW, no ads.","also":["rules kaha hai","niyam kya hai","what is not allowed","नियम क्या हैं","is swearing allowed","nsfw allowed?"]}
+  ],
+  "ask": [
+    ["i joined but there are no channels here",1],["verify ho hi nahi raha",1],["the verification thing is stuck",1],["mujhe koi channel dikh nahi raha",1],["वेरिफिकेशन काम नहीं कर रहा",1],
+    ["whats the ip for mc",2],["minecraft server kaise join karu",2],["smp ka address bhejo",2],["can i play on bedrock",2],
+    ["what level do i need for vip",3],["vip banne ke liye kya karna padega",3],["मुझे वीआईपी चाहिए",3],
+    ["fastest way to make coins",4],["paisa kaise kamau yaha",4],["i have no money how do i get some",4],["सिक्के कैसे मिलते हैं",4],
+    ["how is xp calculated",5],["mera level badh kyu nahi raha",5],["does voice give xp",5],
+    ["what time does the movie start",6],["movie nite kab hai bhai",6],["मूवी कितने बजे है",6],
+    ["i got muted for nothing",7],["mera ban hatado please",7],["how to get unbanned",7],["बैन के खिलाफ अपील",7],
+    ["is self promo ok",8],["apni video ka link kaha share karu",8],["may i advertise my discord server",8],
+    ["i want to be a mod",9],["staff kaise ban sakte hai",9],["do you need more moderators",9],
+    ["naam badalna hai",10],["can i rename myself",10],
+    ["gana kaise lagau",11],["how do i add a song",11],
+    ["hindi me baat kar sakte hai kya",12],["is this english only",12],
+    ["someone keeps insulting me",13],["ek banda gaali de raha hai",13],["how to complain about a member",13],
+    ["i won! where do i collect",14],["giveaway join kaise kare",14],
+    ["how do i stop the pings",15],["naam ka colour kaise change kare",15],
+    ["min age?",16],["private room kaise banau vc me",17],["bgmi match kab hai",18],["boost karu to kya milega",19],["gaali dena allowed hai?",20]
+  ],
+  "quiet": [
+    "good morning everyone","who wants to play valorant tonight?","lol did you see that clip?","kya haal hai sab","what is the capital of France?","anyone here from Pune?","bro kal exam hai kya karu","is it raining there?","thanks, that worked!","who is online?","kaun khelega bgmi abhi?","does anyone have a spare charger?","which phone should i buy under 20k?","aaj match kaun jeetega?","my wifi is so slow today why","can someone explain photosynthesis?","kya tumhe pizza pasand hai?","what are you all watching these days?","kitne baje so jaate ho sab?","is anyone else bored?"
+  ]
+}
