@@ -69,6 +69,35 @@ ZARU works best with anti-nuke on: it then counts what staff do through the AI i
 
 **Servers that require 2FA for moderation:** Discord doesn't tell ZARU who has 2FA switched on, so there only the server's owner moderates through the AI. List the roles you trust in `AI_MFA_TRUSTED_ROLE_IDS` to let them do it too.
 
+## Saved answers and help channels
+
+Admins save an answer once, and ZARU uses it everywhere, with a link to where it came from when everyone who reads along can open that place. In chat: "zaru, remember for the members: movie night is on Friday at 9 pm", or reply to a message with "save this as the answer to how do I get verified". What was saved as a fact about the server before this update is in the list too.
+
+| Command | What it does |
+| --- | --- |
+| `/kb add` | opens a form: the question (empty for a plain fact), the answer (up to 1,800 characters), who may be told (members, or staff only), and the last day it is true (`2027-01-31` or `30d`, optional) |
+| `/kb edit id` | the same form, filled in |
+| `/kb remove id` | removes an answer, with Undo |
+| `/kb list [search] [page]` | the saved answers: who may be told, until when, how often each was used and whether it helped |
+| `/kb channel channel [mode]` | makes a text channel or forum a help channel, at most five. `watch` (the default) posts nothing and only notes what ZARU would say, `answer` answers there, `off` makes it an ordinary channel again |
+| `/kb settings` | without options: what is set, and what doesn't work right now. `helper_role` is pinged when ZARU has no answer, at most once in 10 minutes per channel. `staff_channel` is where staff hear about the help channels (otherwise the log channel); members must not be able to read it. `topics`: appeals, reports, payments and hacked accounts always go to staff (on by default). `clear` takes the helper role or the staff channel away |
+| `/kb report` | the last 7 days: what ZARU would have answered, and what it had no answer for, with buttons to answer that now |
+
+**A help channel, step by step**
+
+1. An admin picks it with `/kb channel`. ZARU watches and posts nothing.
+2. After 7 days staff get one message: "I would have answered 23 questions in #help last week", with **[Show me]**, **[Start answering]** and **[Keep watching]**. `/kb report` shows the same at any time.
+3. An admin presses **[Start answering]**, or sets `mode: answer`. ZARU never starts by itself.
+4. From then on ZARU answers a question there when a saved answer fits, in the asker's language, with "From: …" under it and **[Solved]** and **[Still need help]**. Links, channels, commands, numbers and times have to stand in the saved answer or in the question; otherwise ZARU quotes the saved answer word for word.
+5. Without a fitting answer it says "I don't have a saved answer for that." with **[Talk to staff]**, at most once in 30 minutes for each member. It stays quiet on chat, on messages to someone else, and during raid mode or a lockdown, and it never answers staff.
+6. In a forum it answers the opening post, and what its author adds until another person has replied.
+
+Two days before a saved answer ends, staff are asked whether to keep it.
+
+**[Talk to staff]** opens a form with the member's own words in it. Nothing is sent until they send it. It becomes a ticket, or modmail where there are no tickets. For a ticket they can choose "Admins only" when the server has an admin role set in ZARU: moderators can't open it, and logs they can read say only that ticket #N was closed. One open request at a time, 30 minutes apart, three a day.
+
+**Who may do what:** `/kb`, saving answers and the buttons for staff are for admins with **Manage Server**; `/safety` can take `/kb` away from someone. In a help channel ZARU needs **View Channel**, **Send Messages** (in a forum **Send Messages in Threads**), **Embed Links** and **Read Message History**. Help channels need the Community module, and `AI_AGENT` on for members.
+
 ## On the dashboard
 
 The page **AI** of a server on the dashboard shows what ZARU did through the AI: each request with its steps, who asked, who approved, whether Undo is still open, the cards that wait, and whose AI actions are paused. It only shows; it changes nothing.
@@ -84,7 +113,7 @@ Everyone signs in once more after this update, because the page has to know whic
 | give the AI to staff only | `/safety`: deny `ask` for @everyone. Staff still use `zaru, …` |
 | let someone ask but not act | `/safety`: deny `zaru` for them |
 | turn the AI off in the server | switch the Admin module off (the AI channel follows the Community module) |
-| tell ZARU about the server | "zaru, remember for members: the tournament is on Sunday". Facts are for members or for staff only |
+| tell ZARU about the server | "zaru, remember for the members: the tournament is on Sunday", or `/kb add`. An answer is for members or for staff only |
 
 Members who joined under 10 minutes ago, accounts younger than 7 days, and everyone but staff during raid mode or a lockdown get no answers. A lockdown counts as over when its channels are open again, also when they were opened by hand.
 
@@ -192,11 +221,12 @@ To go back, put `AI_AGENT=off` in `.env` and restart. Cards and Undo buttons tha
 | pauses after too many heavy changes, once they are lifted | 90 days |
 | the language and length a member chose for their answers | until they go back to automatic |
 | what the dashboard's AI page asked the bot | 5 minutes, and an empty line for a day |
-| notes a member asked it to keep, and facts admins saved about the server | until someone removes them |
+| questions about the server that ZARU answered in a help channel, had no answer for, or passed to staff, also while it only watches: the words, channel and member | 30 days, and not longer than the message, its thread or its channel |
+| notes a member asked it to keep, and answers admins saved about the server | until someone removes them; a saved answer with a last day isn't used after it |
 
 Questions asked with `/ask` and answers only the asker saw are also kept in memory for a day, so that the buttons under them work; a restart clears them. What stands in an attached file isn't stored.
 
-**Removing it:** members ask "zaru, what do you remember about me?" and have it forget any of their notes, or all of them at once; admins can remove facts about the server the same way. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
+**Removing it:** members ask "zaru, what do you remember about me?" and have it forget any of their notes, or all of them at once; admins can remove saved answers the same way, or with `/kb remove`. Deleting a question in a help channel deletes what ZARU stored of it. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
 
 ## For developers
 

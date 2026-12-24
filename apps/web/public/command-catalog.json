@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-24T20:57:43.642Z",
-  "commandCount": 297,
+  "generatedAt": "2026-12-24T22:30:23.399Z",
+  "commandCount": 304,
   "modules": [
     {
       "id": "admin",
@@ -1376,6 +1376,69 @@
       "description": "See who invited members, or the invite leaderboard",
       "prefixExamples": [
         "?invites"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb add",
+      "description": "Save an answer or a fact",
+      "prefixExamples": [
+        "?kb add"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb channel",
+      "description": "Let ZARU answer questions in a channel or forum by itself",
+      "prefixExamples": [
+        "?kb channel"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb edit",
+      "description": "Change a saved answer",
+      "prefixExamples": [
+        "?kb edit"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb list",
+      "description": "The saved answers",
+      "prefixExamples": [
+        "?kb list"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb remove",
+      "description": "Remove a saved answer",
+      "prefixExamples": [
+        "?kb remove"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb report",
+      "description": "Last week's questions, and the ones without an answer",
+      "prefixExamples": [
+        "?kb report"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb settings",
+      "description": "Show or change the help desk",
+      "prefixExamples": [
+        "?kb settings"
       ]
     },
     {
