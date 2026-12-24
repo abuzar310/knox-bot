@@ -81,4 +81,5 @@ unlock access milega milta mil milegi milna
 map maps
 reset wipe
 mod-app modapp
+key keys chabi chaabi
 `;

@@ -1,5 +1,5 @@
 // What staff see of the knowledge base: the list of saved answers, and the questions members asked (design-wave2.md §7.4).
-import type { EmbedBuilder, Guild, GuildMember } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type EmbedBuilder, type Guild, type GuildMember } from "discord.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import type { TurnEnd } from "../areas/types.js";
@@ -8,6 +8,7 @@ import { canRead } from "../resolve.js";
 import { cut, label } from "../sanitize.js";
 import { NO_PINGS, cardColor } from "../ui/cards.js";
 import { fold } from "./fold.js";
+import { KB_PREFIX } from "./run.js";
 import { dropNotes, kbRuntime, notesOf } from "./runtime.js";
 import { linkTo, plainPlaces, titleOf } from "./search.js";
 import type { KbQuestion } from "./types.js";
@@ -88,4 +89,60 @@ export async function listPage(guild: Guild, member: GuildMember, search: string
     .setDescription(cut(lines.join("\n"), 4_096))
     .setFooter({ text: `Page ${page} of ${Math.ceil(total / PER_PAGE)}` });
   return { content: "", embeds: [embed], allowedMentions: NO_PINGS };
+}
+
+// ───────────────────────────────────────────────────────────── /kb report
+
+const DAYS = 7;
+const WOULD_MAX = 10;
+const GAPS_MAX = 5;
+
+/** the last week for one admin: only questions from channels they can open themselves */
+export async function reportFor(guild: Guild, member: GuildMember): Promise<{ content: string; embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[]; allowedMentions: typeof NO_PINGS }> {
+  const { store } = kbRuntime()!;
+  const opens = new Map<string, boolean>();
+  const mayOpen = async (id: string): Promise<boolean> => {
+    if (!opens.has(id)) {
+      const channel = guild.channels.cache.get(id) ?? (await guild.channels.fetch(id).catch(() => null));
+      opens.set(id, !!channel && (await canRead(member, channel)));
+    }
+    return opens.get(id)!;
+  };
+  const mine: KbQuestion[] = [];
+  for (const question of await store.questions.since(guild.id, DAYS)) if (await mayOpen(question.channelId)) mine.push(question);
+
+  const asked = (question: KbQuestion): string => label(question.question || question.gist || "(no words kept)", 150);
+  const link = (question: KbQuestion, text: string): string => (question.messageId ? `[${text}](${linkTo(guild.id, question.channelId, question.messageId)})` : `in <#${question.channelId}>`);
+  const would = mine.filter((one) => !one.posted && (one.outcome === "answered" || one.outcome === "quoted"));
+  const wouldLines = await Promise.all(
+    would.slice(0, WOULD_MAX).map(async (one) => {
+      const entry = one.entryIds[0] === undefined ? null : await store.get(guild.id, one.entryIds[0]);
+      return `• ${asked(one)} · ${link(one, "message")}\n-# with ${entry ? `#${entry.id} ${label(titleOf(entry), 80)}` : "an answer that is gone"}`;
+    }),
+  );
+  const gaps = groupQuestions(mine.filter((one) => one.outcome === "unanswered" && one.closedByEntry === null));
+  const shown = gaps.slice(0, GAPS_MAX);
+  const gapLines = shown.map((group, i) => `**${i + 1}.** ${asked(group[0]!)}${group.length > 1 ? ` (${group.length}×)` : ""} · ${link(group[0]!, "message")}${group.some((one) => one.staffReplyId) ? " · staff answered" : ""}`);
+  const posted = mine.filter((one) => one.posted && (one.outcome === "answered" || one.outcome === "quoted"));
+  const more = (n: number): string[] => (n > 0 ? [`-# and ${n} more`] : []);
+
+  const embed = knoxEmbed(await cardColor(guild.client as unknown as KnoxClient, guild.id)).setTitle("Help desk, last 7 days");
+  const facts = [`${posted.length} answered`, `${posted.filter((one) => one.helped).length} marked solved`, `${mine.filter((one) => one.outcome === "to_staff" && one.posted).length} for staff`];
+  const parts = [
+    `-# ${facts.join(" · ")}`,
+    ...(would.length ? ["**I would have answered these**", ...wouldLines, ...more(would.length - WOULD_MAX)] : []),
+    ...(gaps.length ? ["**I had no answer for these**", ...gapLines, ...more(gaps.length - GAPS_MAX)] : []),
+    ...(would.length || gaps.length ? [] : ["No open questions."]),
+  ];
+  const buttons = shown.map((group, i) => {
+    // a staff member's reply is the best start for the answer, the member's question is the title
+    const from = group.find((one) => one.staffReplyId) ?? group[0]!;
+    return new ButtonBuilder().setCustomId(`${KB_PREFIX}fill:${from.staffReplyId ? `m${from.channelId}-${from.staffReplyId}-${from.id}` : `q${from.id}`}`).setLabel(`Answer ${i + 1}`).setStyle(ButtonStyle.Secondary);
+  });
+  return {
+    content: "",
+    embeds: [embed.setDescription(cut(parts.join("\n"), 4_096))],
+    components: buttons.length ? [new ActionRowBuilder<ButtonBuilder>().addComponents(buttons)] : [],
+    allowedMentions: NO_PINGS,
+  };
 }

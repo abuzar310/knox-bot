@@ -133,3 +133,19 @@ describe("budgetNotice", () => {
     expect(budgetNotice({ ok: true })).toBeNull();
   });
 });
+
+describe("a look at the budget", () => {
+  it("counts nothing, and says until when it is full", () => {
+    let at = now;
+    const budget = makeAiBudget({ perMemberPerHour: 2, perServerPerDay: 3 }, () => at);
+    for (let i = 0; i < 9; i++) expect(budget.look("g", "a")).toBeNull();
+    budget.take("g", "a");
+    budget.take("g", "a");
+    expect(budget.look("g", "a")).toEqual({ why: "member", retryAt: now + HOUR });
+    expect(budget.look("g", "b")).toBeNull();
+    budget.take("g", "b");
+    expect(budget.look("g", "c")).toMatchObject({ why: "server" });
+    at += 25 * HOUR;
+    expect(budget.look("g", "a")).toBeNull();
+  });
+});

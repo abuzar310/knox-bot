@@ -8,6 +8,8 @@ import { contactStaff, knowledge as saveKnowledge, knowledgeList } from "../tool
 import type { AgentArea } from "./types.js";
 
 const contact = () => import("../kb/contact.js");
+const ends = () => import("../kb/ends.js");
+const phrasings = () => import("../kb/phrasings.js");
 
 /** entries that an older version indexed, and the facts of wave 1, get the search words of this one */
 async function indexAgain(): Promise<void> {
@@ -30,7 +32,7 @@ export const knowledge: AgentArea = {
   },
   async init(client) {
     const [{ createKbStore }, { plainPlaces, withMemory }] = await Promise.all([import("../kb/store-db.js"), import("../kb/search.js")]);
-    setKbRuntime({ store: withMemory(createKbStore(client.db, (guildId, text) => plainPlaces(client.guilds.cache.get(guildId), text))), queuePhrasings: () => undefined });
+    setKbRuntime({ store: withMemory(createKbStore(client.db, (guildId, text) => plainPlaces(client.guilds.cache.get(guildId), text))), queuePhrasings: (guildId, id) => void phrasings().then((all) => all.queuePhrasings(client, guildId, id)) });
   },
   // the servers' channels are known now, and nobody waits for it
   async start() {
@@ -49,6 +51,13 @@ export const knowledge: AgentArea = {
   async after(turn, messageIds) {
     if (Object.keys(notesOf(turn.turnId)).length) await (await import("../kb/report.js")).keepGap(turn, messageIds);
   },
+  jobs: [
+    { name: "saved answers that end", every: "day", wait: true, run: async (client) => (await ends()).tellEnds(client) },
+    { name: "a week of watching", every: "day", wait: true, run: async (client) => (await ends()).askToStart(client) },
+    { name: "questions from deleted channels", every: "day", wait: false, run: async (client) => (await ends()).sweepPlaces(client) },
+    // up to fifty calls to Claude, one after another
+    { name: "other ways to ask", every: "day", wait: false, run: async (client) => (await phrasings()).writeMissing(client) },
+  ],
   personal: {
     async lines(db, guildId, userId) {
       const n = await (await import("../kb/store-db.js")).countQuestions(db, guildId, userId);

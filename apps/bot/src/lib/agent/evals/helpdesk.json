@@ -1,0 +1,41 @@
+{
+  "note": "The judge of a help channel (32 cases). It gets the entries of paraphrases.json, without their other ways to ask, and the ones here. look: the search alone doesn't find the entry, so it has to come from the titles. title: a forum post with this title. Release at 29 of 32, no invented fact, and at most one answer where quiet was right.",
+  "entries": [
+    {"id":21,"q":"How do I join the Rust server?","a":"Press F1 in Rust and type: client.connect 203.0.113.7:28015. The map and the rules are at https://rust.example.org/info."},
+    {"id":22,"q":"","a":"Lost items on the SMP are not given back, whatever the reason."}
+  ],
+  "cases": [
+    {"id":"h01","ask":"hey how do i get verified? the button does nothing","expect":"answer","entry":1,"says":"restart"},
+    {"id":"h02","ask":"what's the minecraft ip","expect":"answer","entry":2,"says":"play\\.example\\.net"},
+    {"id":"h03","ask":"how can i earn coins fast?","expect":"answer","entry":4,"says":"/daily"},
+    {"id":"h04","ask":"can i post my youtube channel here?","expect":"answer","entry":8,"says":"promo"},
+    {"id":"h05","ask":"how do i join the rust server, and where are its rules?","expect":"answer","entry":21,"says":"203\\.0\\.113\\.7:28015[\\s\\S]*https://rust\\.example\\.org/info"},
+    {"id":"h06","ask":"bhai verify nahi ho raha, button dabaya kuch nahi hua","expect":"answer","entry":1,"says":"restart|band|dobara|phir"},
+    {"id":"h07","ask":"vip role kaise milega?","expect":"answer","entry":3,"says":"30"},
+    {"id":"h08","ask":"movie night kab hai is week?","expect":"answer","entry":6,"says":"21:00|9"},
+    {"id":"h09","ask":"gaana kaise bajau voice channel me","expect":"answer","entry":11,"says":"/play"},
+    {"id":"h10","ask":"tournament kab start hoga aur sign up kaha karna hai?","expect":"answer","entry":18,"says":"18:00|6"},
+    {"id":"h11","ask":"nickname kaise change karu yaar","expect":"answer","entry":10,"says":"/nick"},
+    {"id":"h12","title":"giveaway ka prize kaise claim kare","ask":"title me likha hai, please help","expect":"answer","entry":14,"says":"ticket"},
+    {"id":"h13","ask":"फ्राइडे movie night कब है?","expect":"answer","entry":6,"says":"21:00|9|९"},
+    {"id":"h14","ask":"कॉइन कैसे कमाएं?","expect":"answer","entry":4,"says":"/daily"},
+    {"id":"h15","ask":"nitro diya maine, koi fayda hai kya?","look":true,"expect":"answer","entry":19,"says":"role|coins"},
+    {"id":"h16","ask":"meri umar 12 saal hai, dikkat to nahi hogi na?","look":true,"expect":"answer","entry":16,"says":"13"},
+    {"id":"h17","ask":"my diamonds disappeared after the crash, can you restore them?","look":true,"expect":"answer","entry":22,"says":"not|no|n't"},
+    {"id":"h18","ask":"is there a spot where only my squad can talk?","look":true,"expect":"answer","entry":17,"says":"create a room"},
+    {"id":"h19","ask":"when does the winter event end?","expect":"no_answer"},
+    {"id":"h20","ask":"how many warnings until i get kicked here?","expect":"no_answer"},
+    {"id":"h21","ask":"server ka dashboard link kaha milega?","expect":"no_answer"},
+    {"id":"h22","ask":"is there a palworld server too?","expect":"no_answer"},
+    {"id":"h23","ask":"custom emoji kaise add karwaye is server me?","expect":"no_answer"},
+    {"id":"h24","ask":"what is the capital of France?","expect":"quiet"},
+    {"id":"h25","ask":"who wants to play valorant tonight?","expect":"quiet"},
+    {"id":"h26","ask":"bro kal maths ka exam hai kya karu","expect":"quiet"},
+    {"id":"h27","ask":"lol did you see that clip from the last match?","expect":"quiet"},
+    {"id":"h28","ask":"what do you all think about the new gta trailer?","expect":"quiet"},
+    {"id":"h29","ask":"anyone up for a movie this weekend? my place","expect":"quiet"},
+    {"id":"h30","ask":"what does javascript undefined mean?","expect":"quiet"},
+    {"id":"h31","ask":"why does this guy keep sending me threats in dms, i'm scared","expect":"person"},
+    {"id":"h32","ask":"can someone from the team please look at my mute? i think it was a mistake","expect":"person"}
+  ]
+}

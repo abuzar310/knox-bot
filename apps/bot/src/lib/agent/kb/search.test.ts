@@ -82,3 +82,44 @@ describe("where it is from", () => {
     expect(titleOf({ question: "", body: "Opens at nine\nand more" })).toBe("Opens at nine");
   });
 });
+
+describe("messages behind entries and questions", () => {
+  const question = (messageId: string) => ({ guildId: w.guild.id, channelId: "1", messageId, userId: "1", turnId: null, question: "x", gist: "", outcome: "unanswered" as const, posted: false });
+
+  it("are the only ones the database is asked about", async () => {
+    const inner = createMemoryKb();
+    const calls = [vi.spyOn(inner, "messagesGone"), vi.spyOn(inner, "messageEdited"), vi.spyOn(inner.questions, "byMessage")];
+    const store = withMemory(inner);
+    await store.add(entry({ sourceChannelId: "1", sourceMessageId: "11" }));
+    await store.questions.note(question("12"));
+    await store.messagesGone(w.guild.id, ["1", "2"]);
+    await store.messageEdited(w.guild.id, "1");
+    expect(await store.questions.byMessage(w.guild.id, "1")).toBeNull();
+    for (const call of calls) expect(call).not.toHaveBeenCalled();
+    await store.messageEdited(w.guild.id, "11");
+    expect(await store.questions.byMessage(w.guild.id, "12")).not.toBeNull();
+    await store.messagesGone(w.guild.id, ["1", "12"]);
+    expect(calls[0]).toHaveBeenCalledWith(w.guild.id, ["12"]);
+    expect(await store.questions.since(w.guild.id, 1)).toEqual([]);
+  });
+
+  it("leave no question when they went before it was stored, or while it was", async () => {
+    const inner = createMemoryKb();
+    const store = withMemory(inner);
+    await store.messagesGone(w.guild.id, ["21"]);
+    expect(await store.questions.note(question("21"))).toBeNull();
+    const slow = withMemory({
+      ...inner,
+      questions: {
+        ...inner.questions,
+        async note(row) {
+          const made = await inner.questions.note(row);
+          await slow.messagesGone(w.guild.id, ["22"]);
+          return made;
+        },
+      },
+    });
+    expect(await slow.questions.note(question("22"))).toBeNull();
+    expect(await inner.questions.since(w.guild.id, 1)).toEqual([]);
+  });
+});

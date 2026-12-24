@@ -174,14 +174,37 @@ export function heldBack(member: GuildMember, asker: Asker, { moderation }: Guil
   const caps = agentCaps();
   const from = Math.max((member.joinedTimestamp ?? 0) + caps.newMemberMinutes * MINUTE, member.user.createdTimestamp + caps.newAccountDays * DAY);
   if (from > at) return { reason: "new_member", retryAt: from };
+  const raid = raidOn(member.guild, moderation, at);
+  return raid && { reason: "raid", ...raid };
+}
+
+/** raid mode or a lockdown is on, whoever asks; retryAt: when it ends by itself */
+export function raidOn(guild: Guild, moderation: GuildSettings["moderation"], at: number): { retryAt: number | null } | null {
   const raidEnds = moderation.raidModeUntil ? Date.parse(moderation.raidModeUntil) : NaN;
   // raid mode is switched off by a job: past its end it no longer counts, even before the job ran
-  if (moderation.raidMode && !(raidEnds <= at)) return { reason: "raid", retryAt: Number.isFinite(raidEnds) ? raidEnds : null };
-  return lockedDown(member.guild, moderation.lockdownChannelIds) ? { reason: "raid", retryAt: null } : null;
+  if (moderation.raidMode && !(raidEnds <= at)) return { retryAt: Number.isFinite(raidEnds) ? raidEnds : null };
+  return lockedDown(guild, moderation.lockdownChannelIds) ? { retryAt: null } : null;
+}
+
+const channelIsFull = (channelId: string, at: number): number | null => {
+  const lately = recent(channelAnswers.get(channelId), at, MINUTE);
+  return lately.length >= agentCaps().channelAnswersPerMinute ? lately[0]! + MINUTE : null;
+};
+
+/**
+ * For a help channel, which only knows after it has asked Claude whether it says anything: takes the places that
+ * checkTurnCaps with countAnswer: false only looked at. A line without Claude takes the channel's alone. False: they are gone
+ */
+export function takeAnswerPlace(guildId: string, userId: string, channelId: string, kind: "answer" | "line", at: number = Date.now()): boolean {
+  if (channelIsFull(channelId, at) !== null) return false;
+  hourlyClock = at;
+  if (kind === "answer" && !hourly.take(guildId, userId).ok) return false;
+  channelAnswers.set(channelId, [...recent(channelAnswers.get(channelId), at, MINUTE), at]);
+  return true;
 }
 
 /** caps, concurrency slots (release() when the turn ends) and the new-member / raid rules; DB counts only after the reply is deferred */
-export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; member: GuildMember; asker: Asker; mode: AgentMode; channelId: string; now?: Date }): Promise<CapDecision> {
+export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; member: GuildMember; asker: Asker; mode: AgentMode; channelId: string; now?: Date; /** the places of the channel and the member are looked at, not taken, and nobody is told anything (takeAnswerPlace) */ countAnswer?: false }): Promise<CapDecision> {
   const { store, guild, member, asker, mode, channelId } = input;
   const at = input.now?.getTime() ?? Date.now();
   const caps = agentCaps();
@@ -190,7 +213,7 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
 
   const no = (reason: CapReason, retryAt: number | null): CapDecision => {
     // staff asked for something to be done: they always hear why it wasn't
-    const speak = mode === "agent" || (!SILENT.has(reason) && tellOnce(`${who}:${reason}`, at, retryAt));
+    const speak = mode === "agent" || (input.countAnswer !== false && !SILENT.has(reason) && tellOnce(`${who}:${reason}`, at, retryAt));
     return { ok: false, reason, message: speak ? capLine(reason, retryAt) : null, retryAt };
   };
 
@@ -221,7 +244,13 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
     const soft = dailyUsd !== null && server.costUsd >= dailyUsd * GUILD_USD_SOFT;
     if (dailyUsd !== null && (mode === "answer" ? soft : server.costUsd >= dailyUsd)) return refuse("guild_usd", midnight);
 
-    if (mode === "answer") {
+    if (mode === "answer" && input.countAnswer === false) {
+      const full = channelIsFull(channelId, at);
+      if (full !== null) return refuse("channel_rate", full);
+      hourlyClock = at;
+      const hour = hourly.look(guild.id, member.id);
+      if (hour) return refuse(hour.why === "member" ? "member_hourly" : "guild_daily", hour.retryAt);
+    } else if (mode === "answer") {
       // no await from here on: two answers can't both take the last place
       const lately = recent(channelAnswers.get(channelId), at, MINUTE);
       if (lately.length >= caps.channelAnswersPerMinute) {
@@ -239,7 +268,7 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
     const left = Math.max(0, caps.guildDailySearches - server.webSearches);
     const mineUsed = mode === "answer" && mine.searchTurns >= caps.memberDailySearchAnswers;
     const webSearch = left > 0 && !mineUsed && !soft;
-    const notice = !webSearch && tellOnce(`web:${who}`, at) ? "Web search is used up for today, so this may be out of date." : null;
+    const notice = !webSearch && input.countAnswer !== false && tellOnce(`web:${who}`, at) ? "Web search is used up for today, so this may be out of date." : null;
     return { ok: true, webSearch, searchesLeft: webSearch ? left : 0, notice, release };
   } catch (err) {
     release();
