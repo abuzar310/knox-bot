@@ -391,7 +391,7 @@ const TEXT_WINDOW_MS = 10 * 60_000;
 const textChanges = new Map<string, number[]>();
 
 /** refuses a new name or topic that Discord wouldn't take now */
-function requireTextRoom(channelId: string, setting: Setting): void {
+export function requireTextRoom(channelId: string, setting: Setting): void {
   if (!TEXT_SETTINGS.includes(setting)) return;
   const recent = recentTexts(channelId);
   if (recent.length < TEXTS_PER_WINDOW) return;
@@ -411,7 +411,7 @@ function recentTexts(channelId: string): number[] {
 }
 
 /** counted before it is sent: one that Discord is slow to answer counts too */
-function countText(channelId: string, setting: Setting): void {
+export function countText(channelId: string, setting: Setting): void {
   if (TEXT_SETTINGS.includes(setting)) textChanges.set(channelId, [...recentTexts(channelId), Date.now()]);
 }
 

@@ -736,7 +736,7 @@ describe("slash commands", () => {
   });
 
   describe("a DM from the staff, asked for in private", () => {
-    const SENT = "✅ sent a staff message";
+    const SENT = "✅ handled a message from the staff";
     const TEXT = "your appeal was accepted";
     const sentTo = (over: Partial<ExecutedStep> = {}) => step({ tool: "dm_member", line: `✅ sent <@${w.members.vip.id}> a message from the staff`, ...over });
     const withDm = (texts: string[] = [TEXT], over: Partial<PlanRecord> = {}) =>

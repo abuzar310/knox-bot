@@ -12,7 +12,7 @@ import { discordCode, resolveChannel, resolveMember, targetOf } from "../../reso
 import { label, quoted } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, Prepared, StepEffect, ToolContext } from "../../types.js";
-import { channelName } from "./channels.js";
+import { channelName, countText, requireTextRoom } from "./channels.js";
 import { MODES, charge, joinAnd, plural, refuseLogChannel, refuseOpenTicket, undoData, undoneRow } from "./shared.js";
 
 const ACTIONS = ["rename", "archive", "reopen", "lock", "unlock", "pin", "unpin", "slowmode", "add_tags", "remove_tags", "add_member", "remove_member", "delete"] as const;
@@ -152,6 +152,7 @@ async function check(ctx: ToolContext, thread: AnyThreadChannel, step: Step): Pr
   switch (action) {
     case "rename":
       if (thread.name === value) throw nothing(thread, "has that name");
+      requireTextRoom(thread.id, "name");
       return { summary: `rename the thread ${where} to ${quoted(value)}`, effect: stepEffect({}) };
     case "archive":
       return { summary: `archive the thread ${where}`, effect: stepEffect({}) };
@@ -238,6 +239,7 @@ async function apply(ctx: ToolContext, thread: AnyThreadChannel, step: Step, rea
   const { rest } = ctx.client;
   switch (action) {
     case "rename":
+      countText(thread.id, "name");
       return void (await thread.setName(value, reason));
     case "archive":
       return void (await thread.setArchived(true, reason));

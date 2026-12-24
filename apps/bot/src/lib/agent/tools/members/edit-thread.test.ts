@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentRuntime, clearAgentRuntimeForTests } from "../../runtime.js";
 import { runPlan } from "../../ui/plan-runner.js";
 import { resetSchedulerForTests } from "../../ui/scheduler.js";
+import { resetTextChangesForTests } from "./channels.js";
 import { toolWorld, type ToolWorld } from "./testing/world.js";
 
 vi.mock("./index.js", async (original) => {
@@ -26,6 +27,7 @@ beforeEach(() => {
   secret = w.home.addThread({ name: "plans", parentId: general.id, private: true, memberIds: [w.members.mod.id, w.members.vip.id] }) as unknown as AnyThreadChannel;
 });
 afterEach(() => {
+  resetTextChangesForTests();
   clearAgentRuntimeForTests();
   resetSchedulerForTests();
 });
@@ -92,6 +94,12 @@ describe("edit_thread", () => {
     const ran = await w.run("edit_thread", edit("rename", "Bug report"), w.members.mod);
     await thread.setName("Something else");
     expect(await w.undoRefusal(ran, w.members.mod)).toContain("Changed since");
+  });
+
+  it("takes two new names in ten minutes, as Discord does", async () => {
+    for (const name of ["one", "two"]) expect((await w.run("edit_thread", edit("rename", name), w.members.mod)).ok).toBe(true);
+    expect(await w.refusal("edit_thread", edit("rename", "three"), w.members.mod)).toContain("in 10 minutes");
+    expect(thread.name).toBe("two");
   });
 
   it("the old name is on the card of the Undo, and nowhere the model reads", async () => {

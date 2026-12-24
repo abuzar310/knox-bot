@@ -68,8 +68,8 @@ const NO_CARD = "I couldn't post the approval card in that channel, so nothing w
 const CARD_LOST = "I couldn't save the approval card, so nothing was queued. Ask me again in a minute.";
 const TEXT_NOT_SHOWN = "I couldn't show the asker the text on this card in private, so nothing was queued. Ask me again.";
 const DM_ON_CARD = "That DM needs your OK on a card, and everyone here would read it, so nothing was queued. Ask me in a staff channel.";
-/** all that a channel with members in it learns of a DM the staff asked for in private */
-const SENT_STAFF_MESSAGE = "✅ sent a staff message";
+/** all that a channel with members in it learns of a DM the staff asked for in private; true whether or not it arrived */
+const SENT_STAFF_MESSAGE = "✅ handled a message from the staff";
 const NO_ANSWER = "I couldn't come up with an answer. Ask me another way.";
 const NOTHING_QUEUED = "-# Nothing was queued: this ended before I was done.";
 const ON_THE_CARD = "The steps are on the card below.";
