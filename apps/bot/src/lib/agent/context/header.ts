@@ -1,0 +1,179 @@
+// <zaru_context>: what ZARU's code knows about this turn (design.md §1.3): the time, the server, who asks and what they
+// may do, where, what was replied to, and what the AI did here lately. It is a system block of its own, so the model
+// can trust every byte of it. That only holds while nothing a member can write gets in: people are ids, and the titles
+// of threads, ticket channels and join-to-create rooms are left out.
+import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type GuildTextBasedChannel } from "discord.js";
+import { and, eq } from "drizzle-orm";
+import type { GuildSettings } from "@knox/config";
+import { tempVoiceChannels, tickets } from "@knox/db";
+import { logger } from "../../../logger.js";
+import type { KnoxClient } from "../../../client.js";
+import type { PermissionRoleRow } from "../../../types.js";
+import { AGENT_LIMITS } from "../flags.js";
+import { MODERATION_POWERS, audienceCovers, nonStaffCanView } from "../gate.js";
+import { canView, channelKind } from "../resolve.js";
+import { oneLine } from "../sanitize.js";
+import type { ActionRow, AgentStore, Asker, TurnEntry } from "../types.js";
+
+const MAX_CHANNELS = 60;
+const MAX_ACTIONS = 8;
+const MAX_MENTIONS = 20;
+
+const ENTRY_WORDS: Record<TurnEntry, string> = {
+  mention: "a mention",
+  zaru_word: "a message to ZARU",
+  prefix: "a prefix message",
+  reply: "a reply to ZARU",
+  slash_zaru: "/zaru",
+  slash_ask: "/ask",
+  ai_channel: "the AI chat channel",
+  catch_up: "a message from while ZARU was restarting",
+};
+
+export type HeaderInput = {
+  client: KnoxClient;
+  channel: GuildTextBasedChannel;
+  member: GuildMember;
+  asker: Asker;
+  entry: TurnEntry;
+  /** the message the asker replied to; null when they replied to nothing */
+  replied: { messageId: string; authorId: string | null } | null;
+  /** the asker's words as Discord has them, for who and what they mention */
+  text: string;
+  settings: GuildSettings;
+  rows: readonly PermissionRoleRow[];
+  store: AgentStore;
+  /** left in this server today; 0: a cap holds them back; null: the web is switched off */
+  searchesLeft: number | null;
+  publicReply: boolean;
+  now: Date;
+};
+
+/** local date and time with its offset, e.g. 2026-10-26T21:00:00+05:30 */
+function isoWithOffset(d: Date): string {
+  const offset = -d.getTimezoneOffset();
+  const pad = (n: number) => String(Math.abs(n)).padStart(2, "0");
+  const local = new Date(d.getTime() + offset * 60_000).toISOString().slice(0, 19);
+  return `${local}${offset < 0 ? "-" : "+"}${pad(Math.trunc(offset / 60))}:${pad(offset % 60)}`;
+}
+
+/** a name staff gave something, as a one-line label in quotes */
+const quoted = (name: string): string => `"${oneLine(name, 100).replace(/"/g, "'")}"`;
+
+/** which channels carry a name a member chose: threads and forum posts, join-to-create rooms, ticket channels */
+async function memberNamedPlaces(client: KnoxClient, guildId: string, settings: GuildSettings): Promise<(channel: GuildBasedChannel) => boolean> {
+  const made = new Set<string>();
+  const [rooms, open] = await Promise.allSettled([
+    client.db.select().from(tempVoiceChannels).where(eq(tempVoiceChannels.guildId, guildId)),
+    client.db.select().from(tickets).where(and(eq(tickets.guildId, guildId), eq(tickets.open, true))),
+  ]);
+  if (rooms.status === "fulfilled") for (const row of rooms.value) if (row.channelId) made.add(row.channelId);
+  if (open.status === "fulfilled") for (const row of open.value) if (row.channelId) made.add(row.channelId);
+  const roomsUnknown = rooms.status === "rejected";
+  const ticketsUnknown = open.status === "rejected";
+  if (roomsUnknown || ticketsUnknown) logger.debug({ guildId }, "voice rooms or tickets could not be read: their channels are left out of the AI's context by what they look like");
+  const { ticketCategoryId, voiceHubChannelId } = settings.features;
+  return (channel) => {
+    if (channel.isThread() || made.has(channel.id) || client.tempVoices.has(channel.id) || client.tempVoiceOwners.has(channel.id)) return true;
+    if (channel.type === ChannelType.GuildCategory) return false;
+    if (ticketCategoryId && channel.parentId === ticketCategoryId) return true;
+    if (/^(?:zaru-voice:|Ticket · )/.test("topic" in channel ? (channel.topic ?? "") : "")) return true;
+    // a room nobody recorded still sits next to its hub
+    const hub = voiceHubChannelId ? channel.guild.channels.cache.get(voiceHubChannelId) : undefined;
+    const besideHub = !!hub && channel.type === ChannelType.GuildVoice && channel.id !== hub.id && channel.parentId === hub.parentId;
+    return besideHub && (roomsUnknown || /['’]s room$/i.test(channel.name));
+  };
+}
+
+/** the ledger, in ids only: never a reason, a name or a text */
+function actionLine(row: ActionRow, id: (value: string) => string, now: Date): string {
+  const targets = row.targetIds.slice(0, 5).map(id);
+  const more = row.targetIds.length - targets.length;
+  const undo =
+    row.undoesActionId != null
+      ? `undid #${row.undoesActionId}`
+      : row.undoState === "available" && (!row.undoExpiresAt || row.undoExpiresAt > now)
+        ? "undo offered"
+        : row.undoState === "done"
+          ? "undone"
+          : "no undo";
+  return `#${row.id} ${row.tool}${targets.length ? ` on ${targets.join(", ")}${more > 0 ? ` and ${more} more` : ""}` : ""} for <@${id(row.requesterId)}> · ${row.status} · ${undo}`;
+}
+
+/** builds system[1] and returns the ids it names */
+export async function buildHeader(input: HeaderInput): Promise<{ text: string; ids: string[] }> {
+  const { client, channel, member, asker, rows, settings, now } = input;
+  const guild = member.guild;
+  const ids = new Set<string>();
+  const id = (value: string): string => {
+    if (/^\d{17,20}$/.test(value)) ids.add(value);
+    return value;
+  };
+  const memberNamed = await memberNamedPlaces(client, guild.id, settings);
+
+  const place = (c: GuildBasedChannel): string => (memberNamed(c) ? "(a title a member chose, not shown)" : quoted(c.name));
+  const where = channel as GuildBasedChannel;
+  const parent = where.isThread() ? where.parent : null;
+  const category = where.isThread() ? (parent?.parent ?? null) : (where.parent ?? null);
+  const nsfw = parent ? "nsfw" in parent && parent.nsfw : "nsfw" in where && where.nsfw;
+
+  const held = guild.ownerId === member.id ? ["server owner"] : member.permissions.has(PermissionFlagsBits.Administrator) ? ["Administrator"] : MODERATION_POWERS.filter((key) => member.permissions.has(PermissionFlagsBits[key]));
+
+  const mentions = [...new Set([...input.text.matchAll(/<(@!?|@&|#)(\d{17,20})>/g)].map((m) => `<${m[1] === "@!" ? "@" : m[1]}${m[2]}>`))].filter((m) => m !== `<@${client.user?.id}>`).slice(0, MAX_MENTIONS);
+  for (const mention of mentions) id(/\d+/.exec(mention)![0]);
+
+  const lines = [
+    `now ${isoWithOffset(now)} (${Intl.DateTimeFormat().resolvedOptions().timeZone}) · UTC ${now.toISOString().slice(0, 19)}Z · ${new Intl.DateTimeFormat("en-GB", { weekday: "long" }).format(now)}`,
+    `server ${quoted(guild.name)} (id ${id(guild.id)}) · ${guild.memberCount} members · owner <@${id(guild.ownerId)}>`,
+    `asker <@${id(asker.userId)}> @${asker.username} · agent rank ${asker.rank} · roles ${asker.roleNames.slice(0, 8).map((name) => `"${name.replace(/"/g, "'")}"`).join(", ") || "none"} · discord: ${held.join(", ") || "no staff permissions"} · mode: ${asker.mode === "agent" ? "staff agent" : "answers only"}`,
+    [
+      `channel <#${id(where.id)}> ${place(where)}`,
+      channelKind(where),
+      nonStaffCanView(where, rows) ? "non-staff can read" : "staff only",
+      ...(parent ? [`thread in <#${id(parent.id)}> ${place(parent)}`] : []),
+      ...(category ? [`category ${quoted(category.name)}`] : []),
+      ...(nsfw ? ["age-restricted"] : []),
+    ].join(" · "),
+    `reply: ${input.publicReply ? "everyone who can read this channel sees it" : "only the asker sees it"}`,
+    `entry: ${ENTRY_WORDS[input.entry]}${input.replied ? ` · the asker replied to message ${id(input.replied.messageId)}${input.replied.authorId ? ` by <@${id(input.replied.authorId)}>${input.replied.authorId === client.user?.id ? " (you)" : ""}` : ""}` : ""}`,
+    `mentions: ${mentions.join(", ") || "none"}`,
+  ];
+
+  if (asker.mode === "agent") {
+    const recent = await input.store.actions.recent(guild.id, { channelId: where.id, sinceHours: 24, limit: MAX_ACTIONS }).catch((err: unknown) => {
+      logger.warn({ err, guildId: guild.id }, "the AI's recent actions could not be read for its context");
+      return null;
+    });
+    if (!recent) lines.push("your recent actions here (24 h): could not be read just now");
+    else if (!recent.length) lines.push("your recent actions here (24 h): none");
+    else lines.push("your recent actions here (24 h), newest first:", ...recent.map((row) => `- ${actionLine(row, id, now)}`));
+  }
+
+  const web = input.searchesLeft === null ? "web search is off" : input.searchesLeft > 0 ? `web searches left today ${input.searchesLeft}` : "web search unavailable today";
+  lines.push(`limits: ${web}${asker.mode === "answer" ? ` · server lookups left for this answer ${AGENT_LIMITS.answer.maxReads}` : ""}`);
+
+  if (asker.mode === "answer") {
+    const all = [...guild.channels.cache.values()].filter((c) => !c.isThread() && c.type !== ChannelType.GuildCategory);
+    const open: GuildBasedChannel[] = [];
+    for (const c of all) {
+      if (memberNamed(c) || !(await canView(member, c))) continue;
+      // everyone who will read the answer must be able to open what it names
+      if (input.publicReply && !audienceCovers(c, where)) continue;
+      open.push(c);
+    }
+    const order = (c: GuildBasedChannel) => (c.parent && "position" in c.parent ? c.parent.position : -1);
+    const at = (c: GuildBasedChannel) => ("position" in c ? c.position : 0);
+    open.sort((a, b) => order(a) - order(b) || at(a) - at(b) || (a.id < b.id ? -1 : 1));
+    const groups = new Map<string, string[]>();
+    for (const c of open.slice(0, MAX_CHANNELS)) {
+      const key = c.parent ? quoted(c.parent.name) : "no category";
+      const kind = channelKind(c);
+      groups.set(key, [...(groups.get(key) ?? []), `<#${id(c.id)}> ${quoted(c.name)}${kind === "text" ? "" : ` (${kind})`}`]);
+    }
+    lines.push(`channels ${input.publicReply ? "everyone reading this can open" : "the asker can open"}:${open.length ? "" : " none"}`);
+    for (const [name, channels] of groups) lines.push(`- ${name}: ${channels.join(", ")}`);
+    if (open.length > MAX_CHANNELS) lines.push(`(and ${open.length - MAX_CHANNELS} more: list_channels has them all)`);
+  }
+
+  return { text: `<zaru_context>\n${lines.join("\n")}\n</zaru_context>`, ids: [...ids] };
+}

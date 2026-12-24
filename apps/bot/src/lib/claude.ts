@@ -7,16 +7,20 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logger } from "../logger.js";
+import type { ApiFlags } from "./agent/types.js";
 
 /** what the call is for: each job has its own model (default Claude Opus 5.5), effort and time limit */
-export type ClaudeJob = "chat" | "plan" | "scan" | "moderation";
+export type ClaudeJob = "chat" | "plan" | "scan" | "moderation" | "agent" | "answer";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export type JsonSchema = Record<string, unknown>;
 
 export const DEFAULT_MODEL = "claude-opus-5-5";
 
 /** chat and moderation want a fast answer; planning server changes and reading a whole server want more thought */
-const DEFAULT_EFFORT: Record<ClaudeJob, Effort> = { chat: "low", plan: "medium", scan: "medium", moderation: "low" };
+const DEFAULT_EFFORT: Record<ClaudeJob, Effort> = { chat: "low", plan: "medium", scan: "medium", moderation: "low", agent: "medium", answer: "medium" };
+
+/** the AI brain's jobs use the settings of the job they replace until they get their own: staff turns those of plan, member answers those of chat */
+const INHERITS: Partial<Record<ClaudeJob, ClaudeJob>> = { agent: "plan", answer: "chat" };
 
 /** thinking is always on and counts toward max_tokens, so each call gets room for it on top of the answer */
 const THINKING_ROOM: Record<Effort, number> = { low: 2_000, medium: 8_000, high: 16_000, xhigh: 24_000, max: 32_000 };
@@ -24,13 +28,16 @@ const THINKING_ROOM: Record<Effort, number> = { low: 2_000, medium: 8_000, high:
 /**
  * Moderation sits in front of the automod rules, so it gets one quick try and no SDK retry: a slow or busy API
  * pauses AI moderation (ai-moderation.ts) instead of holding up every message. Plan and scan can write long
- * answers, so they stream (no idle connection to time out) and get a generous ceiling.
+ * answers, so they stream (no idle connection to time out) and get a generous ceiling. For the AI brain's jobs the
+ * time is only the wait for the response to start: the turn's own deadline and the stream's idle limit do the rest.
  */
 const CALL: Record<ClaudeJob, { timeoutMs: number; maxRetries: number; stream: boolean }> = {
   chat: { timeoutMs: 60_000, maxRetries: 1, stream: false },
   plan: { timeoutMs: 600_000, maxRetries: 1, stream: true },
   scan: { timeoutMs: 600_000, maxRetries: 1, stream: true },
   moderation: { timeoutMs: 10_000, maxRetries: 0, stream: false },
+  agent: { timeoutMs: 120_000, maxRetries: 1, stream: true },
+  answer: { timeoutMs: 45_000, maxRetries: 1, stream: true },
 };
 
 /** models older than the effort parameter reject it (Claude Haiku 4.5, Sonnet 4.5 and earlier) */
@@ -44,32 +51,57 @@ type Env = Record<string, string | undefined>;
 
 let warnedOldChatModel = false;
 
-/** CLAUDE_<JOB>_MODEL, then CLAUDE_MODEL, then Claude Opus 5.5 */
+/** the job's own env value, then the one of the job it inherits from, then the one for every job */
+function jobSetting(job: ClaudeJob, name: "MODEL" | "EFFORT", env: Env): string {
+  const parent = INHERITS[job];
+  return (
+    env[`CLAUDE_${job.toUpperCase()}_${name}`]?.trim() ||
+    (parent && env[`CLAUDE_${parent.toUpperCase()}_${name}`]?.trim()) ||
+    env[`CLAUDE_${name}`]?.trim() ||
+    ""
+  );
+}
+
+/** CLAUDE_<JOB>_MODEL (agent then reads PLAN's, answer CHAT's), then CLAUDE_MODEL, then Claude Opus 5.5 */
 export function modelFor(job: ClaudeJob, env: Env = process.env): string {
   if (env.ANTHROPIC_CHAT_MODEL && !warnedOldChatModel && env === process.env) {
     warnedOldChatModel = true;
     logger.warn("ANTHROPIC_CHAT_MODEL is no longer read: use CLAUDE_CHAT_MODEL (or CLAUDE_MODEL for every job)");
   }
-  return env[`CLAUDE_${job.toUpperCase()}_MODEL`]?.trim() || env.CLAUDE_MODEL?.trim() || DEFAULT_MODEL;
+  return jobSetting(job, "MODEL", env) || DEFAULT_MODEL;
 }
 
-/** CLAUDE_<JOB>_EFFORT, then CLAUDE_EFFORT, then the job's default */
+/** the same chain for CLAUDE_<JOB>_EFFORT, then the job's default */
 export function effortFor(job: ClaudeJob, env: Env = process.env): Effort {
-  const raw = (env[`CLAUDE_${job.toUpperCase()}_EFFORT`] || env.CLAUDE_EFFORT || "").trim().toLowerCase();
+  const raw = jobSetting(job, "EFFORT", env).toLowerCase();
   return EFFORTS.has(raw) ? (raw as Effort) : DEFAULT_EFFORT[job];
 }
 
 // ---------------------------------------------------------------- cost
 
-/** US dollars per million tokens. An unknown model is priced like the dearest one here, so the ceiling errs safe. */
-type Price = { input: number; output: number; cacheWrite: number; cacheRead: number };
+/**
+ * US dollars per million tokens. An unknown model is priced like the dearest one here, so the ceiling errs safe.
+ * write1h: cache entries kept an hour (twice the input price when left out). long: the prices of a prompt above `over` tokens.
+ */
+type Rates = { input: number; output: number; cacheWrite: number; cacheRead: number; write1h?: number };
+type Price = Rates & { long?: Rates & { over: number } };
 const PRICES: Array<[RegExp, Price]> = [
-  [/^claude-opus-5-5/, { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2 }],
+  [/^claude-opus-5-5/, { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2, write1h: 8 }],
   [/^claude-opus-(5|4-[678])/, { input: 5, output: 25, cacheWrite: 6.25, cacheRead: 0.5 }],
-  [/^claude-sonnet-5-5/, { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.1 }],
+  [/^claude-sonnet-5-5/, { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.1, write1h: 4 }],
   [/^claude-sonnet-5/, { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.2 }],
   [/^claude-sonnet-4-6/, { input: 3, output: 15, cacheWrite: 3.75, cacheRead: 0.3 }],
-  [/^claude-haiku-5-5/, { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 }],
+  [
+    /^claude-haiku-5-5/,
+    {
+      input: 0.1,
+      output: 0.5,
+      cacheWrite: 0.125,
+      cacheRead: 0.01,
+      write1h: 0.2,
+      long: { over: 100_000, input: 0.5, output: 2.5, cacheWrite: 0.625, cacheRead: 0.05, write1h: 1 },
+    },
+  ],
   [/^claude-haiku-4-5/, { input: 1, output: 5, cacheWrite: 1.25, cacheRead: 0.1 }],
   [/^claude-(fable|mythos)-5-2/, { input: 8, output: 40, cacheWrite: 10, cacheRead: 0.2 }],
 ];
@@ -84,17 +116,30 @@ export type TokenUsage = {
   output_tokens: number;
   cache_creation_input_tokens?: number | null;
   cache_read_input_tokens?: number | null;
+  /** how the cache writes split by lifetime; without it they all count as 5-minute writes */
+  cache_creation?: { ephemeral_1h_input_tokens?: number | null } | null;
 };
 
 /** dollars for one model's share of a call; output_tokens already includes the thinking */
 export function costUsd(model: string, usage: TokenUsage): number {
-  const p = priceOf(model);
+  const price = priceOf(model);
+  const written = usage.cache_creation_input_tokens ?? 0;
+  const read = usage.cache_read_input_tokens ?? 0;
+  const prompt = usage.input_tokens + written + read;
+  const p: Rates = price.long && prompt > price.long.over ? price.long : price;
+  const hour = Math.min(written, usage.cache_creation?.ephemeral_1h_input_tokens ?? 0);
   const millions =
     usage.input_tokens * p.input +
     usage.output_tokens * p.output +
-    (usage.cache_creation_input_tokens ?? 0) * p.cacheWrite +
-    (usage.cache_read_input_tokens ?? 0) * p.cacheRead;
+    (written - hour) * p.cacheWrite +
+    hour * (p.write1h ?? p.input * 2) +
+    read * p.cacheRead;
   return millions / 1_000_000;
+}
+
+/** web searches are billed on top of the tokens: $10 per 1,000 (web fetches cost only their tokens) */
+export function webSearchCostUsd(requests: number): number {
+  return Math.max(0, requests) * 0.01;
 }
 
 type Iteration = TokenUsage & { type: string; model?: string | null };
@@ -128,6 +173,22 @@ export function dailyBudgetUsd(env: Env = process.env): number | null {
 export function moderationShare(env: Env = process.env): number {
   const value = Number(env.AI_MODERATION_SHARE?.trim());
   return env.AI_MODERATION_SHARE?.trim() && Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0.5;
+}
+
+export type BudgetShares = { staffReserve: number; moderationReserve: number };
+
+/**
+ * AI_STAFF_RESERVE and AI_MODERATION_RESERVE: the parts of the daily budget the AI brain leaves alone. Member answers
+ * stop before both (65 % of the day by default), staff turns before moderation's (85 %), so a busy day of questions
+ * can't switch off the staff's assistant or AI moderation.
+ */
+export function budgetShares(env: Env = process.env): BudgetShares {
+  const share = (key: string, fallback: number) => {
+    const raw = env[key]?.trim();
+    const value = Number(raw);
+    return raw && Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback;
+  };
+  return { staffReserve: share("AI_STAFF_RESERVE", 0.2), moderationReserve: share("AI_MODERATION_RESERVE", 0.15) };
 }
 
 type Day = { day: string; usd: number; calls: number; byJob: Partial<Record<ClaudeJob, number>> };
@@ -198,9 +259,63 @@ export function budgetBlock(job: ClaudeJob, day: Day, budget: number | null, sha
   return null;
 }
 
+type BudgetStop = "budget" | "moderation share" | "reserve";
+
+/** what the calls running right now may still cost, so several at once can't overshoot the ceiling together */
+const inFlight = new Map<symbol, number>();
+
+/** characters of the prompt that become tokens; a picture or a PDF counts as a fixed size instead of its base64 */
+function promptChars(...parts: unknown[]): number {
+  let media = 0;
+  const text = JSON.stringify(parts, (key, value: unknown) => {
+    if (key === "data" && typeof value === "string" && value.length > 6_400) {
+      media += 6_400;
+      return "";
+    }
+    return value;
+  });
+  return text.length + media;
+}
+
+/** holds an estimate (input characters / 4 at the input price, plus every output token) until the call settles; returns the release */
+function reserveSpend(model: string, chars: number, maxTokens: number): () => void {
+  const key = Symbol("claude call");
+  const p = priceOf(model);
+  inFlight.set(key, ((chars / 4) * p.input + maxTokens * p.output) / 1_000_000);
+  return () => void inFlight.delete(key);
+}
+
+function inFlightUsd(): number {
+  let sum = 0;
+  for (const usd of inFlight.values()) sum += usd;
+  return sum;
+}
+
+/** the older jobs keep budgetBlock's rule; the AI brain's jobs stop earlier, and count what is still running */
+function stopFor(job: ClaudeJob, running: number): BudgetStop | null {
+  const budget = dailyBudgetUsd();
+  const day = ledger.current();
+  if (budget === null) return null;
+  if (job !== "agent" && job !== "answer") return budgetBlock(job, day, budget, moderationShare());
+  const { staffReserve, moderationReserve } = budgetShares();
+  const usable = Math.max(0, 1 - moderationReserve - (job === "answer" ? staffReserve : 0));
+  // rounded, so 65 % of $5 is 3.25 and not 3.2500000000000004
+  const limit = Math.round(budget * usable * 1e6) / 1e6;
+  const usd = day.usd + running;
+  if (usd >= budget) return "budget";
+  return usd >= limit ? "reserve" : null;
+}
+
+/** why this job can't call Claude now, counting what is still running; null when it can. Every budget check asks this. */
+export function blockedFor(job: ClaudeJob): BudgetStop | null {
+  return stopFor(job, inFlightUsd());
+}
+
 /** when Claude answers again for this job (ms since epoch), or null when it is not paused by the budget */
 export function claudePausedUntil(job: ClaudeJob): number | null {
-  return budgetBlock(job, ledger.current(), dailyBudgetUsd(), moderationShare()) ? nextUtcMidnight() : null;
+  if (!blockedFor(job)) return null;
+  // held back only by calls that are still running: it opens again once they settle, not at midnight
+  return stopFor(job, 0) ? nextUtcMidnight() : Date.now() + 60_000;
 }
 
 /** what Claude has cost today (UTC), for logs and staff commands */
@@ -316,25 +431,48 @@ let lastAuthWarning = 0;
 /** "job:reason" -> last warn; failures of the same kind are logged once a minute, the rest at debug */
 const lastFailureWarning = new Map<string, number>();
 
+const PAUSE_LOG: Record<BudgetStop, string> = {
+  budget: "Claude daily budget reached: AI answers pause until 00:00 UTC (raise AI_DAILY_BUDGET_USD to change)",
+  "moderation share": "AI moderation used its share of the Claude budget: it pauses until 00:00 UTC, chat and instructions carry on (AI_MODERATION_SHARE)",
+  reserve: "the rest of today's Claude budget is kept back (AI_STAFF_RESERVE, AI_MODERATION_RESERVE): this job pauses until 00:00 UTC",
+};
+
+/** throws ClaudeError("budget") when the job may not call now; warns once per day and reason */
+function refuseWhenBlocked(job: ClaudeJob) {
+  const blocked = blockedFor(job);
+  if (!blocked) return;
+  const budget = dailyBudgetUsd();
+  const spent = ledger.current();
+  const key = blocked === "reserve" ? `${spent.day}:${blocked}:${job}` : `${spent.day}:${blocked}`;
+  if (lastBudgetWarning !== key) {
+    lastBudgetWarning = key;
+    logger.warn({ job, spentUsd: Number(spent.usd.toFixed(4)), inFlightUsd: Number(inFlightUsd().toFixed(4)), byJob: spent.byJob, budgetUsd: budget, calls: spent.calls }, PAUSE_LOG[blocked]);
+  }
+  throw new ClaudeError(
+    "budget",
+    blocked === "budget" ? `daily budget of $${budget} reached` : blocked === "reserve" ? "the rest of the daily budget is kept back" : "moderation's share of the daily budget reached",
+  );
+}
+
+/** one warning a minute per job and reason, the rest at debug; a rejected key at most every ten minutes */
+function logFailure(job: ClaudeJob, model: string, failure: ClaudeError, started: number) {
+  if (failure.reason === "auth" && Date.now() - lastAuthWarning > 10 * 60_000) {
+    lastAuthWarning = Date.now();
+    logger.error({ err: failure.message }, "Claude rejected the API key: check ANTHROPIC_API_KEY");
+  } else if (failure.reason !== "auth") {
+    const key = `${job}:${failure.reason}`;
+    const loud = Date.now() - (lastFailureWarning.get(key) ?? 0) > 60_000;
+    if (loud) lastFailureWarning.set(key, Date.now());
+    const line = { job, model, reason: failure.reason, err: failure.message, ms: Date.now() - started };
+    if (loud) logger.warn(line, failure.reason === "billing" ? "Claude call failed: the Anthropic account is out of credit or over its spend limit" : "Claude call failed");
+    else logger.debug(line, "Claude call failed");
+  }
+}
+
 /** one question to Claude; throws ClaudeError when there is no usable answer */
 export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
   const api = anthropic();
-  const budget = dailyBudgetUsd();
-  const spent = ledger.current();
-  const blocked = budgetBlock(req.job, spent, budget, moderationShare());
-  if (blocked) {
-    const key = `${spent.day}:${blocked}`;
-    if (lastBudgetWarning !== key) {
-      lastBudgetWarning = key;
-      logger.warn(
-        { spentUsd: Number(spent.usd.toFixed(4)), byJob: spent.byJob, budgetUsd: budget, calls: spent.calls },
-        blocked === "budget"
-          ? "Claude daily budget reached: AI answers pause until 00:00 UTC (raise AI_DAILY_BUDGET_USD to change)"
-          : "AI moderation used its share of the Claude budget: it pauses until 00:00 UTC, chat and instructions carry on (AI_MODERATION_SHARE)",
-      );
-    }
-    throw new ClaudeError("budget", blocked === "budget" ? `daily budget of $${budget} reached` : "moderation's share of the daily budget reached");
-  }
+  refuseWhenBlocked(req.job);
 
   const model = modelFor(req.job);
   const effort = effortFor(req.job);
@@ -367,6 +505,7 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
   if (fallbacksAccepted) variants.push([wantStructured, false]);
   if (wantStructured) variants.push([false, fallbacksAccepted]);
   if (fallbacksAccepted && wantStructured) variants.push([false, false]);
+  const release = reserveSpend(model, req.system.length + req.user.length, req.answerTokens + THINKING_ROOM[effort]);
   try {
     let firstError: unknown;
     for (const [structured, fallbacks] of variants) {
@@ -392,18 +531,10 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
     if (!res) throw firstError;
   } catch (err) {
     const failure = classify(err);
-    if (failure.reason === "auth" && Date.now() - lastAuthWarning > 10 * 60_000) {
-      lastAuthWarning = Date.now();
-      logger.error({ err: failure.message }, "Claude rejected the API key: check ANTHROPIC_API_KEY");
-    } else if (failure.reason !== "auth") {
-      const key = `${req.job}:${failure.reason}`;
-      const loud = Date.now() - (lastFailureWarning.get(key) ?? 0) > 60_000;
-      if (loud) lastFailureWarning.set(key, Date.now());
-      const line = { job: req.job, model, reason: failure.reason, err: failure.message, ms: Date.now() - started };
-      if (loud) logger.warn(line, failure.reason === "billing" ? "Claude call failed: the Anthropic account is out of credit or over its spend limit" : "Claude call failed");
-      else logger.debug(line, "Claude call failed");
-    }
+    logFailure(req.job, model, failure, started);
     throw failure;
+  } finally {
+    release();
   }
 
   const ms = Date.now() - started;
@@ -441,4 +572,250 @@ export async function askClaude(req: ClaudeRequest): Promise<ClaudeAnswer> {
   if (res.stop_reason === "max_tokens" && (req.schema || !text)) throw new ClaudeError("max_tokens", "the answer did not fit in max_tokens");
   if (!text) throw new ClaudeError("empty", "Claude answered with no text");
   return { text, model: res.model, costUsd: cost, ms, stopReason: res.stop_reason };
+}
+
+// ---------------------------------------------------------------- one request of a tool loop (the AI brain)
+
+export type ClaudeToolRequest = {
+  job: "agent" | "answer";
+  /** [0] frozen and cached, [1] the turn's <zaru_context> */
+  system: Anthropic.Beta.BetaTextBlockParam[];
+  tools: Anthropic.Beta.BetaToolUnion[];
+  messages: Anthropic.Beta.BetaMessageParam[];
+  maxTokens: number;
+  /** the turn's snapshot; the request sends exactly these */
+  flags: ApiFlags;
+  /** only a turn's first request may answer a 400 by dropping strict, web tools or fallbacks (later ones would break preserved thinking) */
+  ladder: boolean;
+  /** Stop + the turn's deadline, composed by runTurn (AbortSignal.any) */
+  signal: AbortSignal;
+  /** the SDK's per-request streamIdleTimeout */
+  streamIdleMs: number;
+  container?: string;
+  guildId?: string;
+  turnId?: string;
+  /** soFar = every text block of this request so far, joined */
+  onText?: (delta: string, soFar: string) => void;
+  onThinking?: (snapshot: string) => void;
+  onBlockStart?: (block: { type: string; name?: string }) => void;
+};
+
+export type ClaudeToolResponse = { message: Anthropic.Beta.BetaMessage; model: string; costUsd: number; ms: number; webSearches: number; fellBack: boolean; flags: ApiFlags };
+
+const OFF = /^(off|false|0|no|disabled?|none)$/i;
+const ON = /^(on|true|1|yes|enabled?)$/i;
+
+/** set once the API answered 400 to that part in this process; new turns then start without it */
+let strictRefused = false;
+let webRefused = false;
+
+/** the flags a new turn should snapshot: strict, web and fallbacks unless switched off or refused before */
+export function currentApiFlags(job: "agent" | "answer"): ApiFlags {
+  const model = modelFor(job);
+  return {
+    strict: !strictRefused && !OFF.test(process.env.AI_STRICT_TOOLS?.trim() ?? ""),
+    web: !webRefused && !OFF.test(process.env.AI_WEB?.trim() ?? ""),
+    fallbacks: offersFallbacks(model) && !fallbacksRefused.has(model),
+  };
+}
+
+/**
+ * How many input tokens these tools and this system prompt are for the job's model, counted by Anthropic (free, but one
+ * API request). The counting endpoint takes no server tools, so web search and fetch are left out. For scripts/agent-eval.ts.
+ */
+export async function countToolTokens(job: "agent" | "answer", system: Anthropic.Beta.BetaTextBlockParam[], tools: Anthropic.Beta.BetaToolUnion[]): Promise<number> {
+  try {
+    const counted = await anthropic().beta.messages.countTokens({ model: modelFor(job), system, tools: tools.filter((tool) => !isWebTool(tool)) as Anthropic.Beta.BetaTool[], messages: [{ role: "user", content: "hi" }] });
+    return counted.input_tokens;
+  } catch (err) {
+    throw classify(err);
+  }
+}
+
+/** AI_CACHE_TTL=1h keeps the staff prompt cached for an hour, for servers whose staff turns are usually more than five minutes apart */
+function promptCache(job: "agent" | "answer"): Anthropic.Beta.BetaCacheControlEphemeral {
+  return job === "agent" && process.env.AI_CACHE_TTL?.trim().toLowerCase() === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+}
+
+const isWebTool = (tool: Anthropic.Beta.BetaToolUnion) => "type" in tool && typeof tool.type === "string" && /^web_(search|fetch)_/.test(tool.type);
+
+const NO_WEB_NOTE = "Web search is unavailable right now: answer from what you know and say it may be out of date.";
+
+/** the request's tools and system for these flags; the same flags always give the same bytes, so a turn's prefix never changes */
+function toolPrefix(req: ClaudeToolRequest, flags: ApiFlags): { tools: Anthropic.Beta.BetaToolUnion[]; system: Anthropic.Beta.BetaTextBlockParam[] } {
+  let tools = req.tools;
+  let system = req.system.map((block, i) => (i === 0 ? { ...block, cache_control: promptCache(req.job) } : block));
+  if (!flags.web && tools.some(isWebTool)) {
+    tools = tools.filter((tool) => !isWebTool(tool));
+    system = [...system, { type: "text", text: NO_WEB_NOTE }];
+  }
+  if (!flags.strict) {
+    tools = tools.map((tool) => {
+      if (!("strict" in tool)) return tool;
+      const { strict: _strict, ...rest } = tool;
+      return rest as Anthropic.Beta.BetaToolUnion;
+    });
+  }
+  return { tools, system };
+}
+
+const STRICT_400 = /schema.*(complex|compil)|strict/i;
+
+/** the optional part a 400 is about, when this request sent it */
+function refusedPart(err: unknown, sent: ApiFlags): keyof ApiFlags | null {
+  if (!(err instanceof Anthropic.BadRequestError)) return null;
+  if (sent.fallbacks && /fallback/i.test(err.message)) return "fallbacks";
+  if (sent.web && /web_(search|fetch)/i.test(err.message)) return "web";
+  if (sent.strict && STRICT_400.test(err.message)) return "strict";
+  return null;
+}
+
+/** later turns of this process start without that part; logged once */
+function rememberRefused(part: keyof ApiFlags, job: ClaudeJob, model: string, err: unknown) {
+  const line = { job, model, err: err instanceof Error ? err.message : String(err) };
+  if (part === "fallbacks") {
+    if (!fallbacksRefused.has(model)) logger.warn(line, "Claude refused the server-side fallback option for this model; its declined requests now come back as refusals");
+    fallbacksRefused.add(model);
+  } else if (part === "strict") {
+    if (!strictRefused) logger.warn(line, "Claude refused the strict tool schemas; tool inputs are checked only by ZARU from now on");
+    strictRefused = true;
+  } else {
+    if (!webRefused) logger.warn(line, "Claude refused the web tools (switched off for this Anthropic organization?); ZARU answers without web search from now on");
+    webRefused = true;
+  }
+}
+
+/**
+ * One streamed request of a tool loop. Resolves with the message whatever its stop_reason, a refusal included (the
+ * loop decides); throws ClaudeError for everything else. What it cost is on the ledger either way.
+ */
+export async function claudeToolRequest(req: ClaudeToolRequest): Promise<ClaudeToolResponse> {
+  const api = anthropic();
+  refuseWhenBlocked(req.job);
+  const model = modelFor(req.job);
+  const effort = effortFor(req.job);
+  const call = CALL[req.job];
+  const started = Date.now();
+  const progressNotes = ON.test(process.env.AI_PROGRESS_NOTES?.trim() ?? "") && /^claude-(opus|sonnet)-5-5$/.test(model);
+  const flags: ApiFlags = { ...req.flags, fallbacks: req.flags.fallbacks && offersFallbacks(model) };
+  /** what an attempt cost that broke off or came back unreadable */
+  let lost = 0;
+
+  const attempt = async (): Promise<Anthropic.Beta.BetaMessage> => {
+    const { tools, system } = toolPrefix(req, flags);
+    const betas: Anthropic.Beta.AnthropicBeta[] = [];
+    // a request Claude's safety classifiers decline is retried server-side on Anthropic's recommended model
+    if (flags.fallbacks) betas.push("server-side-fallback-2026-07-01");
+    if (progressNotes) betas.push("thinking-display-updates-2026-08-18");
+    const stream = api.beta.messages.stream(
+      {
+        model,
+        max_tokens: req.maxTokens,
+        system,
+        tools,
+        tool_choice: { type: "auto" },
+        messages: req.messages,
+        // caches the growing end of the conversation; system[0] carries its own breakpoint
+        cache_control: { type: "ephemeral" },
+        ...(acceptsEffort(model) ? { output_config: { effort } } : {}),
+        ...(progressNotes ? { thinking: { type: "adaptive" as const, display: "updates" as const } } : {}),
+        ...(flags.fallbacks ? { fallbacks: "default" as const } : {}),
+        ...(req.container ? { container: req.container } : {}),
+        ...(betas.length ? { betas } : {}),
+      },
+      { timeout: call.timeoutMs, maxRetries: call.maxRetries, signal: req.signal, streamIdleTimeout: req.streamIdleMs },
+    );
+    // the SDK's own text snapshot covers one block; citations split an answer into many
+    let soFar = "";
+    let written = 0;
+    stream.on("text", (delta) => {
+      soFar += delta;
+      written += delta.length;
+      req.onText?.(delta, soFar);
+    });
+    stream.on("thinking", (delta, snapshot) => {
+      written += delta.length;
+      req.onThinking?.(snapshot);
+    });
+    stream.on("inputJson", (partial) => void (written += partial.length));
+    stream.on("streamEvent", (event) => {
+      if (event.type !== "content_block_start") return;
+      const block = event.content_block;
+      req.onBlockStart?.("name" in block && typeof block.name === "string" ? { type: block.type, name: block.name } : { type: block.type });
+    });
+    try {
+      return await stream.finalMessage();
+    } catch (err) {
+      // Stop, the deadline or a broken stream: what Claude wrote so far is billed, so it counts here too
+      const partial = stream.currentMessage;
+      if (partial?.usage) lost += costUsd(partial.model || model, { ...partial.usage, output_tokens: Math.max(partial.usage.output_tokens, Math.ceil(written / 4)) });
+      throw err;
+    }
+  };
+
+  const release = reserveSpend(model, promptChars(req.system, req.tools, req.messages), req.maxTokens);
+  let message: Anthropic.Beta.BetaMessage | undefined;
+  try {
+    let reissued = false;
+    while (!message) {
+      try {
+        message = await attempt();
+      } catch (err) {
+        if (req.signal.aborted) throw err;
+        const part = refusedPart(err, flags);
+        if (part) {
+          // a 400 is not billed, and before the turn's first answer nothing depends on the exact tools yet
+          if (!req.ladder) throw new ClaudeError("error", (err as Error).message, err);
+          flags[part] = false;
+          rememberRefused(part, req.job, model, err);
+          continue;
+        }
+        // tool input that isn't JSON rejects with a plain AnthropicError: ask once more. API errors are never retried here.
+        if (!reissued && err instanceof Anthropic.AnthropicError && !(err instanceof Anthropic.APIError)) {
+          reissued = true;
+          logger.debug({ job: req.job, model, err: err.message }, "Claude sent a tool call that could not be read; asking again");
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (lost) ledger.add(lost, req.job);
+    if (req.signal.aborted) {
+      logger.debug({ job: req.job, model, ms: Date.now() - started, turnId: req.turnId }, "Claude call stopped");
+      throw new ClaudeError("error", "the request was stopped", err);
+    }
+    const failure = classify(err);
+    logFailure(req.job, model, failure, started);
+    throw failure;
+  } finally {
+    release();
+  }
+
+  const ms = Date.now() - started;
+  const webSearches = message.usage.server_tool_use?.web_search_requests ?? 0;
+  const cost = lost + callCostUsd(model, message.model, message.usage as TokenUsage & { iterations?: Iteration[] | null }) + webSearchCostUsd(webSearches);
+  ledger.add(cost, req.job);
+  const fellBack = (message.usage.iterations ?? []).some((it) => it.type === "fallback_message");
+  logger.info(
+    {
+      job: req.job,
+      model: message.model,
+      effort,
+      ms,
+      in: message.usage.input_tokens,
+      cacheRead: message.usage.cache_read_input_tokens ?? 0,
+      cacheWrite: message.usage.cache_creation_input_tokens ?? 0,
+      out: message.usage.output_tokens,
+      stop: message.stop_reason,
+      fellBack: fellBack || undefined,
+      webSearches: webSearches || undefined,
+      costUsd: Number(cost.toFixed(5)),
+      todayUsd: Number(ledger.current().usd.toFixed(4)),
+      guildId: req.guildId,
+      turnId: req.turnId,
+    },
+    "claude call",
+  );
+  return { message, model: message.model, costUsd: cost, ms, webSearches, fellBack, flags };
 }
