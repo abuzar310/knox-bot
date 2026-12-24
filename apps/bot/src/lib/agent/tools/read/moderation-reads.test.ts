@@ -52,6 +52,11 @@ describe("audit_log", () => {
     const did = async (input: object) => ((await callAs(world, world.members.mod, "audit_log", { ...all, ...input })).data as { entries: Row[] }).entries.map((row) => row.did);
     expect(await did({ action: "timeout" })).toEqual(["timeout"]);
     expect(await did({ action: "kick" })).toEqual(["member kick"]);
+    const options = { channel_id: world.channels.general.id, auto_moderation_rule_name: "r", auto_moderation_rule_trigger_type: "1" };
+    entries(entry(1, AuditLogEvent.AutoModerationUserCommunicationDisabled, world.members.member.id, { options }), entry(2, AuditLogEvent.AutoModerationFlagToChannel, world.members.member.id, { options }));
+    expect(await did({ action: "timeout" })).toEqual(["auto moderation user communication disabled"]);
+    expect(await did({ action: "automod" })).toHaveLength(2);
+    entries(entry(1, AuditLogEvent.MemberUpdate, world.members.vip.id, { changes: [{ key: "nick", new_value: "x" }] }), entry(3, AuditLogEvent.MemberKick, world.members.vip.id, { user_id: world.members.mod2.id }));
     expect(await did({ user: `<@${world.members.mod2.id}>` })).toEqual(["member kick"]);
     expect(await did({ target: `<@${world.members.vip.id}>` })).toEqual(["member update", "member kick"]);
     expect(await did({ target: "vipuser" })).toHaveLength(2);
