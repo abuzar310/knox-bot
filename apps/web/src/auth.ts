@@ -37,6 +37,8 @@ export const { handlers, auth, signIn, signOut } = NextAuth((request) => ({
     async jwt({ token, account }) {
       if (account?.access_token) {
         token.accessToken = account.access_token;
+        // the person's Discord id, for the pages where the bot has to know who asks; session.user.id is Auth.js's own
+        token.discordId = account.providerAccountId;
         token.accessTokenExpiresAt =
           account.expires_at ??
           Math.floor(Date.now() / 1000) + (account.expires_in ?? DISCORD_TOKEN_LIFETIME_S);
@@ -55,7 +57,10 @@ export const { handlers, auth, signIn, signOut } = NextAuth((request) => ({
       }
       // The Discord token goes only to server code. Anything the browser can fetch (/api/auth/session, read by
       // any script on the page) gets the session without it; it stays in the encrypted, HttpOnly cookie.
-      if (!request) session.accessToken = token.accessToken as string | undefined;
+      if (!request) {
+        session.accessToken = token.accessToken as string | undefined;
+        session.discordId = token.discordId as string | undefined;
+      }
       return session;
     },
   },
