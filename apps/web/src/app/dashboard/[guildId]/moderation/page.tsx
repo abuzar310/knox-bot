@@ -9,8 +9,9 @@ import {
   getGuildSettings,
 } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
 import { ActionForm } from "@/components/action-form";
+import { LockedValue, SaveAccessNote } from "@/components/save-access-note";
 import { SavedSelect } from "@/components/saved-select";
 
 export default async function ModerationSettingsPage({
@@ -34,6 +35,8 @@ export default async function ModerationSettingsPage({
   });
   const settings = await getGuildSettings(guildId);
   const mod = settings.moderation;
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -45,8 +48,9 @@ export default async function ModerationSettingsPage({
       <p className="muted">
         Automod + case system. Set a log channel on Overview so actions are posted.
       </p>
+      <SaveAccessNote access={access} />
 
-      <ActionForm action="saveModerationAction" className="panel grid">
+      <ActionForm action="saveModerationAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <input type="hidden" name="guildName" value={guild.name} />
 
@@ -83,6 +87,7 @@ export default async function ModerationSettingsPage({
             placeholder="123,456"
             defaultValue={mod.ignoredChannelIds.join(",")}
           />
+          <LockedValue locked={locked} value={mod.ignoredChannelIds.join(", ")} />
         </label>
 
         <label className="toggle">

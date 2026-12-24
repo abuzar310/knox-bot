@@ -9,8 +9,9 @@ import {
   getGuildSettings,
 } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
 import { ActionForm } from "@/components/action-form";
+import { SaveAccessNote } from "@/components/save-access-note";
 
 export default async function EconomySettingsPage({
   params,
@@ -29,6 +30,8 @@ export default async function EconomySettingsPage({
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   const settings = await getGuildSettings(guildId);
   const f = settings.features;
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -41,8 +44,9 @@ export default async function EconomySettingsPage({
         UnbelievaBoat-style tuning. Members use prefix commands like <code>?work</code> and <code>?money</code>.{" "}
         <Link href="/commands">Full command list →</Link>
       </p>
+      <SaveAccessNote access={access} />
 
-      <ActionForm action="saveEconomyAction" className="panel grid">
+      <ActionForm action="saveEconomyAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <input type="hidden" name="guildName" value={guild.name} />
 

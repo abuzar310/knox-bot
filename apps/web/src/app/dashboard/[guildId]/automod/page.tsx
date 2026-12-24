@@ -4,8 +4,9 @@ import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
 import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
 import { ActionForm } from "@/components/action-form";
+import { SaveAccessNote } from "@/components/save-access-note";
 
 const KINDS = ["spam", "invites", "links", "caps", "emoji", "mentions", "words", "duplicates", "attachments"] as const;
 const ACTIONS = ["delete", "warn", "timeout", "kick", "ban"] as const;
@@ -19,6 +20,8 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   const rules = (await getGuildSettings(guildId)).moderation.automodRules;
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -28,10 +31,11 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
       </p>
       <h1>Automod rules</h1>
       <p className="muted">Each rule is one detector and one punishment. Staff with Manage Messages are skipped. Caps uses the threshold as a percent.</p>
+      <SaveAccessNote access={access} />
       <ul>
         {rules.map((rule) => (
           <li key={rule.id}>
-            <ActionForm action="removeAutomodRuleAction">
+            <ActionForm action="removeAutomodRuleAction" locked={locked}>
               <input type="hidden" name="guildId" value={guildId} />
               <input type="hidden" name="id" value={rule.id} />
               <span>
@@ -43,7 +47,7 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
           </li>
         ))}
       </ul>
-      <ActionForm action="saveAutomodRuleAction" className="panel grid">
+      <ActionForm action="saveAutomodRuleAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Detector
