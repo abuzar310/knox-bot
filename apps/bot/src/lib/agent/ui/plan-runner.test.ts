@@ -9,7 +9,7 @@ import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, fakeTool, type World } from "../testing/fakes.js";
 import type { AnyAgentTool, NewPlan, PlannedStep, PlanRecord, Prepared, ToolContext } from "../types.js";
 import { approvalCard, rowsOf } from "./cards.js";
-import { CARD_GONE, approvePlan, cancelPlan, stopReason } from "./plan-runner.js";
+import { CARD_GONE, approvePlan, cancelPlan, resetPlansForTests, stopAllPlans, stopReason } from "./plan-runner.js";
 import { resetRunningForTests, runningPlan } from "./running.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
@@ -39,6 +39,7 @@ beforeEach(() => {
   resetBatchStateForTests();
   resetSchedulerForTests();
   resetRunningForTests();
+  resetPlansForTests();
   use(poke());
 });
 afterEach(() => {
@@ -208,6 +209,37 @@ describe("Approve", () => {
     const again = await w.channels.general.messages.fetch({ message: message.id, force: true });
     await approve(w.members.mod, again, plan.id);
     expect(ran).toEqual(["a"]);
+  });
+
+  it("stops between steps when the bot goes down, says so, and takes no Approve any more", async () => {
+    let release = (): void => undefined;
+    const held = poke({
+      execute: async (prepared) => {
+        ran.push((prepared.input as { id: string }).id);
+        await new Promise<void>((resolve) => (release = resolve));
+        return { ok: true, summary: "poked" };
+      },
+    });
+    for (const reaches of [true, false]) {
+      resetPlansForTests();
+      use(held);
+      ran = [];
+      const { plan, message } = await card([stepOf(1, "a"), stepOf(2, "b")]);
+      const next = await card([stepOf(1, "c")]);
+      const work = approve(w.members.mod, message, plan.id);
+      await vi.waitFor(() => expect(ran).toEqual(["a"]));
+      if (!reaches) w.rest.fail("PATCH", /\/messages\//, 50001);
+      const down = stopAllPlans();
+      release();
+      await down;
+      await work;
+      expect(ran).toEqual(["a"]);
+      if (reaches) expect(lastCard().embeds[0].description).toContain("A restart stopped this.");
+      // a card that couldn't be closed any more is left to the next start
+      expect((await w.store.plans.get(w.guild.id, plan.id))?.status).toBe(reaches ? "failed" : "running");
+      expect(await approve(w.members.mod, next.message, next.plan.id)).toEqual(["I'm restarting. Press it again in a minute."]);
+      expect((await w.store.plans.get(w.guild.id, next.plan.id))?.status).toBe("pending");
+    }
   });
 
   it("fails a step whose tool is gone", async () => {

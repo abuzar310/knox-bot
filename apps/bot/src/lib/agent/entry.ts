@@ -42,7 +42,7 @@ export function hasRunningTurn(guildId: string, userId: string): boolean {
   return turnModule?.hasRunningTurn(guildId, userId) ?? false;
 }
 
-/** the bot is going down: turns still running are stopped, and get this long to say so and to store what they did */
+/** the bot is going down: turns and approved cards still running are stopped, and get this long to say so and to store what they did */
 export async function stopRunningTurns(waitMs = 2_000): Promise<void> {
   await turnModule?.stopRunningTurns(waitMs);
 }

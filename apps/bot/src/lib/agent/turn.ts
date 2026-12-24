@@ -28,7 +28,7 @@ import { contextBaseFor, createdRegistry, makeToolContext, prepareCall } from ".
 import type { AgentMode, AgentRuntime, Asker, PlanRecord, TurnEntry, TurnFinish, TurnResult } from "./types.js";
 import { NO_PINGS, isPersonal } from "./ui/cards.js";
 import { HELD_NOTICE } from "./ui/leak-guard.js";
-import { stopReason } from "./ui/plan-runner.js";
+import { resetPlansForTests, stopAllPlans, stopReason } from "./ui/plan-runner.js";
 import { registerRunningTurn } from "./ui/running.js";
 import { createStreamer, type StreamTarget, type TurnStreamer } from "./ui/streamer.js";
 import { checkPlanVelocity } from "./velocity.js";
@@ -105,23 +105,24 @@ export function hasRunningTurn(guildId: string, userId: string): boolean {
 const GOING_DOWN = "the bot is going down";
 export const INTERRUPTED = "A restart interrupted this. Ask again.";
 
-/** stops every turn, and waits this long for them to say so, to store what they did and to keep their Undo */
+/** stops every turn and every approved plan, and waits this long for them to say so, to store what they did and to keep their Undo */
 export async function stopRunningTurns(waitMs: number): Promise<void> {
   closing = true;
+  const plans = stopAllPlans();
   const turns = [...running.values()];
-  if (!turns.length) return;
   for (const turn of turns) turn.controller.abort(GOING_DOWN);
   let timer: NodeJS.Timeout | undefined;
   const longEnough = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, waitMs);
   });
-  await Promise.race([Promise.all(turns.map((turn) => turn.over)), longEnough]);
+  await Promise.race([Promise.all([plans, ...turns.map((turn) => turn.over)]), longEnough]);
   clearTimeout(timer);
 }
 
 export function resetTurnsForTests(): void {
   running.clear();
   closing = false;
+  resetPlansForTests();
 }
 
 function newId(length: number): string {
