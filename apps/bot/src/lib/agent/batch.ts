@@ -115,8 +115,8 @@ export async function fetchAllMembers(guild: Guild): Promise<Collection<string, 
   const now = Date.now();
   const entry = memberFetches.get(guild.id);
   if (entry?.pending) return entry.pending;
-  if (entry?.members && now - entry.at < MEMBER_CACHE_MS) return entry.members;
-  if (entry && now - entry.at < MEMBER_REQUEST_GAP_MS) {
+  if (entry?.members && now >= entry.at && now - entry.at < MEMBER_CACHE_MS) return entry.members;
+  if (entry && now >= entry.at && now - entry.at < MEMBER_REQUEST_GAP_MS) {
     if (guild.members.cache.size >= guild.memberCount) return guild.members.cache;
     throw new ToolRefusal("limit", `I can't read the whole member list right now; try again in ${Math.ceil((entry.at + MEMBER_REQUEST_GAP_MS - now) / 1000)} seconds.`);
   }

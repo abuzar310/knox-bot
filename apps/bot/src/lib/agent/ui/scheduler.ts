@@ -58,8 +58,9 @@ function pump(channelId: string, lane: Lane): void {
   lane.timer = null;
   for (;;) {
     const now = Date.now();
-    lane.sent = lane.sent.filter((at) => now - at < EDIT_WINDOW_MS);
-    for (const [key, at] of lane.lastByKey) if (now - at >= EDIT_WINDOW_MS) lane.lastByKey.delete(key);
+    // a time still to come is from before the PC's clock was set back
+    lane.sent = lane.sent.filter((at) => at <= now && now - at < EDIT_WINDOW_MS);
+    for (const [key, at] of lane.lastByKey) if (at > now || now - at >= EDIT_WINDOW_MS) lane.lastByKey.delete(key);
 
     const ready = [...lane.queue].filter(([key]) => !lane.busy.has(key));
     ready.sort((a, b) => Number(b[1].final) - Number(a[1].final));

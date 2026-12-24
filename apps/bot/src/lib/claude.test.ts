@@ -77,6 +77,20 @@ describe("daily budget", () => {
     expect(restarted.current()).toMatchObject({ day: "2026-12-15", usd: 0, calls: 0, byJob: {} });
   });
 
+  it("finds a day again after the clock was on another one, also from the file", () => {
+    const file = path.join(mkdtempSync(path.join(tmpdir(), "zaru-spend-")), "spend.json");
+    let now = new Date("2026-12-14T10:00:00Z");
+    const ledger = new SpendLedger(file, () => now);
+    ledger.add(4.9, "agent");
+    now = new Date("2026-12-15T10:00:00Z");
+    ledger.add(0.1, "agent");
+    expect(new SpendLedger(file, () => new Date("2026-12-14T10:00:00Z")).current()).toMatchObject({ usd: 4.9, calls: 1, byJob: { agent: 4.9 } });
+    now = new Date("2026-12-14T10:00:00Z");
+    expect(ledger.current()).toMatchObject({ day: "2026-12-14", usd: 4.9 });
+    now = new Date("2026-12-15T10:00:00Z");
+    expect(ledger.current()).toMatchObject({ day: "2026-12-15", usd: 0.1 });
+  });
+
   it("starts at zero rather than trusting a broken file", () => {
     const file = path.join(mkdtempSync(path.join(tmpdir(), "zaru-spend-")), "spend.json");
     writeFileSync(file, '{"day":"2026-12-14","usd":"lots"');

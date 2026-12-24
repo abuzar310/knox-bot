@@ -111,6 +111,15 @@ describe("the edit scheduler", () => {
     expect(openStream("ch").live).toBe(false);
   });
 
+  it("sends the next edit when the clock was set back", async () => {
+    await Promise.all(["a", "b", "c", "d"].map((key) => scheduleEdit("ch", key, async () => undefined, { final: true })));
+    vi.setSystemTime(Date.now() - 3_600_000);
+    const edit = vi.fn(async () => undefined);
+    void scheduleEdit("ch", "e", edit, { final: true });
+    await vi.advanceTimersByTimeAsync(EDIT_WINDOW_MS);
+    expect(edit).toHaveBeenCalledTimes(1);
+  });
+
   it("forgets a quiet channel", async () => {
     void scheduleEdit("ch", "m", async () => undefined);
     await vi.advanceTimersByTimeAsync(0);
