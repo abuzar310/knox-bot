@@ -120,6 +120,32 @@ describe("the edit scheduler", () => {
     expect(edit).toHaveBeenCalledTimes(1);
   });
 
+  it("tries a final edit again while Discord is down, and nothing else", async () => {
+    const away = Object.assign(new Error("Service Unavailable"), { status: 503 });
+    const end = vi.fn().mockRejectedValueOnce(away).mockRejectedValueOnce(away).mockResolvedValue(undefined);
+    const ended = scheduleEdit("ch", "answer", end, { final: true });
+    const live = vi.fn().mockRejectedValue(away);
+    void scheduleEdit("ch", "live", live);
+    const refused = vi.fn().mockRejectedValue(Object.assign(new Error("Unknown Message"), { status: 404, code: 10008 }));
+    expect(await scheduleEdit("ch", "gone", refused, { final: true })).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(end).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await ended).toBe(true);
+    expect([end, live, refused].map((run) => run.mock.calls.length)).toEqual([3, 1, 1]);
+  });
+
+  it("lets a newer edit take over from one that waits for Discord", async () => {
+    const shown: string[] = [];
+    const old = vi.fn().mockRejectedValue(Object.assign(new Error("Bad Gateway"), { status: 502 }));
+    void scheduleEdit("ch", "m", old, { final: true });
+    await vi.advanceTimersByTimeAsync(100);
+    void scheduleEdit("ch", "m", async () => void shown.push("new"), { final: true });
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(shown).toEqual(["new"]);
+    expect(old).toHaveBeenCalledTimes(1);
+  });
+
   it("forgets a quiet channel", async () => {
     void scheduleEdit("ch", "m", async () => undefined);
     await vi.advanceTimersByTimeAsync(0);

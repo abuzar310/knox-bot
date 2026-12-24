@@ -11,6 +11,9 @@ const LIVE_LIMIT = EDIT_LIMIT - 1;
 export const LIVE_GAP_MS = 1_200;
 export const MAX_LIVE_STREAMS = 2;
 
+/** a final edit is tried again after these waits when Discord itself is failing: nothing else would ever finish that message */
+const AGAIN_MS = [2_000, 8_000, 20_000];
+
 type Pending = {
   run: () => Promise<unknown>;
   final: boolean;
@@ -89,13 +92,27 @@ function pump(channelId: string, lane: Lane): void {
   }
 }
 
+/** a 5xx answer, or none at all; whatever Discord refuses stays refused */
+function discordIsAway(err: unknown): boolean {
+  const { status, code, name } = (err ?? {}) as { status?: unknown; code?: unknown; name?: unknown };
+  if (typeof status === "number") return status >= 500;
+  return name === "AbortError" || (typeof code === "string" && /^(?:E[A-Z]+|UND_ERR_\w+)$/.test(code));
+}
+
 async function send(channelId: string, lane: Lane, key: string, edit: Pending): Promise<void> {
-  let ok = true;
-  try {
-    await edit.run();
-  } catch (err) {
-    ok = false;
-    logger.debug({ err, channelId, messageKey: key }, "an AI message edit failed");
+  let ok = false;
+  for (let tried = 0; !ok; tried++) {
+    try {
+      await edit.run();
+      ok = true;
+    } catch (err) {
+      logger.debug({ err, channelId, messageKey: key }, "an AI message edit failed");
+      const wait = edit.final && discordIsAway(err) ? AGAIN_MS[tried] : undefined;
+      if (wait === undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      // a newer edit of this message waits already: it says all that this one did
+      if (lane.queue.has(key)) break;
+    }
   }
   lane.busy.delete(key);
   for (const done of edit.waiters) done(ok);
