@@ -59,6 +59,12 @@ ZARU's code decides this from what a step would do to the server, never from wha
 
 Every step is checked against the asker's own rank, Discord permissions, role position and `/safety` denies when it is asked for, and again when it runs. Every step is written to the log channel with the asker's name, and there are hourly limits per person on bans, deletions and other heavy changes. Cards wait 10 minutes.
 
+**Many people at once:** "ban everyone who joined in the last 10 minutes" makes one card with the exact accounts. Staff, bots, protected members and anyone at or above you or ZARU are left out and named. One card bans or kicks up to 10 people, for the server's owner up to 200; ask again for the rest. Everyone is checked once more when you tap Approve.
+
+**Messages to members:** "dm @name that their ticket is solved" sends a DM in the server's name. It never names who asked; the log channel does. A link, or a second DM in one request, waits for a card with the whole text. Links may go to this server, its own invites and the sites in `AI_LINK_ALLOWLIST`. If the member's DMs are closed, ZARU says so.
+
+**More it can do for staff:** remove someone and delete their last days of messages, delete everything one person wrote in all channels, move everyone from one voice channel to another, correct a case or void a warn that was a mistake (also with `/case void`), open forum posts with tags and private threads, rename, archive, lock, pin or tag a thread, and for admins move, start, end or cancel an event.
+
 **A card that waits can be changed:** press **[Change…]** to take steps out or to write what should be different, reply to the card, or just say it in the same channel ("make it 2 hours"). A new card takes the old one's place; after steps were only taken out, it has just the time the old one had left. "cancel" as a reply closes it. After a cancel, whatever else that same request asks for waits on a card too.
 
 ZARU can also correct a post it made for staff: "fix the typo in the message you just posted". That has Undo, and the old and the new text go to the mod log. A post made for someone of equal or higher rank stays as it is, and so does newer text that someone put there after the card was made.
@@ -186,7 +192,7 @@ With `members`, `/ask` answers staff too. Staff work that still waits on a card 
 | `AI_CONFIRM_TTL_MIN` | `10` | minutes a card waits |
 | `AI_UNDO_HOURS` | `24` | hours Undo is offered |
 | `AI_MFA_TRUSTED_ROLE_IDS` | none | roles that may moderate through the AI in a server that requires 2FA |
-| `AI_LINK_ALLOWLIST` | none | domains ZARU may link to without having opened the page |
+| `AI_LINK_ALLOWLIST` | none | domains ZARU may link to without having opened the page, and staff may link to in a DM that ZARU sends for them |
 | `AI_LOG_EXPIRED` | `off` | also write expired cards to the log channel |
 
 ## Updating and going back

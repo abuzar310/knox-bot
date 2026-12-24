@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-24T22:30:23.399Z",
-  "commandCount": 304,
+  "generatedAt": "2026-12-24T22:58:29.299Z",
+  "commandCount": 305,
   "modules": [
     {
       "id": "admin",
@@ -452,6 +452,15 @@
       "description": "Show a case",
       "prefixExamples": [
         "?case view"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/case void",
+      "description": "Take back a warning that was a mistake: it stays on record but no longer counts",
+      "prefixExamples": [
+        "?case void"
       ]
     },
     {
