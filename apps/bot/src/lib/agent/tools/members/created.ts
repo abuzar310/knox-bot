@@ -61,7 +61,7 @@ export async function prepareCreatedChannelUndo(data: JsonValue, ctx: ToolContex
     risk: "low",
     targets: [targetOf(channel)],
     effect: stepEffect({ restores: true }),
-    velocity: [{ kind: "channel_delete", established: 1, fresh: 0 }],
+    ownUnused: true,
   };
 }
 

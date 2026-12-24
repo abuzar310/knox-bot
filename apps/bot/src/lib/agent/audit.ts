@@ -56,8 +56,8 @@ export function requesterFromAuditReason(reason: string | null): string | null {
 // The agent's Discord writes under way. A tag is only text, so an audit-log entry counts as the agent's only when it
 // matches a write the agent is really making.
 type AgentWrite = { tag: string; ids: Set<string>; endedAt: number | null; about: AgentWriteInfo };
-/** startedAt: when the step was counted against the agent's own limits; freshOnly: the kinds it does only to accounts that count as fresh there */
-export type AgentWriteInfo = { startedAt?: number; freshOnly?: ReadonlySet<VelocityKind> };
+/** startedAt: when the step was counted against the agent's own limits; freshOnly: the kinds it does only to accounts that count as fresh there; ownUnused: as in Prepared */
+export type AgentWriteInfo = { startedAt?: number; freshOnly?: ReadonlySet<VelocityKind>; ownUnused?: boolean };
 const agentWrites = new Set<AgentWrite>();
 /** Discord reports a write a moment after it ran */
 const WRITE_ECHO_MS = 30_000;

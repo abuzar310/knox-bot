@@ -179,6 +179,8 @@ export type Prepared<P extends JsonValue = JsonValue> = {
   text?: string;
   /** card warnings: "sends staff logs where 412 non-staff members can read them" */
   warnings?: string[];
+  /** an Undo that only takes away what ZARU itself made and nobody has used since: neither the limits here nor anti-nuke count it */
+  ownUnused?: true;
   /** counted by core before execute (design.md §4.3); required for every punishing, deleting, creating or granting step */
   velocity?: VelocityCharge[];
   /** what the step does (design.md §2.0); core's riskForEffect sets the floor of `risk`. Every write sets it (core stepEffect); reads leave it out */

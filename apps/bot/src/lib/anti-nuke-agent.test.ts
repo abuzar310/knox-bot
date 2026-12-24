@@ -170,6 +170,15 @@ describe("anti-nuke and ZARU's AI", () => {
     expect(counted()).toContainEqual([`${w.guild.id}:${w.members.mod2.id}:kick`, 1]);
   });
 
+  it("doesn't count an Undo of what ZARU had just made and nobody used", async () => {
+    const { mod } = w.members;
+    await agentDoes(mod.id, 9, AuditLogEvent.ChannelDelete, { ownUnused: true });
+    await agentDoes(mod.id, 9, AuditLogEvent.RoleDelete, { ownUnused: true });
+    expect(counted()).toEqual([]);
+    await agentDoes(mod.id, 1, AuditLogEvent.ChannelDelete);
+    expect(counted()).toEqual([[`${w.guild.id}:${mod.id}:channel`, 1]]);
+  });
+
   it("counts a step in the minute it was started in, however late Discord reports it", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     Object.assign(w.settings.moderation, { antiNukeBanLimit: 5 });

@@ -47,6 +47,9 @@ export async function guardAgainstNuke(client: KnoxClient, entry: GuildAuditLogs
   // never act on the server owner, ZARU itself, or trusted accounts
   if (executorId === guild.ownerId || executorId === client.user?.id || mod.antiNukeWhitelist.includes(executorId)) return;
 
+  // an Undo of what ZARU had just made for them, and nobody has used: nothing of the server's is lost
+  if (write?.ownUnused) return;
+
   // the agent has a higher limit of its own for raid accounts, and holds the person who passes it
   if ((kind === "ban" || kind === "kick") && write?.freshOnly?.has(kind)) return;
 

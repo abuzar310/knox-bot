@@ -134,7 +134,7 @@ const createRole: AgentTool<z.infer<typeof createInput>, { name: string; color: 
       ...(hidden ? { warnings: [`ZARU can't see ${plural(hidden, "channel")} here; if one of them uses this role, that is lost.`] } : {}),
       targets: [targetOf(role)],
       effect: stepEffect({ restores: true }),
-      velocity: [charge("role_delete")],
+      ownUnused: true,
     };
   },
   async undo(prepared, ctx) {

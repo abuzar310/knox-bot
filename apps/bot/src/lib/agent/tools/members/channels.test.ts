@@ -36,6 +36,16 @@ describe("create_channel", () => {
     expect(w.guild.channels.cache.has(made.id)).toBe(false);
   });
 
+  it("the Undo of a fresh build costs nothing: one more in the same minute only has to wait", async () => {
+    const built = [];
+    for (const name of ["one", "two", "three"]) built.push(await w.run("create_channel", create({ name }), w.members.admin));
+    for (const ran of built) expect((await w.undo(ran, w.members.admin)).ok).toBe(true);
+    const more = await w.run("create_channel", create({ name: "four" }), w.members.admin);
+    expect(more.ok).toBe(false);
+    expect(more.line).toContain("ask again in a minute");
+    expect(await w.store.holds.active(w.guild.id, w.members.admin.id)).toBeNull();
+  });
+
   it("the Undo leaves a channel people wrote in, or that was changed", async () => {
     const ran = await w.run("create_channel", create(), w.members.admin);
     const made = named("plans");
