@@ -1,17 +1,23 @@
 // What ZARU knows about its own commands and about this server (design.md §2.1): find_command and server_faq. The
 // commands are ZARU's own text. Server knowledge is plain data only when the guild owner or the asker wrote it;
-// everything else (facts by other staff, the rules channel, the welcome and onboarding text) is untrusted.
+// everything else (answers by other staff, the rules channel, the welcome and onboarding text) is untrusted.
 import { ApplicationCommandOptionType, ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildTextBasedChannel } from "discord.js";
 import { z } from "zod";
 import { hasMinRank } from "@knox/shared";
 import { overrideDecision } from "../../../../permissions/resolve.js";
 import { COMMAND_ALIASES } from "../../../command-aliases.js";
 import { ToolRefusal } from "../../errors.js";
-import { contextConfig, nonStaffCanView } from "../../gate.js";
+import { checkPostText, contextConfig, nonStaffCanView } from "../../gate.js";
+import { coverage, fold } from "../../kb/fold.js";
+import { addressesIn } from "../../kb/marks.js";
+import { kbRuntime, noteForTurn } from "../../kb/runtime.js";
+import { CANDIDATE, searchKb, sourceLink, titleOf, titlesHere, type KbHit } from "../../kb/search.js";
+import { hiddenAuthors } from "../../reach.js";
 import { p, readTool, toolSchema } from "../../registry.js";
-import { quoted } from "../../sanitize.js";
+import { cleanText, quoted, stripTrustedTags } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, ToolContext, UntrustedText } from "../../types.js";
-import { BOTH_MODES, Places, count, flat, found, lean, mayRead, openPlace, optional, staffTurn, tryDiscordRead } from "./common.js";
+import { BOTH_MODES, Places, blocksOf, count, flat, found, lean, mayRead, openPlace, optional, staffTurn, timeOf, tryDiscordRead } from "./common.js";
+import { isOwnText } from "./kb.js";
 
 // ───────────────────────────────────────────────────────────── words
 
@@ -156,21 +162,21 @@ const FAQ_TTL_MS = 10 * 60_000;
 const RULES_MESSAGES = 10;
 const RULES_MAX = 1_500;
 const MAX_SNIPPETS = 8;
-const MAX_FACTS = 100;
+/** titles to choose from when the words of a question found nothing good */
+const MAX_TITLES = 40;
 const CACHED_GUILDS = 50;
 
 type Snippet = {
   text: string;
   /** where it is from, in code-built words */
   source: string;
-  kind: "lesson" | "fact" | "rules" | "welcome";
+  kind: "lesson" | "rules" | "welcome";
   trusted: boolean;
   staffOnly: boolean;
   /** words that lead here even when the text itself doesn't hold them */
   about?: string;
   authorId?: string;
   channel?: GuildBasedChannel;
-  factId?: number;
 };
 
 type Rules = { posts: Array<{ text: string; authorId: string }>; /** there may be more in the channel */ cut: boolean };
@@ -263,18 +269,9 @@ type Known = {
 async function snippets(ctx: ToolContext): Promise<Known> {
   const out: Snippet[] = [];
   const unread: string[] = [];
-  const staff = staffTurn(ctx);
-  const { guild } = ctx;
-  if (staff) {
+  if (staffTurn(ctx)) {
     // only the guild owner can teach ZARU these, and they may be about the staff
     for (const lesson of ctx.settings.features.staffLessons) out.push({ kind: "lesson", source: "the owner's lessons", text: flat(lesson.text, 400), trusted: true, staffOnly: true });
-  }
-  const facts = await optional(ctx, "the server facts", ctx.store.memories.list(guild.id, "server", null, { limit: MAX_FACTS, ...(staff ? {} : { audience: "public" as const }) }), null);
-  if (!facts) unread.push("the saved server facts");
-  for (const fact of facts ?? []) {
-    if (fact.guildId !== guild.id || fact.scope !== "server" || (!staff && fact.audience !== "public")) continue;
-    const own = !fact.originTainted && (fact.authorId === guild.ownerId || fact.authorId === ctx.member.id);
-    out.push({ kind: "fact", factId: fact.id, source: `server fact #${fact.id}`, text: flat(fact.text, 500), trusted: own, staffOnly: fact.audience === "staff", authorId: fact.authorId });
   }
   const place = await openPlace(ctx, rulesChannelOf(ctx));
   const rules = place && place.isTextBased() && place.type !== ChannelType.GuildVoice && (await mayRead(ctx, place)) ? place : null;
@@ -301,11 +298,44 @@ function oneNote(parts: readonly Snippet[]): Snippet {
   return { ...first, text: parts.map((part) => part.text).join("\n"), authorId: parts.every((part) => part.authorId === first.authorId) ? first.authorId : undefined };
 }
 
+/** the saved entries that fit, or null when they couldn't be read */
+async function savedHits(ctx: ToolContext, query: string): Promise<KbHit[] | null> {
+  const kb = kbRuntime();
+  return kb && optional(ctx, "the saved answers", searchKb(kb.store, ctx.guild, query, { staff: staffTurn(ctx) }), null);
+}
+
+/** nothing fits well: what the entries here are called, so a question in quite other words is still found */
+async function titlesFor(ctx: ToolContext, query: string): Promise<UntrustedText[]> {
+  const kb = kbRuntime();
+  if (!kb || !fold(query).length) return [];
+  const titles = await optional(ctx, "the titles of the saved answers", titlesHere(kb.store, ctx.guild.id, { staff: staffTurn(ctx) }, MAX_TITLES), []);
+  return blocksOf("faq", titles.map((title) => `title: ${titleOf(title)}`));
+}
+
+/** a member's question that the server has no answer to is kept for staff once the turn is over; what was asked in private never is */
+async function noteGap(ctx: ToolContext, query: string, found: boolean): Promise<void> {
+  if (found) return noteForTurn(ctx.turnId, { gap: undefined });
+  const rows = contextConfig(ctx)?.rows;
+  if (ctx.mode === "agent" || ctx.asker.mode === "agent" || ctx.replyVisibility === "private" || !rows || !nonStaffCanView(ctx.channel, rows)) return;
+  if (!(await hiddenAuthors(ctx.guild, "answer", undefined)).has(ctx.member.id)) noteForTurn(ctx.turnId, { gap: flat(query, 120) });
+}
+
+/** the addresses in a saved text, whole: its reader gets them broken where somebody else wrote it. One that may not be posted any more is left out */
+function linksOf(ctx: ToolContext, body: string): string[] {
+  return addressesIn(body).filter((link) => {
+    try {
+      return !!checkPostText(ctx, link);
+    } catch {
+      return false;
+    }
+  });
+}
+
 const serverFaq = readTool<{ query: string }>({
   name: "server_faq",
   group: "knowledge",
   description:
-    "Search this server's own knowledge: the owner's lessons, saved server facts, the rules channel and the welcome and onboarding text. Use it first for rules, how things work here, and server-specific facts. If it finds nothing, say you don't know rather than guess.",
+    "Search this server's own knowledge: saved answers and facts, the owner's lessons, the rules channel and the welcome and onboarding text. Use it first for rules, how things work here, and server-specific facts. If it finds nothing, say you don't know rather than guess.",
   inputSchema: toolSchema({ query: p.str("What to look up, in a few words (use the words the server would use, usually English)") }),
   input: z.object({ query: z.string().max(300) }).strict(),
   modes: BOTH_MODES,
@@ -313,67 +343,76 @@ const serverFaq = readTool<{ query: string }>({
   askerPerms: [],
   botPerms: [],
   async run(input, ctx) {
-    const wanted = [...new Set(stems(input.query))];
-    const { known, cutRules, unread } = await snippets(ctx);
+    const wanted = fold(input.query);
+    const [saved, { known, cutRules, unread }] = await Promise.all([savedHits(ctx, input.query), snippets(ctx)]);
+    if (!saved && kbRuntime()) unread.push("the saved answers");
     const ranked = known
       .map((snippet, order) => {
-        const words = stems(snippet.text);
-        const about = stems(snippet.about ?? "", true);
-        let score = 0;
-        /** it is about one of the words, not only about rules (or welcomes) in general */
-        let said = false;
-        for (const word of wanted) {
-          const points = words.includes(word) ? 3 : words.some((one) => near(word, one)) ? 2 : 0;
-          if (points && !about.includes(word)) said = true;
-          score += points || (about.includes(word) ? 1 : 0);
-        }
-        return { snippet, order, score, said };
+        const text = fold(snippet.text);
+        const about = fold(snippet.about ?? "");
+        return { snippet, order, score: coverage(wanted, { head: text, body: about }), /** about one of the words, not only about rules (or welcomes) in general */ said: wanted.some((word) => text.includes(word) && !about.includes(word)) };
       })
       .filter(({ score }) => score > 0 || !wanted.length)
       .sort((a, b) => b.score - a.score || a.order - b.order);
     // "what are the rules" is about no single one: then all of them are the answer, in their order, as one note
     const rules = ranked.filter(({ snippet }) => snippet.kind === "rules");
     const all = rules.length > 1 && !rules.some((line) => line.said) ? oneNote([...rules].sort((a, b) => a.order - b.order).map(({ snippet }) => snippet)) : null;
-    const fitting = ranked.flatMap((line) => (!all || line.snippet.kind !== "rules" ? [line.snippet] : line === rules[0] ? [all] : []));
+    const lines = ranked.flatMap((line) => (!all || line.snippet.kind !== "rules" ? [line] : line === rules[0] ? [{ ...line, snippet: all }] : []));
+    // on one scale; a saved answer goes before a rule that fits as well
+    const fitting = [...(saved ?? []).map((hit) => ({ entry: hit.entry, snippet: null, score: hit.coverage })), ...lines.map(({ snippet, score }) => ({ entry: null, snippet, score }))].sort((a, b) => b.score - a.score);
     const hits = fitting.slice(0, MAX_SNIPPETS);
     const more = fitting.length - hits.length;
+    const good = (fitting[0]?.score ?? 0) >= CANDIDATE;
+    if (wanted.length && !unread.length) await noteGap(ctx, input.query, good);
     const places = new Places(ctx);
-    for (const hit of hits) if (hit.channel) places.add(hit.channel);
     // where the rest of the rules is, for an answer that draws on them or found nothing
-    const rest = cutRules && (!hits.length || hits.some((hit) => hit.kind === "rules")) ? cutRules : null;
+    const rest = cutRules && (!hits.length || hits.some((hit) => hit.snippet?.kind === "rules")) ? cutRules : null;
     if (rest) places.add(rest);
-    const used = hits.flatMap((hit) => (hit.factId === undefined ? [] : [hit.factId]));
-    if (used.length) await optional(ctx, "when a fact was last used", ctx.store.memories.touch(ctx.guild.id, used), undefined);
 
     const plain: JsonObject[] = [];
+    const entries: JsonObject[] = [];
     const untrusted: UntrustedText[] = [];
-    for (const hit of hits) {
-      const audience = hit.staffOnly ? "staff only" : "public";
-      if (hit.trusted) plain.push({ from: hit.source, audience, text: hit.text });
+    for (const { entry, snippet } of hits) {
+      if (entry) {
+        const own = isOwnText(ctx, entry);
+        const links = own ? [] : linksOf(ctx, entry.body);
+        entries.push(lean({ id: entry.id, audience: entry.audience, updated: timeOf(entry.updatedAt), until: timeOf(entry.validUntil), link: sourceLink(ctx.guild, entry, ctx.channel), ...(links.length ? { links } : {}), ...(own ? { question: entry.question ? flat(entry.question, 200) : undefined, text: stripTrustedTags(cleanText(entry.body)) } : { textIn: "untrusted" }) }));
+        if (!own) untrusted.push({ source: "fact", text: `answer #${entry.id}${entry.audience === "staff" ? " (staff only)" : ""}: ${entry.question ? `${flat(entry.question, 200)}\n` : ""}${entry.body}`, authorId: entry.authorId });
+        continue;
+      }
+      if (snippet.channel) places.add(snippet.channel);
+      if (snippet.trusted) plain.push({ from: snippet.source, audience: snippet.staffOnly ? "staff only" : "public", text: snippet.text });
       else
         untrusted.push({
-          source: hit.kind === "fact" ? "fact" : "faq",
-          text: `${hit.source}${hit.staffOnly ? " (staff only)" : ""}: ${hit.text}`,
-          ...(hit.authorId ? { authorId: hit.authorId } : {}),
-          ...(hit.channel ? { channelId: hit.channel.id } : {}),
+          source: "faq",
+          text: `${snippet.source}: ${snippet.text}`,
+          ...(snippet.authorId ? { authorId: snippet.authorId } : {}),
+          ...(snippet.channel ? { channelId: snippet.channel.id } : {}),
         });
     }
+    const kb = kbRuntime();
+    const used = hits.flatMap((hit) => (hit.entry ? [hit.entry.id] : []));
+    if (kb && used.length) await optional(ctx, "how often an answer was used", kb.store.touch(ctx.guild.id, used), undefined);
+    const titles = good ? [] : await titlesFor(ctx, input.query);
+    untrusted.push(...titles);
+
     const rows = contextConfig(ctx)?.rows;
-    const publicPlaces = [...hits.map((hit) => hit.channel), rest].every((channel) => !channel || (!!rows && nonStaffCanView(channel, rows)));
+    const publicPlaces = [...hits.map((hit) => hit.snippet?.channel), rest].every((channel) => !channel || (!!rows && nonStaffCanView(channel, rows)));
     const notes = [
       hits.length ? `${count(hits.length, "note")} about that from this server's own knowledge, best match first${more ? `; ${more} more match and are left out, so ask with other words if the answer isn't here` : ""}.` : unread.length ? "Nothing about that in what I could read." : "This server's own knowledge has nothing about that.",
-      untrusted.length && "What others wrote is in the untrusted part.",
+      titles.length && "None of it fits well. If one of the titles in the untrusted part is the same question, look it up by its title.",
+      untrusted.length > 0 && !titles.length && "What others wrote is in the untrusted part.",
       rest && `There may be more rules than I read: the rest is in <#${rest.id}>.`,
       unread.length > 0 && `I couldn't read ${unread.join(" and ")} just now: say so.`,
       !hits.length && "Say you don't know instead of guessing.",
     ];
     return found({
       summary: notes.filter(Boolean).join(" "),
-      data: { found: hits.length, ...(more ? { more } : {}), known: plain, sources: [...new Set(hits.map((hit) => hit.source))] },
+      data: { found: hits.length, ...(more ? { more } : {}), ...(entries.length ? { entries } : {}), known: plain, sources: [...new Set(hits.flatMap((hit) => hit.snippet?.source ?? []))] },
       untrusted,
       places,
       open: publicPlaces,
-      staffOnly: hits.some((hit) => hit.staffOnly),
+      staffOnly: hits.some(({ entry, snippet }) => entry?.audience === "staff" || snippet?.staffOnly) || (titles.length > 0 && staffTurn(ctx)),
     });
   },
 });

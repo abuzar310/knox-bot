@@ -33,8 +33,8 @@ const notOwn = (list: readonly AnyAgentTool[]): string[] => names(list).filter((
 const RANKS: readonly KnoxRank[] = ["member", "dj", "mod", "admin", "owner"];
 
 describe("the tools ZARU has", () => {
-  it("are 79 without the areas', each with its own name and a valid definition", () => {
-    expect(core(tools)).toHaveLength(79);
+  it("are 78 without the areas', each with its own name and a valid definition", () => {
+    expect(core(tools)).toHaveLength(78);
     expect(new Set(tools.map((tool) => tool.name)).size).toBe(tools.length);
     expect(tools.flatMap((tool) => validateToolDefinition(tool).map((problem) => `${tool.name}: ${problem}`))).toEqual([]);
   });
@@ -86,7 +86,7 @@ describe("a staff turn", () => {
 
   it("grows with the rank, never the other way", () => {
     const [mod, admin, owner] = (["mod", "admin", "owner"] as const).map((rank) => new Set(names(toolset("agent", rank).tools)));
-    expect((["mod", "admin", "owner"] as const).map((rank) => core(toolset("agent", rank).tools).length)).toEqual([52, 79, 79]);
+    expect((["mod", "admin", "owner"] as const).map((rank) => core(toolset("agent", rank).tools).length)).toEqual([52, 78, 78]);
     expect([...mod!].filter((name) => !admin!.has(name))).toEqual([]);
     for (const name of names(toolset("answer", "member").tools)) expect(admin!.has(name)).toBe(true);
   });

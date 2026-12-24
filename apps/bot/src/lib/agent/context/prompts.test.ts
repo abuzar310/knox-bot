@@ -98,6 +98,12 @@ describe("systemFor", () => {
     expect(text("agent")).toContain("undo_recent");
   });
 
+  it("answers from saved entries with their links, and lets staff change them with their own tool", () => {
+    expect(text("answer")).toContain("answer from that entry: give the links listed for it exactly as they are, and end with its source link if it has one");
+    expect(text("answer")).toContain("say you don't have that saved, and don't guess");
+    expect(text("agent")).toContain("use knowledge; look its entries up with knowledge_list first");
+  });
+
   it("changes or closes a waiting card with its own tool, and never approves one", () => {
     expect(text("agent")).toContain("When what they say changes a card that still waits, call change_card with its id first, then call the tools again for every step that should be on the new card. When they no longer want it, use change_card with cancel.");
     expect(text("agent")).toContain("words can't approve anything");

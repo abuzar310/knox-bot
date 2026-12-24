@@ -30,7 +30,7 @@ beforeEach(async () => {
   world.home.setOverwrites(world.places.vipOnly.id, [{ id: world.guild.id, deny: ["ViewChannel"] }]);
   resetRestGuardForTests();
   for (const level of ["info", "warn", "error", "debug"] as const) vi.spyOn(logger, level).mockImplementation(() => undefined);
-  await world.store.memories.add({ guildId: world.guild.id, scope: "server", subjectId: null, text: "the backup key is with the boss", authorId: world.guild.ownerId, audience: "staff", originTainted: false, sourceMessageId: null });
+  await world.kb.save({ guildId: world.guild.id, body: "the backup key is with the boss", authorId: world.guild.ownerId, audience: "staff" });
 });
 afterEach(() => {
   vi.restoreAllMocks();

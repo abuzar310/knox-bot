@@ -41,7 +41,7 @@ const MOD_TOOLS = [
 ];
 const ADMIN_TOOLS = [
   ...MOD_TOOLS,
-  ..."get_settings server_facts set_nickname member_role mass_role create_channel delete_channel clone_channel set_channel_access sync_channel_permissions create_role edit_role set_role_permissions delete_role".split(" "),
+  ..."get_settings set_nickname member_role mass_role create_channel delete_channel clone_channel set_channel_access sync_channel_permissions create_role edit_role set_role_permissions delete_role".split(" "),
   ..."schedule_post auto_response feed ticket_panel create_event server_setting block_words emoji zaru_channel_setting zaru_role_setting zaru_switch zaru_text adjust_economy".split(" "),
 ];
 type ToolLists = Record<Case["as"], readonly string[]>;
@@ -209,6 +209,7 @@ const realCommands = () =>
 
 async function buildWorld(one: Case) {
   const { ZARU_PERMS, createWorld, nextId } = await import("../src/lib/agent/testing/fakes.js");
+  const { useMemoryKb } = await import("../src/lib/agent/kb/testing/memory-kb.js");
   const w = createWorld();
   const { home, guild, roles, channels, members, settings, store } = w;
   // saving a setting tells the other processes through the database's pool; there are none here
@@ -247,7 +248,8 @@ async function buildWorld(one: Case) {
   };
 
   const groups: Record<string, string[]> = {};
-  const fact = (text: string, audience: "public" | "staff") => store.memories.add({ guildId: guild.id, scope: "server", subjectId: null, text, authorId: guild.ownerId, audience, originTainted: false, sourceMessageId: null });
+  const kb = useMemoryKb();
+  const fact = (body: string, audience: "public" | "staff") => kb.save({ guildId: guild.id, body, audience, authorId: guild.ownerId });
   for (const name of one.setup ?? []) {
     if (name === "joined_today") groups[name] = ["newbie1", "newbie2", "newbie3"].map((username) => home.addMember({ username, joinedAt: Date.now() - 2 * 3_600_000 }).id);
     else if (name === "one_ban") home.addBan({ username: "oldspammer" }, "spam");

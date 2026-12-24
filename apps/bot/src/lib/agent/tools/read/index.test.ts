@@ -42,12 +42,11 @@ const TABLE: Array<[string, string[], string, string[]]> = [
   ["voice_overview", BOTH, "member", []],
   ["my_reminders", BOTH, "member", []],
   ["my_memory", BOTH, "member", []],
-  ["server_facts", STAFF, "admin", ["ManageGuild"]],
 ];
-const SELF = ["my_reminders", "my_memory", "server_facts"];
+const SELF = ["my_reminders", "my_memory"];
 
 describe("the read tools", () => {
-  it("are the 28 of the design, with their modes, ranks and permissions", () => {
+  it("are the 27 of the design, with their modes, ranks and permissions", () => {
     expect(READ_TOOLS.map((tool) => [tool.name, [...tool.modes], tool.minRank, [...tool.askerPerms]])).toEqual(TABLE);
     for (const tool of READ_TOOLS) {
       expect(tool.risk, tool.name).toBe(SELF.includes(tool.name) ? "low" : "read");
@@ -120,7 +119,8 @@ function calls(world: ReadWorld): Array<[string, JsonValue]> {
     ["voice_overview", { channel: "" }],
     ["my_reminders", { action: "list", text: "", when: "", minutes: 0, id: 0 }],
     ["my_memory", { action: "list", text: "", id: 0 }],
-    ["server_facts", { action: "list", text: "", audience: "staff", id: 0 }],
+    ["knowledge_list", { what: "entries", search: "", page: 1 }],
+    ["knowledge_list", { what: "unanswered", search: "", page: 1 }],
     ...items,
     ...managed,
     ...settings,

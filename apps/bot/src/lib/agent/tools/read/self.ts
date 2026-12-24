@@ -1,4 +1,4 @@
-// The asker's own reminders and notes, and this server's facts (design.md §2.2). Every query names the guild and the
+// The asker's own reminders and notes (design.md §2.2). Every query names the guild and the
 // person, so an id from another member or another server never matches. Undo is offered to the person it belongs to.
 import { ChannelType, PermissionFlagsBits, type GuildBasedChannel } from "discord.js";
 import { and, asc, eq } from "drizzle-orm";
@@ -15,12 +15,8 @@ const P = PermissionFlagsBits;
 
 export const MAX_REMINDERS = 10;
 export const MAX_MEMORIES = 30;
-export const MAX_FACTS = 100;
 const REMINDER_TEXT = 500;
 const MEMORY_TEXT = 300;
-const FACT_TEXT = 500;
-/** what a list of facts may hold in all, each with its id, author and date; the loop cuts a result's data at 24,000 characters */
-const FACTS_CHARS = 20_000;
 const MAX_AHEAD_MS = 366 * DAY_MS;
 
 /**
@@ -65,7 +61,7 @@ type RemindersStep =
   | { action: "create"; text: string; fireAt: string; channelId: string }
   | { action: "cancel"; id: number };
 
-const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+export const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
 
 function dueAt(input: RemindersInput, ctx: ToolContext): Date {
   const when = input.when.trim();
@@ -456,143 +452,4 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
   redact: (step) => (step.action === "remember" ? { action: "remember", length: step.text.length } : step),
 };
 
-// ───────────────────────────────────────────────────────────── server_facts
-
-type FactsInput = { action: "add" | "remove" | "list"; text: string; audience: MemoryAudience; id: number };
-type FactsStep = { action: "list" } | { action: "add"; text: string; audience: MemoryAudience } | { action: "remove"; id: number };
-
-const factTarget = (id: number) => rowTarget("fact", id, `server fact #${id}`);
-const factList = (ctx: ToolContext) => rowTarget("facts", ctx.guild.id, "the server facts");
-const FACT_READERS: Record<MemoryAudience, string> = { public: "anyone here may be told it", staff: "only staff may be told it" };
-
-async function serverFactRows(ctx: ToolContext): Promise<MemoryRow[]> {
-  const rows = await ctx.store.memories.list(ctx.guild.id, "server", null, { limit: MAX_FACTS * 2 });
-  return ofGuild(ctx, rows).filter((row) => row.scope === "server");
-}
-
-async function requireFactRoom(ctx: ToolContext): Promise<void> {
-  if ((await ctx.store.memories.count(ctx.guild.id, "server", null)) >= MAX_FACTS) throw new ToolRefusal("limit", `This server already has ${MAX_FACTS} facts, which is the most; remove one first.`);
-}
-
-async function saveFact(ctx: ToolContext, note: NoteBack): Promise<MemoryRow> {
-  return ctx.store.memories.add({ guildId: ctx.guild.id, scope: "server", subjectId: null, ...note });
-}
-
-/** channels a public fact names that members can't open: worth a warning before it is told to them */
-function narrowPlaces(ctx: ToolContext, text: string): string[] {
-  const rows = contextConfig(ctx)?.rows;
-  if (!rows) return [];
-  const ids = [...new Set([...text.matchAll(/<#(\d{17,20})>/g)].map((match) => match[1]!))];
-  return ids.filter((id) => {
-    const channel = ctx.guild.channels.cache.get(id);
-    return channel ? !nonStaffCanView(channel, rows) : false;
-  });
-}
-
-const namedOf = (ids: readonly string[]) => ids.slice(0, 5).map((id) => `<#${id}>`).join(", ");
-
-const serverFacts: AgentTool<FactsInput, FactsStep> = {
-  name: "server_facts",
-  group: "knowledge",
-  description:
-    'Facts answers in this server may use: rules clarifications, event times, the game server\'s IP. add: save one fact, saying whether members may be told it (public) or only staff (staff). remove: delete one by id. list: show them. Use add when the owner or an admin says "remember that…" about the server.',
-  inputSchema: toolSchema({
-    action: p.str("What to do", ["add", "remove", "list"]),
-    text: p.str('add: the one fact, at most 500 characters; else ""'),
-    audience: p.str("add: staff unless the asker wants members to be told it", ["public", "staff"]),
-    id: p.int("remove: the fact's id; else 0"),
-  }),
-  input: z.object({ action: lowerEnum(["add", "remove", "list"]), text: z.string().max(4_000), audience: lowerEnum(["public", "staff"]), id: z.number().int().min(0).max(2_147_483_647) }).strict(),
-  modes: STAFF_ONLY,
-  minRank: "admin",
-  askerPerms: ["ManageGuild"],
-  botPerms: [],
-  risk: "low",
-  commands: commandFamily("zaru"),
-  targetRule: "none",
-  async prepare(input, ctx): Promise<Prepared<FactsStep>> {
-    if (input.action === "list") return { input: { action: "list" }, summary: "list the server facts", risk: "low", targets: [], effect: NOTHING };
-    if (input.action === "remove") {
-      requireId(input.id, "fact");
-      if (!(await serverFactRows(ctx)).some((row) => row.id === input.id)) throw new ToolRefusal("not_found", `There's no server fact #${input.id} here (list shows them).`);
-      return { input: { action: "remove", id: input.id }, summary: `remove server fact #${input.id}`, risk: "low", targets: [factTarget(input.id)], effect: ONE };
-    }
-    const text = noteText(ctx, input.text, FACT_TEXT, "Say what the fact is.");
-    const twin = (await serverFactRows(ctx)).find((row) => row.audience === input.audience && sameText(row.text, text));
-    if (twin) throw new ToolRefusal("invalid", `That is already saved, as server fact #${twin.id}.`);
-    await requireFactRoom(ctx);
-    const narrow = input.audience === "public" ? namedOf(narrowPlaces(ctx, text)) : "";
-    return {
-      input: { action: "add", text, audience: input.audience },
-      summary: `save a server fact (${FACT_READERS[input.audience]})`,
-      risk: "low",
-      targets: [factList(ctx)],
-      text,
-      effect: ONE,
-      ...(narrow ? { warnings: [`names ${narrow}, which members can't open`] } : {}),
-    };
-  },
-  async execute({ input }, ctx): Promise<ToolOutcome> {
-    if (input.action === "add") {
-      const row = await saveFact(ctx, { text: input.text, authorId: ctx.member.id, audience: input.audience, originTainted: ctx.tainted(), sourceMessageId: null });
-      // saving asks for no tap, so nobody saw the step's warning: the answer says it
-      const narrow = input.audience === "public" ? namedOf(narrowPlaces(ctx, input.text)) : "";
-      return {
-        ok: true,
-        summary: `Saved as server fact #${row.id}; ${FACT_READERS[input.audience]}.${narrow ? ` It names ${narrow}, which members can't open.` : ""}`,
-        data: { id: row.id, audience: input.audience },
-        undo: { tool: "server_facts", data: { op: "remove", id: row.id }, summary: `remove server fact #${row.id}`, fidelity: "full" },
-      };
-    }
-    if (input.action === "remove") {
-      const row = await ctx.store.memories.remove(ctx.guild.id, "server", null, input.id);
-      if (!row) throw new ToolRefusal("not_found", `Server fact #${input.id} is already gone.`);
-      return {
-        ok: true,
-        summary: `Server fact #${input.id} is removed.`,
-        data: { id: input.id },
-        undo: { tool: "server_facts", data: { op: "add", ...noteData(row) }, summary: `save server fact #${input.id} again`, fidelity: "full" },
-      };
-    }
-    const rows = await serverFactRows(ctx);
-    const own = (row: MemoryRow) => !row.originTainted && (row.authorId === ctx.guild.ownerId || row.authorId === ctx.member.id);
-    const others = rows.filter((row) => !own(row));
-    // every fact keeps its line, so a long list shows less of each
-    const size = Math.min(FACT_TEXT, Math.max(60, Math.floor(FACTS_CHARS / Math.max(1, rows.length)) - 120));
-    const short = rows.some((row) => row.text.length > size);
-    const untrusted: UntrustedText[] = [...blocksOf("fact", others.map((row) => `fact ${row.id}: ${flat(row.text, size)}`)), ...peopleBlock(ctx, cachedMembers(ctx, others.map((row) => row.authorId)))];
-    return {
-      ...found({
-        summary: rows.length ? `${count(rows.length, "server fact")}, newest first (at most ${MAX_FACTS}).${short ? " Long ones are shortened here." : ""}` : "No server facts are saved yet.",
-        data: { facts: rows.map((row) => lean({ id: row.id, audience: row.audience, by: `<@${row.authorId}>`, saved: timeOf(row.createdAt), text: own(row) ? flat(row.text, size) : undefined, textIn: own(row) ? undefined : "untrusted" })) },
-        untrusted,
-      }),
-      sensitive: rows.some((row) => row.audience === "staff"),
-    };
-  },
-  async prepareUndo(raw, ctx): Promise<Prepared> {
-    const data = asObject(raw);
-    if (data.op === "remove" && typeof data.id === "number") {
-      const id = data.id;
-      if (!(await serverFactRows(ctx)).some((row) => row.id === id)) throw new ToolRefusal("drift", `Server fact #${id} is already gone.`);
-      return { input: { op: "remove", id }, summary: `remove server fact #${id}`, risk: "low", targets: [factTarget(id)], effect: ONE };
-    }
-    const note = data.op === "add" ? noteFrom(data) : null;
-    if (!note) throw unreadable();
-    await requireFactRoom(ctx);
-    return { input: { op: "add", ...note }, summary: `save the server fact again (${FACT_READERS[note.audience]})`, risk: "low", targets: [factList(ctx)], effect: ONE };
-  },
-  async undo({ input }, ctx): Promise<ToolOutcome> {
-    const step = asObject(input);
-    if (step.op === "remove") {
-      if (!(await ctx.store.memories.remove(ctx.guild.id, "server", null, Number(step.id)))) throw new ToolRefusal("drift", `Server fact #${String(step.id)} is already gone.`);
-      return { ok: true, summary: `Server fact #${String(step.id)} is removed.` };
-    }
-    const note = noteFrom(step);
-    if (!note) throw unreadable();
-    const row = await saveFact(ctx, note);
-    return { ok: true, summary: `The server fact is back, as #${row.id}.`, data: { id: row.id } };
-  },
-};
-
-export const SELF_TOOLS: readonly AnyAgentTool[] = [myReminders, myMemory, serverFacts];
+export const SELF_TOOLS: readonly AnyAgentTool[] = [myReminders, myMemory];

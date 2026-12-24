@@ -4,6 +4,8 @@ import { ApplicationCommandOptionType, SlashCommandBuilder, type GuildTextBasedC
 import { loadModules } from "../../../../load/modules.js";
 import type { KnoxCommand } from "../../../../types.js";
 import { ALSO_CALLED, COMMAND_NOTES, STAFF_PARTS, resetFaqCacheForTests } from "./knowledge.js";
+import type { NewKbEntry } from "../../kb/types.js";
+import type { ToolOutcome } from "../../types.js";
 import { callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
@@ -104,8 +106,10 @@ describe("find_command", () => {
 
 describe("server_faq", () => {
   const ask = async (query: string, who = world.members.member) => callAs(world, who, "server_faq", { query });
-  const fact = (text: string, over: Partial<Parameters<ReadWorld["store"]["memories"]["add"]>[0]> = {}) =>
-    world.store.memories.add({ guildId: world.guild.id, scope: "server", subjectId: null, text, authorId: world.guild.ownerId, audience: "public", originTainted: false, sourceMessageId: null, ...over });
+  type Shown = { found: number; entries?: Array<{ id: number; text?: string; link?: string; links?: string[] }>; known: Array<{ text: string }> };
+  const fact = (body: string, over: Partial<NewKbEntry> = {}) => world.kb.save({ guildId: world.guild.id, body, authorId: world.guild.ownerId, ...over });
+  /** what Claude gets as plain data: only the owner's and the asker's own words */
+  const plain = (outcome: ToolOutcome) => ((outcome.data as Shown).entries ?? []).flatMap((row) => row.text ?? []);
   let rules: GuildTextBasedChannel;
   beforeEach(() => {
     rules = world.home.addChannel({ name: "rules" }) as unknown as GuildTextBasedChannel;
@@ -118,11 +122,11 @@ describe("server_faq", () => {
     await fact("minecraft nights are on friday", { authorId: world.members.admin.id });
     await fact("minecraft was typed in a tainted turn", { originTainted: true });
     const outcome = await ask("minecraft server");
-    expect((outcome.data as { known: Array<{ text: string }> }).known.map((row) => row.text)).toEqual(["The minecraft server is play.example.org"]);
+    expect(plain(outcome)).toEqual(["The minecraft server is play.example.org"]);
     expect(outcome.untrusted!.filter((block) => block.source === "fact").map((block) => block.text).join("\n")).toMatch(/minecraft nights[\s\S]*tainted turn|tainted turn[\s\S]*minecraft nights/);
     expect(trustedText(outcome)).not.toMatch(/friday|tainted turn/);
     // the admin's own fact is plain for the admin
-    expect(((await ask("minecraft nights", world.members.admin)).data as { known: Array<{ text: string }> }).known.map((row) => row.text)).toContain("minecraft nights are on friday");
+    expect(plain(await ask("minecraft nights", world.members.admin))).toContain("minecraft nights are on friday");
   });
 
   it("keeps staff facts and the owner's lessons to staff, and marks the result as theirs", async () => {
@@ -133,7 +137,8 @@ describe("server_faq", () => {
     expect(member.summary).toMatch(/Say you don't know/);
     expect(everything(member)).not.toMatch(/password|restore/);
     const mod = await ask("backup", world.members.mod);
-    expect((mod.data as { known: unknown[] }).known).toHaveLength(2);
+    expect((mod.data as Shown).known).toHaveLength(1);
+    expect(plain(mod)).toEqual(["the backup password is kept with the owner"]);
     expect(mod.sensitive).toBe(true);
     expect((await ask("turtles")).sensitive).toBe(false);
   });
@@ -214,17 +219,17 @@ describe("server_faq", () => {
   });
 
   it("says when the saved facts couldn't be read", async () => {
-    vi.spyOn(world.store.memories, "list").mockRejectedValue(new Error("away"));
+    vi.spyOn(world.kb.store, "find").mockRejectedValue(new Error("away"));
     const outcome = await ask("minecraft");
     expect(outcome.data).toMatchObject({ found: 0 });
-    expect(outcome.summary).toMatch(/couldn't read the saved server facts just now/);
+    expect(outcome.summary).toMatch(/couldn't read the saved answers just now/);
     expect(outcome.summary).not.toMatch(/has nothing about that/);
   });
 
   it("finds words written with vowel signs", async () => {
     await fact("गाली देना मना है");
     await fact("टूर्नामेंट हर रविवार रात 9 बजे");
-    const known = async (query: string) => ((await ask(query)).data as { known: Array<{ text: string }> }).known.map((row) => row.text);
+    const known = async (query: string) => plain(await ask(query));
     expect(await known("टूर्नामेंट कब है")).toEqual(["टूर्नामेंट हर रविवार रात 9 बजे"]);
     expect(await known("क्या गाली देना मना है")).toEqual(["गाली देना मना है"]);
   });
@@ -262,6 +267,6 @@ describe("server_faq", () => {
   it("notes which facts were used", async () => {
     const row = await fact("walks happen on sunday");
     await ask("sunday walks");
-    expect((await world.store.memories.list(world.guild.id, "server", null, { limit: 5 })).find((one) => one.id === row.id)!.lastUsedAt).not.toBeNull();
+    expect((await world.kb.store.get(world.guild.id, row.id))!.uses).toBe(1);
   });
 });

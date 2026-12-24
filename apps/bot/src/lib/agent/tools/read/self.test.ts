@@ -6,7 +6,7 @@ import { executeStep, prepareCall, prepareUndoStep } from "../../step.js";
 import { baseFor, contextFor, type ContextOptions } from "../../testing/fakes.js";
 import type { JsonValue, NewMemory, Prepared, ToolOutcome } from "../../types.js";
 import { READ_TOOLS } from "./index.js";
-import { MAX_FACTS, MAX_MEMORIES, MAX_REMINDERS, REMINDER_DM_CHANNEL } from "./self.js";
+import { MAX_MEMORIES, MAX_REMINDERS, REMINDER_DM_CHANNEL } from "./self.js";
 import { callAs, createReadWorld, everything, refusalAs, toolNamed, trustedText, untrustedText, withReminders, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
@@ -320,93 +320,5 @@ describe("through core's step runner", () => {
     const done = await Promise.all(both.map((step) => executeStep({ tool: toolNamed("my_reminders"), rawInput: input, prepared: step, ctx, requesterId: member.id })));
     expect(done.map(({ executed }) => executed.ok).sort()).toEqual([false, true]);
     expect(rows).toHaveLength(MAX_REMINDERS);
-  });
-});
-
-describe("server_facts", () => {
-  const base = { action: "add", text: "The event starts at 6", audience: "public", id: 0 };
-  const all = () => world.store.memories.list(world.guild.id, "server", null, { limit: 200 });
-
-  it("records the author, the audience and whether the turn had read others' words", async () => {
-    const { admin } = world.members;
-    await callAs(world, admin, "server_facts", base, { tainted: true });
-    await callAs(world, admin, "server_facts", { ...base, text: "ask Sam for the key", audience: "staff" });
-    expect(await all()).toMatchObject([
-      { text: "ask Sam for the key", audience: "staff", originTainted: false },
-      { text: base.text, scope: "server", subjectId: null, authorId: admin.id, audience: "public", originTainted: true },
-    ]);
-  });
-
-  it("is for admins with Manage Server", async () => {
-    expect(await refusalAs(world, world.members.mod, "server_facts", base)).not.toBeNull();
-    expect(await refusalAs(world, world.members.member, "server_facts", base)).not.toBeNull();
-    world.home.setPerms(world.roles.admin.id, ["ManageRoles"]);
-    expect(await refusalAs(world, world.members.admin, "server_facts", base)).toMatch(/Manage Server/);
-    expect(await all()).toEqual([]);
-  });
-
-  it("holds a hundred, refuses a repeat, and warns before members are told about a hidden channel", async () => {
-    const { admin } = world.members;
-    const step = await prepared(admin, "server_facts", { ...base, text: `sign up in <#${world.channels.staff.id}>` });
-    expect(step.warnings).toEqual([expect.stringContaining(`<#${world.channels.staff.id}>`)]);
-    expect((await prepared(admin, "server_facts", { ...base, text: `sign up in <#${world.channels.general.id}>` })).warnings ?? []).toEqual([]);
-    await callAs(world, admin, "server_facts", base);
-    expect(await refusalAs(world, admin, "server_facts", base)).toMatch(/already saved/);
-    for (let n = 1; n < MAX_FACTS; n++) await world.store.memories.add({ guildId: world.guild.id, scope: "server", subjectId: null, text: `f${n}`, authorId: admin.id, audience: "public", originTainted: false, sourceMessageId: null });
-    expect(await refusalAs(world, admin, "server_facts", { ...base, text: "one more" })).toMatch(/already has 100/);
-  });
-
-  it("lists the owner's and the asker's facts plainly and everyone else's as untrusted, here only", async () => {
-    const { admin, owner } = world.members;
-    const add = (text: string, over: Partial<NewMemory> = {}) => world.store.memories.add({ guildId: world.guild.id, scope: "server", subjectId: null, text, authorId: owner.id, audience: "public", originTainted: false, sourceMessageId: null, ...over });
-    await add("owner fact");
-    await add("boss fact", { authorId: world.members.boss.id });
-    await add("elsewhere fact", { guildId: world.away.guild.id });
-    const outcome = await callAs(world, admin, "server_facts", { ...base, action: "list" });
-    expect(trustedText(outcome)).toContain("owner fact");
-    expect(trustedText(outcome)).not.toContain("boss fact");
-    expect(untrustedText(outcome)).toContain("boss fact");
-    expect(everything(outcome)).not.toContain("elsewhere");
-    expect(outcome.sensitive).toBe(false);
-    await add("staff fact", { audience: "staff" });
-    expect((await callAs(world, admin, "server_facts", { ...base, action: "list" })).sensitive).toBe(true);
-  });
-
-  it("says in the answer that a public fact names a channel members can't open", async () => {
-    const { admin } = world.members;
-    const say = async (text: string, audience: string) => (await callAs(world, admin, "server_facts", { ...base, text, audience })).summary;
-    expect(await say(`sign up in <#${world.channels.staff.id}>`, "public")).toContain(`It names <#${world.channels.staff.id}>, which members can't open.`);
-    expect(await say(`staff sign up in <#${world.channels.staff.id}>`, "staff")).not.toMatch(/names/);
-    expect(await say(`sign up in <#${world.channels.general.id}>`, "public")).not.toMatch(/names/);
-  });
-
-  it("lists every fact of a full list, long ones shortened, within what Claude gets of a result", async () => {
-    const { admin, owner } = world.members;
-    const ids: number[] = [];
-    for (let n = 0; n < MAX_FACTS; n++) ids.push((await world.store.memories.add({ guildId: world.guild.id, scope: "server", subjectId: null, text: `fact ${n} ${"goes on and on ".repeat(32)}`, authorId: n % 5 ? owner.id : world.members.boss.id, audience: "public", originTainted: false, sourceMessageId: null })).id);
-    const outcome = await callAs(world, admin, "server_facts", { ...base, action: "list" });
-    expect(trustedText(outcome).length).toBeLessThan(24_000);
-    expect(untrustedText(outcome).length).toBeLessThan(24_000);
-    expect((outcome.data as { facts: Array<{ id: number }> }).facts.map((row) => row.id).sort((a, b) => a - b)).toEqual(ids);
-    expect(outcome.summary).toContain("Long ones are shortened here.");
-    for (const id of ids.slice(3)) await world.store.memories.remove(world.guild.id, "server", null, id);
-    const few = await callAs(world, admin, "server_facts", { ...base, action: "list" });
-    expect(few.summary).not.toMatch(/shortened/);
-    expect(trustedText(few)).toContain("goes on and on ".repeat(32).trim());
-  });
-
-  it("removes by id in this server only, and undoes both ways", async () => {
-    const { admin } = world.members;
-    const away = await world.store.memories.add({ guildId: world.away.guild.id, scope: "server", subjectId: null, text: "theirs", authorId: "1", audience: "public", originTainted: false, sourceMessageId: null });
-    expect(await refusalAs(world, admin, "server_facts", { ...base, action: "remove", id: away.id })).toMatch(/no server fact/);
-    const made = await callAs(world, admin, "server_facts", base);
-    const removed = await callAs(world, admin, "server_facts", { ...base, action: "remove", id: (made.data as { id: number }).id });
-    expect(await all()).toEqual([]);
-    await undo(world.members.owner, removed);
-    expect(await all()).toMatchObject([{ text: base.text, authorId: admin.id, audience: "public" }]);
-    await expect(undo(admin, made)).rejects.toThrow(/already gone/);
-    const again = await callAs(world, admin, "server_facts", { ...base, text: "another" });
-    await undo(admin, again);
-    expect(await all()).toHaveLength(1);
   });
 });

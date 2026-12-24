@@ -39,7 +39,6 @@ const ORDER = [
   "voice_overview",
   "my_reminders",
   "my_memory",
-  "server_facts",
 ] as const;
 
 const all = new Map<string, AnyAgentTool>(
