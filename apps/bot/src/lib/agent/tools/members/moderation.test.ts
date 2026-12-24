@@ -177,6 +177,12 @@ describe("warn_member", () => {
 });
 
 describe("set_nickname", () => {
+  it("drops extra spaces as Discord does, so the Undo knows the name", async () => {
+    const ran = await w.run("set_nickname", { member: at(w.members.vip), nickname: " Big   Bob " }, w.members.admin);
+    expect(w.members.vip.nickname).toBe("Big Bob");
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
+  });
+
   it("an admin renames someone, anyone listed renames themselves, and the Undo checks for changes", async () => {
     const ran = await w.run("set_nickname", { member: at(w.members.vip), nickname: "Sunny" }, w.members.admin);
     expect(ran).toMatchObject({ ok: true, undoable: true });

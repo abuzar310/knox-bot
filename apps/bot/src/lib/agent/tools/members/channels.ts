@@ -22,6 +22,7 @@ const CHANNELS_MAX = 500;
 const TOPIC_MAX = 1_024;
 const FORUM_TOPIC_MAX = 4_096;
 const SLOWMODE_MAX = 21_600;
+const CATEGORY_MAX = 50;
 
 export function channelName(ctx: ToolContext, raw: string): string {
   const name = raw.replace(/\s+/g, " ").trim().replace(/^#/, "");
@@ -58,6 +59,7 @@ async function requireCategory(ctx: ToolContext, id: string): Promise<void> {
   const category = ctx.guild.channels.cache.get(id);
   if (!category) throw new ToolRefusal("not_found", "That category is gone.");
   await requireChannelPerms(ctx, category, ["ManageChannels"]);
+  if ("children" in category && category.children.cache.size >= CATEGORY_MAX) throw new ToolRefusal("limit", `<#${id}> already has ${CATEGORY_MAX} channels, Discord's limit for a category.`);
 }
 
 /** whether someone who can't see the category could see the channel */
@@ -102,7 +104,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
     if (topic && !TOPIC_KINDS.includes(kind)) throw new ToolRefusal("invalid", `A ${kind} ${kind === "category" ? "" : "channel "}has no topic; leave it empty.`.replace("  ", " "));
     if (topic.length > (kind === "forum" ? FORUM_TOPIC_MAX : TOPIC_MAX)) throw new ToolRefusal("invalid", `That topic is too long; ${kind === "forum" ? FORUM_TOPIC_MAX : TOPIC_MAX} characters at most.`);
     if (topic) checkPostText(ctx, topic);
-    if ((kind === "announcement" || kind === "forum") && !ctx.guild.features.includes("COMMUNITY")) {
+    if ((kind === "announcement" || kind === "forum" || kind === "stage") && !ctx.guild.features.includes("COMMUNITY")) {
       throw new ToolRefusal("unsupported", `Discord only allows ${kind} channels in servers with Community switched on (Server Settings, Enable Community).`);
     }
     if (kind === "category" && input.category.trim()) throw new ToolRefusal("invalid", "A category can't go inside another category.");
@@ -241,9 +243,9 @@ async function parseSetting(ctx: ToolContext, channel: GuildBasedChannel, settin
       if (!YES.test(value) && !NO.test(value)) throw new ToolRefusal("invalid", "Say true or false for the age restriction.");
       return YES.test(value);
     case "user_limit":
-      return NO.test(value) ? 0 : wholeNumber(value, "user limit (0 for none)", 0, 99);
+      return NO.test(value) ? 0 : wholeNumber(value, "user limit (0 for none)", 0, channel.type === ChannelType.GuildStageVoice ? 10_000 : 99);
     case "bitrate_kbps":
-      return wholeNumber(value.replace(/\s*kbps$/i, ""), "bitrate in kbps", 8, Math.floor(ctx.guild.maximumBitrate / 1000));
+      return wholeNumber(value.replace(/\s*kbps$/i, ""), "bitrate in kbps", 8, Math.floor((channel.type === ChannelType.GuildStageVoice ? ctx.guild.maximumStageBitrate : ctx.guild.maximumBitrate) / 1000));
     case "voice_region": {
       const region = value.toLowerCase().replace(/[\s_]+/g, "-");
       if (!region || region === "auto" || region === "automatic") return "auto";
@@ -354,6 +356,7 @@ async function writeSetting(channel: GuildBasedChannel, setting: Setting, value:
 async function requireSetting(ctx: ToolContext, channel: GuildBasedChannel, setting: Setting): Promise<void> {
   if (!MOD_SETTINGS.includes(setting)) requireAdmin(ctx, `change a channel's ${WORDS[setting]}`);
   await requireChannelPerms(ctx, channel, [channel.isThread() ? "ManageThreads" : "ManageChannels"]);
+  if (channel.isThread() && channel.archived) throw new ToolRefusal("invalid", `<#${channel.id}> is archived; open it first.`);
 }
 
 function settingEffect(setting: Setting, before: Scalar, after: Scalar): StepEffect {
@@ -379,7 +382,7 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     channel: p.str(CHANNEL_REF),
     setting: p.str("Which setting to change", SETTINGS),
     value: p.str(
-      'The new value as text: slowmode_seconds 0 to 21600; nsfw true or false; user_limit 0 to 99 (0 = none); bitrate_kbps from 8; voice_region a region id or "auto"; position "top", "bottom" or a number counted from 1; category an id, the exact name or "none"; an empty topic clears it',
+      'The new value as text: slowmode_seconds 0 to 21600; nsfw true or false; user_limit 0 to 99, or to 10000 in a stage (0 = none); bitrate_kbps from 8; voice_region a region id or "auto"; position "top", "bottom" or a number counted from 1; category an id, the exact name or "none"; an empty topic clears it',
     ),
   }),
   input: editInput,
@@ -420,14 +423,14 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     const action = executorFor(channel, setting, value);
     const line = action ? (await legacy(ctx, action)).line : undefined;
     if (!action) await writeSetting(channel, setting, value, auditReason(ctx.auditReason));
-    // positions and regions are read back: Discord settles where a channel ends up
+    // read back: Discord settles where a channel ends up and how its name is written
     const after = readSetting(ctx.guild.channels.cache.get(channel.id) ?? channel, setting) ?? value;
     return {
       ok: true,
       summary: `done: ${summary}`,
       data: { channel: channel.id, setting, ...(TEXT_SETTINGS.includes(setting) ? {} : { before, after }) },
       ...(line ? { cardLine: line } : {}),
-      undo: fieldUndo("edit_channel", targets[0]!, { [setting]: before }, { [setting]: setting === "position" || setting === "voice_region" ? after : value }, `put the ${WORDS[setting]} of <#${channel.id}> back`),
+      undo: fieldUndo("edit_channel", targets[0]!, { [setting]: before }, { [setting]: after }, `put the ${WORDS[setting]} of <#${channel.id}> back`),
     };
   },
   async prepareUndo(data, ctx) {
