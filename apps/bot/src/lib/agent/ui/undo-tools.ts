@@ -10,7 +10,7 @@ import { cut, label } from "../sanitize.js";
 import { prepareUndoStep } from "../step.js";
 import type { ActionRow, AgentTool, AnyAgentTool, Prepared, RiskClass, StepEffect, TargetRef, ToolContext } from "../types.js";
 import { cutLine } from "./cards.js";
-import { byReason, canUndoNow, listed, markUndone, mayActFor, reportLines, runUndo, type UndoReport } from "./undo-runner.js";
+import { byReason, canUndoNow, listed, markUndone, mayActFor, orUndoFirst, reportLines, runUndo, type UndoReport } from "./undo-runner.js";
 
 const NAME = "undo_recent";
 const SCOPES = ["last", "turn", "action", "window"] as const;
@@ -76,10 +76,22 @@ function accessOf(effects: readonly StepEffect[]): string[] {
   return [...shown, `(and ${cutBefore + all.length - shown.length} more changes)`];
 }
 
+type Reverse = { action: ActionRow; prepared: Prepared };
+
+/**
+ * What all of them give, each beside its action. Core refuses a step whose `gains` differ from its card's; one reverse
+ * less gives nothing more, so what the card `showed` then stays as it was
+ */
+function gainsOf(steps: readonly Reverse[], showed: string | undefined): string {
+  const gains = steps.flatMap(({ action, prepared }) => (prepared.effect?.gains ? [`${action.id}:${prepared.effect.gains}`] : []));
+  const known = new Set(showed?.split("\n"));
+  return showed && gains.every((one) => known.has(one)) ? showed : gains.join("\n");
+}
+
 /** the reverses together: whatever one of them does, the step does. Each runs on its own, so they don't add up to a mass step */
-function effectOf(steps: readonly Prepared[]): StepEffect {
+function effectOf(steps: readonly Reverse[], showed: StepEffect | undefined): StepEffect {
   // a reverse without an effect counts as a grant, as in core
-  const effects = steps.map((step) => step.effect ?? stepEffect({ grants: true }));
+  const effects = steps.map(({ prepared }) => prepared.effect ?? stepEffect({ grants: true }));
   const any = (key: "grants" | "lowers" | "raises" | "destroys" | "punishes" | "alarm") => effects.some((effect) => effect[key]);
   const lowering = effects.filter((effect) => effect.lowers);
   return stepEffect({
@@ -92,6 +104,7 @@ function effectOf(steps: readonly Prepared[]): StepEffect {
     fanout: Math.max(1, ...effects.map((effect) => effect.fanout)),
     restores: lowering.length > 0 && lowering.every((effect) => effect.restores),
     access: accessOf(effects),
+    gains: gainsOf(steps, showed?.gains),
   });
 }
 
@@ -114,7 +127,7 @@ function ownCardStep(scope: "last" | "turn" | "action", actions: readonly Action
   if (!actions.some(canUndoNow)) throw new ToolRefusal("drift", NOTHING);
   return {
     input: { scope, actionIds: actions.map((action) => action.id), leftOut: [], ownCard: true },
-    summary: `post one card for undoing ${actions.length} steps, newest first`,
+    summary: `post one card for undoing ${actions.length} step${actions.length === 1 ? "" : "s"}, newest first`,
     risk: "low",
     targets: rowTargets(actions),
     effect: stepEffect({}),
@@ -125,27 +138,28 @@ function ownCardStep(scope: "last" | "turn" | "action", actions: readonly Action
  * What the undo would do now, from the live server. Its targets are the ledger rows: the step locks its targets while
  * it runs, and each reverse locks its own members, channels and roles inside it. The reverses are counted one by one
  * against the presser's limits when they run, so this step carries no charges of its own.
- * The first time, several reverses that need an OK and don't fit one step go on a card of their own instead; a step
- * that is `bound` already stays what its card showed.
+ * The first time, several reverses that need an OK and don't fit one step go on a card of their own instead, and so
+ * does one that switches off an alarm: there it is a step of its own, and the owner hears of it once. A step that is
+ * `bound` already stays what its card showed.
  */
-async function prepareReverses(scope: "last" | "turn" | "action", found: readonly ActionRow[], ctx: ToolContext, bound: { leftOut: LeftOut } | null = null): Promise<Prepared<Bound>> {
+async function prepareReverses(scope: "last" | "turn" | "action", found: readonly ActionRow[], ctx: ToolContext, bound: { leftOut: LeftOut; effect: StepEffect | undefined } | null = null): Promise<Prepared<Bound>> {
   const actions = [...found].sort((a, b) => b.id - a.id);
-  const steps: Array<{ action: ActionRow; prepared: Prepared }> = [];
+  const steps: Reverse[] = [];
   const refused: Array<{ action: ActionRow; reason: string }> = [];
   for (const action of actions) {
     const step = await prepareUndoStep({ action, base: ctx, presserId: ctx.member.id, signal: ctx.signal, store: ctx.store });
     if (step.ok) steps.push({ action, prepared: step.prepared });
-    else refused.push({ action, reason: step.error });
+    else refused.push({ action, reason: orUndoFirst(step.error, action, steps.map((s) => s.action)) });
   }
   if (!steps.length) throw new ToolRefusal("drift", refused[0]?.reason ?? NOTHING);
   const reverses = steps.map((s) => s.prepared);
   const risk = reverses.reduce<RiskClass>((highest, reverse) => maxRisk(highest, reverse.risk), "low");
-  const effect = effectOf(reverses);
+  const effect = effectOf(steps, bound?.effect);
   const leftOut = byReason(refused).map((line) => `Not undone: ${line}`);
   const waits = risk === "confirm" || ctx.tainted();
   // an alarm step in a tainted turn is refused right here by core, not only once its card is approved
   const refusedHere = effect.alarm && ctx.tainted();
-  if (!bound && waits && !refusedHere && !fitsOneStep(reverses, effect, leftOut.length)) return ownCardStep(scope, actions);
+  if (!bound && waits && !refusedHere && (effect.alarm || !fitsOneStep(reverses, effect, leftOut.length))) return ownCardStep(scope, actions);
 
   const lasting = reverses.map((reverse) => reverse.irreversible).filter((line): line is string => !!line);
   const own = reverses.flatMap((reverse) => reverse.warnings ?? []);
@@ -233,7 +247,7 @@ const undoRecent: AgentTool<Input, Bound> = {
     const bound = prepared.input;
     if (bound.scope === "window") return prepareWindow(bound.requesterId, bound.hours, prepared.targets[0]?.label ?? "", ctx);
     const rows = await boundActions(bound.actionIds, ctx);
-    return bound.ownCard ? ownCardStep(bound.scope, rows) : prepareReverses(bound.scope, rows, ctx, bound);
+    return bound.ownCard ? ownCardStep(bound.scope, rows) : prepareReverses(bound.scope, rows, ctx, { leftOut: bound.leftOut, effect: prepared.effect });
   },
 
   async execute(prepared, ctx) {
@@ -245,11 +259,16 @@ const undoRecent: AgentTool<Input, Bound> = {
       const instruction = `undo what <@${bound.requesterId}> asked for in the last ${bound.hours} h`;
       report = await runUndo({ ...common, actions: open, leftOut, notes, mode: "card", instruction });
     } else if (bound.ownCard) {
-      report = await runUndo({ ...common, actions: await boundActions(bound.actionIds, ctx), mode: "card", instruction: `undo ${bound.actionIds.length} steps` });
+      const n = bound.actionIds.length;
+      report = await runUndo({ ...common, actions: await boundActions(bound.actionIds, ctx), mode: "card", instruction: `undo ${n} step${n === 1 ? "" : "s"}` });
     } else {
       const reasons = new Map(bound.leftOut.map(({ id, reason }) => [id, reason]));
-      const leftOut = (await boundActions([...reasons.keys()], ctx)).map((action) => ({ action, reason: reasons.get(action.id)! }));
-      report = await runUndo({ ...common, actions: await boundActions(bound.actionIds, ctx), leftOut, mode: "cleared", cleared: prepared.risk, instruction: prepared.summary });
+      const others = await boundActions([...reasons.keys()], ctx);
+      const actions = await boundActions(bound.actionIds, ctx);
+      // no card said what stays: an older one may be harmless to undo once the newer ones are, so each is tried in its turn
+      const atOnce = ctx.planId === null && prepared.risk === "low";
+      const leftOut = atOnce ? [] : others.map((action) => ({ action, reason: reasons.get(action.id)! }));
+      report = await runUndo({ ...common, actions: atOnce ? [...actions, ...others] : actions, leftOut, mode: "cleared", cleared: prepared.risk, instruction: prepared.summary });
       await markUndone(ctx.guild, ctx.store, report.undone.map((u) => u.action), ctx.member.id);
     }
     return { ok: report.undone.length > 0 || report.card !== null, summary: cut(reportLines(report, UNDONE_ROOM).join(" ") || NOTHING, 1_800), sensitive: false };

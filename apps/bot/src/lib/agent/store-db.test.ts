@@ -1,5 +1,6 @@
 // The database store: the SQL of its claims and sweeps, always; and against a real Postgres when TEST_DATABASE_URL
 // names a server this user may create databases on (CI does): each run works in a scratch database it drops again.
+import net from "node:net";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,7 +9,7 @@ import { applyMigrations, createDb, guilds, type KnoxDb, type KnoxPool } from "@
 import { eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentTables, createDbStore } from "./store-db.js";
+import { agentTables, createDbStore, withAnswerLimit } from "./store-db.js";
 import { snowflake } from "./testing/ids.js";
 import { storeContract } from "./testing/store-contract.js";
 import type { AgentStore, NewActionRow, NewPlan, NewTurn, TurnFinish, UndoPlan } from "./types.js";
@@ -22,7 +23,6 @@ const CHANNEL = snowflake(601);
 const CARD = snowflake(701);
 const TARGET = snowflake(801);
 const UNDO: UndoPlan = { tool: "x", data: null, summary: "back", fidelity: "full" };
-const HOUR = 3_600_000;
 
 const turn = (guildId: string, over: Partial<NewTurn> = {}): NewTurn => ({ id: "t1", guildId, channelId: CHANNEL, userId: USER, mode: "agent", entry: "mention", parentTurnId: null, question: "hi", ...over });
 const ended = (over: Partial<TurnFinish> = {}): TurnFinish => ({ status: "answered", answer: "hello", model: "m", requests: 1, tools: [], webSearches: 0, costUsd: 0.01, tainted: false, sensitive: false, planId: null, ms: 5, ...over });
@@ -76,6 +76,7 @@ describe("the database store's SQL", () => {
     }) as never;
     return { store: createDbStore(db), sent };
   }
+  const OFFERED_AGAIN = `"undo_state" = case when "ai_actions"."undo_expires_at" > now() then 'available' else 'expired' end`;
   const where = (text: string) => text.slice(text.lastIndexOf(" where "), text.includes(" returning ") ? text.lastIndexOf(" returning ") : undefined);
 
   it("claims a plan in one UPDATE that checks guild, requester, card, status and the database's clock", async () => {
@@ -92,7 +93,7 @@ describe("the database store's SQL", () => {
     const { store, sent } = recorded();
     expect(await store.actions.claimUndo("g1", 7, "u1")).toBeNull();
     expect(sent).toHaveLength(1);
-    expect(sent[0]!.sql).toMatch(/^update "ai_actions" set .* returning /);
+    expect(sent[0]!.sql).toMatch(/^update "ai_actions" set .*"undone_at" = now\(\).* returning /);
     expect(where(sent[0]!.sql)).toBe(' where (("ai_actions"."id" = $3 and "ai_actions"."guild_id" = $4) and "ai_actions"."undo_state" = $5 and "ai_actions"."undo_expires_at" > now())');
     expect(sent[0]!.params).toEqual(["running", "u1", 7, "g1", "available"]);
   });
@@ -116,18 +117,39 @@ describe("the database store's SQL", () => {
     expect(turns).toMatch(new RegExp(String.raw`^ where \("ai_turns"\."status" is null and "ai_turns"\."created_at" < ${ago}\)$`));
     expect(plans).toMatch(new RegExp(String.raw`^ where \("ai_plans"\."status" = \$\d and "ai_plans"\."decided_at" < ${ago}\)$`));
     expect(actions).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."status" = \$\d and "ai_actions"\."created_at" < ${ago}\)$`));
-    expect(undos).toMatch(/^ where "ai_actions"\."undo_state" = \$\d$/);
-    expect(sent[3]!.sql).toContain(`case when "ai_actions"."undo_expires_at" > now() then 'available' else 'expired' end`);
+    expect(undos).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."undo_state" = \$\d and \("ai_actions"\."undone_at" is null or "ai_actions"\."undone_at" < ${ago}\)\)$`));
+    expect(sent[3]!.sql).toMatch(/"undo_state" = case when exists \(select 1 from "ai_actions" as back where .* and back\.status = 'undo'\) then 'done' when "ai_actions"\."undo_expires_at" > now\(\) then 'available' else 'expired' end/);
   });
 
-  it("searches target and created ids with the operators the GIN indexes serve", async () => {
+  it("offers an Undo that didn't work again, by the database's clock and only while somebody holds it", async () => {
+    const { store, sent } = recorded();
+    await store.actions.finishUndo("g1", 7, false, "changed since");
+    await store.actions.finishUndo("g1", 7, true, "put back");
+    expect(sent.map((s) => where(s.sql))).toEqual(Array(2).fill(expect.stringMatching(/^ where \(\("ai_actions"\."id" = \$\d and "ai_actions"\."guild_id" = \$\d\) and "ai_actions"\."undo_state" = \$\d\)$/)));
+    expect(sent[0]!.sql).toContain(OFFERED_AGAIN);
+    expect(sent[0]!.params).toEqual([null, null, "changed since", 7, "g1", "running"]);
+    expect(sent[1]!.sql).toContain('"undone_at" = now()');
+    expect(sent[1]!.params).toEqual(["done", "put back", 7, "g1", "running"]);
+  });
+
+  it("searches target, progress and created ids in one guild, with one parameter for however many ids", async () => {
     const { store, sent } = recorded();
     await store.actions.newerTouching("g1", 7, ["1", "2"]);
     await store.actions.creatorOf("g1", "3");
-    expect(sent[0]!.sql).toMatch(/"ai_actions"\."target_ids" && \$\d/);
+    expect(sent[0]!.sql).toMatch(/"ai_actions"\."target_ids" && \$\d+ or "ai_actions"\."progress_ids" \?\| \$\d+::text\[\]/);
+    expect(sent[0]!.params.filter((param) => param === `{"1","2"}`)).toHaveLength(2);
     expect(sent[1]!.sql).toMatch(/"ai_actions"\."created_ids" @> \$\d/);
     for (const s of sent) expect(s.sql).toMatch(/"ai_actions"\."guild_id" = \$1/);
   });
+});
+
+it("passes answers and errors on, and stops waiting after its limit", async () => {
+  const active = vi.fn<() => Promise<null>>();
+  const store = withAnswerLimit({ holds: { active } } as unknown as AgentStore, 20);
+  active.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("down")).mockReturnValueOnce(new Promise(() => undefined));
+  expect(await store.holds.active("g", "u")).toBeNull();
+  await expect(store.holds.active("g", "u")).rejects.toThrow("down");
+  await expect(store.holds.active("g", "u")).rejects.toThrow("did not answer holds.active within 20 ms");
 });
 
 describe.skipIf(!SERVER)("the database store on Postgres", () => {
@@ -218,6 +240,33 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
     }
   }, 60_000);
 
+  it("settles every call on a line that stopped carrying anything", async () => {
+    const to = new URL(await scratch());
+    const real = { port: Number(to.port || 5432), host: to.hostname };
+    let quiet = false;
+    const sockets: net.Socket[] = [];
+    const line = net.createServer((near) => {
+      const far = net.connect(real);
+      sockets.push(near, far);
+      near.on("data", (data) => void (quiet || far.write(data)));
+      far.on("data", (data) => void (quiet || near.write(data)));
+      for (const socket of [near, far]) socket.on("error", () => undefined);
+    });
+    await new Promise<void>((resolve) => line.listen(0, "127.0.0.1", resolve));
+    to.hostname = "127.0.0.1";
+    to.port = String((line.address() as net.AddressInfo).port);
+    const { db: far, pool } = createDb(to.href);
+    try {
+      await far.execute(sql`select 1`);
+      quiet = true;
+      await expect(createDbStore(far, { answerMs: 200 }).holds.active("g", "u")).rejects.toThrow("did not answer");
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await pool.end({ timeout: 0 });
+      line.close();
+    }
+  });
+
   it("gives one of many simultaneous taps the plan, and one the Undo", async () => {
     const guildId = await guild();
     for (let round = 0; round < 10; round++) {
@@ -231,6 +280,11 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
       const undos = await Promise.all(Array.from({ length: 8 }, (_, i) => store.actions.claimUndo(guildId, row, snowflake(i))));
       expect(undos.filter(Boolean)).toHaveLength(1);
       expect((await store.actions.get(guildId, row))?.undoneBy).toBe(undos.find(Boolean)!.undoneBy);
+
+      // one that didn't work is open to everyone again, and again only one gets it
+      await store.actions.finishUndo(guildId, row, false, "Discord said no");
+      const again = await Promise.all(Array.from({ length: 8 }, (_, i) => store.actions.claimUndo(guildId, row, snowflake(i))));
+      expect(again.filter(Boolean)).toHaveLength(1);
     }
   });
 
@@ -259,36 +313,20 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
     expect((await store.actions.get(a, row))?.undoState).toBe("running");
   });
 
-  it("leaves a step alone once it has ended, whatever finishes late", async () => {
+  it("finds a newer mass step by any of the thousands of ids it reached", async () => {
     const guildId = await guild();
-    const stuck = await store.actions.record(action(guildId));
-    await age(HOUR);
-    await store.actions.failInterrupted(new Date(Date.now() - 60_000));
-    const failed = await store.actions.get(guildId, stuck);
-    expect(failed).toMatchObject({ status: "failed", undoState: "none" });
-    await store.actions.finish(stuck, guildId, done({ undo: UNDO, createdIds: [TARGET], snapshot: { name: "general" } }));
-    expect(await store.actions.get(guildId, stuck)).toEqual(failed);
-  });
-
-  it("finishes only a running plan", async () => {
-    const guildId = await guild();
-    const [waiting, cancelled] = [await store.plans.create(plan(guildId)), await store.plans.create(plan(guildId, { id: "p2" }))];
-    await store.plans.cancel(cancelled.id, guildId, USER);
-    for (const { id } of [waiting, cancelled]) await store.plans.finish(id, guildId, "done", [{ step: 1, ok: true, line: "late", actionId: null }]);
-    expect(await store.plans.get(guildId, waiting.id)).toMatchObject({ status: "pending", results: [] });
-    expect(await store.plans.get(guildId, cancelled.id)).toMatchObject({ status: "cancelled", results: [] });
-  });
-
-  it("finishes only an Undo somebody claimed", async () => {
-    const guildId = await guild();
-    const row = await store.actions.record(action(guildId));
-    await store.actions.finish(row, guildId, done({ undo: UNDO }));
-    await store.actions.finishUndo(guildId, row, true, "nobody claimed it");
-    expect(await store.actions.get(guildId, row)).toMatchObject({ undoState: "available", undoneAt: null, undoNote: null });
-    await store.actions.claimUndo(guildId, row, USER);
-    await store.actions.finishUndo(guildId, row, false, "changed since");
-    await store.actions.finishUndo(guildId, row, true, "late");
-    expect(await store.actions.get(guildId, row)).toMatchObject({ undoState: "failed", undoNote: "changed since" });
+    const reached = Array.from({ length: 3000 }, (_, i) => snowflake(10_000 + i));
+    const first = await store.actions.record(action(guildId, { status: "done", targetIds: reached.slice(-1) }));
+    const mass = await store.actions.record(action(guildId, { targetIds: [TARGET, ...reached.slice(0, 19)] }));
+    await store.actions.progress(mass, guildId, reached);
+    await store.actions.finish(mass, guildId, done());
+    const touching = async (ids: readonly string[]) => (await store.actions.newerTouching(guildId, first, ids))?.id ?? null;
+    expect(await touching(reached.slice(-1))).toBe(mass);
+    expect(await touching([TARGET])).toBe(mass);
+    const others = Array.from({ length: 3000 }, (_, i) => snowflake(20_000 + i));
+    expect(await touching(others)).toBeNull();
+    expect(await touching([...others, reached[1500]!])).toBe(mass);
+    expect(await touching(['{"}', "a,b", "null"])).toBeNull();
   });
 
   it("starts the day at midnight UTC wherever the database is set to be", async () => {
@@ -307,59 +345,6 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
       expect(await today.turns.countToday(guildId, USER, "agent")).toEqual({ turns: 1, searchTurns: 1 });
       expect(await today.turns.guildToday(guildId)).toEqual({ costUsd: 0.5, webSearches: 1 });
     });
-  });
-
-  it("offers the Undo of a step recorded as done, until its deadline", async () => {
-    const guildId = await guild();
-    const [short, long] = [await store.actions.record(action(guildId, { status: "done", undo: { ...UNDO, ttlHours: 1 } })), await store.actions.record(action(guildId, { status: "done", undo: UNDO }))];
-    const unfinished = await store.actions.record(action(guildId, { undo: UNDO }));
-    const row = (await store.actions.get(guildId, short))!;
-    expect(row).toMatchObject({ status: "done", undoState: "available", undo: { ttlHours: 1 } });
-    expect(row.undoExpiresAt!.getTime() - row.createdAt.getTime()).toBe(HOUR);
-    expect(await store.actions.get(guildId, unfinished)).toMatchObject({ undoState: "none", undoExpiresAt: null });
-    const undoable = async () => (await store.actions.recent(guildId, { undoable: true, limit: 9 })).map((r) => r.id);
-    expect(await undoable()).toEqual([long, short]);
-    await age(2 * HOUR);
-    expect(await undoable()).toEqual([long]);
-  });
-
-  it("names nobody as the creator for a step that didn't work", async () => {
-    const guildId = await guild();
-    const row = await store.actions.record(action(guildId, { createdIds: [TARGET] }));
-    expect(await store.actions.creatorOf(guildId, TARGET)).toBeNull();
-    await store.actions.finish(row, guildId, done({ status: "failed", error: "x", createdIds: [TARGET] }));
-    expect(await store.actions.creatorOf(guildId, TARGET)).toBeNull();
-  });
-
-  it("assumes a turn cut off by a restart had read other people's and staff-only text", async () => {
-    const guildId = await guild();
-    await store.turns.start(turn(guildId));
-    await store.turns.start(turn(guildId, { id: "t2" }));
-    await store.turns.finish("t2", guildId, ended());
-    await age(HOUR);
-    expect(await store.turns.failInterrupted(new Date(Date.now() - 60_000))).toBe(1);
-    expect(await store.turns.get(guildId, "t1")).toMatchObject({ status: "failed", tainted: true, sensitive: true });
-    expect(await store.turns.get(guildId, "t2")).toMatchObject({ status: "answered", tainted: false, sensitive: false });
-  });
-
-  it("finds nothing for ids no row can have, and nothing touching no ids", async () => {
-    const guildId = await guild();
-    const made = await store.memories.add({ guildId, scope: "self", subjectId: USER, text: "likes tea", authorId: USER, audience: "public", originTainted: false, sourceMessageId: null });
-    await store.actions.record(action(guildId, { status: "done" }));
-    for (const id of [99_999_999_999, 2_147_483_648, 1.5, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(await store.actions.get(guildId, id)).toBeNull();
-      expect(await store.actions.claimUndo(guildId, id, USER)).toBeNull();
-      expect(await store.memories.remove(guildId, "self", USER, id)).toBeNull();
-      expect(await store.holds.lift(guildId, id, USER)).toBe(false);
-      await store.actions.finish(id, guildId, done());
-      await store.actions.progress(id, guildId, [TARGET]);
-      await store.actions.finishUndo(guildId, id, true, "x");
-      await store.memories.touch(guildId, [id]);
-    }
-    expect(await store.memories.list(guildId, "self", USER, { limit: 9 })).toMatchObject([{ id: made.id, lastUsedAt: null }]);
-    await store.memories.touch(guildId, [Number.NaN, made.id]);
-    expect((await store.memories.list(guildId, "self", USER, { limit: 9 }))[0]?.lastUsedAt).toBeInstanceOf(Date);
-    expect(await store.actions.newerTouching(guildId, 0, [])).toBeNull();
   });
 
   it("round-trips a 256 KB snapshot as JSON Postgres can read", async () => {
@@ -397,9 +382,14 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
       await store.plans.setCard(id, guildId, CHANNEL, CARD);
       expect(await store.plans.expireDue()).toEqual([]);
       expect(await store.plans.claim({ id, guildId, userId: USER, cardMessageId: CARD })).toMatchObject({ status: "running" });
+      const row = await store.actions.record(action(guildId, { status: "done", undo: UNDO }));
+      expect(await store.actions.claimUndo(guildId, row, USER)).toMatchObject({ undoState: "running" });
       expect(await store.plans.failInterrupted(startedAt)).toEqual([]);
+      expect(await store.actions.failInterrupted(startedAt)).toEqual({ actions: 0, undos: 0 });
       await age(2000);
       expect((await store.plans.failInterrupted(startedAt)).map((p) => p.id)).toEqual([id]);
+      expect(await store.actions.failInterrupted(startedAt)).toEqual({ actions: 0, undos: 1 });
+      expect(await store.actions.get(guildId, row)).toMatchObject({ undoState: "available", undoneBy: null, undoneAt: null });
       vi.useRealTimers();
     }
   });

@@ -11,6 +11,7 @@ import { checkPostText, commandFamily, requireMemberTarget } from "../../gate.js
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
 import { resolveMember, targetOf } from "../../resolve.js";
+import { quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, type FieldUndoData } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, Prepared, ToolContext } from "../../types.js";
 import { MEMBER_REF, MODES, caseLine, caseNote, caseNumberIn, caseReason, charge, cleanReason, freshMember, isServerOwner, legacy, memberStillHere, plural, stamp, undoData, undoneRow, withReason } from "./shared.js";
@@ -382,13 +383,13 @@ const setNickname: AgentTool<z.infer<typeof nicknameInput>, { member: string; ni
     const member = await resolveMember(ctx, input.member, { exact: true, allowSelf: true });
     if (member.id === ctx.member.id && isServerOwner(ctx)) throw new ToolRefusal("owner", "Discord doesn't let bots rename the server owner; change it in your server profile.");
     requireNicknameTarget(ctx, member);
-    const wanted = input.nickname.trim();
+    const wanted = input.nickname.replace(/\s+/g, " ").trim();
     if (wanted.length > NICK_MAX) throw new ToolRefusal("invalid", `Nicknames are ${NICK_MAX} characters at most.`);
     const nickname = wanted ? checkPostText(ctx, wanted) : null;
     if (member.nickname === nickname) throw new ToolRefusal("invalid", nickname === null ? `<@${member.id}> has no nickname.` : `<@${member.id}> is already called that.`);
     return {
       input: { member: member.id, nickname, before: member.nickname },
-      summary: nickname === null ? `reset the nickname of <@${member.id}>` : `rename <@${member.id}> to "${nickname}"`,
+      summary: nickname === null ? `reset the nickname of <@${member.id}>` : `rename <@${member.id}> to ${quoted(nickname)}`,
       risk: "low",
       targets: [targetOf(member)],
       effect: stepEffect({}),

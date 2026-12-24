@@ -1,0 +1,100 @@
+// Two ways to talk to ZARU's AI without its name in front (design.md §1.1): replying to one of its answers (N1), and
+// @ZARU in the middle of a sentence (N2). Everything else people write to each other, and every message that a prefix,
+// "zaru, …", the AI channel or the music channel already answers, passes by here unseen.
+import { Events, MessageReferenceType, MessageType, type Message } from "discord.js";
+import type { KnoxBoundEvent } from "../../../types.js";
+import type { KnoxClient } from "../../../client.js";
+import { agentReady, isQuestion, isThanks, knownAnswer, startAgentTurn, thumbsUp, type KnownAnswer } from "../../../lib/agent/entry.js";
+import { agentRuntime } from "../../../lib/agent/runtime.js";
+import { DEFAULT_PREFIX } from "../../../lib/prefix.js";
+import { prefixRouterTakes, replayedByCatchUp } from "../../../lib/prefix-message.js";
+import { extractInstruction } from "./assistant.js";
+import { logger } from "../../../logger.js";
+
+const HOUR = 3_600_000;
+/** how long the person who was answered can simply reply */
+const OWN_REPLY_MS = 24 * HOUR;
+/** and everyone else, when the reply is meant for ZARU */
+const OTHERS_REPLY_MS = 10 * 60_000;
+
+const ONLY_THE_BUTTON = "Words don't approve anything: only the **Approve** button on the card does.";
+/** "approved", "haan kar do", "ok": said to a card that waits for its button */
+const YES_WORDS = new Set("yes yeah yep yup y ok okay haan han ha sure approve approved confirm confirmed go ahead do it kar karo kardo krdo de chalao pls please zaru bhai bro yaar".split(" "));
+const saysYes = (text: string): boolean => {
+  const words = text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return isThanks(text) || (words.length > 0 && words.every((word) => YES_WORDS.has(word)));
+};
+
+/** the message this one replies to, when ZARU wrote it */
+function repliedToZaru(message: Message, botId: string): string | null {
+  const ref = message.reference;
+  if (message.type !== MessageType.Reply || !ref?.messageId || ref.type === MessageReferenceType.Forward || ref.channelId !== message.channelId) return null;
+  const author = message.channel.messages.cache.get(ref.messageId)?.author?.id ?? message.mentions.repliedUser?.id;
+  return author === botId ? ref.messageId : null;
+}
+
+/** null: not an AI answer, so cards, logs, level-ups and other posts of ZARU's never start a turn */
+async function answerIn(guildId: string, messageId: string): Promise<KnownAnswer | null> {
+  const known = knownAnswer(messageId);
+  if (known) return known.guildId === guildId ? known : null;
+  const row = await agentRuntime()?.store.turns.byMessage(guildId, messageId);
+  return row ? { turnId: row.id, guildId, userId: row.userId, at: row.createdAt.getTime() + (row.ms ?? 0) } : null;
+}
+
+/** the message still carries an [Approve] button */
+function waitsForApproval(message: Message | undefined): boolean {
+  return !!message?.components.some((row) => "components" in row && row.components.some((c) => "customId" in c && c.customId?.startsWith("knox:ai:ok:")));
+}
+
+const onlyGif = (text: string): boolean => /^https?:\/\/(?:(?:www\.)?tenor\.com|(?:media\.)?giphy\.com|klipy\.com)\/\S+$/i.test(text);
+
+export const agentContinueEvent: KnoxBoundEvent = {
+  name: Events.MessageCreate,
+  async execute(...args: unknown[]) {
+    const message = args[0] as Message;
+    if (!agentReady() || !message.guild || !message.member || message.author.bot || message.webhookId || message.system) return;
+    const client = message.client as KnoxClient;
+    const botId = client.user?.id;
+    if (!botId) return;
+    // a reply pings its author through repliedUser: only a mention that was typed counts
+    const mention = new RegExp(`<@!?${botId}>`, "g");
+    const mentioned = mention.test(message.content);
+    const repliedId = repliedToZaru(message, botId);
+    if ((!mentioned && !repliedId) || replayedByCatchUp(message.id)) return;
+
+    const { guild, channel } = message;
+    const { settings } = await client.guildConfig.get(guild.id);
+    if (!settings.moduleFlags.admin) return;
+    if (settings.moduleFlags.community && message.channelId === settings.features.aiChatChannelId) return;
+    // there a sentence is a song to play (modules/music/events/requests.ts), unless it begins with ZARU's name
+    if (settings.moduleFlags.music && message.channelId === settings.features.musicChannelId) return;
+    if (prefixRouterTakes(message.content, settings.features.commandPrefix || DEFAULT_PREFIX, client) || extractInstruction(message.content, botId)) return;
+
+    const words = message.content.replace(mention, "ZARU").trim();
+    // a sticker answers like an emoji does; anything else without words needs a picture to be a question
+    const sticker = !words && message.stickers.size > 0;
+    if (!words && !sticker && !message.attachments.size) return;
+    const start = async (entry: "reply" | "mention") => {
+      await startAgentTurn({ client, source: { kind: "message", message }, text: words || "what is this?", entry, private: false });
+    };
+
+    const answer = repliedId ? await answerIn(guild.id, repliedId).catch((err: unknown) => void logger.warn({ err, guildId: guild.id }, "could not look up which answer a reply belongs to")) : null;
+    if (answer) {
+      const own = answer.userId === message.author.id;
+      const age = message.createdTimestamp - answer.at;
+      const named = mentioned || /\bzaru\b/i.test(words);
+      const card = waitsForApproval(channel.messages.cache.get(repliedId!));
+      if (card && saysYes(words)) {
+        if (own) await message.reply({ content: ONLY_THE_BUTTON, allowedMentions: { parse: [], repliedUser: false } }).catch(() => undefined);
+        return;
+      }
+      const thanks = isThanks(words) || onlyGif(words) || sticker;
+      if (thanks) {
+        if (own || named) await thumbsUp(message);
+        return;
+      }
+      if (own ? age <= OWN_REPLY_MS : !card && age <= OTHERS_REPLY_MS && (named || isQuestion(words))) return start("reply");
+    }
+    if (mentioned) await start("mention");
+  },
+};

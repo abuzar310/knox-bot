@@ -6,7 +6,7 @@ import { createRegistry, jsonRoundTripProblems } from "../../../registry.js";
 import { setAgentRuntime } from "../../../runtime.js";
 import { executeStep, prepareCall, prepareUndoStep } from "../../../step.js";
 import { baseFor, contextFor, createWorld, discordError, nextId, type ContextOptions, type World } from "../../../testing/fakes.js";
-import type { AnyAgentTool, AttachmentRef, JsonObject, JsonValue, Prepared } from "../../../types.js";
+import type { AnyAgentTool, AttachmentRef, JsonObject, Prepared } from "../../../types.js";
 import { CONTENT_TOOLS } from "../index.js";
 
 type Raw = Record<string, any>;
@@ -132,13 +132,14 @@ export async function refusal(w: World, name: string, member: GuildMember, input
   return result.error;
 }
 
-/** prepares and runs it, as after an immediate call or a tap on Approve */
-export async function perform(w: World, name: string, member: GuildMember, input: JsonObject, opts: ContextOptions = {}) {
+/** prepares and runs it, as after an immediate call or a tap on Approve; `meanwhile` is what happened between the two */
+export async function perform(w: World, name: string, member: GuildMember, input: JsonObject, opts: ContextOptions = {}, meanwhile?: () => void) {
   const ctx = await contextFor(w, member, opts);
   const tool = toolNamed(name);
   const result = await prepareCall(tool, input, ctx);
   if (!result.ok) throw new Error(`${name} was refused: ${result.error}`);
   const { prepared, rawInput } = result;
+  meanwhile?.();
   const done = await executeStep({ tool, rawInput, prepared, ctx, requesterId: member.id, queuedRisk: prepared.risk });
   const row = done.executed.actionId === null ? null : await w.store.actions.get(w.guild.id, done.executed.actionId);
   return { prepared, ctx, row, ...done };
@@ -157,9 +158,9 @@ export async function takeBack(w: World, actionId: number, presser: GuildMember)
   if (!reverse.ok) throw new Error(`the undo was refused: ${reverse.error}`);
   const problems = jsonRoundTripProblems(reverse.prepared as unknown);
   if (problems.length) throw new Error(`the undo isn't JSON: ${problems.join(", ")}`);
-  const claimed = await w.store.actions.claimUndo(w.guild.id, actionId, presser.id);
-  const data = claimed!.undo!.data as JsonValue;
-  const done = await executeStep({ tool: reverse.tool, rawInput: null, prepared: reverse.prepared, ctx: reverse.ctx, requesterId: presser.id, queuedRisk: reverse.prepared.risk, undo: { actionId, data } });
-  await w.store.actions.finishUndo(w.guild.id, actionId, done.executed.ok, done.executed.line);
+  // the step takes the Undo itself and reads what to put back from the action's row
+  const done = await executeStep({ tool: reverse.tool, rawInput: null, prepared: reverse.prepared, ctx: reverse.ctx, requesterId: presser.id, queuedRisk: reverse.prepared.risk, undo: { actionId, data: null, claim: true } });
+  const state = (await w.store.actions.get(w.guild.id, actionId))!.undoState;
+  if (state !== (done.executed.ok ? "done" : "available")) throw new Error(`the undo ${done.executed.ok ? "worked" : "failed"}, but its action says "${state}": ${done.executed.line}`);
   return { prepared: reverse.prepared, ...done };
 }

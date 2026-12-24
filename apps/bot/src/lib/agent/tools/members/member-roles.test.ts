@@ -53,6 +53,18 @@ describe("member_role", () => {
     expect((await w.prepare("member_role", change(w.members.member, powerful), w.members.admin)).prepared).toMatchObject({ risk: "confirm", effect: { grants: true } });
   });
 
+  it("Approve refuses when the role opens something else by then, also where the lines look the same", async () => {
+    const helper = w.home.addRole({ name: "Helper", position: 3, perms: ["ManageMessages"] });
+    const step = await w.prepare("member_role", change(w.members.member, helper), w.members.admin);
+    w.home.setOverwrites(w.channels.voice.id, [{ id: helper.id, deny: ["ManageMessages"] }]);
+    w.home.addChannel({ name: "another" });
+    expect((await w.prepare("member_role", change(w.members.member, helper), w.members.admin)).prepared.effect!.access).toEqual(step.prepared.effect!.access);
+    const ran = await w.approve(step);
+    expect(ran.ok).toBe(false);
+    expect(ran.line).toContain("isn't what the card showed");
+    expect(has(w.members.member, helper)).toBe(false);
+  });
+
   it("taking a role is a punishment on a card; the Undo gives it back at once unless it is powerful", async () => {
     const ran = await w.run("member_role", change(w.members.vip, w.roles.vip, "remove"), w.members.admin);
     expect(ran.ok).toBe(true);
@@ -84,6 +96,8 @@ describe("member_role", () => {
     expect(await w.refusalCode("member_role", change(w.members.member, cage), w.members.admin)).toBe("protected");
     markQuarantined(w.guild.id, w.members.member.id, true);
     expect(await w.refusalCode("member_role", change(w.members.member, w.roles.vip), w.members.admin)).toBe("protected");
+    // their own roles are kept for them: "doesn't have it" would be wrong, as it comes back
+    expect(await w.refusal("member_role", change(w.members.member, w.roles.vip, "remove"), w.members.admin)).toContain("Release them first");
   });
 
   it("the Undo is refused when someone changed it since", async () => {
@@ -115,6 +129,13 @@ describe("temp_role", () => {
     expect(w.tables.rows(tempRoles)).toEqual([]);
   });
 
+  it("says what the role lets them do", async () => {
+    w.home.setPerms(w.roles.vip.id, ["AttachFiles"]);
+    const { effect } = (await w.prepare("temp_role", temp(w.roles.vip), w.members.admin)).prepared;
+    expect(effect).toMatchObject({ grants: false, gains: expect.stringMatching(/^.+$/) });
+    expect(effect!.access[0]).toBe(`${at(w.members.member)} gain Attach Files server-wide`);
+  });
+
   it("giving it again moves the end; the Undo puts the first end back", async () => {
     await w.run("temp_role", temp(w.roles.vip, 1), w.members.mod);
     const first = w.tables.rows(tempRoles)[0]!.expiresAt.getTime();
@@ -138,6 +159,14 @@ describe("temp_role", () => {
     const ran = await w.run("temp_role", temp(w.roles.vip), w.members.mod);
     w.tables.rows(tempRoles)[0]!.expiresAt = new Date(Date.now() + 9 * 86_400_000);
     expect(await w.undoRefusal(ran, w.members.mod)).toContain("Changed since");
+  });
+
+  it("taking the role away ends its timer, so one given for good later stays", async () => {
+    await w.run("temp_role", temp(w.roles.vip), w.members.mod);
+    const ran = await w.run("member_role", { member: at(w.members.member), role: role(w.roles.vip), action: "remove", reason: "" }, w.members.admin);
+    expect(ran.ok).toBe(true);
+    expect(has(w.members.member, w.roles.vip)).toBe(false);
+    expect(w.tables.rows(tempRoles)).toEqual([]);
   });
 
   it("leaves no timer behind when Discord refuses the role", async () => {

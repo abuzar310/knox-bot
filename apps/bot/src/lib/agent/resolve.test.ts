@@ -5,6 +5,7 @@ import {
   canRead,
   canView,
   channelKind,
+  isCaseOrLogEmbed,
   isFresh,
   isZaruCard,
   parsePendingTargetId,
@@ -79,7 +80,25 @@ describe("resolveMember", () => {
     expect((await resolveMember(ctx, `<@${real.id}>`)).id).toBe(real.id);
   });
 
+  it("finds a namesake Discord's search doesn't show: a display name, or letters that only look the same", async () => {
+    for (const spec of [{ username: "x1", globalName: "Plain" }, { username: "x2", nick: "Pláin" }]) {
+      w = createWorld();
+      ctx = await contextFor(w, w.members.mod);
+      w.home.addMember(spec, { cached: false });
+      // as documented: usernames and nicknames that start with the text
+      w.rest.on("GET", /\/members\/search$/, () => []);
+      await refused(() => resolveMember(ctx, "Plain"), "ambiguous", /2 members/);
+    }
+  });
+
+  it("an id Discord didn't answer about isn't called a non-member", async () => {
+    const hidden = w.home.addMember({ username: "quietone" }, { cached: false });
+    w.rest.fail("GET", /\/members\/\d+$/, 50001);
+    await refused(() => resolveMember(ctx, hidden.id), "not_found", /couldn't check/);
+  });
+
   it("refuses a name it couldn't check, except for a lookup", async () => {
+    w.rest.fail("GET", /\/members$/, 50001);
     w.home.addMember({ username: "quietone" }, { cached: false });
     w.rest.on("GET", /\/members\/search$/, () => Array.from({ length: 100 }, (_, i) => ({ ...w.home.raw.members.get(w.members.member.id), user: { ...w.home.raw.members.get(w.members.member.id)!.user, id: snowflake(i + 1), username: `plainuser${i}` } })));
     const full = await refused(() => resolveMember(ctx, "plainuser"), "ambiguous", /couldn't check who else has that name; use a mention or an id/);
@@ -87,7 +106,7 @@ describe("resolveMember", () => {
     w = createWorld();
     ctx = await contextFor(w, w.members.mod);
     w.home.addMember({ username: "quietone" }, { cached: false });
-    w.rest.fail("GET", /\/members\/search$/, 50001);
+    w.rest.fail("GET", /\/members(?:\/search)?$/, 50001);
     await refused(() => resolveMember(ctx, "plainuser"), "ambiguous", /couldn't check/);
     expect((await resolveMember(ctx, "plainuser", { exact: false })).id).toBe(w.members.member.id);
   });
@@ -391,6 +410,12 @@ describe("ZARU's own posts", () => {
     expect(await zaruPostRefusal(ctx, card)).toMatch(/cards or panels/);
     expect(await zaruPostRefusal(ctx, await own(w.channels.log.id))).toMatch(/log channels/);
     expect(await zaruPostRefusal(ctx, await own(undefined, { embeds: [{ type: "rich", title: "Ban", fields: [{ name: "Case", value: "#3" }] }] }))).toMatch(/case or log/);
+  });
+
+  it("tells a case or log post from any other embed", async () => {
+    const isLog = async (embed: object) => (await own(undefined, { embeds: [{ type: "rich", ...embed }] })).embeds.some(isCaseOrLogEmbed);
+    for (const embed of [{ fields: [{ name: "Moderator", value: "x" }] }, { footer: { text: "Case #12" } }, { title: "ZARU AI · 2 steps" }]) expect(await isLog(embed), JSON.stringify(embed)).toBe(true);
+    for (const embed of [{ title: "Rules" }, { title: "Just in case", footer: { text: "in any case" } }]) expect(await isLog(embed), JSON.stringify(embed)).toBe(false);
   });
 });
 

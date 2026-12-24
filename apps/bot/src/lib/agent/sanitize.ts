@@ -4,7 +4,7 @@
 // breaks links so they can't be fetched or clicked, and wraps the result in a nonce-tagged <untrusted> block.
 import { randomBytes } from "node:crypto";
 import { escapeMarkdown, type GuildMember } from "discord.js";
-import type { UntrustedText } from "./types.js";
+import type { UntrustedSource, UntrustedText } from "./types.js";
 
 /** the most a cleaned text keeps by default (the asker's request is cut here too) */
 export const CLEAN_MAX = 4_000;
@@ -52,6 +52,14 @@ const DOUBLE_QUOTES = /["“”„‟]/g;
 export function oneLine(text: string, max = 100): string {
   const line = stripTrustedTags(cleanText(text, max * 4)).replace(/\s+/g, " ").trim();
   return cut(line.replace(MARKUP_OPEN, "‹").replace(DOUBLE_QUOTES, "'").replace(/·/g, "-"), max);
+}
+
+/**
+ * A name or text someone typed, in quotes on one line of a summary: `rename <#1> to ${quoted(name)}`. Quote marks in it
+ * become ', so where the typed part ends is never in doubt, also after the summary itself is cut
+ */
+export function quoted(text: string, max = 100): string {
+  return `"${cut(String(text ?? "").replace(DOUBLE_QUOTES, "'").replace(/\s+/g, " ").trim(), max)}"`;
 }
 
 /** a human-facing label: cleanText, one line, escapeMarkdown, no links, ≤ max (100) */
@@ -168,7 +176,7 @@ function attribute(value: string): string {
 }
 
 /** <untrusted n="nonce" source=… author_id=…>cleaned, tag-stripped, URL-defanged text</untrusted n="nonce"> */
-export function untrustedBlock(u: UntrustedText, nonce: string): string {
+export function untrustedBlock(u: Omit<UntrustedText, "source"> & { source: UntrustedSource }, nonce: string): string {
   const attrs = [`n="${attribute(nonce)}"`, `source="${attribute(u.source)}"`];
   if (u.authorId && SNOWFLAKE.test(u.authorId)) attrs.push(`author_id="${u.authorId}"`);
   if (u.channelId && SNOWFLAKE.test(u.channelId)) attrs.push(`channel_id="${u.channelId}"`);

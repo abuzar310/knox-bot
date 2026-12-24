@@ -105,6 +105,10 @@ describe("read_messages", () => {
     world.home.addMessage(world.channels.general.id, { authorId: "700000000000000001", content: "beep", webhookId: "700000000000000001", at: Date.now() - MINUTE });
     const outcome = await callAs(world, world.members.member, "read_messages", { ...read, limit: 1 });
     expect(untrustedText(outcome)).toContain("(a webhook, not a member)");
+    // a bot's answer to a command comes through a webhook with the bot's own id: no webhook to people
+    const bot = world.members.bot.id;
+    world.rest.on("GET", /\/messages$/, () => [{ id: snowflake(1, Date.now() - MINUTE), channel_id: world.channels.general.id, type: 0, author: { id: bot, username: "otherbot", discriminator: "0", avatar: null, bot: true }, content: "boop", timestamp: new Date().toISOString(), edited_timestamp: null, attachments: [], embeds: [], mentions: [], mention_roles: [], webhook_id: bot, application_id: bot }]);
+    expect(untrustedText(await callAs(world, world.members.mod, "read_messages", read))).not.toContain("(a webhook, not a member)");
   });
 });
 
@@ -138,7 +142,9 @@ describe("search_messages", () => {
     expect(outcome.data).toMatchObject({ count: 1, total: null });
     expect(everything(outcome)).not.toMatch(/secret walnut|doom walnut/);
     expect(everything(outcome)).not.toContain(world.places.whisper.id);
-    expect(everything(outcome)).not.toContain("40");
+    // the number itself appears nowhere; ids and times are left out of the check, since a random one may hold "40"
+    expect(Object.values(outcome.data as object)).not.toContain(40);
+    expect(outcome.summary).not.toMatch(/\b40\b|in all/);
   });
 
   it("drops them for the owner's private threads only when even the owner can't open them", async () => {
@@ -160,6 +166,20 @@ describe("search_messages", () => {
     expect(searches()[1]!.query!.getAll("has")).toEqual(["image"]);
   });
 
+  it("asks for age-restricted results in a thread of an age-restricted channel too", async () => {
+    answer();
+    (world.channels.general as { nsfw?: boolean }).nsfw = true;
+    await callAs(world, world.members.mod, "search_messages", { ...search, channel: `<#${world.threads.open.id}>` });
+    expect(searches()[0]!.query!.get("include_nsfw")).toBe("true");
+  });
+
+  it("never calls the count final while Discord has more pages", async () => {
+    answer(hit(world.channels.general.id, "read https://discord.com/terms", 4));
+    const outcome = await callAs(world, world.members.mod, "search_messages", { ...search, query: "", channel: "general", has: "invite" });
+    expect(outcome.data).toMatchObject({ count: 0, total: null, truncated: true });
+    expect(outcome.summary).toContain("There may be older ones.");
+  });
+
   it("falls back on a 202 to the last hundred messages of the named channel, or of here", async () => {
     world.rest.on("GET", /messages\/search$/, () => ({ code: 110000, message: "Index not yet available", documents_indexed: 0, retry_after: 60 }));
     world.home.addMessage(world.channels.staff.id, { authorId: world.members.mod2.id, content: "walnut plans", at: Date.now() - MINUTE });
@@ -179,7 +199,7 @@ describe("search_messages", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       let tries = 0;
-      world.rest.on("GET", /messages\/search$/, () => (++tries === 1 ? { code: 110000, retry_after: 1 } : { total_results: 1, messages: [[hit(world.channels.general.id, "a late walnut", 5)]] }));
+      world.rest.on("GET", /messages\/search$/, () => (++tries === 1 ? { code: 110000, retry_after: 0 } : { total_results: 1, messages: [[hit(world.channels.general.id, "a late walnut", 5)]] }));
       const pending = callAs(world, world.members.mod, "search_messages", search);
       await vi.advanceTimersByTimeAsync(3000);
       expect((await pending).data).toMatchObject({ count: 1, total: 1, truncated: false, fallbackScan: false });

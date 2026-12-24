@@ -9,12 +9,14 @@ import { canPingRole, checkPostText, mentionsFor, requireChannelPerms } from "..
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
 import { channelKind, pendingTarget, resolveChannel, resolveMessage } from "../../resolve.js";
-import { label } from "../../sanitize.js";
+import { label, quoted } from "../../sanitize.js";
 import type { AgentTool, AttachmentRef, PermissionKey, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
 import { P, POST_KINDS, boundTextChannel, placeTarget, plural, postUndo, preparePostUndo, runPostUndo, type TextChannelLike } from "./shared.js";
 
 /** what a bot may upload without boosts */
 export const MAX_POST_IMAGE_BYTES = 10 * 1024 * 1024;
+/** Discord takes 25 MiB per request, the text around the files included */
+const MAX_POST_BYTES = 24 * 1024 * 1024;
 const MAX_FILES = 10;
 const MAX_TEXT = 2_000;
 const MAX_EMBED = 6_000;
@@ -30,7 +32,7 @@ type Place = { channel: TextChannelLike; target: TargetRef; where: string } | { 
 function pendingPlace(ctx: ToolContext, ref: string): Place | null {
   const name = ref.trim().replace(/^#/, "");
   for (const kind of ["channel", "thread"] as const) {
-    if (name && ctx.created.get(kind, name) === "pending") return { channel: null, target: pendingTarget(kind, name), where: `#${label(name, 60)} (made by an earlier step)` };
+    if (name && ctx.created.get(kind, name) === "pending") return { channel: null, target: pendingTarget(kind, name), where: `${quoted(`#${name}`, 60)} (made by an earlier step)` };
   }
   return null;
 }
@@ -46,9 +48,10 @@ function placedAt(ctx: ToolContext, ref: string, channel: GuildBasedChannel): Ta
   return { kind: channel.isThread() ? "thread" : "channel", id: channel.id, label: label(`#${channel.name}`, 60), channelId: channel.id };
 }
 
-/** threads have their own send permission */
+/** threads have their own send permission, and a locked one is for those who manage threads */
 function inPlace(channel: GuildBasedChannel, perms: readonly PermissionKey[]): PermissionKey[] {
-  return perms.map((perm) => (perm === "SendMessages" && channel.isThread() ? "SendMessagesInThreads" : perm));
+  const there = perms.map((perm) => (perm === "SendMessages" && channel.isThread() ? "SendMessagesInThreads" : perm));
+  return channel.isThread() && channel.locked ? [...there, "ManageThreads"] : there;
 }
 
 async function postPlace(ctx: ToolContext, ref: string, perms: readonly PermissionKey[], botOnly: readonly PermissionKey[] = []): Promise<Place> {
@@ -141,7 +144,9 @@ export const sendMessage: AgentTool<SendMessageInput, SendMessagePlan> = {
   status: () => "Posting a message",
   async prepare(input, ctx) {
     const images: string[] = [];
-    for (const image of ownImages(ctx)) images.push(String((await assetFromTurn(ctx, image.url, MAX_POST_IMAGE_BYTES)).attachment));
+    const own = ownImages(ctx);
+    if (own.reduce((sum, image) => sum + image.size, 0) > MAX_POST_BYTES) throw new ToolRefusal("invalid", "Those pictures are over 24 MB together, more than Discord takes in one message.");
+    for (const image of own) images.push(String((await assetFromTurn(ctx, image.url, MAX_POST_IMAGE_BYTES)).attachment));
     if (!input.text.trim() && !images.length) throw new ToolRefusal("invalid", "There's nothing to post: give the text, or attach an image.");
     const text = input.text.trim() ? checkPostText(ctx, input.text) : "";
     const place = await postPlace(ctx, input.channel, images.length ? ["SendMessages", "AttachFiles"] : ["SendMessages"]);

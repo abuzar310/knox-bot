@@ -1,9 +1,9 @@
-import { ButtonStyle, type EmbedBuilder, type Message } from "discord.js";
+import { ButtonStyle, Embed, type EmbedBuilder, type Message } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stepEffect } from "../policy.js";
 import { createWorld, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlannedStep, PlanRecord, Prepared } from "../types.js";
-import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, progressCard, resultCard, rowsOf, safeLine, showButton, undoButton, withNote, withPlanCard, withUndone } from "./cards.js";
+import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, progressCard, resultCard, rowsOf, safeLine, showButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
 const ASKER = "500000000000000001";
@@ -66,6 +66,19 @@ describe("plain text", () => {
     const cut = cutLine("||one|| ||two three four||", 18);
     expect((cut.match(/\|\|/g) ?? []).length % 2).toBe(0);
     expect(cut.length).toBeLessThanOrEqual(18);
+  });
+  it("closes a quote it cut, and leaves a lone quote mark alone", () => {
+    const text = 'rename the role "Night Shift Crew" to "Early Birds"';
+    for (let max = 8; max <= text.length; max++) {
+      const cut = cutLine(text, max);
+      expect((cut.match(/"/g) ?? []).length % 2).toBe(0);
+      expect(cut.length).toBeLessThanOrEqual(max);
+    }
+    expect(cutLine(text, 28)).toBe('rename the role "Night S"…');
+    expect(cutLine(text, text.length)).toBe(text);
+    expect(cutLine('a 5" pipe and more words', 14)).toBe('a 5" pipe…');
+    // quotes and spoilers together still fit
+    expect(cutLine('||"one two three four five"||', 16)).toBe('||"one two t"||…');
   });
 });
 
@@ -215,7 +228,7 @@ describe("the Done block", () => {
     const block = doneBlock([ran(1), ran(2, { ok: false, line: "❌ s2: no" })], { turnId: "turn1" })!;
     expect(block.embed.data).toMatchObject({ title: "Done, except for some", description: "1. ✅ did 1\n2. ❌ s2: no" });
     expect(block.buttons).toEqual([]);
-    const one = doneBlock([{ ...ran(1, { undoable: true }), access: ["@everyone can no longer speak"] }], { turnId: "turn1" })!;
+    const one = doneBlock([ran(1, { undoable: true, access: ["@everyone can no longer speak"] })], { turnId: "turn1" })!;
     expect(one.embed.data).toMatchObject({ title: "Done", description: "✅ did 1\n   ↳ @everyone can no longer speak" });
     expect(one.buttons.map((b) => (b.toJSON() as { custom_id: string }).custom_id)).toEqual(["knox:ai:undo:t:turn1"]);
     expect(doneBlock([], { turnId: "turn1" })).toBeNull();
@@ -254,6 +267,19 @@ describe("editing a posted card", () => {
     expect(patch.embeds[1]!.data.description).toBe(`✅ did it · ↩️ undone by <@${THEM}>`);
     expect(patch.embeds[0]!.data.description).not.toContain("undone by");
     expect(ids(patch)).toEqual([...approveButtons(p.id).map((b) => (b.toJSON() as { custom_id: string }).custom_id), "knox:ai:show:turn1"]);
+  });
+
+  it("leaves out the link previews Discord added", () => {
+    (message.embeds as unknown[]).push(Reflect.construct(Embed, [{ type: "article", title: "a preview", url: "https://example.org" }]));
+    const patches = [withPlanCard(message, p.id, closedCard(p.id, "Cancelled.")), withUndone(message, { turnId: "turn1" }, new Set([1]), THEM, false), withoutButtons(message, []), withNote(message, "note")];
+    for (const patch of patches) expect(patch.embeds).toHaveLength(2);
+  });
+
+  it("stays within Discord's 6,000 characters with every line marked undone", () => {
+    const steps = Array.from({ length: 12 }, (_, i) => ({ step: i + 1, tool: "t", summary: "s", ok: true, line: `✅ ${"x".repeat(130)}`, actionId: i + 1, undoable: true }));
+    const marked = markUndone(doneBlock(steps, { turnId: "t" })!.embed.data.description!, new Set(steps.map((s) => s.step)), THEM);
+    // beside the fullest card there can be
+    expect(marked.length + "Done".length + 4_096 + CARD_TITLE.length + 40).toBeLessThanOrEqual(6_000);
   });
 
   it("adds a note to an alert and takes its button away", async () => {

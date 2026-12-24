@@ -1,16 +1,18 @@
 // What the member, channel and role tools share (design.md §2.3, §2.4): the asker's reason, velocity charges, the
 // log-channel refusal, the bridge to today's executors, exact overwrite writes and the checks every Undo starts with.
+import { createHash } from "node:crypto";
 import { OverwriteType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type NonThreadGuildBasedChannel, type Role } from "discord.js";
 import type { ZodType } from "zod";
 import { hasMinRank } from "@knox/shared";
 import type { PermissionRoleRow } from "../../../../types.js";
 import type { Action } from "../../../assistant/actions.js";
 import { runLegacyAction } from "../../../assistant/execute.js";
+import { quarantineRoleOf } from "../../../role-guard.js";
 import { accessDataOf, memberPermissionsIn, rolesPermissionsIn, type AccessData, type AccessEdit } from "../../access-diff.js";
 import { ToolRefusal } from "../../errors.js";
 import { DANGEROUS_PERMS, contextConfig, grantsDanger } from "../../gate.js";
 import { bitsOf } from "../../perm-words.js";
-import { zaruLogChannelIds } from "../../policy.js";
+import { logChannelReached } from "../../policy.js";
 import { discordCode, isFresh, resolveRole } from "../../resolve.js";
 import { cut, label, oneLine } from "../../sanitize.js";
 import { restoreOverwrites, snapshotOverwrites, type OverwriteSnapshot } from "../../undo-kit.js";
@@ -78,22 +80,9 @@ export function requireSeenId(ctx: ToolContext, id: string): void {
 
 // ───────────────────────────────────────────────────────────── channels ZARU logs to
 
-/** the log channel this change would reach: the channel, the one its thread is in, a thread of it, or (for a category) a channel that follows it */
-export function logChannelIn(ctx: ToolContext, channel: GuildBasedChannel): string | null {
-  const logs = zaruLogChannelIds(ctx.settings);
-  if (logs.has(channel.id)) return channel.id;
-  if (channel.isThread()) return channel.parentId && logs.has(channel.parentId) ? channel.parentId : null;
-  for (const id of logs) {
-    const log = ctx.guild.channels.cache.get(id);
-    if (!log || log.parentId !== channel.id) continue;
-    if (log.isThread() || log.permissionsLocked) return id;
-  }
-  return null;
-}
-
 /** no AI tool deletes, purges, locks, syncs or edits the overwrites of a channel ZARU logs to, whoever asks (RA4) */
 export function refuseLogChannel(ctx: ToolContext, channel: GuildBasedChannel): void {
-  const hit = logChannelIn(ctx, channel);
+  const hit = logChannelReached(channel, ctx.settings);
   if (!hit) return;
   const what = hit === channel.id ? `<#${hit}> is a channel ZARU logs to` : `that would change <#${hit}>, a channel ZARU logs to`;
   throw new ToolRefusal("protected", `${what[0]!.toUpperCase()}${what.slice(1)}, so the AI leaves it alone. Point that log somewhere else first.`);
@@ -146,6 +135,11 @@ export async function untilSeen(seen: () => boolean, ms = 2_000): Promise<void> 
   for (const end = Date.now() + ms; !seen() && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 50));
 }
 
+/** the Quarantined role opens nothing, or a quarantine stops working */
+export function refuseOpeningQuarantine(ctx: ToolContext, roleId: string): void {
+  if (quarantineRoleOf(ctx.guild.id) === roleId) throw new ToolRefusal("protected", "That's the Quarantined role: it gives nothing, or quarantine stops working.");
+}
+
 /** what an entry gives compared with the live one: the permissions it newly allows, and the denies it lifts */
 export function given(channel: AreaChannel, entry: OverwriteSnapshot): { allowed: bigint; lifted: bigint } {
   const live = channel.permissionOverwrites.cache.get(entry.id);
@@ -167,6 +161,8 @@ function dataAfter(ctx: ToolContext, channel: AreaChannel, entries: readonly Ove
 
 /** what ZARU needs in a channel for the next overwrite write there */
 const TO_WRITE = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ManageRoles;
+/** in a voice or stage channel nothing else works without Connect */
+const toWriteIn = (channel: AreaChannel): bigint => (channel.isVoiceBased() ? TO_WRITE | PermissionFlagsBits.Connect : TO_WRITE);
 
 /**
  * The order these entries are written in. Each is a request of its own, and Discord refuses the next one once ZARU
@@ -178,10 +174,11 @@ export function inSafeOrder(ctx: ToolContext, channel: AreaChannel, entries: rea
   const left = [...entries].sort((a, b) => Number(a.id === ctx.me.id) - Number(b.id === ctx.me.id));
   const data = accessDataOf(ctx.guild, rowsOf(ctx));
   const { overwrites } = data.channels.get(channel.id)!;
+  const needs = toWriteIn(channel);
   const canGoOn = (entry: OverwriteSnapshot): boolean => {
     const was = overwrites.get(entry.id);
     applyEntry(data, channel.id, entry);
-    const can = (memberPermissionsIn(data, ctx.me.id, channel.id) & TO_WRITE) === TO_WRITE;
+    const can = (memberPermissionsIn(data, ctx.me.id, channel.id) & needs) === needs;
     if (was) overwrites.set(entry.id, was);
     else overwrites.delete(entry.id);
     return can;
@@ -189,7 +186,7 @@ export function inSafeOrder(ctx: ToolContext, channel: AreaChannel, entries: rea
   const ordered: OverwriteSnapshot[] = [];
   while (left.length) {
     const next = left.findIndex(canGoOn);
-    if (next < 0) throw new ToolRefusal("bot_permission", `ZARU would lose its own access to <#${channel.id}> that way, so I left it alone. Give ZARU's role **View Channel** and **Manage Roles** there first.`);
+    if (next < 0) throw new ToolRefusal("bot_permission", `ZARU would lose its own access to <#${channel.id}> that way, so I left it alone. Give ZARU's role **View Channel**${channel.isVoiceBased() ? ", **Connect**" : ""} and **Manage Roles** there first.`);
     const entry = left.splice(next, 1)[0]!;
     applyEntry(data, channel.id, entry);
     ordered.push(entry);
@@ -197,8 +194,21 @@ export function inSafeOrder(ctx: ToolContext, channel: AreaChannel, entries: rea
   return ordered;
 }
 
-/** writes these entries exactly, in an order ZARU can finish */
+/**
+ * Reads the channel from Discord again right before a write. The step was worked out from the overwrites ZARU knew; when
+ * someone just changed one of these (or any, without ids), it says so before anything is written.
+ */
+export async function requireUnchanged(ctx: ToolContext, channel: AreaChannel, ids?: readonly string[]): Promise<void> {
+  const known = snapshotOverwrites(channel, ids);
+  // the answer brings this same channel in ZARU's own list up to date
+  await ctx.guild.channels.fetch(channel.id, { force: true });
+  const more = !ids && channel.permissionOverwrites.cache.some((ow) => !known.some((e) => e.id === ow.id));
+  if (more || !stillAs(channel, known)) throw new ToolRefusal("drift", `The permissions of <#${channel.id}> changed just now, so I left them alone; ask again to do it with what they are now.`);
+}
+
+/** writes these entries exactly, in an order ZARU can finish, unless one of them changed just now */
 export async function writeEntries(ctx: ToolContext, channel: AreaChannel, entries: readonly OverwriteSnapshot[], reason: string): Promise<void> {
+  await requireUnchanged(ctx, channel, entries.map((e) => e.id));
   const ordered = inSafeOrder(ctx, channel, entries);
   await restoreOverwrites(channel, ordered, snapshotOverwrites(channel, ordered.map((e) => e.id)), reason);
   await untilSeen(() => stillAs(channel, entries));
@@ -254,6 +264,9 @@ export function dangerComingBack(ctx: ToolContext, channel: AreaChannel, entries
   }
   return grantsDanger(gained);
 }
+
+/** what a step gives, all of it, as one short text for `StepEffect.gains`; "" for nothing */
+export const fingerprint = (parts: readonly string[]): string => (parts.length ? createHash("sha256").update(parts.join("|")).digest("hex").slice(0, 16) : "");
 
 // ───────────────────────────────────────────────────────────── roles
 

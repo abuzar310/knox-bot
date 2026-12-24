@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { setQuarantineRole } from "../../../role-guard.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { bits } from "../../testing/fakes.js";
 import { toolWorld, type ToolWorld } from "./testing/world.js";
@@ -31,6 +32,13 @@ describe("create_role", () => {
     const other = await w.run("create_role", create({ name: "Poets" }), w.members.admin);
     w.home.setPerms(named("Poets").id, ["ManageMessages"]);
     expect(await w.undoRefusal(other, w.members.admin)).toContain("Changed since");
+  });
+
+  it("the Undo asks first where Discord hides channels from ZARU", async () => {
+    w.home.addChannel({ name: "___hidden___" });
+    const ran = await w.run("create_role", create(), w.members.admin);
+    const { prepared } = await w.prepareUndo(ran, w.members.admin);
+    expect(prepared).toMatchObject({ risk: "confirm", warnings: [expect.stringContaining("can't see 1 channel here")] });
   });
 
   it("a staff name in a server without a staff mapping waits for a card with a warning", async () => {
@@ -105,6 +113,17 @@ describe("set_role_permissions", () => {
     expect((await w.prepare("set_role_permissions", perms(w.roles.vip, { add: ["embed"] }), w.members.admin)).prepared).toMatchObject({ risk: "confirm" });
   });
 
+  it("Approve refuses when it would open something else by then, also where the lines look the same", async () => {
+    const step = await w.prepare("set_role_permissions", perms(w.roles.vip, { add: ["attach"] }), w.members.admin);
+    w.home.setOverwrites(w.channels.voice.id, [{ id: w.roles.vip.id, deny: ["AttachFiles"] }]);
+    w.home.addChannel({ name: "another" });
+    expect((await w.prepare("set_role_permissions", perms(w.roles.vip, { add: ["attach"] }), w.members.admin)).prepared.effect!.access).toEqual(step.prepared.effect!.access);
+    const ran = await w.approve(step);
+    expect(ran.ok).toBe(false);
+    expect(ran.line).toContain("isn't what the card showed");
+    expect(w.roles.vip.permissions.has("AttachFiles")).toBe(false);
+  });
+
   it("taking from @everyone runs at once, from a role several hold on a card, from one holder at once", async () => {
     expect((await w.prepare("set_role_permissions", perms("everyone", { remove: ["invite"] }), w.members.admin)).prepared).toMatchObject({ risk: "low", effect: { raises: true } });
     const both = await w.prepare("set_role_permissions", perms(w.roles.mod, { remove: ["manage_messages"] }), w.members.admin);
@@ -119,6 +138,16 @@ describe("set_role_permissions", () => {
     expect((await w.prepareUndo(ran, w.members.admin)).prepared).toMatchObject({ risk: "confirm", effect: { grants: true, restores: true } });
     w.home.setPerms(w.roles.mod.id, ["KickMembers"]);
     expect(await w.undoRefusal(ran, w.members.admin)).toContain("Changed since");
+  });
+
+  it("gives the Quarantined role nothing", async () => {
+    const cage = w.home.addRole({ name: "Quarantined", position: 3 });
+    setQuarantineRole(w.guild.id, cage.id);
+    try {
+      expect(await w.refusal("set_role_permissions", { role: `<@&${cage.id}>`, add: ["attach_files"], remove: [] }, w.members.owner)).toContain("Quarantined role");
+    } finally {
+      setQuarantineRole(w.guild.id, null);
+    }
   });
 
   it("nobody hands out what they or ZARU don't have, or edits a role out of reach", async () => {

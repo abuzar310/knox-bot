@@ -15,6 +15,7 @@ import { commandFamily, requireGrantable, requireMemberTarget, requireRoleInReac
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { pendingTarget, resolveMember, resolveRole, targetOf } from "../../resolve.js";
+import { quoted } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, ToolContext } from "../../types.js";
 import { MEMBER_REF, MODES, REASON_REF, ROLE_REF, charge, cleanReason, isServerOwner, legacy, memberStillHere, roleCarriesDanger, roleOrPending, roleStillHere, rowsOf, stamp, undoData, undoneRow, untilSeen, withReason } from "./shared.js";
@@ -78,7 +79,7 @@ const tempRole: AgentTool<z.infer<typeof tempInput>, { member: string; role: str
       summary: withReason(`${running ? "set" : "give"} <@${member.id}> ${running ? "'s temporary " : ""}<@&${role.id}> ${running ? "to end in" : "for"} ${formatDuration(input.hours * HOUR_MS)}`.replace("> 's", ">'s"), reason),
       risk: "low",
       targets: [targetOf(member), targetOf(role)],
-      effect: stepEffect({ grants: diff.grants, access: diff.lines }),
+      effect: stepEffect({ grants: diff.grants, access: diff.lines, gains: diff.gains }),
       ...(diff.grants ? { velocity: [charge("grant", member)] } : {}),
     };
   },
@@ -186,7 +187,7 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
       if (!(isServerOwner(ctx) && member.id === ctx.member.id)) requireMemberTarget(ctx, member, { rule: "affect", protectedApplies: false });
       return {
         input: { member: member.id, role: null, action: input.action, reason },
-        summary: withReason(`give <@${member.id}> the new role "${role.pending}"`, reason),
+        summary: withReason(`give <@${member.id}> the new role ${quoted(role.pending)}`, reason),
         risk: "low",
         targets: [targetOf(member), pendingTarget("role", role.pending)],
         effect: stepEffect({}),
@@ -194,6 +195,7 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     }
     requireRoleChange(ctx, member, role, input.action);
     const has = member.roles.cache.has(role.id);
+    if (!has && input.action === "remove" && isQuarantined(ctx.guild.id, member.id)) throw new ToolRefusal("protected", `<@${member.id}> is quarantined: ZARU keeps their roles and gives them back at the release. Release them first, then take <@&${role.id}>.`);
     if (has === (input.action === "add")) throw new ToolRefusal("invalid", has ? `<@${member.id}> already has <@&${role.id}>.` : `<@${member.id}> doesn't have <@&${role.id}>.`);
     const adding = input.action === "add";
     const diff = await memberRolesDiff(ctx, member, adding ? { add: role.id } : { remove: role.id });
@@ -202,7 +204,7 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
       summary: withReason(adding ? `give <@${member.id}> <@&${role.id}>` : `take <@&${role.id}> from <@${member.id}>`, reason),
       risk: "low",
       targets: [targetOf(member), targetOf(role)],
-      effect: stepEffect({ grants: adding && diff.grants, punishes: !adding, access: diff.lines }),
+      effect: stepEffect({ grants: adding && diff.grants, punishes: !adding, access: diff.lines, gains: diff.gains }),
       ...(adding ? (diff.grants ? { velocity: [charge("grant", member)] } : {}) : { velocity: [charge("punish", member)] }),
     };
   },
@@ -211,6 +213,13 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     if (role === null) throw new ToolRefusal("not_found", "That role doesn't exist yet.");
     const { line } = await legacy(ctx, { type: action === "add" ? "give_role" : "remove_role", args: { member, role } }, reason);
     await untilSeen(() => ctx.guild.members.cache.get(member)?.roles.cache.has(role) !== (action === "remove"));
+    // the timer of an earlier temporary role would take away this same role if they get it for good later
+    if (action === "remove") {
+      await ctx.client.db
+        .delete(tempRoles)
+        .where(tempRow(ctx, member, role))
+        .catch((err: unknown) => ctx.log.warn({ err }, "the timer of a temporary role could not be cleared"));
+    }
     return {
       ok: true,
       summary: action === "add" ? `<@${member}> now has <@&${role}>` : `<@${member}> no longer has <@&${role}>`,
@@ -245,7 +254,7 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
       summary: giving ? `give <@&${role.id}> back to <@${member.id}>` : `take <@&${role.id}> from <@${member.id}> again`,
       risk: "low",
       targets: [targetOf(member), targetOf(role)],
-      effect: stepEffect({ restores: true, grants: danger, access: diff.lines }),
+      effect: stepEffect({ restores: true, grants: danger, access: diff.lines, gains: diff.gains }),
       ...(danger ? { velocity: [charge("grant", member)] } : {}),
     };
   },

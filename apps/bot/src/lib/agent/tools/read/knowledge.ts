@@ -8,6 +8,7 @@ import { COMMAND_ALIASES } from "../../../command-aliases.js";
 import { ToolRefusal } from "../../errors.js";
 import { contextConfig, nonStaffCanView } from "../../gate.js";
 import { p, readTool, toolSchema } from "../../registry.js";
+import { quoted } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, ToolContext, UntrustedText } from "../../types.js";
 import { BOTH_MODES, Places, count, flat, found, lean, mayRead, openPlace, optional, staffTurn, tryDiscordRead } from "./common.js";
 
@@ -188,13 +189,14 @@ async function readWelcome(ctx: ToolContext): Promise<Kept["welcome"]> {
   const { guild } = ctx;
   const out: Kept["welcome"] = [];
   if (!guild.features.includes("COMMUNITY")) return out;
-  const screen = await tryDiscordRead(ctx, "the welcome screen", () => guild.fetchWelcomeScreen());
+  // a switched-off one is a draft, which Discord shows only to those with Manage Server (ZARU may have it)
+  const screen = guild.features.includes("WELCOME_SCREEN_ENABLED") ? await tryDiscordRead(ctx, "the welcome screen", () => guild.fetchWelcomeScreen()) : null;
   if (screen?.description) out.push({ text: flat(screen.description, 300), channelIds: [], about: "welcome start new about server" });
   for (const row of screen?.welcomeChannels.values() ?? []) if (row.description && row.channelId) out.push({ text: `<#${row.channelId}>: ${flat(row.description, 200)}`, channelIds: [row.channelId], about: "welcome start new channel" });
   const onboarding = await tryDiscordRead(ctx, "the onboarding questions", () => guild.fetchOnboarding());
   for (const prompt of onboarding?.enabled ? onboarding.prompts.values() : []) {
     const options = [...prompt.options.values()].slice(0, 15).map((option) => `${flat(option.title, 60)}${option.description ? ` (${flat(option.description, 100)})` : ""}${option.roles.size ? ` gives ${[...option.roles.keys()].map((id) => `<@&${id}>`).join(", ")}` : ""}`);
-    out.push({ text: `When joining, "${flat(prompt.title, 100)}": ${options.join("; ")}`.slice(0, 600), channelIds: [], about: "onboarding role roles choose pick start new customize" });
+    out.push({ text: `When joining, ${quoted(flat(prompt.title, 100))}: ${options.join("; ")}`.slice(0, 600), channelIds: [], about: "onboarding role roles choose pick start new customize" });
   }
   return out;
 }

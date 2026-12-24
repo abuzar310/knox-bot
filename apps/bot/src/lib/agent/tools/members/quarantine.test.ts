@@ -36,6 +36,9 @@ describe("quarantine_member", () => {
     expect(undone).toMatchObject({ ok: true, risk: "low" });
     expect(rolesOf(w.members.member)).toEqual([w.roles.member.id]);
     expect(w.tables.rows(modCases)[1]).toMatchObject({ type: "unquarantine", moderatorId: w.members.mod.id });
+    // the audit log says who asked for each of the two, and why
+    const reasons = w.rest.writes(new RegExp(`/members/${w.members.member.id}$`)).filter((call) => "roles" in call.body).map((call) => call.reason);
+    expect(reasons).toEqual([expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.mod.id} .* · raid account$`)), expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.mod.id} .* · Undo of case #1$`))]);
   });
 
   it("the Undo is refused when a role that comes back is above the presser, and when the quarantine changed", async () => {
@@ -74,6 +77,18 @@ describe("quarantine_member", () => {
     expect(step.prepared.summary).toMatch(/for (28d|4w)/);
     expect((await w.approve(step)).undoable).toBe(false);
   });
+
+  it("a new end needs someone above every role that comes back, as a release does", async () => {
+    const senior = w.home.addRole({ name: "Senior", position: 6 });
+    w.home.setRoles(w.members.member.id, [senior.id]);
+    await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    expect(await w.refusalCode("quarantine_member", q(w.members.member, 1), w.members.mod)).toBe("hierarchy");
+    expect(w.tables.rows(quarantines)).toMatchObject([{ until: null, roleIds: [senior.id] }]);
+    // whoever is above those roles can still change it
+    const ran = await w.run("quarantine_member", q(w.members.member, 1), w.members.admin);
+    expect(ran.ok).toBe(true);
+    expect(w.tables.rows(quarantines)[0]!.until).toBeInstanceOf(Date);
+  });
 });
 
 describe("release_member", () => {
@@ -84,7 +99,29 @@ describe("release_member", () => {
     expect(step.prepared.warnings).toEqual(["🧾 case #1: raid account"]);
     const ran = await w.approve(step);
     expect(rolesOf(w.members.member)).toEqual([w.roles.member.id]);
+    expect(w.rest.writes(/\/members\//).filter((call) => "roles" in (call.body ?? {})).at(-1)!.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.mod2.id} .* · cleared$`));
     expect(await w.undo(ran, w.members.mod2)).toMatchObject({ ok: true, risk: "confirm" });
+    expect(rolesOf(w.members.member)).toEqual([cage]);
+  });
+
+  it("ending it for someone who left takes the same rank, as they come back quarantined", async () => {
+    const senior = w.home.addRole({ name: "Senior", position: 6 });
+    w.home.setRoles(w.members.member.id, [senior.id]);
+    await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    w.guild.members.cache.delete(w.members.member.id);
+    w.rest.fail("GET", new RegExp(`/members/${w.members.member.id}$`), 10007);
+    expect(await w.refusalCode("release_member", { member: at(w.members.member), reason: "" }, w.members.mod)).toBe("hierarchy");
+  });
+
+  it("Approve refuses when a role that comes back can do more than when the card was made", async () => {
+    const helper = w.home.addRole({ name: "Helper", position: 3 });
+    w.home.setRoles(w.members.member.id, [helper.id]);
+    await w.run("quarantine_member", q(w.members.member), w.members.mod);
+    const step = await w.prepare("release_member", { member: at(w.members.member), reason: "" }, w.members.mod2);
+    w.home.setPerms(helper.id, ["AttachFiles"]);
+    const ran = await w.approve(step);
+    expect(ran.ok).toBe(false);
+    expect(ran.line).toContain("isn't what the card showed");
     expect(rolesOf(w.members.member)).toEqual([cage]);
   });
 

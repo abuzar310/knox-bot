@@ -7,11 +7,12 @@ import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import type { PermissionRoleRow } from "../../../types.js";
-import { loadRecentChat } from "../../assistant/chat.js";
+import { loadRecentChat, renderChatLine } from "../../assistant/chat.js";
 import { aiReadSlot } from "../batch.js";
+import { audienceCovers } from "../gate.js";
 import { canRead } from "../resolve.js";
 import { cleanText, newNonce, oneLine, stripTrustedTags, untrustedBlock } from "../sanitize.js";
-import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedText } from "../types.js";
+import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedSource, UntrustedText } from "../types.js";
 import { buildHeader } from "./header.js";
 import { imageBlocks } from "./images.js";
 import { readReplyChain, type ChainHop, type ReplyChain } from "./reply-chain.js";
@@ -51,9 +52,9 @@ export type ContentInput = {
 const REQUEST_MAX = 4_000;
 const MAX_NOTES = 10;
 const MAX_LESSONS = 20;
-
-/** the blocks this file writes, beside the tools' own */
-type ContextSource = "memory" | "replied_message" | "reply_chain" | "zaru_answer" | "recent_chat";
+/** the asker's last requests a staff turn sees, so "same for her" needs no Discord reply */
+const EARLIER_TURNS = 4;
+const EARLIER_MINUTES = 120;
 
 const idsIn = (text: string): string[] => text.match(/(?<!\d)\d{17,20}(?!\d)/g) ?? [];
 
@@ -70,15 +71,49 @@ async function placeOf(client: KnoxClient, source: TurnSource, userId: string): 
   return { channel, member };
 }
 
+/** authorIds: who wrote those lines, as Discord says, so a lookup may use them */
+type RecentChat = { text: string; authorIds: string[] };
+const NO_CHAT: RecentChat = { text: "", authorIds: [] };
+
 /** the last messages of the channel, for a member's "this" and "that"; empty when they (or ZARU) can't read back */
-async function recentChat(client: KnoxClient, member: GuildMember, channel: GuildTextBasedChannel, excludeId?: string): Promise<string> {
+async function recentChat(client: KnoxClient, member: GuildMember, channel: GuildTextBasedChannel, excludeId?: string): Promise<RecentChat> {
   try {
-    if (!(await canRead(member, channel))) return "";
+    if (!(await canRead(member, channel))) return NO_CHAT;
     await aiReadSlot();
-    return (await loadRecentChat(client, channel, excludeId)).text;
+    const { window } = await loadRecentChat(client, channel, excludeId);
+    // who is who: the asker's and ZARU's lines are marked, the others carry their mention
+    const text = window
+      .map((line) => (line.authorId === client.user?.id ? renderChatLine(undefined, { ...line, authorName: "you (ZARU)" }) : renderChatLine(client.user?.id, { ...line, authorName: line.authorId === member.id ? `${line.authorName} (the asker)` : `${line.authorName} <@${line.authorId}>` })))
+      .join("\n");
+    return { text, authorIds: window.map((line) => line.authorId) };
   } catch (err) {
     logger.debug({ err, channelId: channel.id }, "recent chat could not be read for an AI answer");
-    return "";
+    return NO_CHAT;
+  }
+}
+
+/**
+ * The asker's own last requests in a staff turn, oldest first. Their words are theirs; ZARU's answer is only shown when that
+ * turn had read nobody else's words and everyone reading along may know it. Another channel's only when this one's readers can open it.
+ */
+async function earlierTurns(input: ContentInput, channel: GuildTextBasedChannel, publicReply: boolean, shown: string, repliedTurn: string | null): Promise<string[]> {
+  const { asker, store } = input;
+  const now = (input.now ?? new Date()).getTime();
+  try {
+    const rows = await store.turns.recent(asker.guildId, { userId: asker.userId, mode: "agent", sinceMinutes: EARLIER_MINUTES, limit: EARLIER_TURNS });
+    return rows.reverse().flatMap((row) => {
+      const place = channel.guild.channels.cache.get(row.channelId);
+      if (row.channelId !== channel.id && !(place && (!publicReply || audienceCovers(place, channel)))) return [];
+      const asked = ownWords(row.question, 300);
+      if (!asked || row.id === repliedTurn || shown.includes(asked)) return [];
+      const minutes = Math.max(0, Math.round((now - row.createdAt.getTime()) / 60_000));
+      // a private answer was never judged for who else may read it
+      const mayShow = row.status !== undefined && row.tainted === false && !(publicReply && (row.sensitive || row.entry.startsWith("slash_")));
+      return [`the asker, ${minutes} min ago${row.channelId === channel.id ? "" : ` in <#${row.channelId}>`}: ${asked}`, mayShow && row.answer ? `you, then: ${ownWords(row.answer, 500)}` : "you, then: (answered, not shown here)"];
+    });
+  } catch (err) {
+    logger.debug({ err, guildId: asker.guildId }, "the asker's earlier requests could not be read");
+    return [];
   }
 }
 
@@ -103,11 +138,10 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
 
   const taints = new Set<string>();
   const seen = new Set<string>();
-  const untrusted = (kind: ContextSource, u: Omit<UntrustedText, "source">, taint: string): string => {
+  const untrusted = (source: UntrustedSource, u: Omit<UntrustedText, "source">, taint: string): string => {
     taints.add(taint);
     for (const id of [u.authorId, u.channelId, u.messageId]) if (id) seen.add(id);
-    // core's list of sources covers the tools' blocks; these are the context's own
-    return untrustedBlock({ ...u, source: kind as UntrustedText["source"] }, nonce);
+    return untrustedBlock({ ...u, source }, nonce);
   };
 
   const chain: ReplyChain | null = message ? await readReplyChain({ message, channel, askerId: asker.userId, botId: client.user!.id, store }) : null;
@@ -132,7 +166,7 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
       return [];
     }),
     imageBlocks({ own, replied: chain?.attachments ?? [], text: input.text, mode: asker.mode }),
-    agent ? Promise.resolve("") : recentChat(client, member, channel, message?.id),
+    agent ? Promise.resolve(NO_CHAT) : recentChat(client, member, channel, message?.id),
   ]);
 
   const content: Anthropic.Beta.BetaContentBlockParam[] = [];
@@ -151,15 +185,16 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
   content.push(...pictures.blocks);
   if (agent && pictures.shown) taints.add("a picture");
 
-  // 3. the asker's words
+  // 3. the asker's words, which are said last
   const request = ownWords(input.text, REQUEST_MAX);
-  say(`<request from="<@${asker.userId}>">${request || "(no words)"}</request>`);
   for (const id of idsIn(request)) seen.add(id);
 
-  // 4. what the request replies to, oldest first
-  if (chain?.hops.length) {
-    const lines = chain.hops.map((hop) => hopLine(hop, channel.id));
-    say(`<conversation>\n${lines.join("\n")}\n</conversation>`);
+  // 4. what they asked before and what the request replies to, oldest first
+  const hops = (chain?.hops ?? []).map((hop) => hopLine(hop, channel.id));
+  const earlier = agent ? await earlierTurns(input, channel, publicReply, hops.join("\n"), chain?.parentTurnId ?? null) : [];
+  for (const line of earlier) if (line.startsWith("the asker,")) for (const id of idsIn(line)) seen.add(id);
+  if (earlier.length || hops.length) {
+    say(`<conversation>\n${[...earlier, ...(earlier.length && hops.length ? ["what this request replies to:"] : []), ...hops].join("\n")}\n</conversation>`);
   }
   // 5. the replied-to message, when someone else wrote it
   if (chain?.repliedText) {
@@ -167,7 +202,12 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
     say(untrusted("replied_message", { text, authorId, messageId }, `messages by <@${authorId}> in <#${channel.id}>`));
   }
   // 6. members only: what was said here just now
-  if (recent) say(untrusted("recent_chat", { text: recent, channelId: channel.id }, `messages in <#${channel.id}>`));
+  if (recent.text) {
+    say(untrusted("recent_chat", { text: recent.text, channelId: channel.id }, `messages in <#${channel.id}>`));
+    for (const id of recent.authorIds) seen.add(id);
+  }
+  // 7. the request itself
+  say(`<request from="<@${asker.userId}>">${request || "(no words)"}</request>`);
 
   for (const id of header.ids) seen.add(id);
   return {
@@ -191,6 +231,6 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
     // ZARU's own words to this same asker; the ids in them were Claude's to type, so they still need a lookup
     if (hop.kind === "zaru") return `you, earlier: ${ownWords(hop.text, REQUEST_MAX)}`;
     const { text, authorId, messageId } = hop;
-    return untrusted(hop.kind as ContextSource, { text, authorId, messageId }, hop.kind === "zaru_answer" ? "an earlier answer of mine" : `messages by <@${authorId}> in <#${channelId}>`);
+    return untrusted(hop.kind, { text, authorId, messageId }, hop.kind === "zaru_answer" ? "an earlier answer of mine" : `messages by <@${authorId}> in <#${channelId}>`);
   }
 }

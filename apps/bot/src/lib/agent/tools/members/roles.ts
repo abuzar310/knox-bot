@@ -3,7 +3,7 @@ import { PermissionFlagsBits, PermissionsBitField, type Role } from "discord.js"
 import { z } from "zod";
 import { guessRankFromRoleName } from "../../../../permissions/resolve.js";
 import { quarantineRoleOf } from "../../../role-guard.js";
-import { accessDiff, refreshRoleCounts } from "../../access-diff.js";
+import { accessDiff, hiddenChannels, refreshRoleCounts } from "../../access-diff.js";
 import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, grantsDanger, requireHoldsPerms, requireRoleInReach } from "../../gate.js";
@@ -11,11 +11,12 @@ import { bitsOf, permissionKeysOf } from "../../perm-words.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveRole, targetOf } from "../../resolve.js";
+import { quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, type FieldUndoData } from "../../undo-kit.js";
 import type { AgentTool, JsonObject, JsonValue, PermissionKey, TargetRef, ToolContext } from "../../types.js";
 import { permissionList, permissionWords, requireNoOverlap } from "./access.js";
 import { roleSnapshot, settingsKeysFor } from "./snapshots.js";
-import { MODES, ROLE_REF, charge, hasStaffMapping, isProtectedRole, isServerOwner, legacy, mappedRank, plural, roleStillHere, rowsOf, undoData, undoneRow, untilSeen } from "./shared.js";
+import { MODES, ROLE_REF, charge, hasStaffMapping, isProtectedRole, isServerOwner, legacy, mappedRank, plural, refuseOpeningQuarantine, roleStillHere, rowsOf, undoData, undoneRow, untilSeen } from "./shared.js";
 
 const NAME_MAX = 100;
 const ROLES_MAX = 250;
@@ -85,7 +86,7 @@ const createRole: AgentTool<z.infer<typeof createInput>, { name: string; color: 
     const looks = [...(color ? [color] : []), ...(input.hoist ? ["shown separately"] : []), ...(input.mentionable ? ["mentionable"] : [])];
     return {
       input: { name, color, hoist: input.hoist, mentionable: input.mentionable },
-      summary: `create a role called "${name}"${looks.length ? ` (${looks.join(", ")})` : ""}`,
+      summary: `create a role called ${quoted(name)}${looks.length ? ` (${looks.join(", ")})` : ""}`,
       risk: rank ? "confirm" : "low",
       targets: [],
       creates: [{ kind: "role", name }],
@@ -97,7 +98,7 @@ const createRole: AgentTool<z.infer<typeof createInput>, { name: string; color: 
   async execute({ input }, ctx) {
     const { line, createdId } = await legacy(ctx, { type: "create_role", args: { name: input.name, ...(input.color ? { color: input.color } : {}), hoist: input.hoist, mentionable: input.mentionable } });
     const role = createdId ? ctx.guild.roles.cache.get(createdId) : undefined;
-    if (!role) return { ok: true, summary: `created the role "${input.name}"`, cardLine: line };
+    if (!role) return { ok: true, summary: `created the role ${quoted(input.name)}`, cardLine: line };
     return {
       ok: true,
       summary: `created <@&${role.id}>`,
@@ -125,10 +126,12 @@ const createRole: AgentTool<z.infer<typeof createInput>, { name: string; color: 
     const named = ctx.guild.channels.cache.some((channel) => !channel.isThread() && channel.permissionOverwrites.cache.has(role.id));
     if (named || mappedRank(ctx, role.id) || settingsKeysFor(ctx.settings, role.id).length) throw new ToolRefusal("drift", `I left <@&${role.id}> alone: channels or ZARU's settings use it now.`);
     await requireNoNewerAction(ctx, row, [role.id]);
+    const hidden = hiddenChannels(ctx.guild);
     return {
       input: data,
       summary: `delete <@&${role.id}>, which ZARU just made and nobody has`,
-      risk: "low",
+      risk: hidden ? "confirm" : "low",
+      ...(hidden ? { warnings: [`ZARU can't see ${plural(hidden, "channel")} here; if one of them uses this role, that is lost.`] } : {}),
       targets: [targetOf(role)],
       effect: stepEffect({ restores: true }),
       velocity: [charge("role_delete")],
@@ -225,7 +228,7 @@ const editRole: AgentTool<z.infer<typeof editInput>, RoleEdit> = {
     switch (setting) {
       case "name":
         after = value = roleName(ctx, input.value);
-        what = `rename <@&${role.id}> to "${value}"`;
+        what = `rename <@&${role.id}> to ${quoted(value)}`;
         break;
       case "color":
         // no colour is black to Discord
@@ -354,6 +357,7 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
     if (after === before) throw new ToolRefusal("invalid", `Nothing to change: ${roleRef(ctx, role.id)} already has it that way.`);
     const added = permissionKeysOf(after & ~before);
     const removed = permissionKeysOf(before & ~after);
+    if (added.length) refuseOpeningQuarantine(ctx, role.id);
     requireHoldsPerms(ctx, added);
     requireZaruCan(ctx, role, added, after);
     const diff = await permissionsDiff(ctx, role, after);
@@ -372,6 +376,7 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
         raises: everyone && !added.length,
         fanout: several ? 2 : 1,
         access: diff.lines,
+        gains: diff.gains,
       }),
       ...(grantsDanger(added).length ? { velocity: [charge("grant")] } : {}),
     };
@@ -405,7 +410,7 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
       summary: `put the permissions of ${roleRef(ctx, role.id)} back as they were`,
       risk: "low",
       targets: role.id === ctx.guild.id ? [] : [targetOf(role)],
-      effect: stepEffect({ restores: true, lowers: returning.length > 0, raises: role.id === ctx.guild.id && !returning.length, grants: danger.length > 0, access: diff.lines }),
+      effect: stepEffect({ restores: true, lowers: returning.length > 0, raises: role.id === ctx.guild.id && !returning.length, grants: danger.length > 0, access: diff.lines, gains: diff.gains }),
       ...(danger.length ? { velocity: [charge("grant")] } : {}),
     };
   },

@@ -108,6 +108,24 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.turns.byMessage(h.guildA, snowflake(913))).toBeNull();
       });
 
+      it("lists one person's finished turns of the last minutes, newest first", async () => {
+        const [old, running, other] = [turn(), turn(), turn({ userId: OTHER })];
+        await s.turns.start(old);
+        await s.turns.finish(old.id, h.guildA, finish());
+        await h.advance(3 * HOUR);
+        const made = [turn(), turn()];
+        for (const t of [...made, running, other]) {
+          await s.turns.start(t);
+          await h.advance(1_000);
+          if (t !== running) await s.turns.finish(t.id, h.guildA, finish());
+        }
+        const ask = (over: object = {}) => s.turns.recent(h.guildA, { userId: USER, mode: "agent", sinceMinutes: 120, limit: 5, ...over });
+        expect((await ask()).map((t) => t.id)).toEqual([made[1]!.id, made[0]!.id]);
+        expect((await ask({ limit: 1 })).map((t) => t.id)).toEqual([made[1]!.id]);
+        expect(await ask({ mode: "answer" })).toEqual([]);
+        expect(await s.turns.recent(h.guildB, { userId: USER, mode: "agent", sinceMinutes: 120, limit: 5 })).toEqual([]);
+      });
+
       it("counts one person's turns and a guild's spend for the UTC day", async () => {
         const [a, b, c, d] = [turn(), turn(), turn({ mode: "answer" }), turn({ guildId: h.guildB })];
         for (const t of [a, b, c, d]) await s.turns.start(t);
@@ -145,8 +163,9 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         await s.turns.start(fresh);
         const cut = (await s.turns.get(h.guildA, fresh.id))!.createdAt;
         expect(await s.turns.failInterrupted(new Date(cut.getTime() - 60_000))).toBe(1);
-        expect((await s.turns.get(h.guildA, old.id))?.status).toBe("failed");
-        expect((await s.turns.get(h.guildA, ended.id))?.status).toBe("answered");
+        // nobody knows what it had read by then
+        expect(await s.turns.get(h.guildA, old.id)).toMatchObject({ status: "failed", tainted: true, sensitive: true });
+        expect(await s.turns.get(h.guildA, ended.id)).toMatchObject({ status: "answered", tainted: false, sensitive: false });
         expect((await s.turns.get(h.guildA, fresh.id))?.status ?? null).toBeNull();
       });
     });
@@ -209,6 +228,14 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.plans.get(h.guildA, made.id)).toMatchObject({ status: "done", results });
       });
 
+      it("finishes only a running plan", async () => {
+        const [waiting, cancelled] = [await card(), await card()];
+        await s.plans.cancel(cancelled.id, h.guildA, USER);
+        for (const { id } of [waiting, cancelled]) await s.plans.finish(id, h.guildA, "done", [{ step: 1, ok: true, line: "late", actionId: null }]);
+        expect(await s.plans.get(h.guildA, waiting.id)).toMatchObject({ status: "pending", results: [] });
+        expect(await s.plans.get(h.guildA, cancelled.id)).toMatchObject({ status: "cancelled", results: [] });
+      });
+
       it("cancels only a pending plan, only for the requester", async () => {
         const made = await card();
         expect(await s.plans.cancel(made.id, h.guildA, OTHER)).toBe(false);
@@ -233,6 +260,19 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect((await s.plans.get(h.guildA, stuck.id))?.status).toBe("failed");
         expect((await s.plans.get(h.guildA, waiting.id))?.status).toBe("pending");
         expect((await s.plans.get(h.guildA, now.id))?.status).toBe("running");
+      });
+    });
+
+    describe("a person's recent plans", () => {
+      it("come newest first, and one past its time counts as expired", async () => {
+        const first = await card();
+        await h.advance(11 * 60_000);
+        const second = await card();
+        await card({ requesterId: OTHER });
+        const rows = await s.plans.recent(h.guildA, { requesterId: USER, sinceMinutes: 120, limit: 5 });
+        expect(rows.map((p) => [p.id, p.status])).toEqual([[second.id, "pending"], [first.id, "expired"]]);
+        expect(await s.plans.recent(h.guildA, { requesterId: USER, sinceMinutes: 5, limit: 5 })).toHaveLength(1);
+        expect(await s.plans.recent(h.guildB, { requesterId: USER, sinceMinutes: 120, limit: 5 })).toEqual([]);
       });
     });
 
@@ -271,6 +311,20 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         await s.actions.finish(long, h.guildA, done({ undo: { ...UNDO, ttlHours: 10 } }));
         await h.advance(2 * HOUR);
         expect((await s.actions.recent(h.guildA, { undoable: true, limit: 5 })).map((r) => r.id)).toEqual([long]);
+      });
+
+      it("offers the Undo of a step recorded as done, until its deadline", async () => {
+        const short = await s.actions.record(action({ status: "done", undo: { ...UNDO, ttlHours: 1 } }));
+        const long = await s.actions.record(action({ status: "done", undo: UNDO }));
+        const unfinished = await s.actions.record(action({ undo: UNDO }));
+        const row = (await s.actions.get(h.guildA, short))!;
+        expect(row).toMatchObject({ status: "done", undoState: "available", undo: { ttlHours: 1 } });
+        expect(row.undoExpiresAt!.getTime() - row.createdAt.getTime()).toBe(HOUR);
+        expect(await s.actions.get(h.guildA, unfinished)).toMatchObject({ undoState: "none", undoExpiresAt: null });
+        const undoable = async () => (await s.actions.recent(h.guildA, { undoable: true, limit: 9 })).map((r) => r.id);
+        expect(await undoable()).toEqual([long, short]);
+        await h.advance(2 * HOUR);
+        expect(await undoable()).toEqual([long]);
       });
 
       it("round-trips a delete's snapshot; other rows read null", async () => {
@@ -328,6 +382,7 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         const undone = await s.actions.record(action({ undoesActionId: second }));
         await s.actions.finish(undone, h.guildA, done());
         expect((await touching())?.id).toBe(undone);
+        expect(await s.actions.newerTouching(h.guildA, 0, [])).toBeNull();
         // what undoes the first one itself is no later change
         const back = await s.actions.record(action({ undoesActionId: first }));
         await s.actions.finish(back, h.guildA, done());
@@ -363,6 +418,11 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         await s.actions.finish(rowId, h.guildA, done({ createdIds: [snowflake(55), snowflake(56)] }));
         expect((await s.actions.creatorOf(h.guildA, snowflake(56)))?.id).toBe(rowId);
         expect(await s.actions.creatorOf(h.guildB, snowflake(56))).toBeNull();
+        // a step that didn't work made nothing for anyone
+        const failed = await s.actions.record(action({ createdIds: [snowflake(57)] }));
+        expect(await s.actions.creatorOf(h.guildA, snowflake(57))).toBeNull();
+        await s.actions.finish(failed, h.guildA, done({ status: "failed", error: "x", createdIds: [snowflake(57)] }));
+        expect(await s.actions.creatorOf(h.guildA, snowflake(57))).toBeNull();
       });
 
       it("lets one person claim an Undo, once, in this guild, before it expires", async () => {
@@ -395,6 +455,29 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.actions.claimUndo(h.guildA, await s.actions.record(action()), USER)).toBeNull();
       });
 
+      it("finishes only an Undo somebody claimed", async () => {
+        const rowId = await s.actions.record(action());
+        await s.actions.finish(rowId, h.guildA, done({ undo: UNDO }));
+        await s.actions.finishUndo(h.guildA, rowId, true, "nobody claimed it");
+        expect(await s.actions.get(h.guildA, rowId)).toMatchObject({ undoState: "available", undoneAt: null, undoNote: null });
+        await s.actions.claimUndo(h.guildA, rowId, USER);
+        await s.actions.finishUndo(h.guildA, rowId, false, "changed since");
+        await s.actions.finishUndo(h.guildA, rowId, true, "late");
+        expect(await s.actions.get(h.guildA, rowId)).toMatchObject({ undoState: "available", undoNote: "changed since" });
+      });
+
+      it("leaves a step alone once it has ended, whatever finishes late", async () => {
+        const stuck = await s.actions.record(action());
+        await h.advance(HOUR);
+        const fresh = await s.actions.record(action());
+        const cut = (await s.actions.get(h.guildA, fresh))!.createdAt;
+        await s.actions.failInterrupted(new Date(cut.getTime() - 60_000));
+        const failed = await s.actions.get(h.guildA, stuck);
+        expect(failed).toMatchObject({ status: "failed", undoState: "none" });
+        await s.actions.finish(stuck, h.guildA, done({ undo: UNDO, createdIds: [snowflake(9)], snapshot: { name: "general" } }));
+        expect(await s.actions.get(h.guildA, stuck)).toEqual(failed);
+      });
+
       it("cleans up after a restart", async () => {
         const stuck = await s.actions.record(action());
         const [soon, later] = [await s.actions.record(action()), await s.actions.record(action())];
@@ -410,6 +493,16 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect((await s.actions.get(h.guildA, fresh))?.status).toBe("running");
         expect((await s.actions.get(h.guildA, soon))?.undoState).toBe("expired");
         expect(await s.actions.get(h.guildA, later)).toMatchObject({ undoState: "available", undoneBy: null, undoneAt: null });
+      });
+
+      it("counts an undo as done when its reverse had finished before the restart", async () => {
+        const first = await s.actions.record(action());
+        await s.actions.finish(first, h.guildA, done({ undo: UNDO }));
+        const at = (await s.actions.claimUndo(h.guildA, first, USER))!.undoneAt!;
+        const back = await s.actions.record(action({ undoesActionId: first }));
+        await s.actions.finish(back, h.guildA, done());
+        expect(await s.actions.failInterrupted(new Date(at.getTime() + 60_000))).toEqual({ actions: 0, undos: 1 });
+        expect(await s.actions.get(h.guildA, first)).toMatchObject({ undoState: "done", undoneBy: USER });
       });
 
       it("leaves an undo alone that was claimed after the restart", async () => {
@@ -453,6 +546,27 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect((await s.memories.remove(h.guildA, "self", USER, row.id))?.id).toBe(row.id);
         expect(await s.memories.count(h.guildA, "self", USER)).toBe(0);
       });
+    });
+
+    it("finds nothing for an id no row can have", async () => {
+      const mine = { guildId: h.guildA, scope: "self" as const, subjectId: USER, text: "likes tea", authorId: USER, audience: "public" as const, originTainted: false, sourceMessageId: null };
+      const made = await s.memories.add(mine);
+      const rowId = await s.actions.record(action({ status: "done" }));
+      const before = await s.actions.get(h.guildA, rowId);
+      for (const impossible of [99_999_999_999, 2_147_483_648, 1.5, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        expect(await s.actions.get(h.guildA, impossible)).toBeNull();
+        expect(await s.actions.claimUndo(h.guildA, impossible, USER)).toBeNull();
+        expect(await s.memories.remove(h.guildA, "self", USER, impossible)).toBeNull();
+        expect(await s.holds.lift(h.guildA, impossible, USER)).toBe(false);
+        await s.actions.finish(impossible, h.guildA, done());
+        await s.actions.progress(impossible, h.guildA, [TARGET]);
+        await s.actions.finishUndo(h.guildA, impossible, true, "x");
+        await s.memories.touch(h.guildA, [impossible]);
+      }
+      expect(await s.actions.get(h.guildA, rowId)).toEqual(before);
+      expect(await s.memories.list(h.guildA, "self", USER, { limit: 9 })).toMatchObject([{ id: made.id, lastUsedAt: null }]);
+      await s.memories.touch(h.guildA, [Number.NaN, made.id]);
+      expect((await s.memories.list(h.guildA, "self", USER, { limit: 9 }))[0]?.lastUsedAt).toBeInstanceOf(Date);
     });
 
     describe("velocity and holds", () => {

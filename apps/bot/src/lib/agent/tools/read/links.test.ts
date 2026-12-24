@@ -55,16 +55,17 @@ describe("check_link", () => {
     expect(at.data).toMatchObject({ verdict: "known_scam", notes: [expect.stringMatching(/before @/)] });
     expect(await verdict("https://dіscord.com/gift")).toBe("look_alike");
     expect(await verdict("https://example.org/go?to=https%3A%2F%2Fbad-walnut.example")).toBe("known_scam");
+    expect(await verdict("https://example.org/go?from=dlscord.gift&to=https://dlscord.gift/x")).toBe("look_alike");
     expect((await check("http://203.0.113.7/a")).data).toMatchObject({ verdict: "no_known_problem", notes: [expect.stringMatching(/number address/), expect.stringMatching(/not encrypted/)] });
   });
 
   it("looks up a Discord invite with Discord, and names its server only as untrusted text", async () => {
-    world.rest.on("GET", /^\/invites\/[\w-]+$/, invite({ id: "222222222222222222", name: "Free Walnut Palace" }));
+    world.rest.on("GET", /^\/invites\/[\w-]+$/, invite({ id: "222222222222222222", name: 'Free "Walnut" Palace' }));
     for (const url of ["https://discord.gg/abcDEF", "discord[.]gg/abcDEF", "https://discord.com/invite/abcDEF?event=1", "abcDEF"]) {
       const outcome = await check(url);
       expect(outcome.data, url).toMatchObject({ verdict: "invite", works: true, leadsHere: false });
-      expect(untrustedText(outcome)).toMatch(/Free Walnut Palace.*4321/);
-      expect(trustedText(outcome)).not.toContain("Walnut Palace");
+      expect(untrustedText(outcome)).toMatch(/"Free 'Walnut' Palace" with about 4321/);
+      expect(trustedText(outcome)).not.toContain("Palace");
       expect(outcome.sensitive).toBe(false);
     }
     expect(world.rest.calls.every((call) => call.route === "/invites/abcDEF")).toBe(true);

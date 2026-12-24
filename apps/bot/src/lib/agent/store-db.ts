@@ -3,7 +3,7 @@
 // Only this file takes the ai_* tables from @knox/db, and it is loaded dynamically: a stale @knox/db build must not
 // stop the bot from starting (§4.6).
 import { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity, type KnoxDb } from "@knox/db";
-import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNull, lt, lte, sql, sum, type SQL } from "drizzle-orm";
+import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, sum, type SQL } from "drizzle-orm";
 import { agentCaps } from "./flags.js";
 import { cut } from "./sanitize.js";
 import type { ActionRow, AgentStore, HoldRow, MemoryRow, MemoryScope, PlanRecord, StepResult, TurnRow, UndoPlan, VelocityKind } from "./types.js";
@@ -55,7 +55,22 @@ const actionRow = (row: typeof aiActions.$inferSelect) => row as ActionRow;
 const memoryRow = (row: typeof aiMemories.$inferSelect) => row as MemoryRow;
 const holdRow = (row: typeof aiHolds.$inferSelect): HoldRow => row;
 
-export function createDbStore(db: KnoxDb): AgentStore {
+/** a line to the database that went silent gives no answer and no error: after this long, waiting for one has failed */
+const ANSWER_MS = 15_000;
+
+/** the same store, whose every call settles within `ms`: its callers hold locks and turn slots while they wait */
+export function withAnswerLimit(store: AgentStore, ms: number): AgentStore {
+  const limited = (name: string, run: (...args: unknown[]) => Promise<unknown>) => (...args: unknown[]) =>
+    new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`the database did not answer ${name} within ${ms} ms`)), ms);
+      run(...args).then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  return Object.fromEntries(
+    Object.entries(store).map(([group, methods]) => [group, Object.fromEntries(Object.entries(methods).map(([name, run]) => [name, limited(`${group}.${name}`, run as (...args: unknown[]) => Promise<unknown>)]))]),
+  ) as unknown as AgentStore;
+}
+
+export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): AgentStore {
   const undoUntil = (undo: UndoPlan) => fromNow(undo.ttlHours ?? agentCaps().undoHours, "hour");
   const turnIs = (guildId: string, id: string) => and(eq(aiTurns.id, id), eq(aiTurns.guildId, guildId));
   const planIs = (guildId: string, id: string) => and(eq(aiPlans.id, id), eq(aiPlans.guildId, guildId));
@@ -63,12 +78,17 @@ export function createDbStore(db: KnoxDb): AgentStore {
   const memoriesOf = (guildId: string, scope: MemoryScope, subjectId: string | null) =>
     and(eq(aiMemories.guildId, guildId), eq(aiMemories.scope, scope), subjectId === null ? isNull(aiMemories.subjectId) : eq(aiMemories.subjectId, subjectId));
 
+  /** it did something, wholly or in part */
+  const acted = or(inArray(aiActions.status, ["done", "undo"]), and(eq(aiActions.status, "failed"), or(ne(aiActions.undoState, "none"), sql`jsonb_array_length(${aiActions.progressIds}) > 0`)));
+  /** an undo that didn't happen can be tried again until it expires */
+  const offerAgain = { undoState: sql`case when ${aiActions.undoExpiresAt} > now() then 'available' else 'expired' end`, undoneBy: null, undoneAt: null };
+
   const newestAction = async (where: SQL | undefined) => {
     const [row] = await db.select().from(aiActions).where(where).orderBy(desc(aiActions.id)).limit(1);
     return row ? actionRow(row) : null;
   };
 
-  return {
+  const store: AgentStore = {
     turns: {
       async start(row) {
         await db.insert(aiTurns).values(storable({ ...row, question: cut(row.question, QUESTION_MAX) }));
@@ -98,6 +118,15 @@ export function createDbStore(db: KnoxDb): AgentStore {
       async get(guildId, id) {
         const [row] = await db.select().from(aiTurns).where(turnIs(guildId, id));
         return row ? turnRow(row) : null;
+      },
+      async recent(guildId, { userId, mode, sinceMinutes, limit }) {
+        const rows = await db
+          .select()
+          .from(aiTurns)
+          .where(and(eq(aiTurns.guildId, guildId), eq(aiTurns.userId, userId), eq(aiTurns.mode, mode), isNotNull(aiTurns.status), gte(aiTurns.createdAt, fromNow(-sinceMinutes, "minute"))))
+          .orderBy(desc(aiTurns.createdAt))
+          .limit(limit);
+        return rows.map(turnRow);
       },
       async countToday(guildId, userId, mode) {
         const [row] = await db
@@ -162,6 +191,15 @@ export function createDbStore(db: KnoxDb): AgentStore {
       async get(guildId, id) {
         const [row] = await db.select().from(aiPlans).where(planIs(guildId, id));
         return row ? planRecord(row) : null;
+      },
+      async recent(guildId, { requesterId, sinceMinutes, limit }) {
+        const rows = await db
+          .select({ plan: aiPlans, late: sql<boolean>`${aiPlans.expiresAt} <= now()` })
+          .from(aiPlans)
+          .where(and(eq(aiPlans.guildId, guildId), eq(aiPlans.requesterId, requesterId), gte(aiPlans.createdAt, fromNow(-sinceMinutes, "minute"))))
+          .orderBy(desc(aiPlans.createdAt))
+          .limit(limit);
+        return rows.map(({ plan, late }) => planRecord(plan.status === "pending" && late ? { ...plan, status: "expired" } : plan));
       },
       async expireDue() {
         const rows = await db
@@ -229,8 +267,16 @@ export function createDbStore(db: KnoxDb): AgentStore {
       },
       async newerTouching(guildId, afterId, ids) {
         if (!ids.length) return null;
+        const wanted = [...ids];
         return newestAction(
-          and(eq(aiActions.guildId, guildId), gt(aiActions.id, afterId), inArray(aiActions.status, ["done", "undo"]), arrayOverlaps(aiActions.targetIds, [...ids])),
+          and(
+            eq(aiActions.guildId, guildId),
+            gt(aiActions.id, afterId),
+            or(isNull(aiActions.undoesActionId), ne(aiActions.undoesActionId, afterId)),
+            acted,
+            // progress_ids is JSON, so it has an operator of its own; either way the whole list is one text[] parameter
+            or(arrayOverlaps(aiActions.targetIds, wanted), sql`${aiActions.progressIds} ?| ${sql.param(wanted, aiActions.targetIds)}::text[]`),
+          ),
         );
       },
       async creatorOf(guildId, createdId) {
@@ -239,7 +285,7 @@ export function createDbStore(db: KnoxDb): AgentStore {
       async claimUndo(guildId, id, by) {
         const [row] = await db
           .update(aiActions)
-          .set({ undoState: "running", undoneBy: by })
+          .set({ undoState: "running", undoneBy: by, undoneAt: now })
           .where(and(actionIs(guildId, id), eq(aiActions.undoState, "available"), gt(aiActions.undoExpiresAt, now)))
           .returning();
         return row ? actionRow(row) : null;
@@ -247,7 +293,7 @@ export function createDbStore(db: KnoxDb): AgentStore {
       async finishUndo(guildId, id, ok, note) {
         await db
           .update(aiActions)
-          .set({ undoState: ok ? "done" : "failed", undoneAt: now, undoNote: storable(note) })
+          .set({ ...(ok ? { undoState: "done", undoneAt: now } : offerAgain), undoNote: storable(note) })
           .where(and(actionIs(guildId, id), eq(aiActions.undoState, "running")));
       },
       async failInterrupted(before) {
@@ -256,10 +302,16 @@ export function createDbStore(db: KnoxDb): AgentStore {
           .set({ status: "failed", error: INTERRUPTED })
           .where(and(eq(aiActions.status, "running"), lt(aiActions.createdAt, onDatabaseClock(before))))
           .returning({ id: aiActions.id });
+        const reversed = sql`exists (select 1 from ${aiActions} as back where back.guild_id = ${aiActions}.guild_id and back.undoes_action_id = ${aiActions}.id and back.status = 'undo')`;
         const undos = await db
           .update(aiActions)
-          .set({ undoState: sql`case when ${aiActions.undoExpiresAt} > now() then 'available' else 'expired' end`, undoneBy: null })
-          .where(eq(aiActions.undoState, "running"))
+          .set({
+            // its reverse had finished: only this row's own end is missing
+            undoState: sql`case when ${reversed} then 'done' when ${aiActions.undoExpiresAt} > now() then 'available' else 'expired' end`,
+            undoneBy: sql`case when ${reversed} then ${aiActions.undoneBy} end`,
+            undoneAt: sql`case when ${reversed} then ${aiActions.undoneAt} end`,
+          })
+          .where(and(eq(aiActions.undoState, "running"), or(isNull(aiActions.undoneAt), lt(aiActions.undoneAt, onDatabaseClock(before)))))
           .returning({ id: aiActions.id });
         return { actions: actions.length, undos: undos.length };
       },
@@ -341,4 +393,5 @@ export function createDbStore(db: KnoxDb): AgentStore {
       },
     },
   };
+  return withAnswerLimit(store, opts.answerMs ?? ANSWER_MS);
 }

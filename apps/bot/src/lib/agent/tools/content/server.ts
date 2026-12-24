@@ -10,10 +10,10 @@ import { checkPostText, commandFamily } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveChannel } from "../../resolve.js";
-import { cut } from "../../sanitize.js";
+import { quoted } from "../../sanitize.js";
 import type { ActionType } from "../../../assistant/actions.js";
 import type { AgentTool, JsonObject, Prepared, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { TEXT_KINDS, changedSince, legacy, plural, readUndo, requireLatest, settingTarget } from "./shared.js";
+import { TEXT_KINDS, driftSince, legacy, plural, readUndo, requireLatest, settingTarget } from "./shared.js";
 
 // ───────────────────────────────────────────────────────────── server_setting
 
@@ -22,6 +22,7 @@ type ServerSetting = (typeof SERVER_SETTINGS)[number];
 
 /** Discord's limit on a server icon */
 const MAX_ICON_BYTES = 10 * 1024 * 1024;
+const ICON_TYPES = ["image/png", "image/jpeg", "image/gif"];
 
 type ServerSettingInput = { setting: ServerSetting; value: string };
 /** value: the level as a number, the channel's id, the name, or which picture; before: the same as it was (an icon's link) */
@@ -87,7 +88,7 @@ function effectFor(setting: ServerSetting, before: string | null, after: string 
 function shown(setting: ServerSetting, value: string | null): string {
   if (value === null) return "none";
   if (isLevel(setting)) return levelName(setting, value);
-  return setting.endsWith("_channel") ? `<#${value}>` : value;
+  return setting.endsWith("_channel") ? `<#${value}>` : quoted(value);
 }
 
 const serverTarget = (ctx: ToolContext, setting: ServerSetting) => settingTarget(ctx, `server:${setting}`, LABEL[setting]);
@@ -111,7 +112,7 @@ async function readValue(ctx: ToolContext, setting: ServerSetting, raw: string):
       return value;
     }
     // the asker's own picture: this only finds and checks it, nothing is downloaded
-    return String((await assetFromTurn(ctx, value, MAX_ICON_BYTES)).attachment);
+    return String((await assetFromTurn(ctx, value, MAX_ICON_BYTES, ICON_TYPES)).attachment);
   }
   if (setting !== "system_channel" && !ctx.guild.features.includes("COMMUNITY")) throw new ToolRefusal("unsupported", `Only Community servers have a ${LABEL[setting]}.`);
   return (await resolveChannel(ctx, value, { kinds: TEXT_KINDS })).id;
@@ -130,7 +131,7 @@ const LEGACY: Record<Exclude<ServerSetting, "icon">, ActionType> = {
 async function apply(ctx: ToolContext, setting: ServerSetting, value: string | null): Promise<void> {
   const { guild, auditReason: reason } = ctx;
   if (setting === "icon") {
-    await guild.setIcon(value === null ? null : (await assetFromTurn(ctx, value, MAX_ICON_BYTES)).attachment, reason);
+    await guild.setIcon(value === null ? null : (await assetFromTurn(ctx, value, MAX_ICON_BYTES, ICON_TYPES)).attachment, reason);
     return;
   }
   if (setting.endsWith("_channel")) {
@@ -174,7 +175,7 @@ export const serverSetting: AgentTool<ServerSettingInput, ServerSettingPlan> = {
     const effect = effectFor(setting, now, value);
     return {
       input: { setting, value, before },
-      summary: setting === "icon" ? `change the server icon` : `set the ${LABEL[setting]} to ${setting === "name" ? `"${cut(value, 100)}"` : shown(setting, value)}${isLevel(setting) ? ` (now ${shown(setting, now)})` : ""}`,
+      summary: setting === "icon" ? `change the server icon` : `set the ${LABEL[setting]} to ${shown(setting, value)}${isLevel(setting) ? ` (now ${shown(setting, now)})` : ""}`,
       risk: effect.raises ? "low" : "confirm",
       targets: [serverTarget(ctx, setting)],
       ...(setting === "name" ? { text: value } : {}),
@@ -199,7 +200,7 @@ export const serverSetting: AgentTool<ServerSettingInput, ServerSettingPlan> = {
   async prepareUndo(data, ctx): Promise<Prepared> {
     const { setting, before, after } = readUndo(undoSchema, data);
     const now = current(ctx.guild, setting);
-    if (now !== after) throw changedSince(`the ${LABEL[setting]} is different now`);
+    if (now !== after) throw driftSince(`the ${LABEL[setting]} is different now`);
     if (before !== null && setting.endsWith("_channel") && !ctx.guild.channels.cache.has(before)) throw new ToolRefusal("drift", "The channel it was before is gone.");
     await requireLatest(ctx, [serverTarget(ctx, setting).id]);
     const effect = effectFor(setting, now, before, true);
@@ -323,7 +324,7 @@ export const blockWords: AgentTool<BlockWordsInput, BlockWordsPlan> = {
     const back = readUndo(wordsUndo, data);
     const now = currentWords(ctx);
     const plan = { add: back.add.filter((w) => !now.includes(w)), drop: back.drop.filter((w) => now.includes(w)) };
-    if (!plan.add.length && !plan.drop.length) throw changedSince("the blocked list already has none of that change");
+    if (!plan.add.length && !plan.drop.length) throw driftSince("the blocked list already has none of that change");
     if (now.length - plan.drop.length + plan.add.length > MAX_BLOCKED_WORDS) throw new ToolRefusal("limit", `The list holds at most ${MAX_BLOCKED_WORDS} words; it has ${now.length} now.`);
     return {
       input: plan as JsonObject,

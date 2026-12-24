@@ -58,7 +58,7 @@ import { SETTINGS_LOADING_REASON, overrideDecision, resolveKnoxRank } from "../.
 import { MAX_PRIZE_LENGTH } from "../../modules/community/lib/giveaway-finish.js";
 import { applyLevelUp } from "../level-up.js";
 import { logger } from "../../logger.js";
-import { AGENT_PREFIX, PERMISSION_FOR, RANK_FOR, SCAM_EVERYWHERE, channelPermissions, describeAction, isHere, needsExactTarget, pingsBeyond, postMentions, type Action, type ActionType } from "./actions.js";
+import { AGENT_PREFIX, PERMISSION_FOR, RANK_FOR, SCAM_EVERYWHERE, askerPermission, channelPermissions, describeAction, isHere, needsExactTarget, pingsBeyond, postMentions, type Action, type ActionType } from "./actions.js";
 import { NO_BOT_PERMISSION, botPermissionLine, deniedByRank } from "./discord-perm.js";
 import { MAX_EMOJI_BYTES, safeImage } from "./image.js";
 import { isOwnerMod, isOwnerRole, ownerRolePeerBan } from "./owner-mod.js";
@@ -86,9 +86,10 @@ const ACTION_COMMAND: Partial<Record<Action["type"], string>> = {
   set_slowmode: "slowmode",
 };
 
+/** for the planner's own actions; the AI's are checked by its gate */
 function may(invoker: GuildMember, action: Action) {
   if (invoker.id === invoker.guild.ownerId || invoker.permissions.has(P.Administrator)) return true;
-  return invoker.permissions.has(PERMISSION_FOR[action.type]);
+  return invoker.permissions.has(askerPermission(action.type, false));
 }
 
 /** the asker outranks the target (owner outranks everyone), and the target is neither the asker nor the owner */
@@ -104,11 +105,11 @@ function roleWithinReach(invoker: GuildMember, role: Role) {
 }
 
 /** the asker must see the channel and hold what the action needs in it: a server-wide role is not enough when the channel shuts them out */
-function within<T extends GuildBasedChannel>(invoker: GuildMember, type: ActionType, ch: T): T {
+function within<T extends GuildBasedChannel>(invoker: GuildMember, type: ActionType, ch: T, byAgent: boolean): T {
   // the owner and Administrator get every permission here, so they always pass
   const perms = invoker.permissionsIn(ch);
   if (!perms.has(P.ViewChannel)) fail(`you can't see <#${ch.id}> yourself`);
-  if (!channelPermissions(type).every((p) => perms.has(p))) fail(`you don't have the permission for that in <#${ch.id}> yourself`);
+  if (!channelPermissions(type, byAgent).every((p) => perms.has(p))) fail(`you don't have the permission for that in <#${ch.id}> yourself`);
   return ch;
 }
 
@@ -215,6 +216,8 @@ export async function runLegacyAction(
   return { line, created: agent.created, touchedIds: [...agent.touched] };
 }
 
+/** Discord's answer when ZARU lacks a permission for what it asked */
+const MISSING_PERMISSIONS = 50013;
 /** Discord's answer for someone who isn't banned */
 const UNKNOWN_BAN = 10026;
 /** how many bans Discord lists in one answer */
@@ -308,7 +311,7 @@ const PERMISSION_NAMES: Record<string, bigint> = {
   camera: P.Stream,
   manage_messages: P.ManageMessages,
   delete_messages: P.ManageMessages,
-  pin: P.ManageMessages,
+  pin: P.PinMessages,
   mention_everyone: P.MentionEveryone,
   everyone: P.MentionEveryone,
   ping_everyone: P.MentionEveryone,
@@ -447,7 +450,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
   /** punishments, deletes and role grants only take an id, a mention or the exact name */
   const exact = needsExactTarget(action);
   /** the channel this action touches, if the asker may do it there */
-  const reach = <T extends GuildBasedChannel>(ch: T): T => touch(within(invoker, action.type, ch));
+  const reach = <T extends GuildBasedChannel>(ch: T): T => touch(within(invoker, action.type, ch, !!ctx.agent));
 
   /** a member the asker may act on; voice moves and nickname changes may target the asker too */
   const subject = async (allowSelf = false, ownerRoleBan = false) => {
@@ -489,7 +492,15 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const type =
         g.kind === "voice" ? ChannelType.GuildVoice : g.kind === "stage" ? ChannelType.GuildStageVoice : g.kind === "forum" && community ? ChannelType.GuildForum : g.kind === "announcement" && community ? ChannelType.GuildAnnouncement : ChannelType.GuildText;
       const voice = type === ChannelType.GuildVoice || type === ChannelType.GuildStageVoice;
-      const ch = await guild.channels.create({ name, type, parent: category ?? undefined, topic: type === ChannelType.GuildText ? g.topic : undefined, permissionOverwrites: role && role.id !== guild.id ? privateOverwrites(guild, me, role.id, voice) : [], reason: why });
+      const make = (permissionOverwrites: OverwriteResolvable[]) => guild.channels.create({ name, type, parent: category ?? undefined, topic: type === ChannelType.GuildText ? g.topic : undefined, permissionOverwrites, reason: why });
+      const forRole = role && role.id !== guild.id ? privateOverwrites(guild, me, role.id, voice) : null;
+      const copied = [...(category?.permissionOverwrites.cache.values() ?? [])];
+      const ch = await make(forRole ?? copied).catch((err: { code?: unknown }) => {
+        // Discord takes no entry with a permission ZARU lacks. A category that hides itself from nobody can do without the copy
+        const open = !!category?.permissionsFor(guild.roles.everyone).has(P.ViewChannel) && copied.every((ow) => !ow.deny.has(P.ViewChannel));
+        if (forRole || !copied.length || !open || err?.code !== MISSING_PERMISSIONS) throw err;
+        return make([]);
+      });
       created.set(plainName(name), ch.id);
       made("channel", ch.id);
       return `created <#${ch.id}>${role && role.id !== guild.id ? `, only <@&${role.id}> can see and ${voice ? "join" : "chat in"} it` : ""}`;
@@ -544,7 +555,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (ch.type !== ChannelType.GuildVoice && ch.type !== ChannelType.GuildStageVoice) fail("that isn't a voice channel");
       if (action.type === "set_user_limit") {
-        const limit = Math.min(99, g.amount ?? 0);
+        const limit = Math.min(ch.type === ChannelType.GuildStageVoice ? 10_000 : 99, g.amount ?? 0);
         await ch.setUserLimit(limit, why);
         return limit ? `<#${ch.id}> takes ${plural(limit, "person")} now` : `<#${ch.id}> has no user limit now`;
       }
@@ -560,8 +571,10 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "set_channel_position": {
       const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
-      const siblings = ch.parent ? ch.parent.children.cache.size : guild.channels.cache.filter((c) => !c.isThread() && c.parentId === null && c.type !== ChannelType.GuildCategory).size;
-      const position = g.name?.toLowerCase() === "bottom" ? Math.max(0, siblings - 1) : g.amount !== undefined ? g.amount : 0;
+      // Discord sorts categories, voice rooms and the rest apart; a place outside the list would move nothing
+      const group = (c: GuildBasedChannel) => (c.type === ChannelType.GuildCategory ? "category" : c.isVoiceBased() ? "voice" : "text");
+      const last = guild.channels.cache.filter((c) => !c.isThread() && group(c) === group(ch) && c.parentId === ch.parentId).size - 1;
+      const position = g.name?.toLowerCase() === "bottom" ? last : Math.min(g.amount ?? 0, last);
       await ch.setPosition(position, { reason: why });
       return `<#${ch.id}> is now at the ${position === 0 ? "top" : `position ${position}`}`;
     }
@@ -728,7 +741,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       await member.user
         .send({ embeds: [knoxEmbed(ctx.settings.embedColor).setTitle(`Warned in ${guild.name}`).setDescription(reason).setFooter({ text: `Case #${modCase.caseNumber}` })] })
         .catch(() => undefined);
-      const escalation = await applyWarnEscalation(client, guild, member, ctx.settings);
+      const escalation = await applyWarnEscalation(client, guild, member, ctx.settings, agent?.tag);
       return `warned <@${member.id}> · case #${modCase.caseNumber}${escalation ? ` ${escalation}` : ""}`;
     }
     case "kick":
@@ -887,7 +900,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         const channels: GuildTextBasedChannel[] = [];
         for (const c of guild.channels.cache.values()) if (c.isTextBased() && !c.isThread()) channels.push(c);
         // only channels the asker could clear by hand; the rest are counted, not touched
-        const allowed = channels.filter((c) => channelPermissions(action.type).every((p) => invoker.permissionsIn(c).has(p)));
+        const allowed = channels.filter((c) => channelPermissions(action.type, !!ctx.agent).every((p) => invoker.permissionsIn(c).has(p)));
         let removed = 0;
         const names: string[] = [];
         for (const c of allowed) {
@@ -1241,13 +1254,16 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "lockdown_server":
     case "end_lockdown": {
-      const result = await lockdownGuild(client, guild, action.type === "lockdown_server" ? "on" : "off", g.reason ?? null, invoker.user.tag);
+      // for the agent, only the channels the person asking could lock or open themselves
+      const own = agent && { include: (ch: GuildBasedChannel) => invoker.permissionsIn(ch).has([P.ViewChannel, P.ManageRoles]), auditReason: why };
+      const result = await lockdownGuild(client, guild, action.type === "lockdown_server" ? "on" : "off", g.reason ?? null, invoker.user.tag, own);
       if (!result.ok) fail(result.error);
       return result.message;
     }
     case "raid_mode": {
       const on = g.enabled ?? true;
-      const ok = on ? await enableRaidMode(client, guild, g.minutes || 30, why) : await disableRaidMode(client, guild, why);
+      const auditReason = agent ? why : undefined;
+      const ok = on ? await enableRaidMode(client, guild, g.minutes || 30, why, false, auditReason) : await disableRaidMode(client, guild, why, auditReason);
       if (!ok) fail(on ? "raid mode is already on" : "raid mode wasn't on");
       return on ? `raid mode is on for ${g.minutes || 30} min` : "raid mode is off";
     }
@@ -1265,7 +1281,7 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       if (block && !typed.length) fail("which words?");
       await save({ ...ctx.settings, moderation: { ...ctx.settings.moderation, blockedWords: next } });
       const rows = await client.guildConfig.get(guild.id);
-      const outcome = await syncBlockedWordsRule(guild, ctx.settings, rows.permissionRows, invoker.user.tag).catch((err) => `saved, but Discord refused the rule: ${err instanceof Error ? err.message.slice(0, 120) : "unknown error"}`);
+      const outcome = await syncBlockedWordsRule(guild, ctx.settings, rows.permissionRows, invoker.user.tag, agent ? why : undefined).catch((err) => `saved, but Discord refused the rule: ${err instanceof Error ? err.message.slice(0, 120) : "unknown error"}`);
       return `${next.length} blocked words now. ${outcome}`;
     }
     case "configure": {

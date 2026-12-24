@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { autoResponses, customTags, feedSubscriptions, giveaways, scheduledPosts } from "@knox/db";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
-import { contentWorld, perform, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
+import { contentWorld, perform, press, refusal, say, step, takeBack, type ContentWorld } from "./testing/harness.js";
 import { memoryTables, type Tables } from "./testing/tables.js";
 
 vi.mock("../../../../config/save-settings.js", async (original) => ({ ...(await original<object>()), persistGuildSettings: (await import("./testing/settings.js")).saveInPlace }));
@@ -68,6 +68,17 @@ describe("schedule_post", () => {
     const back = await takeBack(w, done.row!.id, w.members.admin);
     expect(back.prepared).toMatchObject({ risk: "low", text: "hello" });
     expect(tables.rows(scheduledPosts).at(-1)).toMatchObject(saved);
+  });
+
+  it("names and removes only what the asker's channels hold", async () => {
+    const post = (channelId: string) => tables.add(scheduledPosts, { guildId: w.guild.id, channelId, content: "x", repeat: "daily", nextRunAt: new Date(), createdBy: "1" }).id as number;
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild"]);
+    const hidden = post(w.channels.vault.id);
+    expect(await refusal(w, "schedule_post", w.members.admin, remove(hidden))).toMatch(/no scheduled posts in the channels you can see/);
+    const [open, gone] = [post(w.channels.general.id), post("123456789012345678")];
+    expect(await refusal(w, "schedule_post", w.members.admin, remove(hidden))).toMatch(new RegExp(`The ids are #${open}, #${gone}\\.$`));
+    expect((await step(w, "schedule_post", w.members.admin, remove(gone))).risk).toBe("low");
+    expect((await step(w, "schedule_post", w.members.owner, remove(hidden))).risk).toBe("low");
   });
 
   it("wants a card before a post that pings comes back", async () => {
@@ -172,6 +183,15 @@ describe("tag", () => {
     expect(tables.rows(customTags)).toEqual([expect.objectContaining({ content: "Be kind" })]);
   });
 
+  it("names it in quotes, for whoever reads the step", async () => {
+    const saved = await perform(w, "tag", w.members.mod, save());
+    expect([saved.prepared.summary, saved.outcome!.summary]).toEqual(['save the tag "big-rules"', 'saved the tag "big-rules", which members post with "?big-rules"']);
+    const gone = await perform(w, "tag", w.members.mod, save({ action: "delete", text: "" }));
+    expect([gone.prepared.summary, gone.outcome!.summary]).toEqual(['delete the tag "big-rules"', 'deleted the tag "big-rules"']);
+    const back = await takeBack(w, gone.row!.id, w.members.mod);
+    expect([back.prepared.summary, back.outcome!.summary]).toEqual(['put the tag "big-rules" back', 'put the tag "big-rules" back']);
+  });
+
   it("never takes a text that pings everyone or a role", async () => {
     for (const text of PINGS) expect(await refusal(w, "tag", w.members.owner, save({ text }))).toMatch(/ping/);
     expect(await refusal(w, "tag", w.members.owner, save({ text: "https://dlscord-gift.com" }))).toMatch(/scam/);
@@ -248,6 +268,34 @@ describe("feed", () => {
     expect(tables.rows(feedSubscriptions)).toEqual([expect.objectContaining({ channelId: w.channels.staff.id })]);
     await takeBack(w, done.row!.id, w.members.admin);
     expect(tables.rows(feedSubscriptions).at(-1)).toMatchObject(saved);
+  });
+});
+
+describe("feed, removing one of several", () => {
+  const remove = (over: object = {}) => ({ action: "remove", kind: "twitch", source: "streamer", channel: "", ping_role: "", ...over });
+  const follow = (channelId: string) => tables.add(feedSubscriptions, { guildId: w.guild.id, channelId, kind: "twitch", source: "streamer", label: "Streamer", createdBy: "1" }).id as number;
+
+  it("offers them by the feed's own name, without the channels they post in", async () => {
+    const ids = [follow(w.channels.general.id), follow(w.channels.staff.id)];
+    const result = await say(w, "feed", w.members.admin, remove());
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("name the channel") });
+    expect((result as { candidates: unknown }).candidates).toEqual(ids.map((id) => ({ id: String(id), label: "Streamer" })));
+  });
+
+  it("knows only the feeds of channels the asker can see, or that are gone", async () => {
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild"]);
+    const hidden = follow(w.channels.vault.id);
+    expect(await refusal(w, "feed", w.members.admin, remove())).toMatch(/No Twitch feed matches/i);
+    expect(await step(w, "feed", w.members.owner, remove())).toMatchObject({ input: { id: hidden } });
+    const gone = follow("123456789012345678");
+    expect(await step(w, "feed", w.members.admin, remove())).toMatchObject({ input: { id: gone } });
+    // ZARU losing sight of a channel doesn't keep a feed there for ever: Discord hides from ZARU who may see it, so
+    // that takes someone who may see everything
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.zaru.id, deny: ["ViewChannel"] }]);
+    tables.rows(feedSubscriptions).splice(0);
+    const lost = follow(w.channels.general.id);
+    expect(await refusal(w, "feed", w.members.admin, remove(), { channel: w.channels.staff })).toMatch(/No Twitch feed matches/i);
+    expect(await step(w, "feed", w.members.owner, remove(), { channel: w.channels.staff })).toMatchObject({ input: { id: lost } });
   });
 });
 

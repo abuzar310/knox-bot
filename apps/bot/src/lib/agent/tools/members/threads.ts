@@ -7,6 +7,7 @@ import { checkPostText, requireChannelPerms } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
 import { resolveChannel, targetOf } from "../../resolve.js";
+import { quoted } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, ToolContext } from "../../types.js";
 import { channelName } from "./channels.js";
@@ -43,7 +44,7 @@ const createThread: AgentTool<z.infer<typeof threadInput>, { channel: string; na
     await requireThreads(ctx, channel, text !== "");
     return {
       input: { channel: channel.id, name, text },
-      summary: `start a thread called "${name}" in <#${channel.id}>${text ? " with a first message" : ""}`,
+      summary: `start a thread called ${quoted(name)} in <#${channel.id}>${text ? " with a first message" : ""}`,
       risk: "low",
       targets: [targetOf(channel)],
       creates: [{ kind: "thread", name }],
@@ -83,8 +84,9 @@ const createThread: AgentTool<z.infer<typeof threadInput>, { channel: string; na
     const row = await undoneRow(ctx);
     const thread = channelStillHere(ctx, plan.thread);
     if (!thread.isThread() || thread.name !== plan.name) throw new ToolRefusal("drift", "Changed since: that thread was renamed.");
-    // ZARU's own thread, made for them: only ZARU needs the right to delete it
-    await requireChannelPerms(ctx, thread, ["ManageThreads"], "bot");
+    // ZARU's own thread, made for them: only ZARU needs the right to delete it, and to read who posted (without that,
+    // Discord answers with an empty list instead of an error)
+    await requireChannelPerms(ctx, thread, ["ManageThreads", "ReadMessageHistory"], "bot");
     const posts = await thread.messages.fetch({ limit: 50 });
     if (posts.some(byPerson(ctx))) throw new ToolRefusal("drift", `I left <#${thread.id}> alone: people have posted in it.`);
     await requireNoNewerAction(ctx, row, [thread.id]);

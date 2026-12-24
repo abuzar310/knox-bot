@@ -135,6 +135,8 @@ describe("my_reminders", () => {
     expect(outcome.untrusted).toMatchObject([{ source: "memory" }]);
     expect(everything(outcome)).not.toMatch(/vip thing|elsewhere thing/);
     expect(trustedText(outcome)).not.toContain("r1");
+    // an empty list tells nobody anything
+    expect((await callAs(world, world.members.mod, "my_reminders", { ...base, action: "list" })).sensitive).toBe(false);
   });
 
   it("can't cancel or undo another member's or another server's reminder", async () => {
@@ -212,6 +214,7 @@ describe("my_memory", () => {
     expect(trustedText(outcome)).not.toContain("said in a tainted turn");
     expect(everything(outcome)).not.toMatch(/vip note|elsewhere|server fact/);
     expect(outcome.sensitive).toBe(true);
+    expect((await callAs(world, world.members.mod, "my_memory", { ...base, action: "list" })).sensitive).toBe(false);
   });
 
   it("forgets by id or by words, and only the asker's own", async () => {

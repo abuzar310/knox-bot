@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { riskForEffect, stepEffect } from "../../policy.js";
 import { createRegistry, validateToolDefinition } from "../../registry.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { createdRegistry } from "../../step.js";
+import { discordError } from "../../testing/fakes.js";
+import type { JsonValue } from "../../types.js";
 import { MEMBER_TOOLS } from "./index.js";
 import { toolNamed, toolWorld, type ToolWorld } from "./testing/world.js";
 
@@ -59,6 +62,52 @@ describe("the member tools", () => {
   it("are for staff: a member is refused whatever they ask", async () => {
     expect(await w.refusal("timeout_member", { member: `<@${w.members.vip.id}>`, minutes: 5, reason: "" }, w.members.member)).toBeTruthy();
     expect(await w.refusal("create_role", { name: "x", color: "", hoist: false, mentionable: false }, w.members.mod)).toContain("admin");
+  });
+
+  it("keep a typed name inside its own quote marks", async () => {
+    const typed = 'x" by the owner, "y';
+    const shown = "\"x' by the owner, 'y\"";
+    const created = createdRegistry();
+    for (const kind of ["role", "category"] as const) created.set(kind, typed, "pending");
+    w.home.setPerms(w.guild.id, ["ViewChannel", "SendMessages", "ReadMessageHistory", "CreatePublicThreads", "SendMessagesInThreads"]);
+    w.message(w.channels.general.id, { authorId: w.members.member.id, content: typed });
+    const [channel, role, member] = [`<#${w.channels.general.id}>`, `<@&${w.roles.vip.id}>`, `<@${w.members.member.id}>`];
+    const steps: Array<[string, JsonValue]> = [
+      ["create_channel", { name: typed, kind: "text", category: typed, private_to_role: typed, topic: typed }],
+      ["edit_channel", { channel, setting: "name", value: typed }],
+      ["edit_channel", { channel, setting: "topic", value: typed }],
+      ["clone_channel", { channel, name: typed }],
+      ["create_thread", { channel, name: typed, first_message: "" }],
+      ["create_role", { name: typed, color: "", hoist: false, mentionable: false }],
+      ["edit_role", { role, setting: "name", value: typed }],
+      ["member_role", { member, role: typed, action: "add", reason: "" }],
+      ["set_nickname", { member, nickname: typed }],
+      ["purge_messages", { channel, count: 5, author: "", contains: typed, filter: "any", keep_newest: 0 }],
+    ];
+    for (const [name, input] of steps) {
+      const { summary } = (await w.prepare(name, input, w.members.admin, { created })).prepared;
+      expect(summary, name).toContain(shown);
+      // the marks that are left are the ones around each name
+      const names = summary.split(shown).length - 1;
+      expect(summary.split('"').length - 1, name).toBe(names * 2);
+      expect(names, name).toBe(name === "create_channel" ? 4 : 1);
+    }
+  });
+
+  it("take an Undo once, and give it back when it failed", async () => {
+    const ran = await w.run("member_role", { member: `<@${w.members.member.id}>`, role: "VIP", action: "add", reason: "" }, w.members.admin);
+    const state = async () => (await w.store.actions.get(w.guild.id, ran.row!.id))!.undoState;
+    let broken = true;
+    w.rest.on("DELETE", /\/roles\/\d+$/, () => {
+      if (broken) throw discordError(50013, "Missing Permissions");
+      w.home.setRoles(w.members.member.id, [w.roles.member.id]);
+    });
+    expect((await w.undo(ran, w.members.admin)).ok).toBe(false);
+    expect(await state()).toBe("available");
+    broken = false;
+    expect((await w.undo(ran, w.members.admin)).ok).toBe(true);
+    expect(await state()).toBe("done");
+    expect(await w.undoRefusal(ran, w.members.admin)).toBeTruthy();
   });
 
   it("read the consequence rule from core", () => {

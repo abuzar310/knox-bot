@@ -47,6 +47,13 @@ describe("emoji", () => {
     for (const image_url of ["http://cdn.example.com/p.png", "https://127.0.0.1/p.png", "https://169.254.169.254/latest"]) expect(await refusal(w, "emoji", w.members.admin, add({ image_url }))).toMatch(/public https/);
   });
 
+  it("says when there is no slot left, still or animated", async () => {
+    for (const code of [30008, 30018]) {
+      w.rest.fail("POST", /emojis$/, code);
+      expect((await perform(w, "emoji", w.members.admin, add({ name: `e${code}` }))).executed.line).toMatch(/no free emoji slot/);
+    }
+  });
+
   it("deletes the named one after a card, with no Undo", async () => {
     const id = addEmoji(w, "old_one");
     const done = await perform(w, "emoji", w.members.admin, remove(":old_one:"));

@@ -1,4 +1,6 @@
-// Staff in an answer turn (/ask, the AI channel): the whole loop, because only it decides who reads the reply.
+// What needs the whole loop to show. Staff details and who reads the reply: an answer turn (/ask, the AI channel)
+// gives staff what members get, and a staff turn that members could read along goes private. And lists of the asker's
+// own things, which are lookups although their tools can also write.
 import type { GuildMember } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,11 +15,11 @@ import { runTurn } from "../../loop.js";
 import { createRegistry } from "../../registry.js";
 import { resetRestGuardForTests } from "../../rest-guard.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
-import { baseFor } from "../../testing/fakes.js";
+import { contextBaseFor } from "../../step.js";
 import { calls, says, scriptedClaude, toolResults, toolUse } from "../../testing/fake-claude.js";
-import type { AgentMode, JsonValue, TurnSpec } from "../../types.js";
+import type { AgentMode, AnyAgentTool, JsonValue, TurnSpec } from "../../types.js";
 import { READ_TOOLS } from "./index.js";
-import { createReadWorld, type ReadWorld } from "./testing/fixture.js";
+import { callAs, createReadWorld, everything, type ReadWorld } from "./testing/fixture.js";
 
 const ANSWER = "Here is what I found.";
 let world: ReadWorld;
@@ -35,32 +37,35 @@ afterEach(() => {
   clearAgentRuntimeForTests();
 });
 
-/** one lookup and an answer, in answer mode with a reply everyone in #general reads; `asker` is what the asker counts as */
-async function ask(tool: string, input: JsonValue, asker: AgentMode, member: GuildMember = world.members.mod) {
-  const registry = createRegistry(READ_TOOLS, { onInvalid: "throw", env: {} });
+type Asked = { member?: GuildMember; /** what the entry point says the turn is; without it the asker's own rank decides */ mode?: AgentMode; tools?: readonly AnyAgentTool[] };
+
+/** one lookup and an answer in a `turn` of this kind, with a reply everyone in #general reads */
+async function ask(turn: AgentMode, tool: string, input: JsonValue, { member = world.members.mod, mode, tools = READ_TOOLS }: Asked = {}) {
+  const registry = createRegistry(tools, { onInvalid: "throw", env: {} });
   const flags = { strict: true, web: true, fallbacks: true };
-  const base = await baseFor(world, member, { replyVisibility: "public" });
+  const { client, guild, store, channels } = world;
   const shown: string[] = [];
+  const wentPrivate = vi.fn();
   const claude = scriptedClaude([calls(toolUse(tool, input)), says(ANSWER)]);
   const spec: TurnSpec = {
-    base: { ...base, asker: { ...base.asker, mode: asker } },
+    base: await contextBaseFor({ client, guild, channel: channels.general, member, turnId: "t0testturn", instruction: "a question", replyVisibility: "public", mode }),
     entry: "message" as TurnSpec["entry"],
     system: [{ type: "text", text: "prompt" }],
     content: [{ type: "text", text: "a question" }],
     tainted: false,
     taintSources: [],
     nonce: "n0nce",
-    seenIds: [world.guild.id, member.id, world.channels.general.id, ...world.guild.members.cache.keys(), ...world.guild.roles.cache.keys()],
-    toolset: registry.toolset("answer", "mod", { search: true, fetch: true }, flags),
-    limits: { ...AGENT_LIMITS.answer },
+    seenIds: [guild.id, member.id, channels.general.id, ...guild.members.cache.keys(), ...guild.roles.cache.keys()],
+    toolset: registry.toolset(turn, "mod", { search: true, fetch: true }, flags),
+    limits: { ...AGENT_LIMITS[turn] },
     flags,
-    ui: { text: (text) => void shown.push(text), status: () => undefined, demoteText: () => undefined, sensitive: () => undefined, replace: async () => undefined },
+    ui: { text: (text) => void shown.push(text), status: () => undefined, demoteText: () => undefined, sensitive: wentPrivate, replace: async () => undefined },
     signal: new AbortController().signal,
-    store: world.store,
+    store,
     publicReply: true,
   };
   const result = await runTurn(spec, { request: claude.request });
-  return { result, shown, read: toolResults(claude.requests.at(-1)!).at(-1)! };
+  return { result, shown, wentPrivate, read: toolResults(claude.requests.at(-1)!).at(-1)! };
 }
 
 const STAFF_LOOKUPS: Array<[tool: string, input: (world: ReadWorld) => JsonValue, staffWords: RegExp]> = [
@@ -74,27 +79,61 @@ const STAFF_LOOKUPS: Array<[tool: string, input: (world: ReadWorld) => JsonValue
   ["server_faq", () => ({ query: "backup key" }), /with the boss/],
 ];
 
-describe("a staff member's question that everyone can read the answer to", () => {
-  it.each(STAFF_LOOKUPS)("%s: staff details make the reply private", async (tool, input, staffWords) => {
-    const { result, shown, read } = await ask(tool, input(world), "agent");
+describe("staff details where members can read the reply", () => {
+  it.each(STAFF_LOOKUPS)("%s: a staff turn gets them, and its reply goes private", async (tool, input, staffWords) => {
+    const { result, shown, wentPrivate, read } = await ask("agent", tool, input(world));
     expect(read.text).toMatch(staffWords);
     expect(result.sensitive).toBe(true);
-    expect(shown.join("\n")).not.toContain(ANSWER);
+    expect(wentPrivate).toHaveBeenCalledOnce();
+    expect(shown).toEqual([]);
   });
 
-  it.each(STAFF_LOOKUPS)("%s: gives what members get when the turn counts as an answer", async (tool, input, staffWords) => {
-    const { result, shown, read } = await ask(tool, input(world), "answer");
-    expect(read.text).not.toMatch(staffWords);
-    expect(result.sensitive).toBe(false);
-    expect(shown.at(-1)).toBe(ANSWER);
+  // `undefined`: a turn whose entry point didn't say that it only answers. The loop decides by the turn, not by that
+  describe.each([undefined, "answer"] as const)("an answer turn, started with mode %s", (mode) => {
+    it.each(STAFF_LOOKUPS)("%s: gives staff what members get, in the open", async (tool, input, staffWords) => {
+      const { result, shown, wentPrivate, read } = await ask("answer", tool, input(world), { mode });
+      expect(read.text).not.toMatch(staffWords);
+      expect(result.sensitive).toBe(false);
+      expect(wentPrivate).not.toHaveBeenCalled();
+      expect(shown.at(-1)).toBe(ANSWER);
+    });
+  });
+
+  it.each(STAFF_LOOKUPS)("%s: a result that holds them makes an answer private too", async (tool, input, staffWords) => {
+    const staff = await callAs(world, world.members.mod, tool, input(world));
+    expect(everything(staff)).toMatch(staffWords);
+    // said outright: in an answer turn a result that says nothing counts as open
+    expect(staff.sensitive).toBe(true);
+    const holdsThem = { prepare: async () => ({ input: {}, summary: "look it up", risk: "read" as const, targets: [] }), execute: async () => staff };
+    const { result, shown, wentPrivate, read } = await ask("answer", tool, input(world), { tools: READ_TOOLS.map((one) => (one.name === tool ? { ...one, ...holdsThem } : one)) });
+    expect(read.text).toMatch(staffWords);
+    expect(result.sensitive).toBe(true);
+    expect(wentPrivate).toHaveBeenCalledOnce();
+    expect(shown.join("\n")).not.toContain(ANSWER);
   });
 
   it("says how staff can ask for what an answer leaves out", async () => {
     for (const [tool, input] of [["who_can_see", { subject: "everyone", place: "" }], ["list_server_items", { kind: "bans", query: "" }]] as const) {
-      const { read } = await ask(tool, input, "answer");
+      const { read } = await ask("answer", tool, input);
       expect(read).toMatchObject({ failed: true });
       expect(read.text).toMatch(/You are staff: ask me with "zaru, …"/);
-      expect((await ask(tool, input, "answer", world.members.member)).read.text).not.toMatch(/You are staff/);
+      expect((await ask("answer", tool, input, { member: world.members.member })).read.text).not.toMatch(/You are staff/);
     }
+  });
+});
+
+describe.each(["agent", "answer"] as const)("a list of one's own things in an %s turn", (turn) => {
+  it.each([
+    ["my_reminders", { action: "list", text: "", when: "", minutes: 0, id: 0 }],
+    ["my_memory", { action: "list", text: "", id: 0 }],
+  ] as const)("%s: is a lookup, and private only when there is something on it", async (tool, input) => {
+    const { member, mod } = world.members;
+    await world.store.memories.add({ guildId: world.guild.id, scope: "self", subjectId: member.id, text: "likes turnips", authorId: member.id, audience: "staff", originTainted: false, sourceMessageId: null });
+    const empty = await ask(turn, tool, input);
+    expect(empty.read.failed).toBe(false);
+    expect(empty.result).toMatchObject({ status: "answered", sensitive: false, executed: [], plan: null });
+    // one of the member's reminders is in the fixture
+    if (turn === "answer") expect((await ask(turn, tool, input, { member })).result).toMatchObject({ sensitive: true, executed: [], plan: null });
+    for (const { id } of [member, mod]) expect(await world.store.actions.recent(world.guild.id, { requesterId: id, limit: 5 })).toEqual([]);
   });
 });

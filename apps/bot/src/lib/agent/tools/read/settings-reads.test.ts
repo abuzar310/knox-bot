@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { autoResponses, customTags } from "@knox/db";
 import { SAID, callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
@@ -80,6 +81,14 @@ describe("list_managed", () => {
     expect(untrustedText(outcome)).toContain(text);
     expect(trustedText(outcome)).not.toContain(text);
     expect(outcome.sensitive).toBeUndefined();
+  });
+
+  it("marks where a typed name or trigger ends", async () => {
+    const row = <T,>(table: unknown) => world.db.rows.get(table)![0] as T;
+    row<{ name: string }>(customTags).name = 'walnut" facts';
+    row<{ trigger: string }>(autoResponses).trigger = '"walnut?"';
+    expect(untrustedText(await managed("tags"))).toContain(`tag 1 is called "walnut' facts": walnut facts`);
+    expect(untrustedText(await managed("auto_responses"))).toContain(`auto-response 31 on "'walnut?'": `);
   });
 
   it("counts reminders per member, never their text, time or place", async () => {

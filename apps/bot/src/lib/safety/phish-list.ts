@@ -104,11 +104,17 @@ export function refreshPhishList(force = false): Promise<void> {
   return loading;
 }
 
+/** the longest a host name can be (RFC 1035) */
+const HOST_MAX = 253;
+
+/** a host's labels, from the end that names the site */
+const labelsOf = (host: string): string[] => normalizeHost(host).slice(-HOST_MAX).split(".");
+
 export type PhishHit = { host: string; reason: "listed" | "lookalike" };
 
 /** the host and each parent domain are looked up, so a listed domain catches all its subdomains */
 export function isListedHost(host: string, list: ReadonlySet<string> = domains): boolean {
-  const labels = normalizeHost(host).split(".");
+  const labels = labelsOf(host);
   for (let i = 0; i <= labels.length - 2; i++) {
     if (list.has(labels.slice(i).join("."))) return true;
   }
@@ -116,7 +122,7 @@ export function isListedHost(host: string, list: ReadonlySet<string> = domains):
 }
 
 function isOfficial(host: string) {
-  const labels = normalizeHost(host).split(".");
+  const labels = labelsOf(host);
   for (let i = 0; i <= labels.length - 2; i++) {
     if (OFFICIAL.has(labels.slice(i).join("."))) return true;
   }
@@ -133,7 +139,7 @@ const BAIT = /(free|g[il1]ft|pr[o0]m[o0]|a[il1]rdr[o0]p|m[o0]nth|steam|b[o0]{2}s
  */
 export function lookalikeReason(host: string): string | null {
   if (isOfficial(host)) return null;
-  const labels = normalizeHost(host).split(".").map((label) => label.replace(/-/g, ""));
+  const labels = labelsOf(host).map((label) => label.replace(/-/g, ""));
   const flat = labels.join("");
   // a misspelt "discord" (dlscord, d1sc0rd) is never a real site
   if (labels.some((label) => [...label.matchAll(/d[il1]sc[o0]rd/g)].some((m) => m[0] !== "discord"))) return "looks like Discord";
@@ -146,17 +152,18 @@ export function lookalikeReason(host: string): string | null {
 
 const LINK_RE = /(https?:\/\/)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})(?=$|[\s/?#:,;!)>\]"'*_~`|])/gi;
 
-/** the hosts a message links to; `explicit` hosts came with http(s)://, bare ones were just typed */
+/** an unbroken run longer than any host name keeps only its end, the part that would name the site */
+const withinHostLength = (content: string): string =>
+  content.replace(/(?<![a-z0-9.-])[a-z0-9.-]{254,}/gi, (run) => run.slice(-HOST_MAX).replace(/^[.-]+/, ""));
+
+/** the hosts a message links to, once each; `explicit` hosts came with http(s):// at least once, bare ones were just typed */
 export function extractHosts(content: string): Array<{ host: string; explicit: boolean }> {
-  const out: Array<{ host: string; explicit: boolean }> = [];
-  const seen = new Set<string>();
-  for (const match of content.matchAll(LINK_RE)) {
+  const found = new Map<string, boolean>();
+  for (const match of withinHostLength(content).matchAll(LINK_RE)) {
     const host = normalizeHost(match[2] ?? "");
-    if (!host || seen.has(host)) continue;
-    seen.add(host);
-    out.push({ host, explicit: Boolean(match[1]) });
+    if (host) found.set(host, Boolean(match[1]) || found.get(host) === true);
   }
-  return out;
+  return [...found].map(([host, explicit]) => ({ host, explicit }));
 }
 
 /**

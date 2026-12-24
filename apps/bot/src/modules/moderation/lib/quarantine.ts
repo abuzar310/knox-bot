@@ -170,13 +170,14 @@ function leaks(guild: Guild, member: GuildMember, keptRoleIds: readonly string[]
 
 /**
  * Puts a member in quarantine. The remembered roles are written before any role changes, and merged with an
- * earlier record: that list is the only copy.
+ * earlier record: that list is the only copy. `auditReason` is the whole audit-log reason, instead of
+ * "Quarantined by <moderator>: <reason>".
  */
 export async function quarantineMember(
   client: KnoxClient,
   guild: Guild,
   member: GuildMember,
-  input: { moderator: User; reason: string; ms: number | null; evidence?: string | null; settings: GuildSettings | null; byHand?: boolean },
+  input: { moderator: User; reason: string; ms: number | null; evidence?: string | null; settings: GuildSettings | null; byHand?: boolean; auditReason?: string },
 ) {
   const config = await getQuarantineConfig(client, guild.id);
   if (!config) throw new QuarantineError("Quarantine isn't set up here yet: run `/quarantine setup` first.");
@@ -194,7 +195,7 @@ export async function quarantineMember(
     .onConflictDoUpdate({ target: [quarantines.guildId, quarantines.userId], set: { roleIds, until } });
   markQuarantined(guild.id, member.id, true);
   try {
-    await asQuarantine(() => member.roles.set(stays, `Quarantined by ${input.moderator.tag}: ${input.reason}`.slice(0, 500)));
+    await asQuarantine(() => member.roles.set(stays, input.auditReason ?? `Quarantined by ${input.moderator.tag}: ${input.reason}`.slice(0, 500)));
   } catch (error) {
     // nothing changed on Discord: put the record back as it was
     if (before) {
@@ -205,7 +206,7 @@ export async function quarantineMember(
     }
     throw new QuarantineError(`I couldn't change their roles: ${error instanceof Error ? error.message : "unknown error"}`);
   }
-  await member.voice.disconnect("Quarantined").catch(() => undefined);
+  await member.voice.disconnect(input.auditReason ?? "Quarantined").catch(() => undefined);
   await postAppealForm(client, guild, { appealChannelId: config.appealChannelId, appealFormMessageId: config.appealFormMessageId }, input.settings);
 
   const modCase = await createCase(client.db, {
@@ -241,15 +242,15 @@ export async function quarantineMember(
 
 /**
  * Why this person may not let this member out, or null. A release gives back every remembered role, so the releaser
- * must be able to moderate the member and must outrank each of those roles. ZARU itself (a timed release) always
- * may: the moderator who set the time passed the same checks when they quarantined the member.
+ * must outrank each of those roles and be able to moderate the member. Someone who left gets nothing back now, but the
+ * record is what keeps them quarantined when they return, so ending it takes the same rank. ZARU itself (a timed
+ * release) always may: whoever set the time passed the same checks.
  */
 async function releaseRefusal(client: KnoxClient, guild: Guild, releaser: User, member: GuildMember | null, keptRoleIds: readonly string[]): Promise<string | null> {
-  // someone who left gets nothing back now, so there is nothing to outrank
-  if (releaser.id === client.user?.id || !member) return null;
+  if (releaser.id === client.user?.id) return null;
   const moderator = await guild.members.fetch(releaser.id).catch(() => null);
   if (!moderator) return "The person who released them is no longer in the server.";
-  const blocked = canModerate(moderator, member);
+  const blocked = member ? canModerate(moderator, member) : null;
   if (blocked) return blocked;
   const top = moderator.id === guild.ownerId ? Number.POSITIVE_INFINITY : moderator.roles.highest.position;
   const above = rolesAboveReleaser(keptRoleIds, (id) => guild.roles.cache.get(id)?.position ?? null, top);
@@ -261,12 +262,22 @@ async function releaseRefusal(client: KnoxClient, guild: Guild, releaser: User, 
 /**
  * Lets a member out: their remembered roles come back, as far as they still exist and ZARU may give them. The
  * record goes only after the roles are back. Throws ReleaseRefused when the releaser may not (see releaseRefusal).
+ * `auditReason` is the whole audit-log reason, instead of "Released by <moderator>: <reason>".
  */
-export async function releaseMember(client: KnoxClient, guild: Guild, userId: string, input: { moderator: User; reason: string; settings: GuildSettings | null; byHand?: boolean }) {
+export async function releaseMember(
+  client: KnoxClient,
+  guild: Guild,
+  userId: string,
+  input: { moderator: User; reason: string; settings: GuildSettings | null; byHand?: boolean; auditReason?: string },
+) {
   const record = await getRecord(client, guild.id, userId);
   if (!record) return { ok: false as const };
   const config = await getQuarantineConfig(client, guild.id);
-  const member = await guild.members.fetch(userId).catch(() => null);
+  // only "unknown member" means they left: anything else would drop the one record of their roles
+  const member = await guild.members.fetch(userId).catch((err: { code?: unknown } | null) => {
+    if (err?.code === 10007) return null;
+    throw new QuarantineError("Discord didn't say whether they are still here, so they stay quarantined. Try again in a moment.");
+  });
   const refusal = await releaseRefusal(client, guild, input.moderator, member, record.roleIds);
   if (refusal) throw new ReleaseRefused(refusal);
   const lost: string[] = [];
@@ -279,7 +290,7 @@ export async function releaseMember(client: KnoxClient, guild: Guild, userId: st
     lost.push(...missing.map((id) => guild.roles.cache.get(id)?.name ?? `deleted role ${id}`));
     const next = [...new Set([...member.roles.cache.keys()].filter((id) => id !== guild.id && id !== config?.roleId).concat(give))];
     try {
-      await asQuarantine(() => member.roles.set(next, `Released by ${input.moderator.tag}: ${input.reason}`.slice(0, 500)));
+      await asQuarantine(() => member.roles.set(next, input.auditReason ?? `Released by ${input.moderator.tag}: ${input.reason}`.slice(0, 500)));
     } catch (error) {
       throw new QuarantineError(`I couldn't give their roles back, so they stay quarantined: ${error instanceof Error ? error.message : "unknown error"}`);
     }
@@ -313,6 +324,14 @@ export async function releaseMember(client: KnoxClient, guild: Guild, userId: st
     if (member) await target.send({ content: `**${guild.name}:** your quarantine was lifted. You can see the server again.`, allowedMentions: { parse: [] } }).catch(() => undefined);
   }
   return { ok: true as const, caseNumber: modCase.caseNumber, lost, left: !member };
+}
+
+/** a role that would have ended while they are quarantined doesn't come back with the release */
+export async function dropKeptRole(client: KnoxClient, guildId: string, userId: string, roleId: string) {
+  const record = await getRecord(client, guildId, userId);
+  if (!record?.roleIds.includes(roleId)) return false;
+  await client.db.update(quarantines).set({ roleIds: record.roleIds.filter((id) => id !== roleId) }).where(eq(quarantines.id, record.id));
+  return true;
 }
 
 /** the loop's job: timed quarantines whose time is up are lifted, each on its own so one failure holds nobody else */

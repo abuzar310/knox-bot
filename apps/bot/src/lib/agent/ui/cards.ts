@@ -7,6 +7,7 @@ import { knoxEmbed } from "../../../interactions/embed.js";
 import { logger } from "../../../logger.js";
 import { TICKET_OPEN_ID } from "../../../modules/community/lib/ticket-open.js";
 import { AI_BUTTON_PREFIX } from "../resolve.js";
+import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
 import type { AgentStore, ExecutedStep, PlannedStep, PlanRecord, StepResult, TargetRef } from "../types.js";
 import { scheduleEdit } from "./scheduler.js";
@@ -23,7 +24,7 @@ const DESCRIPTION_MAX = 4_096;
 /** Claude's prose inside a card; longer prose is posted as its own message */
 const PROSE_MAX = 1_500;
 /** a Done block may share its message with a card, and Discord allows 6,000 characters of embeds in one message */
-const DONE_MAX = 1_700;
+const DONE_MAX = 1_300;
 export const TEXT_PREVIEW = 300;
 const SAMPLE_MAX = 10;
 const ROW_BUTTONS = 5;
@@ -55,10 +56,13 @@ function codeLine(text: string): string {
   return text.replace(/\s+/g, " ").trim().replace(/\]\(/g, "]\u200b(");
 }
 
-/** cut without leaving half a mention, a lone backslash or an open spoiler behind */
+/** cut without leaving half a mention, a lone backslash, an open spoiler or an open quote behind */
 export function cutLine(text: string, max: number): string {
   if (text.length <= max) return text;
+  const quotes = (of: string): number => of.match(/"/g)?.length ?? 0;
   let out = cut(text, max - 3).slice(0, -1).replace(/<[^>]*$/, "").replace(/\\+$/, "").trimEnd();
+  // a summary puts typed names in quotes: where one ends must stay clear when more follows
+  if (quotes(out) % 2 && quotes(text) % 2 === 0) out += '"';
   if ((out.match(/(?<!\\)\|\|/g)?.length ?? 0) % 2) out += "||";
   return `${out}…`;
 }
@@ -298,11 +302,8 @@ export function closedCard(planId: string, text: string, color?: string): { embe
 
 // ───────────────────────────────────────────────────────────── steps that ran at once
 
-/** an immediate step; `access` holds its effect's access lines when the caller has them */
-export type DoneStep = ExecutedStep & { access?: readonly string[] };
-
 /** the "Done" block under an answer: ✅ and ❌ lines, with [Undo] when any step can be undone */
-export function doneBlock(executed: readonly DoneStep[], opts: { turnId: string; color?: string }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } | null {
+export function doneBlock(executed: readonly ExecutedStep[], opts: { turnId: string; color?: string }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } | null {
   if (!executed.length) return null;
   const numbered = executed.length > 1;
   const worked = executed.filter((step) => step.ok).length;
@@ -389,6 +390,11 @@ export async function findMessage(guild: Guild, channelId: string | null, messag
   }
 }
 
+/** a tool that only writes the asker's own notes or reminders: nobody else's business, so the mod log leaves its steps out */
+export function isPersonal(tool: string): boolean {
+  return agentRuntime()?.registry.get(tool)?.targetRule === "self_only";
+}
+
 /** the server's embed colour; undefined (the default) while its settings can't be read */
 export async function cardColor(client: KnoxClient, guildId: string): Promise<string | undefined> {
   return client.guildConfig.get(guildId).then(
@@ -424,10 +430,13 @@ const customIdOf = (b: ButtonBuilder): string => (b.data as { custom_id?: string
 const isPlanEmbed = (embed: { footer: { text: string } | null }, planId: string): boolean => embed.footer?.text === planFooter(planId);
 const isDoneEmbed = (embed: { title: string | null; footer: unknown }): boolean => !embed.footer && (DONE_TITLES as readonly string[]).includes(embed.title ?? "");
 
+/** the embeds ZARU wrote: Discord adds the previews of links itself, and sent back they would stay as copies */
+const ownEmbeds = (message: Message) => message.embeds.filter((embed) => (embed.data.type ?? "rich") === "rich");
+
 /** a message with one plan's card and buttons replaced; an answer's Done block, [Undo] and [Show me] stay as they are */
 export function withPlanCard(message: Message, planId: string, card: { embed: EmbedBuilder; buttons: ButtonBuilder[] }): MessagePatch {
   let placed = false;
-  const embeds = message.embeds.map((embed) => {
+  const embeds = ownEmbeds(message).map((embed) => {
     if (!isPlanEmbed(embed, planId)) return EmbedBuilder.from(embed);
     placed = true;
     return card.embed;
@@ -440,12 +449,12 @@ export function withPlanCard(message: Message, planId: string, card: { embed: Em
 /** a message without some of its buttons */
 export function withoutButtons(message: Message, customIds: readonly string[]): MessagePatch {
   const gone = new Set(customIds);
-  return { embeds: message.embeds.map((embed) => EmbedBuilder.from(embed)), components: rowsOf(buttonsOf(message).filter((b) => !gone.has(customIdOf(b)))), allowedMentions: NO_PINGS };
+  return { embeds: ownEmbeds(message).map((embed) => EmbedBuilder.from(embed)), components: rowsOf(buttonsOf(message).filter((b) => !gone.has(customIdOf(b)))), allowedMentions: NO_PINGS };
 }
 
 /** a message whose undone steps say so: on a plan's card, or in the Done block of a turn; `done` drops the Undo button, and the one `pressed` always goes */
 export function withUndone(message: Message, where: { planId: string } | { turnId: string }, steps: ReadonlySet<number>, by: string, done: boolean, pressed: string | null = null): MessagePatch {
-  const embeds = message.embeds.map((embed) => {
+  const embeds = ownEmbeds(message).map((embed) => {
     const mine = "planId" in where ? isPlanEmbed(embed, where.planId) : isDoneEmbed(embed);
     const copy = EmbedBuilder.from(embed);
     return mine && embed.description ? copy.setDescription(markUndone(embed.description, steps, by)) : copy;
@@ -456,7 +465,7 @@ export function withUndone(message: Message, where: { planId: string } | { turnI
 
 /** adds one line under an alert's text, without its button ("Lifted by <@owner>") */
 export function withNote(message: Message, note: string): MessagePatch & { content?: string } {
-  const [first, ...rest] = message.embeds.map((embed) => EmbedBuilder.from(embed));
+  const [first, ...rest] = ownEmbeds(message).map((embed) => EmbedBuilder.from(embed));
   const patch = { components: [], allowedMentions: NO_PINGS };
   if (!first) return { ...patch, embeds: [], content: cut(`${message.content}\n${note}`, 2_000) };
   const text = first.data.description ?? "";

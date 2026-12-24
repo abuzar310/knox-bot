@@ -68,6 +68,10 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       async get(guildId, id) {
         return copy(turnOf(guildId, id) ?? null);
       },
+      async recent(guildId, { userId, mode, sinceMinutes, limit }) {
+        const rows = [...turns.values()].filter((t) => t.guildId === guildId && t.userId === userId && t.mode === mode && t.status !== undefined && t.createdAt.getTime() >= now() - sinceMinutes * 60_000);
+        return copy(rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, limit));
+      },
       async countToday(guildId, userId, mode) {
         const rows = [...turns.values()].filter((t) => t.guildId === guildId && t.userId === userId && t.mode === mode && today(t));
         return { turns: rows.length, searchTurns: rows.filter((t) => (t.webSearches ?? 0) > 0).length };
@@ -78,7 +82,8 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async failInterrupted(before) {
         const rows = [...turns.values()].filter((t) => t.status === undefined && t.createdAt < before);
-        for (const row of rows) row.status = "failed";
+        // nobody knows what it had read by then
+        for (const row of rows) Object.assign(row, { status: "failed", tainted: true, sensitive: true });
         return rows.length;
       },
     },
@@ -125,6 +130,11 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       async get(guildId, id) {
         return copy(planOf(guildId, id) ?? null);
       },
+      async recent(guildId, { requesterId, sinceMinutes, limit }) {
+        const rows = [...plans.values()].filter((p) => p.guildId === guildId && p.requesterId === requesterId && p.createdAt.getTime() >= now() - sinceMinutes * 60_000);
+        rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        return copy(rows.slice(0, limit)).map((p) => (p.status === "pending" && !live(p.expiresAt) ? { ...p, status: "expired" as const } : p));
+      },
       async expireDue() {
         const rows = [...plans.values()].filter((p) => p.status === "pending" && !live(p.expiresAt));
         for (const row of rows) row.status = "expired";
@@ -144,18 +154,19 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       async record(row) {
         const id = ++ids;
         const undo = row.undo && row.status === "done" ? row.undo : null;
+        const at = now();
         actions.set(id, {
           ...copy(row),
           undoesActionId: row.undoesActionId ?? null,
           id,
           undoState: undo ? "available" : "none",
-          undoExpiresAt: undo ? new Date(now() + (undo.ttlHours ?? undoHours()) * HOUR_MS) : null,
+          undoExpiresAt: undo ? new Date(at + (undo.ttlHours ?? undoHours()) * HOUR_MS) : null,
           undoneBy: null,
           undoneAt: null,
           undoNote: null,
           progressIds: [],
           snapshot: null,
-          createdAt: new Date(now()),
+          createdAt: new Date(at),
         });
         return id;
       },
@@ -218,7 +229,11 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
         const running = [...actions.values()].filter((a) => a.status === "running" && a.createdAt < before);
         for (const row of running) Object.assign(row, { status: "failed", error: INTERRUPTED });
         const undos = [...actions.values()].filter((a) => a.undoState === "running" && (a.undoneAt === null || a.undoneAt < before));
-        for (const row of undos) offerAgain(row);
+        for (const row of undos) {
+          // its reverse had finished: only this row's own end is missing
+          if ([...actions.values()].some((back) => back.guildId === row.guildId && back.undoesActionId === row.id && back.status === "undo")) row.undoState = "done";
+          else offerAgain(row);
+        }
         return { actions: running.length, undos: undos.length };
       },
     },

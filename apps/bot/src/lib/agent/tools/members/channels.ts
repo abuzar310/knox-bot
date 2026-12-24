@@ -10,7 +10,7 @@ import { checkPostText, commandFamily, requireChannelPerms } from "../../gate.js
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { channelKind, pendingTarget, resolveChannel, targetOf } from "../../resolve.js";
-import { cut, label } from "../../sanitize.js";
+import { label, quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, snapshotOverwrites, type FieldUndoData, type OverwriteSnapshot } from "../../undo-kit.js";
 import type { AgentTool, CreatedKind, StepEffect, TargetRef, ToolContext } from "../../types.js";
 import { createdChannelUndo, prepareCreatedChannelUndo, undoCreatedChannel } from "./created.js";
@@ -22,6 +22,7 @@ const CHANNELS_MAX = 500;
 const TOPIC_MAX = 1_024;
 const FORUM_TOPIC_MAX = 4_096;
 const SLOWMODE_MAX = 21_600;
+const CATEGORY_MAX = 50;
 
 export function channelName(ctx: ToolContext, raw: string): string {
   const name = raw.replace(/\s+/g, " ").trim().replace(/^#/, "");
@@ -58,6 +59,7 @@ async function requireCategory(ctx: ToolContext, id: string): Promise<void> {
   const category = ctx.guild.channels.cache.get(id);
   if (!category) throw new ToolRefusal("not_found", "That category is gone.");
   await requireChannelPerms(ctx, category, ["ManageChannels"]);
+  if ("children" in category && category.children.cache.size >= CATEGORY_MAX) throw new ToolRefusal("limit", `<#${id}> already has ${CATEGORY_MAX} channels, Discord's limit for a category.`);
 }
 
 /** whether someone who can't see the category could see the channel */
@@ -102,7 +104,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
     if (topic && !TOPIC_KINDS.includes(kind)) throw new ToolRefusal("invalid", `A ${kind} ${kind === "category" ? "" : "channel "}has no topic; leave it empty.`.replace("  ", " "));
     if (topic.length > (kind === "forum" ? FORUM_TOPIC_MAX : TOPIC_MAX)) throw new ToolRefusal("invalid", `That topic is too long; ${kind === "forum" ? FORUM_TOPIC_MAX : TOPIC_MAX} characters at most.`);
     if (topic) checkPostText(ctx, topic);
-    if ((kind === "announcement" || kind === "forum") && !ctx.guild.features.includes("COMMUNITY")) {
+    if ((kind === "announcement" || kind === "forum" || kind === "stage") && !ctx.guild.features.includes("COMMUNITY")) {
       throw new ToolRefusal("unsupported", `Discord only allows ${kind} channels in servers with Community switched on (Server Settings, Enable Community).`);
     }
     if (kind === "category" && input.category.trim()) throw new ToolRefusal("invalid", "A category can't go inside another category.");
@@ -121,11 +123,11 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
       targets.push("pending" in role ? pendingTarget("role", role.pending) : targetOf(role));
     }
     const what = kind === "category" ? "category" : `${kind} channel`;
-    const inside = category ? ` in ${"pending" in category ? `the new category "${category.pending}"` : `<#${category.id}>`}` : "";
-    const only = role ? `, only for ${"pending" in role ? `the new role "${role.pending}"` : `<@&${role.id}>`}` : "";
+    const inside = category ? ` in ${"pending" in category ? `the new category ${quoted(category.pending)}` : `<#${category.id}>`}` : "";
+    const only = role ? `, only for ${"pending" in role ? `the new role ${quoted(role.pending)}` : `<@&${role.id}>`}` : "";
     return {
       input: { name, kind, category: category && !("pending" in category) ? category.id : null, role: role && !("pending" in role) ? role.id : null, topic },
-      summary: `create ${kind === "announcement" ? "an" : "a"} ${what} called "${name}"${inside}${only}${topic ? ` with the topic "${cut(topic, 100)}"` : ""}`,
+      summary: `create ${kind === "announcement" ? "an" : "a"} ${what} called ${quoted(name)}${inside}${only}${topic ? ` with the topic ${quoted(topic)}` : ""}`,
       risk: "low",
       targets,
       creates: [{ kind: kind === "category" ? "category" : "channel", name }],
@@ -140,7 +142,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
     const { line, createdId } = await legacy(ctx, action);
     const made: CreatedKind = kind === "category" ? "category" : "channel";
     const channel = createdId ? ctx.guild.channels.cache.get(createdId) : undefined;
-    if (!channel || channel.isThread()) return { ok: true, summary: `created the ${kind} "${name}"`, cardLine: line };
+    if (!channel || channel.isThread()) return { ok: true, summary: `created the ${kind} ${quoted(name)}`, cardLine: line };
     const notes: string[] = [];
     const note = (what: string) => (err: unknown) => {
       ctx.log.warn({ err, channelId: channel.id }, "a new channel is missing something");
@@ -157,7 +159,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
         const gone = await channel.delete(auditReason(ctx.auditReason, "it couldn't get its category's permissions")).then(() => true, () => false);
         const why = "I couldn't give the new channel its category's permissions";
         if (gone) return { ok: false, summary: `${why}, so I removed it again`, created: [{ kind: made, name, id: channel.id }], cardLine: line };
-        return { ok: false, summary: `${why} or remove it again, so more people can see <#${channel.id}> than its category`, created: [{ kind: made, name, id: channel.id }], cardLine: line, undo: createdChannelUndo("create_channel", channel) };
+        return { ok: false, summary: `${why} or remove it again, so more people can see <#${channel.id}> than its category`, created: [{ kind: made, name, id: channel.id }], cardLine: line, undo: await createdChannelUndo("create_channel", channel) };
       }
     }
     if (topic && kind !== "text") await writeSetting(channel, "topic", topic, auditReason(ctx.auditReason)).catch(note("I couldn't set the topic"));
@@ -167,7 +169,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
       data: { channel: channel.id, kind },
       created: [{ kind: made, name, id: channel.id }],
       cardLine: line,
-      undo: createdChannelUndo("create_channel", channel),
+      undo: await createdChannelUndo("create_channel", channel),
     };
   },
   prepareUndo: prepareCreatedChannelUndo,
@@ -241,9 +243,9 @@ async function parseSetting(ctx: ToolContext, channel: GuildBasedChannel, settin
       if (!YES.test(value) && !NO.test(value)) throw new ToolRefusal("invalid", "Say true or false for the age restriction.");
       return YES.test(value);
     case "user_limit":
-      return NO.test(value) ? 0 : wholeNumber(value, "user limit (0 for none)", 0, 99);
+      return NO.test(value) ? 0 : wholeNumber(value, "user limit (0 for none)", 0, channel.type === ChannelType.GuildStageVoice ? 10_000 : 99);
     case "bitrate_kbps":
-      return wholeNumber(value.replace(/\s*kbps$/i, ""), "bitrate in kbps", 8, Math.floor(ctx.guild.maximumBitrate / 1000));
+      return wholeNumber(value.replace(/\s*kbps$/i, ""), "bitrate in kbps", 8, Math.floor((channel.type === ChannelType.GuildStageVoice ? ctx.guild.maximumStageBitrate : ctx.guild.maximumBitrate) / 1000));
     case "voice_region": {
       const region = value.toLowerCase().replace(/[\s_]+/g, "-");
       if (!region || region === "auto" || region === "automatic") return "auto";
@@ -276,9 +278,9 @@ function describe(channelId: string, setting: Setting, value: Scalar): string {
   const where = `<#${channelId}>`;
   switch (setting) {
     case "name":
-      return `rename ${where} to "${value}"`;
+      return `rename ${where} to ${quoted(String(value))}`;
     case "topic":
-      return value ? `set the topic of ${where} to "${cut(String(value), 200)}"` : `clear the topic of ${where}`;
+      return value ? `set the topic of ${where} to ${quoted(String(value), 200)}` : `clear the topic of ${where}`;
     case "slowmode_seconds":
       return value ? `set the slowmode in ${where} to ${formatDuration(Number(value) * 1000)}` : `turn slowmode off in ${where}`;
     case "nsfw":
@@ -354,6 +356,7 @@ async function writeSetting(channel: GuildBasedChannel, setting: Setting, value:
 async function requireSetting(ctx: ToolContext, channel: GuildBasedChannel, setting: Setting): Promise<void> {
   if (!MOD_SETTINGS.includes(setting)) requireAdmin(ctx, `change a channel's ${WORDS[setting]}`);
   await requireChannelPerms(ctx, channel, [channel.isThread() ? "ManageThreads" : "ManageChannels"]);
+  if (channel.isThread() && channel.archived) throw new ToolRefusal("invalid", `<#${channel.id}> is archived; open it first.`);
 }
 
 function settingEffect(setting: Setting, before: Scalar, after: Scalar): StepEffect {
@@ -379,7 +382,7 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     channel: p.str(CHANNEL_REF),
     setting: p.str("Which setting to change", SETTINGS),
     value: p.str(
-      'The new value as text: slowmode_seconds 0 to 21600; nsfw true or false; user_limit 0 to 99 (0 = none); bitrate_kbps from 8; voice_region a region id or "auto"; position "top", "bottom" or a number counted from 1; category an id, the exact name or "none"; an empty topic clears it',
+      'The new value as text: slowmode_seconds 0 to 21600; nsfw true or false; user_limit 0 to 99, or to 10000 in a stage (0 = none); bitrate_kbps from 8; voice_region a region id or "auto"; position "top", "bottom" or a number counted from 1; category an id, the exact name or "none"; an empty topic clears it',
     ),
   }),
   input: editInput,
@@ -420,14 +423,14 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     const action = executorFor(channel, setting, value);
     const line = action ? (await legacy(ctx, action)).line : undefined;
     if (!action) await writeSetting(channel, setting, value, auditReason(ctx.auditReason));
-    // positions and regions are read back: Discord settles where a channel ends up
+    // read back: Discord settles where a channel ends up and how its name is written
     const after = readSetting(ctx.guild.channels.cache.get(channel.id) ?? channel, setting) ?? value;
     return {
       ok: true,
       summary: `done: ${summary}`,
       data: { channel: channel.id, setting, ...(TEXT_SETTINGS.includes(setting) ? {} : { before, after }) },
       ...(line ? { cardLine: line } : {}),
-      undo: fieldUndo("edit_channel", targets[0]!, { [setting]: before }, { [setting]: setting === "position" || setting === "voice_region" ? after : value }, `put the ${WORDS[setting]} of <#${channel.id}> back`),
+      undo: fieldUndo("edit_channel", targets[0]!, { [setting]: before }, { [setting]: after }, `put the ${WORDS[setting]} of <#${channel.id}> back`),
     };
   },
   async prepareUndo(data, ctx) {
@@ -536,7 +539,7 @@ const cloneChannel: AgentTool<z.infer<typeof cloneInput>, { channel: string; nam
     const name = input.name.trim() ? channelName(ctx, input.name) : channel.name;
     return {
       input: { channel: channel.id, name },
-      summary: `copy <#${channel.id}> as a new channel${input.name.trim() ? ` called "${name}"` : ""}`,
+      summary: `copy <#${channel.id}> as a new channel${input.name.trim() ? ` called ${quoted(name)}` : ""}`,
       risk: "low",
       targets: [targetOf(channel)],
       creates: [{ kind: channelKind(channel) === "category" ? "category" : "channel", name }],
@@ -554,7 +557,7 @@ const cloneChannel: AgentTool<z.infer<typeof cloneInput>, { channel: string; nam
       data: { channel: copy.id },
       created: [{ kind: channelKind(copy) === "category" ? "category" : "channel", name: input.name, id: copy.id }],
       cardLine: line,
-      undo: createdChannelUndo("clone_channel", copy),
+      undo: await createdChannelUndo("clone_channel", copy),
     };
   },
   prepareUndo: prepareCreatedChannelUndo,

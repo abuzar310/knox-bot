@@ -24,6 +24,7 @@ import {
   lean,
   mayOpen,
   ofGuild,
+  optional,
   peopleBlock,
   placeFinder,
   resolvePerson,
@@ -42,7 +43,7 @@ const AUDIT_ACTIONS = {
   ban: [E.MemberBanAdd],
   unban: [E.MemberBanRemove],
   kick: [E.MemberKick],
-  timeout: [E.MemberUpdate],
+  timeout: [E.MemberUpdate, E.AutoModerationUserCommunicationDisabled],
   member_roles: [E.MemberRoleUpdate],
   member_update: [E.MemberUpdate],
   channel_create: [E.ChannelCreate],
@@ -58,7 +59,7 @@ const AUDIT_ACTIONS = {
   invite: [E.InviteCreate, E.InviteUpdate, E.InviteDelete],
   emoji: [E.EmojiCreate, E.EmojiUpdate, E.EmojiDelete],
   server_update: [E.GuildUpdate],
-  automod: [E.AutoModerationRuleCreate, E.AutoModerationRuleUpdate, E.AutoModerationRuleDelete, E.AutoModerationBlockMessage, E.AutoModerationUserCommunicationDisabled],
+  automod: [E.AutoModerationRuleCreate, E.AutoModerationRuleUpdate, E.AutoModerationRuleDelete, E.AutoModerationBlockMessage, E.AutoModerationFlagToChannel, E.AutoModerationUserCommunicationDisabled, E.AutoModerationQuarantineUser],
   prune: [E.MemberPrune],
 } as const satisfies Record<string, readonly AuditLogEvent[]>;
 type AuditAction = keyof typeof AUDIT_ACTIONS;
@@ -290,7 +291,7 @@ const auditLog = readTool<{ action: AuditAction; user: string; target: string; l
     const matching: Entry[] = [];
     let notShown = 0;
     for (const entry of all) {
-      const timeout = changesOf(entry).some((change) => change.key === "communication_disabled_until");
+      const timeout = entry.action === E.AutoModerationUserCommunicationDisabled || changesOf(entry).some((change) => change.key === "communication_disabled_until");
       if (input.action === "timeout" && !timeout) continue;
       if (user && entry.executorId !== user) continue;
       if (target && targetIdOf(entry) !== target && extraChannelId(entry) !== target) continue;
@@ -415,9 +416,9 @@ const CHANNEL_IDS = /<#(\d{17,20})>/g;
 const PERSONAL: ReadonlySet<string> = new Set(["my_reminders", "my_memory"]);
 
 /**
- * A ledger summary for someone who didn't ask for that action: what was done, without the words that were typed for
- * it. A reason, a new name or a topic is another person's text, and here it would read as ZARU's own. A typed name may
- * hold quote marks itself, so everything from the first to the last one goes.
+ * A ledger summary without the words that were typed for the action: what was done and to what. A reason, a new name
+ * or a topic may be someone else's text, and here it would read as ZARU's own. The tools quote names with quoted(),
+ * but this doesn't count on it: everything from the first quote mark to the last one goes.
  */
 function withoutTyped(summary: string): string {
   return (
@@ -427,10 +428,10 @@ function withoutTyped(summary: string): string {
         const cutOff = /(?:…|\.{3})$/.test(tail) || (tail.match(/"/g)?.length ?? 0) % 2 === 1;
         return `"…"${cutOff ? "" : tail.slice(tail.lastIndexOf('"') + 1)}`;
       })
-      // names that stand without quotes: a channel an earlier step makes, a tag, an emoji
+      // names a summary may carry without quotes: a channel an earlier step makes, a tag, an emoji
       .replace(/(?<!<)#[\s\S]*? \(made by an earlier step\)/g, "a new channel")
       .replace(/\bthe tag \S+/g, "a tag")
-      .replace(/<a?:\w+:(\d+)>/g, "emoji $1")
+      .replace(/(?:\bthe emoji )?<a?:\w+:(\d+)>/g, "emoji $1")
       .replace(/\bthe emoji :\w+:/g, "an emoji")
       .trim() || "(no summary)"
   );
@@ -446,12 +447,33 @@ async function newestActions(ctx: ToolContext, filter: { requesterId?: string; c
   }
 }
 
-function undoWord(row: ActionRow): { undo: string; undoUntil?: string } {
-  if (row.undoState === "available" && row.undoExpiresAt && row.undoExpiresAt.getTime() > Date.now()) return { undo: "possible", undoUntil: iso(row.undoExpiresAt)! };
+function undoWord(row: ActionRow): JsonObject {
+  if (row.undoState === "available" && row.undoExpiresAt && row.undoExpiresAt.getTime() > Date.now()) {
+    // an Undo that didn't work is offered again, and only its note says that someone tried
+    return { undo: "possible", undoUntil: iso(row.undoExpiresAt)!, ...(row.undoNote ? { lastUndoTry: "failed" } : {}) };
+  }
   if (row.undoState === "done") return { undo: "already undone" };
   if (row.undoState === "running") return { undo: "being undone" };
   if (row.undoState === "available" || row.undoState === "expired") return { undo: "too late" };
   return { undo: row.undoState === "failed" ? "tried and failed" : "not possible" };
+}
+
+/**
+ * Whether the asker's own words in a row may be shown as they are: the turn they asked in read nobody else's text. An
+ * unknown or unfinished turn counts as one that did, except the one that is running now
+ */
+function ownWords(ctx: ToolContext): (row: ActionRow) => Promise<boolean> {
+  const clean = new Map<string, Promise<boolean>>();
+  return (row) => {
+    if (row.requesterId !== ctx.member.id || !row.turnId) return Promise.resolve(false);
+    if (row.turnId === ctx.turnId) return Promise.resolve(true);
+    let known = clean.get(row.turnId);
+    if (!known) {
+      known = optional(ctx, "the turn of an action", ctx.store.turns.get(ctx.guild.id, row.turnId), null).then((turn) => turn?.tainted === false);
+      clean.set(row.turnId, known);
+    }
+    return known;
+  };
 }
 
 const recentActions = readTool<{ scope: Scope; hours: number; requester: string }>({
@@ -489,15 +511,15 @@ const recentActions = readTool<{ scope: Scope; hours: number; requester: string 
     const find = placeFinder(ctx, MAX_LOOKUPS);
     const everything = seesEverything(ctx);
     const channels = ctx.guild.channels.cache;
+    const mayQuote = ownWords(ctx);
     const shown: JsonObject[] = [];
     let total = 0;
     let notShown = 0;
     for (const row of rows) {
       const own = row.requesterId === ctx.member.id;
-      const summary = own ? row.summary : withoutTyped(row.summary);
-      const mentioned = [...summary.matchAll(CHANNEL_IDS)].map((match) => match[1]!);
+      const mentioned = [...(own ? row.summary : withoutTyped(row.summary)).matchAll(CHANNEL_IDS)].map((match) => match[1]!);
       // a place that isn't cached is gone or an archived thread: someone else's action on it isn't shown unless it proves open
-      const ids = new Set([...mentioned.filter((id) => channels.has(id) || !own), ...[...row.targetIds, ...row.createdIds].filter((id) => channels.has(id))]);
+      const ids = new Set([...mentioned.filter((id) => channels.has(id) || !own), ...[...row.targetIds, ...row.progressIds, ...row.createdIds].filter((id) => channels.has(id))]);
       const open: GuildBasedChannel[] = [];
       for (const id of ids) {
         const channel = await find(id);
@@ -509,6 +531,8 @@ const recentActions = readTool<{ scope: Scope; hours: number; requester: string 
       }
       total++;
       if (shown.length >= MAX_ACTIONS) continue;
+      const whole = await mayQuote(row);
+      const summary = whole ? row.summary : withoutTyped(row.summary);
       // what it made, as mentions: the typed names of someone else's channels and roles are left out above
       const made = row.createdIds.slice(0, 5).flatMap((id) => (open.some((channel) => channel.id === id) ? [`<#${id}>`] : ctx.guild.roles.cache.has(id) ? [`<@&${id}>`] : []));
       for (const channel of open) if (summary.includes(channel.id) || made.includes(`<#${channel.id}>`)) places.add(channel);
@@ -526,8 +550,10 @@ const recentActions = readTool<{ scope: Scope; hours: number; requester: string 
           approvedBy: row.approverId ? `<@${row.approverId}>` : undefined,
           in: askedIn ? `<#${askedIn.id}>` : undefined,
           undoes: row.undoesActionId ?? undefined,
-          error: own && row.error ? flat(row.error, 200) : undefined,
-          ...(row.status === "done" ? undoWord(row) : {}),
+          error: own && row.error ? flat(whole ? row.error : withoutTyped(row.error), 200) : undefined,
+          // a step that stopped part-way did some of it, and may have kept an Undo for that
+          doneBeforeItStopped: (row.status === "failed" && row.progressIds.length) || undefined,
+          ...(row.status === "done" || (row.status === "failed" && row.undoState !== "none") ? undoWord(row) : {}),
         }),
       );
     }

@@ -5,6 +5,7 @@ vi.hoisted(() => {
   process.env.AI_SPEND_FILE = `${process.env.TMPDIR ?? process.env.TEMP ?? "/tmp"}/zaru-caps-${process.pid}.json`;
 });
 
+import * as claude from "../claude.js";
 import { askerFrom } from "./gate.js";
 import { capLine, checkTurnCaps, noteRefusedAnswer, resetCapsForTests, type CapDecision } from "./caps.js";
 import { createWorld, nextId, type World } from "./testing/fakes.js";
@@ -92,6 +93,16 @@ describe("who gets no answers", () => {
     ok(await ask({ member: w.members.vip })).release();
     at += HOUR + MINUTE;
     ok(await ask()).release();
+  });
+
+  it("rests nobody longer, and quiets no channel longer, when the clock is set back", async () => {
+    const channelId = nextId();
+    for (let i = 0; i < 6; i++) ok(await ask({ channelId })).release();
+    expect(no(await ask({ channelId })).reason).toBe("channel_rate");
+    for (let i = 0; i < 5; i++) noteRefusedAnswer(w.guild.id, w.members.member.id, at);
+    expect(no(await ask({ channelId })).reason).toBe("paused");
+    at -= 2 * HOUR;
+    ok(await ask({ channelId })).release();
   });
 
   it("forgets refusals older than an hour", () => {
@@ -200,6 +211,14 @@ describe("the day's caps", () => {
   it("does not hold the home server to that", async () => {
     await pastTurns(1, { costUsd: 4, userId: w.members.vip.id });
     ok(await ask()).release();
+  });
+
+  it("says busy, not used up, when only running calls fill the budget", async () => {
+    const blocked = vi.spyOn(claude, "blockedFor").mockReturnValue("reserve");
+    const d = no(await ask({ mode: "agent" }));
+    blocked.mockRestore();
+    expect(d.reason).toBe("busy");
+    expect(d.message).toContain("busy");
   });
 
   it("says until when AI rests when the budget is used up", async () => {

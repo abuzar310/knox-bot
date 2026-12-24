@@ -13,10 +13,12 @@ import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { discordCode } from "../../resolve.js";
 import { label } from "../../sanitize.js";
 import type { AgentTool, JsonObject, JsonValue, Prepared, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
-import { P, RESTORES, changedSince, readUndo, requireLatest, requireSeenId, requireServerPerms, settingTarget } from "./shared.js";
+import { P, RESTORES, driftSince, readUndo, requireLatest, requireSeenId, requireServerPerms, settingTarget } from "./shared.js";
 
 type EmojiInput = { action: "add" | "delete"; name: string; image_url: string };
 type EmojiPlan = { action: "add"; name: string; image: string } | { action: "delete"; emojiId: string };
+
+const EMOJI_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
 
 const undoSchema = z.object({ emojiId: z.string(), name: z.string() }).strict();
 
@@ -108,12 +110,13 @@ export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
       await ctx.guild.emojis.delete(input.emojiId, ctx.auditReason);
       return { ok: true, summary: "deleted that emoji", sensitive: false };
     }
-    const { attachment } = await assetFromTurn(ctx, input.image, MAX_EMOJI_BYTES);
+    const { attachment } = await assetFromTurn(ctx, input.image, MAX_EMOJI_BYTES, EMOJI_TYPES);
     let made: GuildEmoji;
     try {
       made = await ctx.guild.emojis.create({ attachment, name: input.name, reason: ctx.auditReason });
     } catch (err) {
-      if (discordCode(err) === 30008) throw new ToolRefusal("limit", "This server has no free emoji slot for that; delete one first.");
+      // 30008: no still slot left, 30018: no animated one
+      if ([30008, 30018].includes(discordCode(err) ?? 0)) throw new ToolRefusal("limit", "This server has no free emoji slot for that; delete one first.");
       throw err;
     }
     return {
@@ -138,7 +141,7 @@ export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
       if (discordCode(err) === 10014) throw new ToolRefusal("drift", "That emoji is already gone.");
       throw new ToolRefusal("not_found", "I couldn't check that emoji right now; try again in a moment.");
     }
-    if (live.name !== name) throw changedSince("someone renamed that emoji");
+    if (live.name !== name) throw driftSince("someone renamed that emoji");
     await requireLatest(ctx, [emojiId]);
     return { input: { emojiId } as JsonObject, summary: `delete the emoji ${live.toString()} ZARU added`, risk: "low", targets: [emojiTarget(live)], effect: RESTORES() };
   },

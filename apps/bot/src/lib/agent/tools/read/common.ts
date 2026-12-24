@@ -3,6 +3,7 @@
 import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type Role, type User } from "discord.js";
 import { and, eq } from "drizzle-orm";
 import { tempVoiceChannels, tickets } from "@knox/db";
+import { isObfuscated } from "../../access-diff.js";
 import { aiReadSlot } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
 import { contextConfig, memberCanView, nonStaffCanView } from "../../gate.js";
@@ -45,16 +46,6 @@ export function seesEverything(ctx: ToolContext): boolean {
 
 // ───────────────────────────────────────────────────────────── places
 
-const OBFUSCATED_NAME = "___hidden___";
-/** CHANNEL_OBFUSCATED: Discord sends channels ZARU can't view this way since November 2026 */
-const OBFUSCATED_FLAG = 1n << 17n;
-
-/** a channel Discord only half shows ZARU: it never appears in a result */
-export function isObfuscated(channel: GuildBasedChannel): boolean {
-  const flags = (channel as { flags?: { bitfield?: number | bigint } | null }).flags?.bitfield ?? 0;
-  return channel.name === OBFUSCATED_NAME || (BigInt(flags) & OBFUSCATED_FLAG) !== 0n;
-}
-
 /** the asker (and ZARU) can open it, private threads included */
 export async function mayOpen(ctx: ToolContext, channel: GuildBasedChannel): Promise<boolean> {
   return !isObfuscated(channel) && (await canView(ctx.member, channel));
@@ -85,6 +76,12 @@ export async function resolvePlace(ctx: ToolContext, ref: string, opts: { kinds?
   }
   if (isObfuscated(channel)) throw new ToolRefusal("not_found", NO_PLACE);
   return channel;
+}
+
+/** age-restricted; a thread has no setting of its own and follows its channel */
+export function isNsfw(channel: GuildBasedChannel): boolean {
+  const place = channel.isThread() ? channel.parent : channel;
+  return !!place && "nsfw" in place && place.nsfw === true;
 }
 
 /** a stored channel id → the place, or null when it is gone or the asker can't open it */
@@ -171,11 +168,6 @@ export async function placeNames(ctx: ToolContext): Promise<PlaceNames> {
 /** a staff-made name as a one-line label */
 export function nameLabel(name: string, max = 100): string {
   return oneLine(name, max);
-}
-
-/** a label in quotes, for summaries */
-export function quoted(name: string, max = 100): string {
-  return `"${nameLabel(name, max).replace(/"/g, "'")}"`;
 }
 
 /** collects the member-made names a result mentions: "<#id> = title", one per line */

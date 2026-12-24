@@ -39,7 +39,9 @@ import {
   permissionsAfter,
   plural,
   refuseLogChannel,
+  refuseOpeningQuarantine,
   requireSeenId,
+  requireUnchanged,
   rowsOf,
   sameEntry,
   settled,
@@ -67,7 +69,7 @@ async function overwritesDiff(ctx: ToolContext, channel: AreaChannel, entries: r
 /** putting recorded overwrites back: only a dangerous permission coming back is a grant, the rest was there before */
 async function restoreEffect(ctx: ToolContext, channel: AreaChannel, entries: readonly OverwriteSnapshot[]): Promise<StepEffect> {
   const diff = await overwritesDiff(ctx, channel, entries);
-  return stepEffect({ lowers: diff.lowers || diff.grants, raises: diff.raises, restores: true, grants: dangerComingBack(ctx, channel, entries).length > 0, access: diff.lines });
+  return stepEffect({ lowers: diff.lowers || diff.grants, raises: diff.raises, restores: true, grants: dangerComingBack(ctx, channel, entries).length > 0, access: diff.lines, gains: diff.gains });
 }
 
 /** the newest step ZARU did to this channel, when it was this tool and nobody undid it */
@@ -218,7 +220,7 @@ const lockChannel: AgentTool<z.infer<typeof lockInput>, LockStep> = {
         summary: withReason(`lock <#${channel.id}>`, reason),
         risk: "low",
         targets: [targetOf(channel)],
-        effect: stepEffect({ raises: true, access: diff.lines }),
+        effect: stepEffect({ raises: true, access: diff.lines, gains: diff.gains }),
       };
     }
     const { entry, exact } = await unlockPlan(ctx, channel);
@@ -230,7 +232,7 @@ const lockChannel: AgentTool<z.infer<typeof lockInput>, LockStep> = {
       risk: "low",
       targets: [targetOf(channel)],
       ...(exact ? {} : { warnings: [lockdown ? "A server lockdown closed this channel; this opens it while the lockdown is on." : "Neither ZARU nor /lock locked it this way, so it may be read-only on purpose."] }),
-      effect: stepEffect({ lowers: true, restores: exact, grants: !exact && diff.grants, access: diff.lines }),
+      effect: stepEffect({ lowers: true, restores: exact, grants: !exact && diff.grants, access: diff.lines, gains: diff.gains }),
     };
   },
   async execute({ input }, ctx) {
@@ -348,6 +350,15 @@ export function requireNoOverlap(...lists: ReadonlyArray<readonly PermissionKey[
   }
 }
 
+/** Discord lets ZARU set only permissions it has on the server or in the category, unless its own entry in the channel has Manage Roles; that one is for administrators */
+function requireZaruMaySet(ctx: ToolContext, channel: AreaChannel, keys: readonly PermissionKey[]): void {
+  const { me } = ctx;
+  const entrusted = channel.permissionOverwrites.cache.some((ow) => (ow.id === me.id || me.roles.cache.has(ow.id)) && ow.allow.has("ManageRoles"));
+  if (entrusted || me.permissions.has("Administrator")) return;
+  const missing = keys.filter((key) => key === "ManageRoles" || !(me.permissions.has(key) || channel.parent?.permissionsFor(me).has(key)));
+  if (missing.length) throw new ToolRefusal("bot_permission", `Discord doesn't let ZARU change ${permissionList(missing)} there: ${missing.includes("ManageRoles") ? "that takes Administrator" : "ZARU's role needs it on the server first"}.`);
+}
+
 const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
   name: "set_channel_access",
   group: "channels",
@@ -387,14 +398,15 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
     if (isRole) requireRoleInReach(ctx, who, { allowEveryone: true });
     else requireMemberTarget(ctx, who, { rule: "affect", protectedApplies: false });
     requireHoldsPerms(ctx, keys, channel);
-    // Discord only lets ZARU set permissions it has there itself
-    await requireChannelPerms(ctx, channel, keys, "bot");
+    requireZaruMaySet(ctx, channel, keys);
     const edit: PermissionEdit = {};
     for (const key of allow) edit[key] = true;
     for (const key of deny) edit[key] = false;
     for (const key of reset) edit[key] = null;
     const entry = settled(editedEntry(channel, who.id, isRole ? "role" : "member", edit));
     if (sameEntry(entry, snapshotOverwrites(channel, [who.id])[0]!)) throw new ToolRefusal("invalid", "Those permissions are already set that way.");
+    const more = given(channel, entry);
+    if (isRole && (more.allowed | more.lifted) !== 0n) refuseOpeningQuarantine(ctx, who.id);
     const entries = [entry, ...keepZaruIn(ctx, channel, [entry])];
     inSafeOrder(ctx, channel, entries);
     const diff = await overwritesDiff(ctx, channel, [entry]);
@@ -411,7 +423,7 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
       // @everyone is the server itself, not something other steps should wait for
       targets: [targetOf(channel), ...(who.id === ctx.guild.id ? [] : [targetOf(who)])],
       ...(warnings.length ? { warnings } : {}),
-      effect: stepEffect({ grants: diff.grants, lowers: diff.lowers, raises: isRole && !diff.grants && !diff.lowers, punishes, access: diff.lines }),
+      effect: stepEffect({ grants: diff.grants, lowers: diff.lowers, raises: isRole && !diff.grants && !diff.lowers, punishes, access: diff.lines, gains: diff.gains }),
       velocity: [...(danger ? [charge("grant", isRole ? null : (who as GuildMember))] : []), ...(punishes ? [charge("punish", who as GuildMember)] : [])],
     };
   },
@@ -495,6 +507,7 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
     const followers = followersWarning(channel);
     if (input.private) {
       const role = resolveRole(ctx, input.role, { exact: true });
+      refuseOpeningQuarantine(ctx, role.id);
       const higher = keptForHigher(ctx, role);
       requireHoldsPerms(ctx, useOf(channel), channel);
       const entries = closingEntries(ctx, channel, role.id);
@@ -509,7 +522,7 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
         risk: higher ? "confirm" : "low",
         targets: [targetOf(channel), targetOf(role)],
         ...(warnings.length ? { warnings } : {}),
-        effect: stepEffect({ raises: true, grants: diff.grants, lowers: diff.lowers, access: diff.lines }),
+        effect: stepEffect({ raises: true, grants: diff.grants, lowers: diff.lowers, access: diff.lines, gains: diff.gains }),
       };
     }
     const own = await ownClosing(ctx, channel);
@@ -536,7 +549,7 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
       risk: "low",
       targets: [targetOf(channel)],
       warnings: ["ZARU didn't make it private this way, so it may be hidden on purpose.", ...followers],
-      effect: stepEffect({ lowers: true, grants: true, access: diff.lines }),
+      effect: stepEffect({ lowers: true, grants: true, access: diff.lines, gains: diff.gains }),
     };
   },
   async execute({ input }, ctx) {
@@ -545,8 +558,7 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
     const reason = auditReason(ctx.auditReason);
     const undo = (mode: string, summary: string): UndoPlan => overwritePlan("make_private", summary, { channel: channel.id, before, after: input.entries, mode });
     if (input.private) {
-      // ZARU's own access first: hiding the channel from @everyone may hide it from ZARU too
-      await writeEntries(ctx, channel, input.entries.filter((e) => e.id === ctx.me.id), reason);
+      await requireUnchanged(ctx, channel, before.map((e) => e.id));
       const { line } = await legacy(ctx, { type: "restrict_channel", args: { channel: channel.id, role: input.role! } });
       await untilSeen(() => stillAs(channel, input.entries));
       return { ok: true, summary: `made <#${channel.id}> visible only to <@&${input.role}>${input.blind ? "; the asker can't see it now (Undo opens it again)" : ""}`, cardLine: line, undo: undo("close", `open <#${channel.id}> again, exactly as it was`) };
@@ -589,6 +601,8 @@ const syncPermissions: AgentTool<z.infer<typeof syncInput>, { channel: string; c
     if (channel.isThread() || !channel.parent) throw new ToolRefusal("invalid", `<#${channel.id}> isn't in a category.`);
     refuseLogChannel(ctx, channel);
     await requireChannelPerms(ctx, channel, ["ManageRoles"]);
+    // following a category is an edit of the channel itself, which Discord allows ZARU only with this one too
+    await requireChannelPerms(ctx, channel, ["ManageChannels"], "bot");
     if (channel.permissionsLocked) throw new ToolRefusal("invalid", `<#${channel.id}> already follows its category.`);
     const { after } = syncEntries(channel, channel.parent);
     const lost = zaruLoses(ctx, channel, after);
@@ -605,7 +619,7 @@ const syncPermissions: AgentTool<z.infer<typeof syncInput>, { channel: string; c
       summary: `make <#${channel.id}> follow the permissions of its category <#${channel.parent.id}>${own ? `, dropping its own ${plural(own, "overwrite")}` : ""}`,
       risk: "confirm",
       targets: [targetOf(channel)],
-      effect: stepEffect({ grants: diff.grants, lowers: diff.lowers, raises: diff.raises, access: diff.lines }),
+      effect: stepEffect({ grants: diff.grants, lowers: diff.lowers, raises: diff.raises, access: diff.lines, gains: diff.gains }),
       ...(danger ? { velocity: [charge("grant")] } : {}),
     };
   },
@@ -613,6 +627,9 @@ const syncPermissions: AgentTool<z.infer<typeof syncInput>, { channel: string; c
     const channel = areaStillHere(ctx, input.channel);
     const parent = areaStillHere(ctx, input.category);
     const { before, after } = syncEntries(channel, parent);
+    // both as they are on Discord now: the category's are what gets written, the channel's own are what Undo puts back
+    await requireUnchanged(ctx, channel);
+    await requireUnchanged(ctx, parent);
     const { line } = await legacy(ctx, { type: "sync_permissions", args: { channel: channel.id } });
     await untilSeen(() => stillAs(channel, after));
     return {

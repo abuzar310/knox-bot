@@ -27,6 +27,11 @@ describe("create_event", () => {
     expect(w.events.size).toBe(0);
   });
 
+  it("says when the server has a hundred already", async () => {
+    w.rest.fail("POST", /scheduled-events/, 30038);
+    expect((await perform(w, "create_event", w.members.admin, event())).executed.line).toMatch(/100 planned events/);
+  });
+
   it("leaves an event that has started, or is gone, alone", async () => {
     const done = await perform(w, "create_event", w.members.admin, event());
     const row = [...w.events.values()][0]!;
@@ -55,6 +60,18 @@ describe("create_event", () => {
     w.home.setPerms(w.roles.admin.id, ["ManageGuild", "CreateEvents"]);
     w.home.addChannel({ name: "Closed", type: ChannelType.GuildVoice, overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }] });
     expect(await refusal(w, "create_event", w.members.admin, event({ channel: "Closed", location: "" }))).toMatch(/can't find|no channel/i);
+  });
+
+  it("a stage event takes what a stage moderator has, for the asker and for ZARU", async () => {
+    w.home.addChannel({ name: "Town Hall", type: ChannelType.GuildStageVoice });
+    const stage = event({ channel: "Town Hall", location: "" });
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild", "CreateEvents", "ManageChannels", "MoveMembers"]);
+    expect(await refusal(w, "create_event", w.members.admin, stage)).toMatch(/You need \*\*Mute Members/);
+    expect((await step(w, "create_event", w.members.admin, event({ channel: "Lounge", location: "" }))).risk).toBe("low");
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild", "CreateEvents", "ManageChannels", "MoveMembers", "MuteMembers"]);
+    expect((await step(w, "create_event", w.members.admin, stage)).risk).toBe("low");
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((perm) => perm !== "MoveMembers"));
+    expect(await refusal(w, "create_event", w.members.admin, stage)).toMatch(/ZARU.*Move Members/);
   });
 
   it("wants a real time with its offset, and clean text", async () => {

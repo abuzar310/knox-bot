@@ -35,8 +35,8 @@ export function isModerationAsk(text: string): boolean {
 const PERMISSION_CODES = new Set([
   50001, // Missing Access
   50013, // Missing Permissions
-  50026, // missing access to a channel
-  4006, // used disallowed intents
+  50026, // the app lacks an OAuth2 scope
+  4006, // no permission for that resource
 ]);
 
 export function isDiscordPermissionError(err: unknown): boolean {

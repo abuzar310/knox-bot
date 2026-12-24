@@ -116,6 +116,48 @@ describe("zaru_channel_setting", () => {
     expect(w.live().community).toMatchObject({ welcomeChannelId: null, welcomeEnabled: false });
   });
 
+  describe("where its feature pings a role", () => {
+    let desk: string;
+    const PINGED = [["modmail_channel", "modmailChannelId", "modmailPingRoleId"], ["event_reminder_channel", "eventReminderChannelId", "eventReminderRoleId"]] as const;
+    beforeEach(() => {
+      // this admin may ping any role in #general, and only there
+      w.home.setPerms(w.roles.admin.id, ["ViewChannel", "ManageGuild", "ManageRoles"]);
+      w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.admin.id, allow: ["MentionEveryone"] }]);
+      desk = w.home.addChannel({ name: "desk" }).id;
+    });
+
+    it("moves only to a channel where the asker could ping that role", async () => {
+      for (const [name, , role] of PINGED) {
+        expect((await say(w, "zaru_channel_setting", w.members.admin, set(name, "desk"))).ok, name).toBe(true);
+        w.live().features[role] = w.roles.vip.id;
+        expect(await refusal(w, "zaru_channel_setting", w.members.admin, set(name, "desk")), name).toMatch(new RegExp(`ping <@&${w.roles.vip.id}> in <#${desk}>.*off first`));
+        expect((await say(w, "zaru_channel_setting", w.members.admin, set(name, "general"))).ok, name).toBe(true);
+        expect((await say(w, "zaru_channel_setting", w.members.owner, set(name, "desk"))).ok, name).toBe(true);
+        // one anybody may ping, one that is gone, or no channel at all pings nobody they couldn't
+        w.live().features[role] = w.home.addRole({ name: `Open ${name}`, position: 1, mentionable: true }).id;
+        expect((await say(w, "zaru_channel_setting", w.members.admin, set(name, "desk"))).ok, name).toBe(true);
+        w.live().features[role] = "123456789012345678";
+        expect((await say(w, "zaru_channel_setting", w.members.admin, set(name, "desk"))).ok, name).toBe(true);
+      }
+      // every other feature moves as before
+      expect((await say(w, "zaru_channel_setting", w.members.admin, set("counting_channel", "desk"))).ok).toBe(true);
+    });
+
+    it("goes back to its channel with the role it pinged there, and with another only when the presser could ping that", async () => {
+      for (const [name, key, role] of PINGED) {
+        Object.assign(w.live().features, { [key]: desk, [role]: w.roles.vip.id });
+        const done = await perform(w, "zaru_channel_setting", w.members.admin, set(name, "off"));
+        expect(done.executed.ok, name).toBe(true);
+        w.live().features[role] = w.roles.member.id;
+        expect(await press(w, done.row!.id, w.members.admin), name).toMatchObject({ ok: false, error: expect.stringContaining(`<@&${w.roles.member.id}>`) });
+        expect(await press(w, done.row!.id, w.members.owner), name).toMatchObject({ ok: true });
+        w.live().features[role] = w.roles.vip.id;
+        await takeBack(w, done.row!.id, w.members.admin);
+        expect(w.live().features[key], name).toBe(desk);
+      }
+    });
+  });
+
   it("keeps a change someone made since", async () => {
     const done = await perform(w, "zaru_channel_setting", w.members.admin, set("counting_channel", "general"));
     w.live().features.countingChannelId = w.channels.staff.id;
@@ -144,6 +186,7 @@ describe("zaru_role_setting", () => {
       // the server owner included: nobody gives every new member a staff role
       for (const member of [w.members.admin, w.members.owner]) {
         for (const role of [w.roles.mod, w.roles.admin, helper, special]) expect(await say(w, "zaru_role_setting", member, set(name, role.id)), role.name).toMatchObject({ ok: false });
+        for (const role of [helper, special]) expect(await refusal(w, "zaru_role_setting", member, set(name, role.id)), role.name).toContain("so ZARU won't hand it out automatically");
       }
       expect((await step(w, "zaru_role_setting", w.members.admin, set(name, plain.id))).risk).toBe("low");
     }

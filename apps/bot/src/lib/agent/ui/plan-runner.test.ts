@@ -130,6 +130,23 @@ describe("Approve", () => {
     expect(logs[0].embeds[0].description).toContain("log b");
   });
 
+  it("leaves the requester's own notes and reminders out of the mod log", async () => {
+    use(poke(), poke({ name: "fake_note", targetRule: "self_only" }));
+    const note = (n: number): PlannedStep => ({ ...stepOf(n, "note"), tool: "fake_note" });
+    const own = await card([note(1)]);
+    expect(await approve(w.members.mod, own.message, own.plan.id)).toEqual([]);
+    expect(lastCard().embeds[0].description).toContain("✅ poked note");
+    expect(await stored(own.plan)).toMatchObject({ status: "done" });
+    expect(w.discord.postsIn(w.channels.log.id)).toEqual([]);
+
+    const both = await card([note(1), stepOf(2, "a")]);
+    await approve(w.members.mod, both.message, both.plan.id);
+    const logs = w.discord.postsIn(w.channels.log.id);
+    expect(logs).toHaveLength(1);
+    expect(logs[0].embeds[0].description).toContain("log a");
+    expect(logs[0].embeds[0].description).not.toContain("note");
+  });
+
   it("runs a plan once when Approve is pressed twice", async () => {
     const { plan, message } = await card([stepOf(1, "a")]);
     const said = await Promise.all([approve(w.members.mod, message, plan.id), approve(w.members.mod, message, plan.id)]);
@@ -228,6 +245,20 @@ describe("Approve", () => {
     expect(body.embeds[0].description).toContain(`Stopped by <@${w.members.admin.id}>`);
     expect(body.embeds[0].description).toContain("2. ⏭ poke b");
     expect(runningPlan(w.guild.id, plan.id)).toBeNull();
+  });
+
+  it("ends at once when Stop came just before the wait for another job", async () => {
+    let free = (): void => undefined;
+    void withGuildJob(w.guild.id, () => new Promise<void>((resolve) => (free = resolve)));
+    const { plan, message } = await card([stepOf(1, "a", { count: 2 })]);
+    vi.spyOn(w.store.holds, "active").mockImplementationOnce(async () => {
+      runningPlan(w.guild.id, plan.id)!.controller.abort(stopReason(w.members.mod.id));
+      return null;
+    });
+    await approve(w.members.mod, message, plan.id);
+    expect(ran).toEqual([]);
+    expect(lastCard().embeds[0].title).toBe("Stopped");
+    free();
   });
 
   it("queues only mass plans behind the server's running job, and Stop works while one waits", async () => {

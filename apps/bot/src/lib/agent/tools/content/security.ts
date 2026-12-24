@@ -1,7 +1,7 @@
 // security_action (design.md §2.6): the server-wide emergency switches. Turning a protection on runs at once for a
 // mod; turning it off, or undoing that it was turned on, needs an admin and a card. A lockdown touches only channels
 // the asker can see and manage; the others stay as they are and are listed.
-import { PermissionFlagsBits, Routes, type APIGuild, type GuildBasedChannel } from "discord.js";
+import { GuildFeature, PermissionFlagsBits, Routes, type APIGuild, type GuildBasedChannel } from "discord.js";
 import { z } from "zod";
 import { RANK_ORDER } from "@knox/shared";
 import { DEFAULT_RAID_MINUTES } from "../../../../modules/moderation/lib/raid.js";
@@ -9,11 +9,11 @@ import { MAX_LOCKDOWN_CHANNELS, lockdownGuild, openChannels } from "../../../../
 import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, commandFamily } from "../../gate.js";
-import { stepEffect, zaruLogChannelIds } from "../../policy.js";
+import { logChannelReached, stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { oneLine } from "../../sanitize.js";
 import type { AgentTool, JsonObject, PermissionKey, Prepared, TargetRef, ToolContext, ToolOutcome, UndoPlan } from "../../types.js";
-import { changedSince, legacy, plural, readUndo, requireLatest, requireServerPerms, settingTarget, stamp } from "./shared.js";
+import { driftSince, legacy, plural, readUndo, requireLatest, requireServerPerms, settingTarget, shortHash, stamp } from "./shared.js";
 
 const ACTIONS = ["lockdown", "end_lockdown", "raid_mode_on", "raid_mode_off", "pause_invites", "resume_invites", "pause_dms", "resume_dms"] as const;
 type SecurityName = (typeof ACTIONS)[number];
@@ -54,12 +54,11 @@ function requireActor(ctx: ToolContext, action: SecurityName): void {
   requireServerPerms(ctx, PERMS[action]);
 }
 
-/** the asker and ZARU can see this channel and edit its permissions, and ZARU doesn't log there */
+/** the asker and ZARU can see this channel and edit its permissions, and no log of ZARU's is in it */
 function manageable(ctx: ToolContext): (channel: GuildBasedChannel) => boolean {
-  const logs = zaruLogChannelIds(ctx.settings);
   const need = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ManageRoles;
   return (channel) => {
-    if (logs.has(channel.id)) return false;
+    if (logChannelReached(channel, ctx.settings)) return false;
     const owner = ctx.member.id === ctx.guild.ownerId;
     return (owner || !!channel.permissionsFor(ctx.member)?.has(need)) && !!channel.permissionsFor(ctx.me)?.has(need);
   };
@@ -107,7 +106,8 @@ function prepareLockdown(ctx: ToolContext, action: "lockdown" | "end_lockdown", 
     if (skipped.length) throw new ToolRefusal("asker_permission", `There's no channel left that you and ZARU can both see and manage (Manage Permissions): ${skippedLine(ctx, skipped)}.`);
     throw new ToolRefusal("invalid", on ? (active ? "A lockdown is already on." : "No public channel is open, so there's nothing to lock.") : "The locked channels are all gone; /raidmode lockdown off clears the record.");
   }
-  const access = ids.slice(0, ACCESS_LINES).map((id) => `@everyone can now send messages in <#${id}>`);
+  const lines = ids.slice(0, ACCESS_LINES).map((id) => `@everyone can now send messages in <#${id}>`);
+  const access = ids.length > ACCESS_LINES ? [...lines, `(and ${ids.length - ACCESS_LINES} more changes)`] : lines;
   return {
     input: { action, reason, minutes: 0, until: null, before: null, only },
     summary: on ? `lock ${plural(ids.length, "public channel")}` : `end the lockdown: open ${plural(ids.length, "channel")} again`,
@@ -118,7 +118,8 @@ function prepareLockdown(ctx: ToolContext, action: "lockdown" | "end_lockdown", 
     warnings: skipped.length ? [`${on ? "Not locked" : "Still locked"}, because you or ZARU can't manage them (or ZARU logs there): ${skippedLine(ctx, skipped)}.`] : [],
     effect: on
       ? stepEffect({ raises: true, fanout: ids.length })
-      : stepEffect({ lowers: true, restores: true, fanout: ids.length, access: ids.length > ACCESS_LINES ? [...access, `(and ${ids.length - ACCESS_LINES} more changes)`] : access }),
+      : // the lines name only the first channels; gains stands for every one that opens
+        stepEffect({ lowers: true, restores: true, fanout: ids.length, access, gains: shortHash([...ids].sort().join(",")) }),
   };
 }
 
@@ -135,12 +136,15 @@ async function runLockdown(ctx: ToolContext, plan: SecurityPlan): Promise<{ summ
   // an undo leaves the other channels alone on purpose: only what this person can't manage is worth saying
   const skipped = result.skippedIds.filter((id) => !only || only.has(id));
   const left = skipped.length ? ` · skipped ${skipped.length} you or ZARU can't manage: ${skippedLine(ctx, skipped)}` : "";
-  return { summary: `${on ? "locked" : "opened"} ${plural(result.count, "channel")}${left}`, ids: result.channelIds };
+  const refused = result.failedIds.length ? ` · Discord refused ${result.failedIds.length}: ${skippedLine(ctx, result.failedIds)}` : "";
+  const open = on ? "; threads, forums and voice chats stay open" : "";
+  return { summary: `${on ? "locked" : "opened"} ${plural(result.count, "channel")}${open}${left}${refused}`, ids: result.channelIds };
 }
 
 // ───────────────────────────────────────────────────────────── Discord's incident actions
 
-type Pauses = { invites: Date | null; dms: Date | null };
+/** `off`: invites paused without an end time, a server setting of its own */
+type Pauses = { invites: Date | null; dms: Date | null; off: boolean };
 
 /** the pauses in force now, straight from Discord: the cached ones may be hours old */
 async function livePauses(ctx: ToolContext): Promise<Pauses> {
@@ -149,8 +153,8 @@ async function livePauses(ctx: ToolContext): Promise<Pauses> {
     return date && date.getTime() > Date.now() ? date : null;
   };
   try {
-    const { incidents_data: data } = (await ctx.client.rest.get(Routes.guild(ctx.guild.id))) as APIGuild;
-    return { invites: future(data?.invites_disabled_until), dms: future(data?.dms_disabled_until) };
+    const { incidents_data: data, features } = (await ctx.client.rest.get(Routes.guild(ctx.guild.id))) as APIGuild;
+    return { invites: future(data?.invites_disabled_until), dms: future(data?.dms_disabled_until), off: !!features?.includes(GuildFeature.InvitesDisabled) };
   } catch {
     throw new ToolRefusal("not_found", "I couldn't check what is paused right now; try again in a moment.");
   }
@@ -164,6 +168,7 @@ async function preparePause(ctx: ToolContext, action: SecurityName, opts: { hour
   const now = isInvites(action) ? live.invites : live.dms;
   const base = { action, reason: opts.reason, minutes: 0, only: null };
   if (LOWERS.has(action)) {
+    if (!now && isInvites(action) && live.off && !ctx.settings.moderation.raidMode) throw new ToolRefusal("invalid", "Someone paused invites without an end time, which I don't lift; switch them on again in Discord.");
     if (!now) throw new ToolRefusal("invalid", `${isInvites(action) ? "Invites aren't" : "Direct messages aren't"} paused.${isInvites(action) && ctx.settings.moderation.raidMode ? " Raid mode is what keeps invites off: raid_mode_off ends it." : ""}`);
     return {
       input: { ...base, until: null, before: now.toISOString() },
@@ -328,11 +333,11 @@ export const securityAction: AgentTool<SecurityInput, SecurityPlan> = {
     await requireLatest(ctx, [target(ctx, action).id]);
     let prepared: Prepared<SecurityPlan>;
     if (action === "lockdown" || action === "end_lockdown") {
-      if (action === "end_lockdown" && !plan.channelIds.some((id) => mod.lockdownChannelIds.includes(id))) throw changedSince("that lockdown has already ended");
+      if (action === "end_lockdown" && !plan.channelIds.some((id) => mod.lockdownChannelIds.includes(id))) throw driftSince("that lockdown has already ended");
       prepared = prepareLockdown(ctx, action, "", plan.channelIds);
     } else if (action === "raid_mode_off") {
-      if (!mod.raidMode) throw changedSince("raid mode is already off");
-      if (plan.until !== mod.raidModeUntil) throw changedSince("raid mode was set again");
+      if (!mod.raidMode) throw driftSince("raid mode is already off");
+      if (plan.until !== mod.raidModeUntil) throw driftSince("raid mode was set again");
       prepared = prepareRaid(ctx, action, 0, "");
     } else if (action === "raid_mode_on") {
       const left = plan.until ? Math.ceil((Date.parse(plan.until) - Date.now()) / 60_000) : DEFAULT_RAID_MINUTES;
@@ -346,7 +351,7 @@ export const securityAction: AgentTool<SecurityInput, SecurityPlan> = {
     } else {
       prepared = await preparePause(ctx, action, { hours: 0, reason: "" });
       const live = Date.parse(prepared.input.before ?? "");
-      if (!plan.until || Math.abs(live - Date.parse(plan.until)) > CLOCK_SLACK_MS) throw changedSince("the pause was set to another time");
+      if (!plan.until || Math.abs(live - Date.parse(plan.until)) > CLOCK_SLACK_MS) throw driftSince("the pause was set to another time");
       const earlier = plan.before && Date.parse(plan.before) > Date.now() ? plan.before : null;
       if (earlier) prepared = { ...prepared, input: { ...prepared.input, until: earlier }, summary: `pause ${pauseWord(action)} only until ${stamp(new Date(earlier))} again` };
     }

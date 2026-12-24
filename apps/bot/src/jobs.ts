@@ -20,6 +20,7 @@ import { postSelfRoleDrafts, runDelayedRoles, runFreeGames, runScheduledPurges }
 import { runQuarantineExpiry } from "./modules/moderation/lib/quarantine.js";
 import { runModmailReminders } from "./modules/community/lib/modmail.js";
 import { hasNewerBanCase } from "./modules/moderation/lib/cases.js";
+import { agentRuntime } from "./lib/agent/runtime.js";
 import { sweepAutomodState } from "./modules/moderation/events/automod.js";
 
 /** when each guild's member-count channel was last renamed (Discord allows two renames per ten minutes) */
@@ -30,6 +31,13 @@ const UNBAN_RETRY_MS = 10 * 60_000;
 /** Discord's "Unknown Ban": nobody to unban, so the case is simply over */
 const UNKNOWN_BAN = 10026;
 let running = false;
+/** a reminder ZARU's AI set for a DM has this in place of a channel (REMINDER_DM_CHANNEL in lib/agent) */
+const REMINDER_BY_DM = "dm";
+/** the UTC day on which the AI's old records were last cleared */
+let aiPrunedOn = -1;
+/** when that may be tried again (ms): after a failure not on every tick */
+let aiPruneAgainAt = 0;
+const AI_PRUNE_AGAIN_MS = 60 * 60_000;
 
 export function startJobs(client: KnoxClient) {
   setInterval(() => {
@@ -42,7 +50,7 @@ export function startJobs(client: KnoxClient) {
   }, 30_000);
 }
 
-async function tick(client: KnoxClient) {
+export async function tick(client: KnoxClient) {
   // first and on its own: a job that throws further down must never keep someone quarantined past their time
   await runQuarantineExpiry(client).catch((err) => logger.warn({ err }, "quarantine expiry failed"));
   await runModmailReminders(client).catch((err) => logger.warn({ err }, "mod-mail reminder failed"));
@@ -75,6 +83,12 @@ async function tick(client: KnoxClient) {
       // claim it first: if sending is slow, the next tick won't send it again
       const claimed = await client.db.delete(reminders).where(eq(reminders.id, row.id)).returning({ id: reminders.id });
       if (!claimed.length) continue;
+      if (row.channelId === REMINDER_BY_DM) {
+        await client.users
+          .send(row.userId, { content: `Reminder: ${row.text}`, allowedMentions: { parse: [] } })
+          .catch((err) => logger.info({ err, reminderId: row.id }, "a reminder could not be sent by DM"));
+        continue;
+      }
       const guild = client.guilds.cache.get(row.guildId);
       const channel = guild ? await guild.channels.fetch(row.channelId).catch(() => null) : null;
       if (channel?.isTextBased() && !channel.isDMBased()) {
@@ -84,6 +98,25 @@ async function tick(client: KnoxClient) {
       }
     }
   });
+
+  // approval cards nobody pressed in time; nothing of the AI is loaded while it is off
+  if (agentRuntime()) {
+    await step("AI cards", async () => {
+      const { sweepExpiredPlans } = await import("./lib/agent/ui/expiry.js");
+      await sweepExpiredPlans(client);
+    });
+  }
+  const today = Math.floor(Date.now() / 86_400_000);
+  if (aiPrunedOn !== today && Date.now() >= aiPruneAgainAt) {
+    aiPruneAgainAt = Date.now() + AI_PRUNE_AGAIN_MS;
+    // once a day, and also with AI_AGENT=off: what the AI stored is kept no longer than docs/ai-agent.md says
+    await step("AI records", async () => {
+      const { pruneAgentData } = await import("./lib/agent/retention.js");
+      await pruneAgentData(client.db);
+      aiPrunedOn = today;
+      aiPruneAgainAt = 0;
+    });
+  }
 
   await step("bump reminders", () => runBumpReminders(client));
   await step("scheduled posts", () => runScheduledPosts(client));

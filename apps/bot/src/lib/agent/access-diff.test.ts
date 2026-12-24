@@ -12,6 +12,8 @@ let rows: readonly PermissionRoleRow[];
 
 beforeEach(async () => {
   w = createWorld();
+  // the diff is about people: ZARU sees every channel, or Discord would hide the closed ones from it
+  w.home.setPerms(w.roles.zaru.id, ["Administrator"]);
   rows = contextConfig(await contextFor(w, w.members.owner))!.rows;
 });
 
@@ -82,6 +84,17 @@ describe("overwrite edits", () => {
   it("judges one member's overwrite: a loss punishes them, it doesn't raise a protection", () => {
     const d = overwrites(w.channels.general, { id: w.members.member.id, type: "member", allow: "0", deny: bits("SendMessages") });
     expect(d).toMatchObject({ grants: false, raises: false, membersLosing: 1 });
+  });
+
+  it("says that channels Discord hides from ZARU aren't in the list", () => {
+    w.home.addChannel({ name: "___hidden___" });
+    const give = (add: string[], remove: string[] = []) => accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add, remove }, rows).lines;
+    expect(give([w.roles.vip.id]).at(-1)).toBe("ZARU can't see 1 channel here, so what this opens there isn't listed");
+    expect(give([], [w.roles.member.id]).join()).not.toContain("can't see");
+    const gains = () => accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add: [w.roles.vip.id], remove: [] }, rows).gains;
+    const one = gains();
+    w.home.addChannel({ name: "___hidden___" });
+    expect(gains()).not.toBe(one);
   });
 
   it("reports nothing when nothing changes", () => {
@@ -239,6 +252,18 @@ describe("sync, role permissions and member roles", () => {
     expect(give(w.roles.vip).grants).toBe(true);
   });
 
+  it("sight of a channel is a grant for someone whose server-wide powers then work there", () => {
+    w.home.addChannel({ name: "club", overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.vip.id, allow: ["ViewChannel"] }] });
+    const helper = w.home.addRole({ name: "Helper", position: 1 });
+    w.home.setRoles(w.members.member.id, [helper.id]);
+    const grants = () => accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add: [w.roles.vip.id], remove: [] }, rows).grants;
+    expect(grants()).toBe(false);
+    w.home.setPerms(helper.id, ["KickMembers"]);
+    expect(grants()).toBe(false);
+    w.home.setPerms(helper.id, ["ManageMessages"]);
+    expect(grants()).toBe(true);
+  });
+
   it("names every moderator power and puts staff-only channels first", () => {
     const strong = w.home.addRole({ name: "Strong", position: 1 });
     const many: PermissionKey[] = ["CreateInstantInvite", "AddReactions", "Stream", "SendTTSMessages", "KickMembers", "ManageMessages", "MentionEveryone", "ManageNicknames", "ManageWebhooks", "MoveMembers"];
@@ -301,9 +326,8 @@ describe("sync, role permissions and member roles", () => {
 
 describe("what a change reaches", () => {
   it("names the channels that follow a category", () => {
-    const { category } = w.channels;
     const hide = [{ id: w.guild.id, deny: ["ViewChannel" as const] }];
-    w.home.setOverwrites(category.id, hide);
+    const category = w.home.addChannel({ name: "Area", type: ChannelType.GuildCategory, overwrites: hide });
     const kids = Array.from({ length: 3 }, (_, i) => w.home.addChannel({ name: `k${i}`, parentId: category.id, overwrites: hide }));
     const apart = w.home.addChannel({ name: "apart", parentId: category.id, overwrites: [...hide, { id: w.roles.mod.id, allow: ["ViewChannel"] }] });
     const open = () => overwrites(category, { id: w.guild.id, type: "role", remove: true });

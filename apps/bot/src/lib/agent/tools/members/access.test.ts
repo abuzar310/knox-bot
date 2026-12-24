@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { auditLogs } from "@knox/db";
 import { lockEdit } from "../../../../modules/moderation/lib/lock-kit.js";
 import { findChannelLock, rememberChannelLock } from "../../../../modules/moderation/lib/lockdown.js";
+import { setQuarantineRole } from "../../../role-guard.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { bits, type OverwriteSpec } from "../../testing/fakes.js";
 import type { PermissionKey } from "../../types.js";
@@ -125,6 +126,71 @@ describe("lock_channel", () => {
   });
 });
 
+describe("permissions someone changed on Discord just now, before ZARU heard of it", () => {
+  const from = (channel: { id: string }) => w.home.raw.channels.get(channel.id)!.permission_overwrites;
+
+  it("nothing is written over them, and asking again starts from what they are now", async () => {
+    const access = { channel: ch(w.channels.general), who: "everyone", allow: [], deny: ["send"], reset: [] };
+    const steps = [
+      ["lock_channel", lock(w.channels.general)],
+      ["set_channel_access", access],
+      ["make_private", { channel: ch(w.channels.general), role: "VIP", private: true }],
+    ] as const;
+    for (const [tool, input] of steps) {
+      w.home.setOverwrites(w.channels.general.id, []);
+      w.unseen(w.channels.general.id, [{ id: w.guild.id, deny: ["AttachFiles"] }]);
+      w.rest.clear();
+      const ran = await w.run(tool, input, w.members.admin);
+      expect(ran, tool).toMatchObject({ ok: false, undoable: false });
+      expect(ran.line).toContain(`The permissions of ${ch(w.channels.general)} changed just now, so I left them alone`);
+      expect(w.rest.writes(), tool).toEqual([]);
+      expect(from(w.channels.general)).toMatchObject([{ id: w.guild.id, deny: bits("AttachFiles") }]);
+    }
+    expect(w.tables.rows(auditLogs)).toEqual([]);
+    const again = await w.run("lock_channel", lock(w.channels.general), w.members.mod);
+    expect(again.ok).toBe(true);
+    expect(await w.undo(again, w.members.mod)).toMatchObject({ ok: true });
+    expect(ow(w.channels.general, w.guild.id)).toEqual({ allow: "0", deny: bits("AttachFiles") });
+  });
+
+  it("following a category checks every entry of both, also one ZARU didn't know", async () => {
+    const own: OverwriteSpec = { id: w.guild.id, deny: ["SendMessages"] };
+    const room = w.home.addChannel({ name: "room", parentId: w.channels.category.id, overwrites: [own] });
+    const vip: OverwriteSpec = { id: w.roles.vip.id, allow: ["AttachFiles"] };
+    for (const [changed, entries] of [[room, [own, vip]], [w.channels.category, [vip]]] as const) {
+      const step = await w.prepare("sync_channel_permissions", { channel: ch(room) }, w.members.admin);
+      w.unseen(changed.id, [...entries]);
+      w.rest.clear();
+      const ran = await w.approve(step);
+      expect(ran.ok).toBe(false);
+      expect(ran.line).toContain(`The permissions of ${ch(changed)} changed just now`);
+      expect(w.rest.writes()).toEqual([]);
+    }
+    const ran = await w.run("sync_channel_permissions", { channel: ch(room) }, w.members.admin);
+    expect(ran.ok).toBe(true);
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
+    expect([ow(room, w.guild.id), ow(room, w.roles.vip.id)]).toEqual([{ allow: "0", deny: bits("SendMessages") }, { allow: bits("AttachFiles"), deny: "0" }]);
+  });
+});
+
+describe("the access on a card", () => {
+  it("is refused at Approve when it isn't what the card showed, also where the lines look the same", async () => {
+    const area = w.home.addChannel({ name: "Area", type: ChannelType.GuildCategory, overwrites: hidden() });
+    const rooms = Array.from({ length: 5 }, (_, i) => w.home.addChannel({ name: `r${i}`, parentId: area.id, overwrites: hidden() }));
+    const open = { channel: ch(area), who: role(w.roles.vip), allow: ["view"], deny: [], reset: [] };
+    const step = await w.prepare("set_channel_access", open, w.members.admin);
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { grants: true, gains: expect.stringMatching(/^.+$/) } });
+    // one room no longer follows the category and another one does: as many as before, but not the same ones
+    w.home.setOverwrites(rooms[4]!.id, hidden({ id: w.roles.vip.id, deny: ["ViewChannel"] }));
+    w.home.addChannel({ name: "r5", parentId: area.id, overwrites: hidden() });
+    expect((await w.prepare("set_channel_access", open, w.members.admin)).prepared.effect!.access).toEqual(step.prepared.effect!.access);
+    const ran = await w.approve(step);
+    expect(ran.ok).toBe(false);
+    expect(ran.line).toContain("isn't what the card showed");
+    expect(can("ViewChannel", area, w.members.vip)).toBe(false);
+  });
+});
+
 describe("set_channel_access", () => {
   const access = (who: string, over: { allow?: string[]; deny?: string[]; reset?: string[] }, channel: { id: string } = w.channels.general) => ({ channel: ch(channel), who, allow: [], deny: [], reset: [], ...over });
 
@@ -169,6 +235,20 @@ describe("set_channel_access", () => {
     expect(await w.refusalCode("set_channel_access", access(role(w.roles.vip), { allow: ["manage_messages"] }), person)).toBe("asker_permission");
   });
 
+  it("ZARU needs the permission on the server or in the category, not in the channel itself", async () => {
+    // read-only for everyone, ZARU too: Discord still lets it open the channel for one role
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["SendMessages"] }]);
+    expect((await w.run("set_channel_access", access(role(w.roles.vip), { allow: ["send"] }), w.members.admin)).ok).toBe(true);
+    // allowed in this channel only: not enough
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.zaru.id, allow: ["UseExternalApps"] }]);
+    const apps = () => w.refusal("set_channel_access", access(role(w.roles.vip), { allow: ["UseExternalApps"] }), w.members.admin);
+    expect(await apps()).toMatch(/ZARU's role needs it on the server first/);
+    expect(await w.refusal("set_channel_access", access(role(w.roles.vip), { allow: ["ManageRoles"] }), w.members.owner)).toMatch(/takes Administrator/);
+    // Manage Roles in ZARU's own entry lifts both
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.zaru.id, allow: ["ManageRoles"] }]);
+    for (const perm of ["UseExternalApps", "ManageRoles"]) expect((await w.prepare("set_channel_access", access(role(w.roles.vip), { allow: [perm] }), w.members.owner)).prepared.risk).toBe("confirm");
+  });
+
   it("explains a word it doesn't know, and refuses contradictions and no change", async () => {
     expect(await w.refusal("set_channel_access", access("everyone", { deny: ["yelling"] }), w.members.admin)).toMatch(/don't know.*"yelling".*view, send/);
     expect(await w.refusalCode("set_channel_access", access("everyone", { deny: ["send"], allow: ["chat"] }), w.members.admin)).toBe("invalid");
@@ -189,6 +269,27 @@ describe("set_channel_access", () => {
     expect(await w.refusalCode("set_channel_access", access("everyone", { deny: ["manage_roles"] }, room), w.members.admin)).toBe("bot_permission");
     w.home.addRole({ name: "vipuser", position: 1 });
     expect(await w.refusalCode("set_channel_access", access("vipuser", { deny: ["send"] }), w.members.admin)).toBe("ambiguous");
+  });
+
+  it("opens nothing for the Quarantined role, but may take from it", async () => {
+    const cage = w.home.addRole({ name: "Quarantined", position: 3 });
+    setQuarantineRole(w.guild.id, cage.id);
+    try {
+      expect(await w.refusal("set_channel_access", access(role(cage), { allow: ["view"] }), w.members.owner)).toContain("Quarantined role");
+      expect(await w.refusal("make_private", { channel: ch(w.channels.general), role: role(cage), private: true }, w.members.owner)).toContain("Quarantined role");
+      expect((await w.run("set_channel_access", access(role(cage), { deny: ["view"] }), w.members.owner)).ok).toBe(true);
+      expect(await w.refusal("set_channel_access", access(role(cage), { reset: ["view"] }), w.members.owner)).toContain("Quarantined role");
+    } finally {
+      setQuarantineRole(w.guild.id, null);
+    }
+  });
+
+  it("closing Connect in a voice channel lets ZARU in first: without Connect it couldn't change anything more there", async () => {
+    const room = w.home.addChannel({ name: "Den", type: ChannelType.GuildVoice });
+    const ran = await w.run("set_channel_access", access("everyone", { deny: ["connect"] }, room), w.members.admin);
+    expect(ran.ok).toBe(true);
+    const order = w.rest.writes(new RegExp(`^/channels/${room.id}/permissions/`)).map((call) => call.route.split("/").at(-1));
+    expect(order).toEqual([w.guild.members.me!.id, w.guild.id]);
   });
 
   it("the Undo of a dangerous deny gives that power back: a card, and it counts as a grant", async () => {
@@ -286,6 +387,13 @@ describe("make_private", () => {
     expect(can("ViewChannel", w.channels.voice)).toBe(true);
     expect(await w.refusalCode("make_private", priv(w.channels.general, false), w.members.mod)).toBe("invalid");
     expect(await w.refusalCode("make_private", priv(w.channels.log), w.members.owner)).toBe("protected");
+    // a category whose change reaches a channel with a log thread in it, until that channel stops following it
+    const area = w.home.addChannel({ name: "Area", type: ChannelType.GuildCategory });
+    const inner = w.home.addChannel({ name: "inner", parentId: area.id });
+    w.settings.logChannelId = w.home.addThread({ name: "cases", parentId: inner.id }).id;
+    expect(await w.refusal("make_private", priv(area), w.members.owner)).toContain(`change ${ch({ id: w.settings.logChannelId })}, a channel ZARU logs to`);
+    w.home.setOverwrites(inner.id, [{ id: w.roles.vip.id, allow: ["AttachFiles"] }]);
+    expect((await w.prepare("make_private", priv(area), w.members.owner)).prepared.targets[0]!.id).toBe(area.id);
   });
 });
 
@@ -343,5 +451,17 @@ describe("sync_channel_permissions", () => {
     expect(await w.refusalCode("sync_channel_permissions", { channel: ch(room) }, w.members.admin)).toBe("bot_permission");
     w.settings.logChannelId = room.id;
     expect(await w.refusalCode("sync_channel_permissions", { channel: ch(room) }, w.members.owner)).toBe("protected");
+  });
+
+  it("needs ZARU's Manage Channels there too, not the asker's", async () => {
+    const own: OverwriteSpec = { id: w.roles.vip.id, allow: ["AttachFiles"] };
+    const room = w.home.addChannel({ name: "room", parentId: w.channels.category.id, overwrites: [own, { id: w.roles.zaru.id, deny: ["ManageChannels"] }] });
+    const lead = w.home.addRole({ name: "Lead", position: 7, perms: ["ManageRoles", "ViewChannel"] });
+    w.home.mapRank(lead.id, "admin");
+    const person = w.home.addMember({ username: "leader", roles: [lead.id] });
+    expect(await w.refusal("sync_channel_permissions", { channel: ch(room) }, person)).toContain("Manage Channels");
+    expect(await w.refusalCode("sync_channel_permissions", { channel: ch(room) }, person)).toBe("bot_permission");
+    w.home.setOverwrites(room.id, [own]);
+    expect((await w.run("sync_channel_permissions", { channel: ch(room) }, person)).ok).toBe(true);
   });
 });

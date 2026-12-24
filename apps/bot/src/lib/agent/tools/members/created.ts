@@ -17,7 +17,9 @@ const createdChannel = z
 
 const sorted = (list: readonly OverwriteSnapshot[]) => [...list].sort((a, b) => (a.id < b.id ? -1 : 1));
 
-export function createdChannelUndo(tool: string, channel: NonThreadGuildBasedChannel): UndoPlan {
+/** what ZARU made, as Discord has it now: the permissions it was given a moment ago may not be in ZARU's own list yet */
+export async function createdChannelUndo(tool: string, made: NonThreadGuildBasedChannel): Promise<UndoPlan> {
+  const channel = ((await made.guild.channels.fetch(made.id, { force: true }).catch(() => null)) ?? made) as NonThreadGuildBasedChannel;
   return {
     tool,
     data: { id: channel.id, name: channel.name, parent: channel.parentId, overwrites: sorted(snapshotOverwrites(channel)) } as unknown as JsonValue,
@@ -34,6 +36,8 @@ async function usedBy(ctx: ToolContext, channel: GuildBasedChannel): Promise<str
   if (channel.isVoiceBased() && channel.members.size) return "people are in it";
   if ("threads" in channel && channel.threads.cache.size) return "it has threads now";
   if (!channel.isTextBased()) return null;
+  // without it Discord answers with an empty list instead of an error, and "nobody wrote here" would be a guess
+  await requireChannelPerms(ctx, channel, ["ReadMessageHistory"], "bot");
   const recent = await channel.messages.fetch({ limit: 20 });
   return recent.some(byPerson(ctx)) ? "people have written in it" : null;
 }

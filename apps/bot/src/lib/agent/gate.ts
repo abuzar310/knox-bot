@@ -60,8 +60,8 @@ export const DANGEROUS_PERMS: readonly PermissionKey[] = [
 /**
  * Permissions Discord gates behind the user's 2FA in a guild with elevated MFA: the ones its permission table marks
  * with "*" (Kick, Ban, Administrator, Manage Channels, Server, Messages, Roles, Webhooks, Threads, Expressions,
- * Timeout, monetization analytics). Pin Messages, split from Manage Messages in 2026, is treated the same way until
- * the docs say otherwise: a wrong "yes" here only means the owner decides.
+ * monetization analytics). Timeout and Pin Messages aren't marked; they are kept here on purpose, since both are
+ * moderation: a wrong "yes" here only means the owner decides.
  */
 export const MFA_PERMS: readonly PermissionKey[] = [
   "KickMembers",
@@ -228,7 +228,7 @@ function isMfaTool(tool: AnyAgentTool): boolean {
 const TALKING: ReadonlySet<string> = new Set([...COMMAND_FAMILIES.zaru, ...COMMAND_FAMILIES.ask]);
 
 /** a timeout takes every power away in Discord until it ends (administrators and the owner can't be timed out), so ZARU lends none */
-function requireNotTimedOut(ctx: ToolContext): void {
+export function requireNotTimedOut(ctx: ToolContext): void {
   const { member } = ctx;
   if (member.id === ctx.guild.ownerId || !member.isCommunicationDisabled() || member.permissions.has(P.Administrator)) return;
   throw new ToolRefusal("asker_permission", "You're timed out on this server, so I can't do that for you.");
@@ -272,6 +272,7 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
   }
 
   // 6. ZARU's own server-wide permissions (Q10: say what to grant)
+  if (write && ctx.me.isCommunicationDisabled() && !ctx.me.permissions.has(P.Administrator)) throw new ToolRefusal("bot_permission", "ZARU is timed out on this server; someone has to end its timeout first.");
   const botMissing = ctx.me.permissions.missing([...tool.botPerms]) as PermissionKey[];
   if (botMissing.length) throw new ToolRefusal("bot_permission", missingPermsLine("bot", botMissing, "server"));
 
@@ -289,6 +290,10 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
 
 // ───────────────────────────────────────────────────────────── channels (check 9)
 
+/** when ZARU read a private thread's whole member list; from then on the gateway keeps the cached one true */
+const listedThreads = new WeakMap<ThreadChannel, number>();
+const LISTED_MS = 600_000;
+
 /** View Channel by discord.js's math; a private thread also needs membership or Manage Threads in its parent */
 export async function memberCanView(member: GuildMember, channel: GuildBasedChannel): Promise<boolean> {
   if (channel.guild.id !== member.guild.id) return false;
@@ -299,8 +304,13 @@ export async function memberCanView(member: GuildMember, channel: GuildBasedChan
   if (perms.has(P.ManageThreads)) return true;
   const thread = channel as ThreadChannel;
   if (thread.members.cache.has(member.id)) return true;
-  return thread.members.fetch({ member: member.id }).then(
-    () => true,
+  if (Date.now() - (listedThreads.get(thread) ?? 0) < LISTED_MS) return false;
+  // the whole list at once: asking about one person at a time costs a request for each of them, every time
+  return thread.members.fetch().then(
+    (all) => {
+      listedThreads.set(thread, Date.now());
+      return all.has(member.id);
+    },
     () => false,
   );
 }
@@ -467,7 +477,8 @@ function requireChannelPowers(ctx: ToolContext, role: Role, to: GuildMember | "a
 }
 
 /**
- * A role being given: never managed, above the asker or ZARU; rank-mapped and protected roles only by the guild owner;
+ * A role being given: never managed, above the asker or ZARU; rank-mapped and protected roles only by the guild owner,
+ * to one member at a time;
  * a self-grant only for roles the server's own self-role panels offer; the asker holds every permission it carries, on
  * the server and in single channels;
  * automatic grants (auto role, verify role, everyone at once) must also pass roleGrantProblem.
@@ -475,19 +486,22 @@ function requireChannelPowers(ctx: ToolContext, role: Role, to: GuildMember | "a
 export function requireGrantable(ctx: ToolContext, role: Role, to: GuildMember | "automatic" | "many"): void {
   requireRoleInReach(ctx, role);
   const isOwner = ctx.member.id === ctx.guild.ownerId;
-  if (!isOwner) {
+  const inBulk = typeof to === "string";
+  if (!isOwner || inBulk) {
     const config = contextConfig(ctx);
     if (!config || isConfigUnknown(config.rows)) throw new ToolRefusal("settings_loading", SETTINGS_LOADING_REASON);
     const mapped = config.rows.find((row) => row.roleId === role.id);
-    if (mapped) throw new ToolRefusal("protected", `<@&${role.id}> is mapped to ZARU rank **${mapped.rank}**, so only the server owner can give it.`);
-    if (ctx.settings.features.protectedRoleIds.includes(role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is a protected role, so only the server owner can give it.`);
-    if (typeof to === "object" && to.id === ctx.member.id && !selfRolePanelRoleIds(ctx).has(role.id)) {
-      throw new ToolRefusal("asker_permission", "You can only give yourself roles the server's self-role panels offer.");
-    }
+    // the owner may give a staff role to someone, but nobody hands one to everyone who joins or fits a filter
+    const who = inBulk ? "ZARU won't hand it out automatically" : "only the server owner can give it";
+    if (mapped) throw new ToolRefusal("protected", `<@&${role.id}> is mapped to ZARU rank **${mapped.rank}**, so ${who}.`);
+    if (ctx.settings.features.protectedRoleIds.includes(role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is a protected role, so ${who}.`);
+  }
+  if (!isOwner && !inBulk && to.id === ctx.member.id && !selfRolePanelRoleIds(ctx).has(role.id)) {
+    throw new ToolRefusal("asker_permission", "You can only give yourself roles the server's self-role panels offer.");
   }
   requireHoldsPerms(ctx, role.permissions.bitfield);
   if (!isOwner) requireChannelPowers(ctx, role, to);
-  if (to === "automatic" || to === "many") {
+  if (inBulk) {
     const problem = roleGrantProblem(role);
     if (problem) throw new ToolRefusal("protected", `ZARU won't hand out <@&${role.id}> automatically: ${problem}.`);
   }
@@ -522,7 +536,8 @@ export function nonStaffCanView(channel: GuildBasedChannel, rows: readonly Permi
       if (!thread.parent || nonStaffHas(thread.parent, P.ManageThreads, rows)) return true;
       // …and by its members: staff-only only when ZARU knows every member and all of them are staff
       const known = [...thread.members.cache.values()];
-      if (thread.memberCount === null || known.length < thread.memberCount) return true;
+      // Discord stops counting at 50
+      if (thread.memberCount === null || thread.memberCount >= 50 || known.length < thread.memberCount) return true;
       return known.some((tm) => {
         const member = tm.guildMember ?? guild.members.cache.get(tm.id);
         return !member || (!member.user.bot && !isStaffMember(member, rows));

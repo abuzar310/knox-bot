@@ -154,6 +154,15 @@ describe("reads", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("asks for the members again when the clock was set back", async () => {
+    const w = createWorld();
+    const fetch = vi.spyOn(w.guild.members, "fetch");
+    await fetchAllMembers(w.guild);
+    vi.setSystemTime(Date.now() - 24 * 3_600_000);
+    await fetchAllMembers(w.guild);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("never passes part of the member list off as all of it", async () => {
     const w = createWorld();
     w.home.addMember({ username: "unseen" }, { cached: false });

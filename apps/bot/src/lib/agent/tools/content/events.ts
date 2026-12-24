@@ -8,11 +8,14 @@ import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
 import { channelKind, discordCode, resolveChannel } from "../../resolve.js";
 import { label } from "../../sanitize.js";
-import type { AgentTool, JsonObject, Prepared, ToolContext, ToolOutcome } from "../../types.js";
+import type { AgentTool, JsonObject, PermissionKey, Prepared, ToolContext, ToolOutcome } from "../../types.js";
 import { RESTORES, parseWhen, readUndo, requireLatest, rowTarget, shortHash, stamp } from "./shared.js";
 
 type CreateEventInput = { name: string; start: string; minutes: number; channel: string; location: string; description: string };
 type CreateEventPlan = { name: string; startAt: string; endAt: string; channelId: string | null; stage: boolean; location: string | null; description: string | null };
+
+/** what Discord asks for in the channel: a stage event is started by its moderators */
+const channelNeeds = (stage: boolean): PermissionKey[] => ["ViewChannel", "Connect", "CreateEvents", ...(stage ? (["ManageChannels", "MuteMembers", "MoveMembers"] as const) : [])];
 
 const undoSchema = z.object({ eventId: z.string(), startAt: z.string() }).strict();
 
@@ -72,9 +75,9 @@ export const createEvent: AgentTool<CreateEventInput, CreateEventPlan> = {
     let stage = false;
     if (input.channel.trim()) {
       const channel = await resolveChannel(ctx, input.channel, { kinds: ["voice", "stage"] });
-      await requireChannelPerms(ctx, channel, ["ViewChannel", "Connect", "CreateEvents"]);
-      channelId = channel.id;
       stage = channelKind(channel) === "stage";
+      await requireChannelPerms(ctx, channel, channelNeeds(stage));
+      channelId = channel.id;
     }
     const where = channelId ? `<#${channelId}>` : "an outside location";
     return {
@@ -96,6 +99,9 @@ export const createEvent: AgentTool<CreateEventInput, CreateEventPlan> = {
       ...(input.channelId ? { channel: input.channelId } : { entityMetadata: { location: input.location! } }),
       ...(input.description ? { description: input.description } : {}),
       reason: ctx.auditReason,
+    }).catch((err: unknown) => {
+      if (discordCode(err) === 30038) throw new ToolRefusal("limit", "This server already has 100 planned events, Discord's limit; one has to go first.");
+      throw err;
     });
     const url = `https://discord.com/events/${ctx.guild.id}/${event.id}`;
     return {

@@ -110,12 +110,27 @@ describe("after a restart", () => {
     expect(card()).toBeUndefined();
   });
 
+  it("tries again when the database comes up after the bot", async () => {
+    const plan = await running();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const plans = vi.spyOn(w.store.plans, "failInterrupted").mockRejectedValueOnce(new Error("no database")).mockRejectedValueOnce(new Error("no database"));
+      const recovered = recoverAfterRestart(w.client, later());
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(plans).toHaveBeenCalledTimes(3);
+      expect(await recovered).toMatchObject({ plans: 1 });
+      expect(await w.store.plans.get(w.guild.id, plan.id)).toMatchObject({ status: "failed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("goes on when one part fails, and does nothing while the AI is off", async () => {
     await running();
     await ledger(1, "running");
     vi.spyOn(w.store.actions, "failInterrupted").mockRejectedValue(new Error("no database"));
     w.rest.fail("PATCH", /\/messages\//, 10008);
-    expect(await recoverAfterRestart(w.client, later())).toEqual({ plans: 1, actions: 0, undos: 0 });
+    expect(await recoverAfterRestart(w.client, later(), [])).toEqual({ plans: 1, actions: 0, undos: 0 });
     clearAgentRuntimeForTests();
     expect(await recoverAfterRestart(w.client, later())).toEqual({ plans: 0, actions: 0, undos: 0 });
   });

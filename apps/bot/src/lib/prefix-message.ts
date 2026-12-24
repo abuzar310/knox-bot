@@ -11,7 +11,7 @@ import { aliasRewrite } from "./command-aliases.js";
 import { parseMusicAsk } from "./music-words.js";
 import { runMusicAsk } from "./music-request.js";
 import { mayCommand } from "./assistant/run.js";
-import { handlePrefixZaruChat, prefixGamesHint } from "./prefix-zaru.js";
+import { handlePrefixZaruChat, prefixGamesHint, sentenceForAi } from "./prefix-zaru.js";
 import { extractInstruction } from "../modules/admin/events/assistant.js";
 import {
   DEFAULT_PREFIX,
@@ -424,7 +424,12 @@ async function runCatchUp(client: KnoxClient) {
         // taken now, so neither a later catch-up nor a late live delivery runs it again while this one works on it
         take(message.id, "replay");
         if (message.guild && !message.member) await message.guild.members.fetch(message.author.id).catch(() => undefined);
-        if (asCommand) {
+        // "zaru lock this channel, they are fighting" is a sentence, live and late; null while the AI is off
+        const sentence = asCommand ? await sentenceForAi(message, client).catch(() => null) : null;
+        if (sentence) {
+          logger.info({ channelId: channel.id }, "answering zaru missed while the gateway was down");
+          await handlePrefixZaruChat(message, client, sentence.text);
+        } else if (asCommand) {
           logger.info({ channelId: channel.id }, "answering a command missed while the gateway was down");
           await handlePrefixMessage(message, client, true);
         } else {

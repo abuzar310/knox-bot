@@ -17,15 +17,15 @@ import { canPingRole, checkPostText, commandFamily } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveRole } from "../../resolve.js";
-import { cut, label, oneLine } from "../../sanitize.js";
+import { cut, label, oneLine, quoted } from "../../sanitize.js";
 import type { AgentTool, JsonObject, JsonValue, Prepared, ToolContext, ToolOutcome } from "../../types.js";
 import {
   P,
   RESTORES,
   boundTextChannel,
-  changedSince,
   checkStoredText,
   createdIdOf,
+  driftSince,
   legacy,
   moduleOffWarning,
   parseWhen,
@@ -66,6 +66,14 @@ const scheduleUndo = z.discriminatedUnion("kind", [
 
 const postsOf = async (ctx: ToolContext) =>
   (await ctx.client.db.select().from(scheduledPosts).where(eq(scheduledPosts.guildId, ctx.guild.id))).filter((r) => r.guildId === ctx.guild.id);
+
+/** what is stored for a channel the asker can see, or for one that is gone: the rest isn't named to them. ZARU needn't see it, or a feed it lost sight of could never be removed */
+function inOpenChannels<T extends { channelId: string }>(ctx: ToolContext, rows: readonly T[]): T[] {
+  return rows.filter(({ channelId }) => {
+    const channel = ctx.guild.channels.cache.get(channelId);
+    return !channel || !!channel.permissionsFor(ctx.member)?.has(P.ViewChannel);
+  });
+}
 
 const postTarget = (ctx: ToolContext, key: string, name: string, channelId?: string) => rowTarget(ctx, `schedule:${key}`, name, channelId);
 
@@ -109,8 +117,9 @@ export const schedulePost: AgentTool<SchedulePostInput, SchedulePostPlan> = {
   async prepare(input, ctx) {
     const rows = await postsOf(ctx);
     if (input.action === "remove") {
-      const row = rows.find((r) => r.id === input.id);
-      if (!row) throw new ToolRefusal("not_found", rows.length ? `There's no scheduled post #${input.id}. The ids are ${rows.map((r) => `#${r.id}`).join(", ")}.` : "This server has no scheduled posts.");
+      const open = inOpenChannels(ctx, rows);
+      const row = open.find((r) => r.id === input.id);
+      if (!row) throw new ToolRefusal("not_found", open.length ? `There's no scheduled post #${input.id}. The ids are ${open.map((r) => `#${r.id}`).join(", ")}.` : "There are no scheduled posts in the channels you can see.");
       const saved: SavedPost = { channelId: row.channelId, content: row.content, repeat: row.repeat as Repeat, atUtc: row.atUtc, weekday: row.weekday, nextRunAt: row.nextRunAt.toISOString(), createdBy: row.createdBy };
       return {
         input: { action: "remove", id: row.id, saved },
@@ -179,7 +188,7 @@ export const schedulePost: AgentTool<SchedulePostInput, SchedulePostPlan> = {
     if (plan.kind === "remove") {
       const row = rows.find((r) => r.id === plan.id);
       if (!row) throw new ToolRefusal("drift", "That scheduled post is already gone.");
-      if (row.content !== plan.content) throw changedSince("its text is different now");
+      if (row.content !== plan.content) throw driftSince("its text is different now");
       await requireLatest(ctx, [postTarget(ctx, String(row.id), "").id]);
       return { input: { kind: "remove", id: plan.id }, summary: `remove scheduled post #${plan.id}`, risk: "low", targets: [postTarget(ctx, String(plan.id), `scheduled post #${plan.id}`, row.channelId)], effect: RESTORES() };
     }
@@ -439,7 +448,7 @@ export const stickyNote: AgentTool<StickyInput, StickyPlan> = {
   async prepareUndo(data, ctx): Promise<Prepared> {
     const plan = readUndo(stickyUndo, data);
     const channel = await textPlace(ctx, `<#${plan.channelId}>`, ["ManageMessages", "SendMessages"], ["SendMessages"]);
-    if (currentSticky(ctx, plan.channelId) !== plan.after) throw changedSince("the note is different now");
+    if (currentSticky(ctx, plan.channelId) !== plan.after) throw driftSince("the note is different now");
     const target = placeTarget("sticky", channel);
     await requireLatest(ctx, [target.id]);
     return {
@@ -506,16 +515,16 @@ export const tag: AgentTool<TagInput, TagPlan> = {
     const before = await currentTag(ctx, name);
     const target = rowTarget(ctx, `tag:${name}`, `tag ${name}`);
     if (input.action === "delete") {
-      if (!before) throw new ToolRefusal("not_found", `There's no tag called ${label(name, 40)}.`);
-      return { input: { name, text: null, before }, summary: `delete the tag ${label(name, 40)}`, risk: "low", targets: [target], effect: stepEffect({}) };
+      if (!before) throw new ToolRefusal("not_found", `There's no tag called ${quoted(name, 40)}.`);
+      return { input: { name, text: null, before }, summary: `delete the tag ${quoted(name, 40)}`, risk: "low", targets: [target], effect: stepEffect({}) };
     }
     if (!input.text.trim()) throw new ToolRefusal("invalid", "Give the text the tag should post.");
     checkPostText(ctx, name);
     const text = checkStoredText(ctx, input.text, { slash: "/tag" });
-    if (before?.content === text) throw new ToolRefusal("invalid", `The tag ${label(name, 40)} already says that.`);
+    if (before?.content === text) throw new ToolRefusal("invalid", `The tag ${quoted(name, 40)} already says that.`);
     return {
       input: { name, text, before },
-      summary: `${before ? "replace the text of" : "save"} the tag ${label(name, 40)}`,
+      summary: `${before ? "replace the text of" : "save"} the tag ${quoted(name, 40)}`,
       risk: "low",
       targets: [target],
       text,
@@ -527,7 +536,7 @@ export const tag: AgentTool<TagInput, TagPlan> = {
     await legacy(ctx, input.text === null ? "delete_tag" : "create_tag", { name: input.name, ...(input.text === null ? {} : { text: input.text }) });
     return {
       ok: true,
-      summary: input.text === null ? `deleted the tag ${label(input.name, 40)}` : `saved the tag ${label(input.name, 40)}; ?${input.name} posts it`,
+      summary: input.text === null ? `deleted the tag ${quoted(input.name, 40)}` : `saved the tag ${quoted(input.name, 40)}, which members post with ${quoted(`?${input.name}`, 40)}`,
       sensitive: false,
       undo: { tool: "tag", data: { name: input.name, before: input.before, after: input.text }, summary: input.before ? "put the tag's earlier text back" : "delete the tag", fidelity: "full" },
     };
@@ -535,12 +544,12 @@ export const tag: AgentTool<TagInput, TagPlan> = {
   async prepareUndo(data, ctx): Promise<Prepared> {
     const plan = readUndo(tagUndo, data);
     const live = await currentTag(ctx, plan.name);
-    if ((live?.content ?? null) !== plan.after) throw changedSince("the tag is different now");
+    if ((live?.content ?? null) !== plan.after) throw driftSince("the tag is different now");
     const target = rowTarget(ctx, `tag:${plan.name}`, `tag ${plan.name}`);
     await requireLatest(ctx, [target.id]);
     return {
       input: { name: plan.name, before: plan.before },
-      summary: plan.before ? `put the tag ${label(plan.name, 40)} back` : `delete the tag ${label(plan.name, 40)}`,
+      summary: plan.before ? `put the tag ${quoted(plan.name, 40)} back` : `delete the tag ${quoted(plan.name, 40)}`,
       risk: "low",
       targets: [target],
       ...(plan.before ? { text: plan.before.content } : {}),
@@ -551,14 +560,14 @@ export const tag: AgentTool<TagInput, TagPlan> = {
     const { name, before } = prepared.input as { name: string; before: SavedText | null };
     if (!before) {
       await legacy(ctx, "delete_tag", { name });
-      return { ok: true, summary: `deleted the tag ${label(name, 40)}`, sensitive: false };
+      return { ok: true, summary: `deleted the tag ${quoted(name, 40)}`, sensitive: false };
     }
     // with its first author, who /tag credits
     await ctx.client.db
       .insert(customTags)
       .values({ guildId: ctx.guild.id, name, content: before.content, authorId: before.by })
       .onConflictDoUpdate({ target: [customTags.guildId, customTags.name], set: { content: before.content, authorId: before.by } });
-    return { ok: true, summary: `put the tag ${label(name, 40)} back`, sensitive: false };
+    return { ok: true, summary: `put the tag ${quoted(name, 40)} back`, sensitive: false };
   },
   redact: (plan) => ({ name: plan.name, text: plan.text }),
 };
@@ -649,7 +658,7 @@ export const autoResponse: AgentTool<AutoResponseInput, AutoResponsePlan> = {
     const plan = readUndo(autoUndo, data);
     const live = (await responsesOf(ctx)).find((r) => r.trigger === plan.trigger);
     const same = plan.after === null ? !live : !!live && live.reply === plan.after.reply && live.match === plan.after.match;
-    if (!same) throw changedSince("the auto-response is different now");
+    if (!same) throw driftSince("the auto-response is different now");
     await requireLatest(ctx, [autoTarget(ctx, plan.trigger).id]);
     return {
       input: { trigger: plan.trigger, before: plan.before },
@@ -723,17 +732,18 @@ async function requireFeedAddress(source: string): Promise<string> {
   return url;
 }
 
-/** the feed the asker means, by its name or its address, in one channel when one is named */
+/** the feed the asker means, by its name or its address, in one channel when one is named, among those they can see */
 async function findFeed(ctx: ToolContext, input: FeedInput): Promise<FeedRow> {
   const want = input.source.trim().toLowerCase();
   const plain = plainName(input.source);
   if (!want) throw new ToolRefusal("invalid", "Say which feed.");
   const channel = input.channel.trim() ? await textPlace(ctx, input.channel, ["ViewChannel"], ["ViewChannel"]) : null;
-  const rows = (await feedsOf(ctx)).filter((r) => r.kind === input.kind && (!channel || r.channelId === channel.id));
+  const rows = inOpenChannels(ctx, await feedsOf(ctx)).filter((r) => r.kind === input.kind && (!channel || r.channelId === channel.id));
   const exact = rows.filter((r) => r.source.toLowerCase() === want || (!!plain && plainName(r.label) === plain));
   const hits = exact.length ? exact : rows.filter((r) => !!plain && plainName(r.label).includes(plain));
   if (!hits.length) throw new ToolRefusal("not_found", `No ${KIND_LABEL[input.kind]} feed matches that${channel ? ` in <#${channel.id}>` : ""}.`);
-  if (hits.length > 1) throw new ToolRefusal("ambiguous", "Several feeds match; name the channel, or the exact source.", hits.slice(0, 10).map((r) => ({ id: String(r.id), label: label(`${r.label} in #${ctx.guild.channels.cache.get(r.channelId)?.name ?? "?"}`, 80) })));
+  // a candidate is known by the feed's id, which says nothing about who may read its channel's name: that stays out
+  if (hits.length > 1) throw new ToolRefusal("ambiguous", "Several feeds match; name the channel, or the exact source.", hits.slice(0, 10).map((r) => ({ id: String(r.id), label: label(r.label, 80) })));
   return hits[0]!;
 }
 
@@ -855,7 +865,7 @@ export const feed: AgentTool<FeedInput, FeedPlan> = {
     }
     const { saved } = plan;
     const channel = await textPlace(ctx, `<#${saved.channelId}>`, ["SendMessages"], ["SendMessages"]);
-    if (rows.some((r) => r.channelId === saved.channelId && r.kind === saved.kind && r.source === saved.source)) throw changedSince("that feed is followed again already");
+    if (rows.some((r) => r.channelId === saved.channelId && r.kind === saved.kind && r.source === saved.source)) throw driftSince("that feed is followed again already");
     if (rows.length >= MAX_FEEDS) throw new ToolRefusal("limit", `This server already follows ${MAX_FEEDS} feeds; remove one first.`);
     if (saved.kind === "rss") await requireFeedAddress(saved.source);
     // a role deleted since, or one this person can't ping, stays off: the alerts themselves come back
@@ -881,7 +891,7 @@ export const feed: AgentTool<FeedInput, FeedPlan> = {
       .values({ guildId: ctx.guild.id, ...plan.saved })
       .onConflictDoNothing()
       .returning({ id: feedSubscriptions.id });
-    if (!row) throw changedSince("that feed is followed again already");
+    if (!row) throw driftSince("that feed is followed again already");
     return { ok: true, summary: `the ${KIND_LABEL[plan.saved.kind]} alerts in <#${plan.saved.channelId}> are back`, sensitive: false, sourceChannelIds: [plan.saved.channelId] };
   },
   redact: (plan): JsonValue => (plan.action === "add" ? plan : { action: "remove", id: plan.id, source: plan.saved.source }),

@@ -139,11 +139,11 @@ const myReminders: AgentTool<RemindersInput, RemindersStep> = {
   name: "my_reminders",
   group: "knowledge",
   description:
-    "Reminders for the asker only. create: remind them later in this channel (when = ISO 8601 date-time with offset from zaru_context, or minutes from now). list: show theirs. cancel: remove one by id. Never use it to message other people.",
+    "Reminders for the asker only. create: remind them later in this channel (when = ISO 8601 date-time with offset from zaru_context, or minutes from now). list: show theirs. cancel: remove one by id. What and when may come from the conversation (a time before an event just named). Never use it to message other people.",
   inputSchema: toolSchema({
     action: p.str("What to do", ["create", "list", "cancel"]),
     text: p.str('create: what to remind them about, in their words; else ""'),
-    when: p.str('create: ISO 8601 date-time with offset; "" when minutes is used'),
+    when: p.str('create: ISO 8601 date-time with offset; "" when minutes is used. A clock time without am/pm is the one that fits what it is for (evening plans: evening)'),
     minutes: p.int("create: minutes from now (0-525600); 0 when when is used"),
     id: p.int("cancel: the reminder's id; else 0"),
   }),
@@ -220,7 +220,8 @@ const myReminders: AgentTool<RemindersInput, RemindersStep> = {
         untrusted: blocksOf("memory", rows.map((row) => `reminder ${row.id}: ${flat(row.text, REMINDER_TEXT)}`)),
         places,
       }),
-      ...(rows.length ? { sensitive: true } : {}),
+      // an empty list tells nobody anything
+      sensitive: rows.length > 0,
     };
   },
   async prepareUndo(raw, ctx): Promise<Prepared> {
@@ -382,7 +383,8 @@ const myMemory: AgentTool<MemoryInput, MemoryStep> = {
         data: { notes: plain.map((row) => lean({ id: row.id, text: flat(row.text, MEMORY_TEXT), saved: iso(row.createdAt) })), ...(others.length ? { inTheUntrustedText: others.map((row) => row.id) } : {}) },
         untrusted: blocksOf("memory", others.map((row) => `note ${row.id}: ${flat(row.text, MEMORY_TEXT)}`)),
       }),
-      ...(rows.length ? { sensitive: true } : {}),
+      // an empty list tells nobody anything
+      sensitive: rows.length > 0,
     };
   },
   async prepareUndo(raw, ctx): Promise<Prepared> {

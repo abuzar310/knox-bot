@@ -230,9 +230,24 @@ describe("Lift", () => {
     for (const who of [w.members.boss, w.members.admin, w.members.mod]) expect(texts(await press(who, `knox:ai:lift:${hold.id}`))).toEqual(["Only the server owner can lift this."]);
     expect(await w.store.holds.active(w.guild.id, w.members.mod.id)).not.toBeNull();
     const [said] = await press(w.members.owner, `knox:ai:lift:${hold.id}`);
-    expect(said).toMatchObject({ how: "update", body: { content: `x\nLifted by <@${w.members.owner.id}>`, components: [] } });
+    expect(said).toMatchObject({ how: "reply", body: { content: `x\nLifted by <@${w.members.owner.id}>`, components: [] } });
     expect(await w.store.holds.active(w.guild.id, w.members.mod.id)).toBeNull();
     expect(texts(await press(w.members.owner, `knox:ai:lift:${hold.id}`))[0]).toMatch(/lifted already/);
+  });
+
+  it("answers Discord before it does the work", async () => {
+    const hold = await held();
+    const order: string[] = [];
+    const lift = w.store.holds.lift.bind(w.store.holds);
+    vi.spyOn(w.store.holds, "lift").mockImplementation(async (...args) => (order.push("lift"), lift(...args)));
+    await press(w.members.owner, `knox:ai:lift:${hold.id}`, { deferUpdate: async () => void order.push("answered") });
+    expect(order).toEqual(["answered", "lift"]);
+    const controller = new AbortController();
+    registerRunningPlan("p1", { guildId: w.guild.id, requesterId: w.members.mod.id, controller });
+    let asked = -1;
+    w.rest.clear();
+    await press(w.members.admin, "knox:ai:stop:p:p1", { deferUpdate: async () => void (asked = w.rest.calls.length) });
+    expect([asked, controller.signal.aborted]).toEqual([0, true]);
   });
 
   it("works from the owner's DM, for that server only", async () => {
