@@ -305,7 +305,7 @@ export const knowledge: AgentTool<Input, Step> = {
   description:
     'What you may tell people about this server: answers, and facts like event times. add: "remember that…", "save this as the answer to…". edit, remove: ids from knowledge_list. Not one person\'s notes (my_memory).',
   inputSchema: toolSchema({
-    action: p.str("What to do", ["add", "edit", "remove"]),
+    action: p.str("What", ["add", "edit", "remove"]),
     id: p.int("edit, remove: the entry; else 0"),
     question: p.str('As a member asks it; "" for a plain fact or no change'),
     answer: p.str('≤ 1,800 characters; "" with message or no change'),
@@ -454,7 +454,7 @@ type ListInput = { what: "entries" | "unanswered"; search: string; page: number 
 export const knowledgeList = readTool<ListInput>({
   name: "knowledge_list",
   group: "knowledge",
-  description: "The server's saved answers and facts with their ids, or members' questions that nothing answered. Use it before edit or remove.",
+  description: "The server's saved answers and facts with their ids, or members' questions that nothing answered. Use it before edit, remove.",
   inputSchema: toolSchema({ what: p.str("Which list", ["entries", "unanswered"]), search: p.str('Words, or ""'), page: p.int("From 1") }),
   input: z.object({ what: lowerEnum(["entries", "unanswered"]), search: z.string().max(200), page: z.number().int().min(1).max(1_000) }).strict(),
   modes: STAFF_ONLY,
