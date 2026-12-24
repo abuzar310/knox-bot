@@ -175,11 +175,12 @@ export async function lockdownGuild(
   await persistGuildSettings(client, guild.id, { ...cached.settings, moderation: { ...mod, lockdownChannelIds: include ? [...skippedIds, ...failedIds] : [] } });
   const kept = keptIds.length;
   const keptNote = kept ? ` ${kept} stay${kept === 1 ? "s" : ""} locked by /lock; /unlock opens ${kept === 1 ? "it" : "them"}.` : "";
-  await logLine(guild, cached.settings, "Lockdown off", `${unlocked.length} channels unlocked by ${actorTag}${keptNote}`, 0x3ddc84);
+  const stuckNote = failedIds.length ? ` Discord refused ${failedIds.length}, still locked: ${failedIds.slice(0, 10).map((id) => `<#${id}>`).join(" ")}. Open them by hand.` : "";
+  await logLine(guild, cached.settings, "Lockdown off", `${unlocked.length} channels unlocked by ${actorTag}${keptNote}${stuckNote}`, 0x3ddc84);
   return {
     ok: true,
     count: unlocked.length,
-    message: `Unlocked ${unlocked.length} channel${unlocked.length === 1 ? "" : "s"}.${keptNote}`,
+    message: `Unlocked ${unlocked.length} channel${unlocked.length === 1 ? "" : "s"}.${keptNote}${stuckNote}`,
     channelIds: unlocked,
     skippedIds,
     failedIds,

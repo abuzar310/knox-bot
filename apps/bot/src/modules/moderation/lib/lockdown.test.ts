@@ -72,8 +72,12 @@ describe("without a filter", () => {
     await lock();
     w.rest.fail("PUT", new RegExp(`^/channels/${chat.id}/permissions/`), 50013);
     w.rest.fail("DELETE", new RegExp(`^/channels/${chat.id}/permissions/`), 50013);
+    w.rest.clear();
+    w.client.guildConfig.peek(w.guild.id)!.settings.logChannelId = w.channels.log.id;
     const result = await unlock();
-    expect(result).toMatchObject({ ok: true, skippedIds: [] });
+    const refused = `Discord refused 1, still locked: <#${chat.id}>. Open them by hand.`;
+    expect(result).toMatchObject({ ok: true, skippedIds: [], failedIds: [chat.id], message: expect.stringContaining(refused) });
+    expect(w.discord.postsIn(w.channels.log.id).at(-1).embeds[0].description).toContain(refused);
     if (result.ok) expect(result.channelIds).not.toContain(chat.id);
     expect(writable(news.id)).toBe(true);
     expect(edits(news.id).at(-1)!.reason).toBe("Lockdown ended by mod#1");
