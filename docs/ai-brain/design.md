@@ -184,7 +184,7 @@ Each Discord turn is a **fresh API conversation**: two system blocks and one use
 **The user message** holds these blocks, in order:
 1. **`<notes>`** (facts, never instructions; the prompts say so):
    - the asker's own remembered facts (≤ 10). Rows saved by a turn that had read others' text (`originTainted`) go into an `<untrusted source="memory">` block in answers, and are left out of agent turns: one would taint every turn of that person for as long as it is kept. `my_memory` lists them;
-   - **staff turns only:** the guild owner's lessons (`features.staffLessons`, ≤ 20; written only by the owner through today's teaching rule in `run.ts`, so they don't taint). Where members can read the reply they are marked "staff only", and the prompt keeps them out of the answer.
+   - **staff turns only:** the guild owner's lessons (`features.staffLessons`, ≤ 20; written only by the owner through today's teaching rule in `run.ts`, so they don't taint). Where members can read the reply they are marked "staff only", and the prompt keeps them out of the answer; when someone else's words or a picture come with such a request, they are left out (`server_faq` still has them, behind [Show me]).
    - Server facts are **not** preloaded. `server_faq` serves them on demand: members get public facts only, and facts written by anyone other than the guild owner or the asker come back untrusted.
 2. **Images:** the asker's attachments (≤ 5 staff, ≤ 3 members) and the images of the message they replied to.
    - `attachment.size` and the content type are checked before anything is downloaded: `image/jpeg|png|gif|webp`, ≤ 5 MB each. Others are listed as "not readable".
@@ -1304,7 +1304,8 @@ export declare function requireGrantable(ctx: ToolContext, role: Role, to: Guild
 /** a member without staff rank can view it: @everyone, or any role that is not rank-mapped and has no moderation power */
 export declare function nonStaffCanView(channel: GuildBasedChannel, rows: readonly PermissionRoleRow[]): boolean;
 /** every role that can view `reply` can also view `source` (starboard's boardMayShow rule); a private thread is never covered */
-export declare function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChannel): boolean;
+/** what: only that the place exists ("place", the default), or what was written in it ("messages") */
+export declare function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChannel, what?: "place" | "messages"): boolean;
 export declare function checkPostText(ctx: ToolContext, text: string): string;
 export declare function mentionsFor(ctx: ToolContext, channel: GuildBasedChannel, text: string): MessageMentionOptions;
 /** the asker could ping this role by hand in that channel (mentionable, or Mention Everyone there) */
@@ -1499,7 +1500,7 @@ How the core pieces behave:
 - **`resolveChannel`.** `""` and `here` mean `ctx.channel`. `everywhere` is refused unless the tool asks for it. Ids must be in this guild; archived threads are fetched only through `ctx.guild` with a guild-id check. Channels ZARU can't view (obfuscated `___hidden___`) and channels the actor can't view (`canView`, private threads included) read as `not_found`.
 - **`resolveMessage`.** Accepts `https://discord.com/channels/<guild>/<channel>/<message>` (the guild must match), an id in `ctx.channel`, `last` (the latest message by a person, not the asker's own instruction, not ZARU) or, with `last:"zaru"`, ZARU's latest plain message there. The channel must pass `canRead` for the actor.
 - **`canView` / `canRead` / `visibleChannels`.** discord.js's own permission math; for a `PrivateThread` also `thread.members.fetch(memberId)` or Manage Threads in the parent (as `highlights.ts:61-64` already does). `canRead` adds Read Message History.
-- **`nonStaffCanView` / `audienceCovers`.** "Staff" roles are rank-mapped roles and roles with a moderation power. `audienceCovers` is starboard's `boardMayShow` rule without the NSFW part.
+- **`nonStaffCanView` / `audienceCovers`.** "Staff" roles are rank-mapped roles and roles with a moderation power. `audienceCovers` is starboard's `boardMayShow` rule without the NSFW part. For what was written in a channel its readers also need Read Message History there (and Connect for a voice channel). Bots don't count as readers.
 - **`isZaruCard`.** True for messages carrying a `knox:agent:` or `knox:ai:` button, so purges never delete approval cards. **`zaruPostRefusal`** refuses ZARU messages with components, in a ZARU log channel, carrying a case or log embed, or not created by an `ai_actions` row (`actions.creatorOf`) whose requester ranks at or below the actor; AI answers (`ai_turn_messages`) are allowed.
 - **`assetFromTurn`.** Only the **asker's own** attachments (`authorId === asker.userId`) or a public URL downloaded with `safeImage` / `downloadImage`.
 - **`fieldUndo` / `driftFields`.** Undo restores a field only if its current value still equals the `after` value ZARU set. Changed fields are skipped and named in the result.
@@ -1883,7 +1884,7 @@ Writes resolve with exact matching; several matches return candidates (as an unt
 | field | `fieldUndo` before/after with the drift check | full |
 | inverse | run the inverse operation, only while the live state still equals the after-state ZARU stored (timeout end, ban in place, quarantine record, role membership, setting value); the inverse's own risk decides run-now or card | unban, untimeout, remove role… |
 | overwrites | `snapshotOverwrites` / `restoreOverwrites` | full |
-| delete-created | delete what was created, if it is still unused and unchanged. For a channel or a role it counts towards no limit, anti-nuke's included (`ownUnused`) | full |
+| delete-created | delete what was created, if it is still unused and unchanged. A channel or thread is unused when its last 100 messages hold nobody's words but ZARU's and there are fewer than 100; the person it was made for needs no rights in it, anyone else does. For a channel or a role it counts towards no limit, anti-nuke's included (`ownUnused`) | full |
 | recreate | rebuild from the snapshot captured at delete time (captured from wave 1 on, rebuilt in wave 2) | **wave 2** |
 | none | Discord can't restore it, or wave 1 doesn't yet | the card says so |
 
@@ -2154,7 +2155,7 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 > Give a member a role for a limited time; ZARU removes it when the time is up. Roles with moderator powers, staff roles and protected roles can't be given this way (the same rule as /temprole).
 - Input: `member` s · `role` s · `hours` i (1-8760) · `reason` s.
 - Undo: remove it now (inverse, low), while they still hold it from the same temp-role row.
-- Executor: NEW: `requireGrantable(role, member)`, plus `roleGrantProblem` exactly as `/temprole` uses it; a `tempRoles` row plus `roles.add`, and the `/temprole` log line. The asker can't give one to themselves (unless they are the guild owner). Today's temp-role job expires it.
+- Executor: NEW: `requireGrantable(role, member)`, plus `roleGrantProblem` exactly as `/temprole` uses it; a `tempRoles` row plus `roles.add`, and the `/temprole` log line. The asker can't give one to themselves (unless they are the guild owner). Today's temp-role job expires it. A role that shuts the member out of more than half the channels they can talk in ("Muted", "Jail") counts as a punishment here and in `member_role`: card, `punish` velocity, never a protected member.
 
 **`member_role`** · admin · ManageRoles; role in reach of the asker and ZARU · low or confirm · — · add: affect (self only for self-role panel roles); remove: punish · strict
 > Give one member a role or take one away. The role must sit below the asker's and ZARU's top role. Staff roles (the ones mapped to ZARU ranks) and protected roles can only be given by the server owner; giving a role with powerful permissions, or one that opens a staff-only channel, goes on the approval card and needs the asker to hold those permissions. Taking a role away also goes on the card. Taking roles from protected members is refused.
@@ -2244,6 +2245,7 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 - Input: `role` s · `add` s[] · `remove` s[].
 - Undo: restore the previous bitfield (full, drift-checked; stored as a decimal string).
 - Executor: NEW. `accessDiff({kind: "role_permissions"})` decides the effect (a gain lowers or grants; a loss raises for @everyone and touches every holder otherwise) and gives the lines, including the holder count (RA2). Velocity `grant` when a dangerous permission is added.
+- Taking a power from a role people hold counts as punishing them (card, `punish` velocity), and only the server owner may do it to a protected role. Refused when ZARU itself gets a power from that role that it couldn't put back.
 - Giving that same role to someone, or taking it, can't follow on the same card: who gets what would be judged against the role as it was. The loop refuses that step and says to ask for it after the card. The other order (give the role first, then the powers) takes one tap.
 
 **`delete_role`** · admin · ManageRoles · confirm · — · none · strict
@@ -2366,20 +2368,20 @@ Shared rules: posted text always goes through `checkPostText`; pings only throug
 **`zaru_channel_setting`** · admin · ManageGuild · low (see risk) · — · none
 > Point one of ZARU's features at a channel or category (welcome, goodbye, logs, level-ups, starboard, tickets, counting, voice hub, music, AI chat channel, modmail, digest, events, confessions, rules, announcements, free games, birthdays and more), or switch it off with value off. Setting a log, ticket-log or modmail channel where there was none runs at once; moving one or switching it off goes on the approval card, is refused right after ZARU read other people's messages, and tells the server owner. Sending logs, modmail or ticket logs where non-staff members can read them, and choosing the AI chat channel, also go on the card.
 - Input: `name` e(the 28 channel and category keys of `SETTINGS` in `assistant/settings-map.ts`) · `value` s.
-- Undo: field (full).
-- Executor: **LEGACY configure**. Confirm with a warning when a log, message-log, member-log, join-log, server-log, voice-log, ticket-log or modmail key points at a channel `nonStaffCanView` passes, and for `ai_chat_channel`. Effect for those log keys (`log_channel`, the five `log_*_channel` keys, `ticket_log_channel`, `modmail_channel`): setting one that was off raises; moving it or switching it off lowers with `alarm` (RA4).
+- Undo: field (full; partial for `stats_channel`, whose old name is lost).
+- Executor: **LEGACY configure**. `counting_channel` (ZARU deletes what isn't the next number; never a log channel) and `stats_channel` (a voice or stage channel ZARU renames) go on a card that says so. Confirm with a warning when a log, message-log, member-log, join-log, server-log, voice-log, ticket-log or modmail key points at a channel `nonStaffCanView` passes, and for `ai_chat_channel`. Effect for those log keys (`log_channel`, the five `log_*_channel` keys, `ticket_log_channel`, `modmail_channel`): setting one that was off raises; moving it or switching it off lowers with `alarm` (RA4).
 
 **`zaru_role_setting`** · admin · ManageGuild + ManageRoles · low · — · none
 > Choose the role ZARU gives on join (auto_role) or after verification (verify_role), or the roles it pings for modmail, event reminders and bump reminders, or switch one off with value off.
 - Input: `name` e(auto_role|verify_role|modmail_ping_role|event_reminder_role|bump_reminder_role) · `value` s.
 - Undo: field (full).
-- Executor: **LEGACY configure**. `auto_role` and `verify_role` must pass `requireGrantable(role, "automatic")` (no staff, protected or powerful roles); the ping roles must pass `canPingRole`.
+- Executor: **LEGACY configure**. `auto_role` and `verify_role` must pass `requireGrantable(role, "automatic")` (no staff, protected or powerful roles) and are never the quarantine role; one that opens channels @everyone can't see goes on a card that names them; the ping roles must pass `canPingRole`.
 
 **`zaru_switch`** · admin · ManageGuild · low (turning a protection, a log or the moderation or community module off: confirm) · — · none
 > Turn one of ZARU's switches or modules on or off: anti-phishing, anti-invite, anti-spam, AI moderation, auto-decancer, join-gate avatar, welcome, goodbye, invite tracking, levels, economy, starboard, logs and the modules. Turning something on runs at once. Turning a protection, a log, or the moderation or community module off goes on the approval card, is refused right after ZARU read other people's messages, and tells the server owner. The core and admin modules can't be switched off here, and anti-nuke isn't one of these switches: it stays on /antiraid and the dashboard.
 - Input: `name` e(`TOGGLES` keys without `module_` duplicates) · `on` b.
 - Undo: flip it back (full).
-- Executor: **LEGACY set_feature**, with the core/admin guard (`raid_mode` is not in the enum; `security_action` owns it). Effect: on raises; off lowers, with `alarm` for the protections (`anti_phishing`, `anti_invite`, `anti_spam`, `ai_moderation`, `auto_decancer`, `join_gate_avatar`), the four log toggles and the moderation and community modules (RA4); other modules and features off are plain low changes, because they protect nothing.
+- Executor: **LEGACY set_feature**, with the core/admin guard (`raid_mode` is not in the enum; `security_action` owns it). Effect: on raises; off lowers, with `alarm` for the protections (`anti_phishing`, `anti_invite`, `anti_spam`, `ai_moderation`, `auto_decancer`, `join_gate_avatar`), the four log toggles and the moderation and community modules (RA4); other modules and features off are plain low changes, because they protect nothing. `join_gate_avatar` on goes on a card while the join gate is set to ban.
 
 **`zaru_text`** · admin · ManageGuild · low (a background URL: confirm) · — · none
 > Set one of ZARU's texts: welcome_message, goodbye_message, welcome_dm, welcome_background, welcome_heading or embed_color ("reset" restores the default). Welcome texts may use {user} {username} {server} {membercount} {inviter} {invites}. A new welcome background goes on the approval card, because ZARU downloads it for every join.
@@ -2484,7 +2486,7 @@ What they can't do is change the server. Asked to ban someone or create a channe
 3. Ignore bots and webhooks, and replies to ZARU that aren't meant for it (§1.1: someone else's reply after 10 minutes, or without ZARU's name or a question; a bare "thanks" or "ok").
 4. **No answer mode** for a member who joined less than 10 minutes ago (`AI_NEW_MEMBER_MINUTES`), an account younger than 7 days (`AI_NEW_ACCOUNT_DAYS`), or anyone below staff while raid mode or a lockdown is on (a lockdown is on while at least one of the channels on its record is closed to everyone). A message trigger stays silent; `/ask` gets one ephemeral line.
 5. Deterministic fast paths: greeting, maker, ownership refusal. Cheap and free.
-6. `checkTurnCaps` (§3.6): the caps, a concurrency slot (released when the turn ends) and the channel rate. Over a cap → one notice per hour with `<t:…:R>`, else silence. `/ask` obeys every cap; it only differs in always telling the asker why (ephemerally).
+6. `checkTurnCaps` (§3.6): the caps, a concurrency slot (released when the turn ends) and the channel rate. Over a cap → a notice with `<t:…:R>`, once an hour for each reason or again when its time is up, else silence. `/ask` obeys every cap; it only differs in always telling the asker why (ephemerally).
 7. In-flight lock: one running turn per member per guild ("Still answering your last one…").
 8. `store.turns.start`, then the streamer replies with typing.
 9. `buildTurnContent` (§1.3) in answer mode.
