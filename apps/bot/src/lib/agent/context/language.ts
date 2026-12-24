@@ -83,10 +83,19 @@ const SHORT =
 /** Claude likes the formal "aap", which is not how people here talk; whoever writes it gets it */
 const hinglish = (words: string) => (/\baap/i.test(words) ? HINGLISH : `${HINGLISH}. Say tum and tumhara, never aap or aapka`);
 
+const IN_A_LANGUAGE = /\bin (?:pure |proper )?(hindi|bengali|bangla|tamil|telugu|kannada|marathi|gujarati|punjabi|urdu|malayalam)\b(?! (?:letters|script|songs?|movies?|dub))/i;
+/** "explain it in tamil" */
+const named = (language: string) => {
+  const name = language[0]!.toUpperCase() + language.slice(1).toLowerCase();
+  return `language: the request names ${name}. When the answer itself, or a part of it, is wanted in ${name}, write that in ${name}'s own letters, not in Latin ones. Everything else is in the language of the request`;
+};
+
 /** the line for <zaru_context>; earlier: the asker's own earlier lines in this talk, oldest first */
 export function languageLine(text: string, earlier: readonly string[] = []): string | null {
   const now = tellLanguage(text);
   if (now === "hinglish") return hinglish(text);
+  const wanted = now === "other" ? null : IN_A_LANGUAGE.exec(plain(text));
+  if (wanted) return named(wanted[1]!);
   if (now === "other") return null;
   const before = [...earlier].reverse().find((line) => tellLanguage(line) !== "none");
   const { words, english } = count(text);

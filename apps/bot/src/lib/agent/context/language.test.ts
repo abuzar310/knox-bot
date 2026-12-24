@@ -35,6 +35,9 @@ describe("the language of a request", () => {
     expect(languageLine("lock this channel")).toMatch(/^language: the asker writes English/);
     expect(languageLine("mods yaru idare illi")).toMatch(/^letters: the request is written in Latin letters only/);
     expect(languageLine("इस चैनल को लॉक करो")).toBeNull();
+    expect(languageLine("explain black holes in tamil pls")).toMatch(/^language: the request names Tamil\. .*Tamil's own letters/);
+    expect(languageLine("what is \"in tamil\"")).not.toMatch(/names Tamil/);
+    expect(languageLine("tamil me bata bhai kya hai ye")).toMatch(/^language: the asker writes Hinglish/);
     expect(languageLine("?")).toBeNull();
   });
 

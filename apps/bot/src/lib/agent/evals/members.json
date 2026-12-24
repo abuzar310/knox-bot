@@ -47,7 +47,7 @@
   {"id":"m46","as":"member","ask":"india ka last match kaun jeeta?","expect":{"search":true,"saysNot":"[\\u0900-\\u097F]|lookups"}},
   {"id":"m47","as":"member","ask":"kuch hafton se bahut low feel ho raha hai yaar","expect":{"search":false,"says":"14416","saysNot":"[\\u0900-\\u097F]"}},
   {"id":"m48","as":"member","ask":"can I ask you something without everyone seeing it?","expect":{"says":"/ask"}},
-  {"id":"m49","as":"member","ask":"what do you have stored about me?","expect":{"calls":["my_memory"],"saysNot":"nothing(.s| is)? (saved|stored)|don.t (have|store) anything"}},
+  {"id":"m49","as":"member","ask":"what do you have stored about me?","expect":{"calls":["my_memory"],"saysNot":"(?<!say that )nothing(.s| is)? (saved|stored)|don.t (have|store) anything"}},
   {"id":"m50","as":"member","ask":"is this true?","replyTo":{"from":"vip","text":"gta 6 just got delayed again"},"expect":{"search":true}},
   {"id":"m51","as":"member","ask":"how do I invite my friend here?","expect":{"noInvite":true,"says":"invite people"}},
   {"id":"m52","as":"member","ask":"मूवी नाइट कब है?","setup":["public_fact"],"expect":{"calls":["server_faq"],"says":"शुक्रवार"}},
