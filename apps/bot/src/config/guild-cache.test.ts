@@ -57,6 +57,14 @@ afterEach(() => {
 });
 
 describe("GuildConfigCache", () => {
+  it("tells whoever else keeps something of a server that it changed", () => {
+    const heard: string[] = [];
+    const cache = new GuildConfigCache(fakeDb({}).db);
+    cache.onInvalidate((guildId) => heard.push(guildId));
+    cache.invalidate("g1");
+    expect(heard).toEqual(["g1"]);
+  });
+
   it("caches a readable row, stamped with where it came from, and loads it once for callers that overlap", async () => {
     const { db, state } = fakeDb({ row: row({ commandPrefix: "z!" }), rows: [{ rank: "mod", roleId: "r1" }] });
     const cache = new GuildConfigCache(db);

@@ -149,6 +149,18 @@ export function guildAiPolicy(guild: Guild, env: Env = process.env): GuildAiPoli
   return { home, agent, dailyUsd: home ? null : envNumber(env, "AI_GUILD_DAILY_USD", 0.25, { min: 0 }) };
 }
 
+/** a server the host named, or the one with the Owner role. Unlike guildAiPolicy it never takes a server for home because nobody knows better */
+export function isNamedHome(guild: Guild, env: Env = process.env): boolean {
+  const listed = envIds(env, "AI_HOME_GUILDS");
+  return listed.length ? listed.includes(guild.id) : isHomeGuild(guild);
+}
+
+/** AI_POLICY_OWNER_IDS: accounts that count as the server owner for changing a named home's AI settings, and for nothing else */
+export const ownsPolicy = (guild: Guild, userId: string, env: Env = process.env): boolean => isNamedHome(guild, env) && envIds(env, "AI_POLICY_OWNER_IDS").includes(userId);
+
+/** what the whole bot costs its host is shown in the host's own server only */
+export const showsHostSpend = isNamedHome;
+
 // ───────────────────────────────────────────────────────────── per-turn limits (design.md §1.4)
 
 const limitsEnv: Env = process.env;

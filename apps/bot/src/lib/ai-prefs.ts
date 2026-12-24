@@ -28,6 +28,8 @@ const KEPT_MAX = 2_000;
 const kept = new Map<string, { prefs: AiPrefs; until: number }>();
 /** deleted in a transaction that may still be open: until then a read brings the old row, so for a while none is kept */
 const deleted = new Map<string, number>();
+/** who switched `readable` off, by server; a change by anyone here takes the server's list away */
+const hiddenIn = new Map<string, { ids: ReadonlySet<string>; until: number }>();
 /** counts the changes: a read that began before one may bring the old row, so it isn't kept */
 let changes = 0;
 
@@ -64,6 +66,34 @@ export async function prefsOf(db: Db, guildId: string, userId: string, opts: { f
   return { ...prefs };
 }
 
+const inTime = (until: number): boolean => until > Date.now() && until <= Date.now() + KEEP_MS;
+const NO_TABLE = "42P01";
+
+/** ZARU may keep notes about them and use what it kept. No when nobody can say */
+export const memoryOn = (db: Db, guildId: string, userId: string): Promise<boolean> =>
+  prefsOf(db, guildId, userId).then(
+    (prefs) => prefs.memory,
+    () => false,
+  );
+
+/** whose messages stay out of other people's answers. When it can't be read, the last list counts; without one this throws, and whoever asks leaves everybody out */
+export async function aiHidden(db: Db, guildId: string): Promise<ReadonlySet<string>> {
+  const known = hiddenIn.get(guildId);
+  if (known && inTime(known.until)) return known.ids;
+  const before = changes;
+  try {
+    const rows = await db.select({ guildId: aiMemberPrefs.guildId, userId: aiMemberPrefs.userId, readable: aiMemberPrefs.readable }).from(aiMemberPrefs).where(and(eq(aiMemberPrefs.guildId, guildId), eq(aiMemberPrefs.readable, false)));
+    const ids = new Set(rows.filter((row) => row.guildId === guildId && row.readable === false).map((row) => row.userId));
+    if (before === changes) hiddenIn.set(guildId, { ids, until: Date.now() + KEEP_MS });
+    return ids;
+  } catch (err) {
+    // no table yet: nobody can have switched it off
+    if (((err as { code?: unknown }).code ?? (err as { cause?: { code?: unknown } }).cause?.code) === NO_TABLE) return new Set();
+    if (known) return known.ids;
+    throw err;
+  }
+}
+
 /** changes what is given and leaves the rest; answers with the whole row as it is then */
 export async function setPref(db: Db, guildId: string, userId: string, patch: Partial<AiPrefs>): Promise<AiPrefs> {
   const { length, ...rest } = patch;
@@ -78,6 +108,13 @@ export async function setPref(db: Db, guildId: string, userId: string, patch: Pa
       .onConflictDoUpdate({ target: [aiMemberPrefs.guildId, aiMemberPrefs.userId], set: values })
       .returning();
     if (!row) throw new Error("the setting was not saved");
+    if ("readable" in patch) {
+      // kept as known also when the next read fails
+      const ids = new Set(hiddenIn.get(guildId)?.ids);
+      if (row.readable) ids.delete(userId);
+      else ids.add(userId);
+      if (hiddenIn.has(guildId)) hiddenIn.set(guildId, { ids, until: 0 });
+    }
     return prefsFrom(row);
   } finally {
     changes++;
@@ -103,4 +140,5 @@ export async function forgetStyle(db: Db, guildId: string, userId: string): Prom
 export function resetPrefsForTests(): void {
   kept.clear();
   deleted.clear();
+  hiddenIn.clear();
 }

@@ -17,12 +17,13 @@ vi.mock("../claude.js", async (original) => ({ ...(await original<typeof import(
 vi.mock("../../config/save-settings.js", async (original) => ({ ...(await original<object>()), persistGuildSettings: (await import("./tools/content/testing/settings.js")).saveInPlace }));
 
 import { guardAcks } from "../../interactions/ack-guard.js";
+import { aiPolicies } from "@knox/db";
 import { loadModules } from "../../load/modules.js";
 import { logger } from "../../logger.js";
 import { agentContinueEvent } from "../../modules/admin/events/agent-continue.js";
 import { assistantEvent } from "../../modules/admin/events/assistant.js";
 import { aiChatEvent } from "../../modules/community/events/ai-chat.js";
-import { markConfigUnknown } from "../../permissions/resolve.js";
+import { SETTINGS_LOADING_REASON, markConfigUnknown } from "../../permissions/resolve.js";
 import type { KnoxCommand } from "../../types.js";
 import { NO_MOD_POWER } from "../assistant/discord-perm.js";
 import { catchUpRecentPrefix, handlePrefixMessage } from "../prefix-message.js";
@@ -45,6 +46,9 @@ import {
   type AgentTurnInput,
 } from "./entry.js";
 import { guildAiPolicy } from "./flags.js";
+import { control } from "./areas/control.js";
+import { forgetGovernance } from "./governance/policy-cache.js";
+import { resetReachForTests, setReach } from "./reach.js";
 import { createRegistry } from "./registry.js";
 import { resetRestGuardForTests } from "./rest-guard.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "./runtime.js";
@@ -300,6 +304,150 @@ describe("AI_AGENT", () => {
     answers(says("Hello."));
     expect(await start(w.members.member, "what games do people play here", { entry: "ai_channel" })).toBe("handled");
     expect(last().content).toBe("Hello.");
+  });
+});
+
+// ───────────────────────────────────────────────────────────── the server's own settings (/ai)
+
+describe("the server's own settings", () => {
+  const set = async (policy: object): Promise<void> => {
+    w.db.rows.set(aiPolicies, [{ guildId: w.guild.id, policy, version: 1, ownerId: w.guild.ownerId, ownerTold: null, updatedBy: "1", updatedAt: new Date() }]);
+    forgetGovernance(w.client, w.guild.id);
+    setReach(await control.reach!(w.client));
+  };
+  afterEach(resetReachForTests);
+  /** everything ZARU has said in #general; `write` clears what posts() counts */
+  const saidHere = () => [...w.channels.general.messages.cache.values()].filter((m) => m.author.id === w.discord.botId).map((m) => m.content);
+
+  const nobody = "nobody";
+  /** AI_AGENT, the server's mode, who answers a member, who answers staff */
+  const matrix: Array<[flag: string, mode: string, member: string, staff: string]> = [
+    ["on", "on", "answer", "agent"],
+    ["on", "answers", "answer", "answer"],
+    ["on", "staff", nobody, "agent"],
+    ["on", "off", nobody, nobody],
+    ["members", "on", "answer", "before: plan"],
+    ["members", "answers", "answer", "answer"],
+    ["members", "staff", nobody, "before: plan"],
+    ["members", "off", nobody, nobody],
+    ["staff", "on", "before: chat", "agent"],
+    ["staff", "answers", "before: chat", "answer"],
+    ["staff", "staff", nobody, "agent"],
+    ["staff", "off", nobody, nobody],
+  ];
+  const ways: Array<[string, (member: GuildMember) => Promise<unknown>]> = [
+    ["zaru, …", (member) => tell(member, "zaru what changed here this week")],
+    ["@ZARU …", (member) => tell(member, `<@${w.discord.botId}> what changed here this week`)],
+    ["the prefix", (member) => tell(member, "?what changed here this week")],
+  ];
+  for (const [flag, mode, member, staff] of matrix) {
+    it(`AI_AGENT=${flag}, mode ${mode}: members get ${member}, staff get ${staff}, however they call it`, async () => {
+      vi.stubEnv("AI_AGENT", flag);
+      claude.ask.mockImplementation(async (req: { job: string }) => ({ text: req.job === "plan" ? '{"reply":"Done.","actions":[]}' : "from the chat before" }));
+      await set({ mode });
+      for (const [way, say] of ways) {
+        for (const [who, expected] of [[w.members.member, member], [w.members.mod, staff]] as const) {
+          answers(says("Hi."));
+          claude.ask.mockClear();
+          await say(who);
+          expect(answeredBy(), `${way}, ${who.user.username}`).toBe(expected);
+          await vi.advanceTimersByTimeAsync(10_000);
+        }
+      }
+    });
+  }
+
+  it("off: a slash command hears it alone, a channel once an hour, and a reply, the AI channel and what was missed not at all", async () => {
+    await set({ mode: "off" });
+    const command = slash(w.members.member);
+    expect(await command.ask("what games do people play here")).toBe("handled");
+    expect(command.seen()).toEqual([{ content: "This server keeps ZARU's AI off.", alone: true }]);
+    await start(w.members.member, "one");
+    await start(w.members.mod, "two");
+    expect(saidHere()).toEqual(["This server keeps ZARU's AI off."]);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    for (const entry of ["reply", "ai_channel", "catch_up"] as const) expect(await start(w.members.member, "three", { entry })).toBe("handled");
+    expect(saidHere()).toHaveLength(1);
+    await start(w.members.member, "four");
+    expect(saidHere()).toHaveLength(2);
+    expect(answeredBy()).toBe(nobody);
+  });
+
+  it("off: real commands go on", async () => {
+    await set({ mode: "off" });
+    expect(await sentenceForAi(await write(w.members.member, "zaru play something nice for us please"), w.client)).toBeNull();
+  });
+
+  it("an AI-free channel gets no word and no reading, from staff and the owner too", async () => {
+    await set({ aiFreeChannelIds: [w.channels.category.id] });
+    for (const member of [w.members.member, w.members.mod, w.members.owner]) {
+      await tell(member, "zaru what is going on here");
+      expect(reactions()).toEqual(["🚫"]);
+    }
+    expect(answeredBy()).toBe(nobody);
+    expect(saidHere()).toEqual([]);
+    const command = slash(w.members.owner);
+    await command.ask("hello there", "slash_zaru");
+    expect(command.seen()).toEqual([{ content: "ZARU's AI stays out of this channel. Ask me somewhere else.", alone: true }]);
+    await tell(w.members.member, "zaru what is going on here", w.channels.staff);
+    expect(answeredBy()).toBe("answer");
+  });
+
+  it("answers only: staff who order something get an answer, with the switch named to the model", async () => {
+    await set({ mode: "answers" });
+    answers(says("My actions are switched off here."));
+    await tell(w.members.mod, "zaru lock this channel");
+    expect(answeredBy()).toBe("answer");
+    expect(script.requests[0]!.tools.map((tool) => ("name" in tool ? tool.name : ""))).not.toContain("lock_channel");
+    expect(JSON.stringify(script.requests[0]!.system)).toContain("switched ZARU's actions off (/ai mode)");
+  });
+
+  it("nobody can read them: no turn starts and nothing older answers, and 'stop' still works", async () => {
+    answers(halfOf("Well"));
+    const { over } = await begin(w.members.member, "tell me a long story");
+    await set({});
+    w.db.failing.on = true;
+    claude.request.mockClear();
+    await start(w.members.mod, "lock this channel");
+    expect(last().content).toBe(SETTINGS_LOADING_REASON);
+    const command = slash(w.members.member);
+    await command.ask("what games do people play here");
+    expect(command.seen()).toEqual([{ content: SETTINGS_LOADING_REASON, alone: true }]);
+    expect(claude.request).not.toHaveBeenCalled();
+    expect(claude.ask).not.toHaveBeenCalled();
+    expect(await start(w.members.member, "stop")).toBe("handled");
+    await done(over);
+    expect(hasRunningTurn(w.guild.id, w.members.member.id)).toBe(false);
+  });
+
+  it("a slash command whose settings are slow is answered within a second, for the asker alone", async () => {
+    await set({});
+    let answer = (): void => undefined;
+    const slow = vi.spyOn(w.client.db, "select").mockReturnValue({ from: () => ({ where: () => new Promise((resolve) => (answer = () => resolve([]))) }) } as never);
+    const command = slash(w.members.member);
+    answers(says("Hi."));
+    const asked = startAgentTurn({ client: w.client, source: { kind: "interaction", interaction: command.interaction, attachment: null }, text: "what games do people play here", entry: "slash_ask", private: false });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(command.steps).toEqual(["defer"]);
+    slow.mockRestore();
+    answer();
+    await done(asked);
+    expect(command.seen()).toEqual([{ content: "Hi.", alone: true }]);
+  });
+
+  it("hold before the AI is ready too, for the chat and the planner from before", async () => {
+    clearAgentRuntimeForTests();
+    claude.ask.mockImplementation(async (req: { job: string }) => ({ text: req.job === "plan" ? '{"reply":"Done.","actions":[]}' : "from the chat before" }));
+    await set({ mode: "off" });
+    await tell(w.members.member, "zaru what games do people play here");
+    await tell(w.members.mod, "zaru tell me what changed here this week");
+    expect(claude.ask).not.toHaveBeenCalled();
+    await set({ mode: "staff" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await tell(w.members.member, "zaru what games do people play here");
+    expect(claude.ask).not.toHaveBeenCalled();
+    await tell(w.members.mod, "zaru tell me what changed here this week");
+    expect(answeredBy()).toBe("before: plan");
   });
 });
 

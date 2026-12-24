@@ -1,8 +1,10 @@
 // The door every way of talking to ZARU goes through (design.md §1.1, §4.6). It is loaded with the bot, also with
 // AI_AGENT=off, so of the AI it imports only the switches (flags.ts, runtime.ts). The rest lives in turn.ts, which
 // init.ts loads once start-up has succeeded. "legacy" means: do what ZARU did before the AI brain.
-import { GuildMember, Message, MessageFlags, PermissionFlagsBits } from "discord.js";
+import { GuildMember, Message, MessageFlags, PermissionFlagsBits, type Guild, type GuildBasedChannel } from "discord.js";
+import type { AiUse } from "@knox/config";
 import type { KnoxClient } from "../../client.js";
+import { SETTINGS_LOADING_REASON } from "../../permissions/resolve.js";
 import { agentEnabledFor } from "./flags.js";
 import { agentRuntime } from "./runtime.js";
 import type { Rerun, TurnInteraction, TurnSource } from "./context/content.js";
@@ -43,6 +45,9 @@ export type TurnProfile = {
   allowed(): Promise<{ go: "deep" } | { go: "plain"; line: string } | { refuse: string }>;
 };
 
+/** how long a command or press waits for the server's own AI settings before it answers Discord */
+const SETTINGS_WAIT_MS = 1_000;
+
 type TurnModule = typeof import("./turn.js");
 let turnModule: TurnModule | null = null;
 
@@ -59,6 +64,15 @@ export function agentReady(): boolean {
 /** who this member is to the AI, from what is already in memory; null when that isn't known yet. answersOnly: staff too get what members get */
 export function whoAsks(client: KnoxClient, member: GuildMember, channelId: string, entry: TurnEntry, answersOnly = false): Who | null {
   return turnModule?.whoAsks(client, member, channelId, entry, answersOnly) ?? null;
+}
+
+/**
+ * Why the server's own settings (/ai) keep the chat and planner from before quiet here; null when they may answer. Those
+ * two answer while the AI isn't ready, or for the half that AI_AGENT leaves to them. With AI_AGENT=off nothing is read
+ */
+export async function whyClosed(guild: Guild, use: AiUse, channel: GuildBasedChannel): Promise<string | null> {
+  if (await (await import("./reach.js")).aiAllowed(guild, use, channel)) return null;
+  return (await (await import("./governance/allowed.js")).whyNot(guild, use, channel)) ?? SETTINGS_LOADING_REASON;
 }
 
 /** this member's own turn, or a card they approved, is still running in this server */
@@ -106,12 +120,14 @@ export async function startAgentTurn(input: AgentTurnInput): Promise<"handled" |
     if (answered && typeof interaction.ephemeral !== "boolean") throw new Error("a press needs a reply of its own before it can start a turn: deferReply, with interaction.ephemeral set");
     if (!interaction.guild || !channel?.isTextBased() || channel.isDMBased()) return "legacy";
     const entry = entryOf(input);
+    // Discord waits three seconds for its first answer, and only the asker reads one that comes without the server's settings
+    const known = await (await loadAgentTurn()).settingsWithin(client, interaction.guild.id, SETTINGS_WAIT_MS);
     const who = member instanceof GuildMember ? whoAsks(client, member, channel.id, entry, !!input.rerun) : null;
-    if (who && !who.enabled) return "legacy";
+    if (who && !who.enabled && !who.closed) return "legacy";
     // Discord waits three seconds: this comes before the database, whatever else has to be looked up
     if (!input.acknowledged && !interaction.replied) {
       // why someone gets no answer is for them alone
-      const onlyAsker = input.private || !!who?.blocked || !!who?.heldBack || (entry === "slash_zaru" && (turnModule?.othersCanRead(client, channel) ?? true));
+      const onlyAsker = input.private || !known || !!who?.closed || !!who?.blocked || !!who?.heldBack || (entry === "slash_zaru" && (turnModule?.othersCanRead(client, channel) ?? true));
       // also when ack-guard.ts was faster: only this call tells it who may see the answer, and its own "thinking…" is always private
       await interaction.deferReply(onlyAsker ? { flags: MessageFlags.Ephemeral } : {});
       interaction.ephemeral = onlyAsker;
@@ -213,10 +229,13 @@ export function isStop(text: string): boolean {
   return STOP.has(wordsOf(text).filter((word) => word !== "zaru" && word !== "pls" && word !== "please").join(" "));
 }
 
-/** 👍 on a message that needs no answer, where ZARU may react */
-export async function thumbsUp(message: Message): Promise<void> {
+/** 👍 on a message that needs no answer */
+export const thumbsUp = (message: Message): Promise<void> => react(message, "👍");
+
+/** where ZARU may react */
+export async function react(message: Message, emoji: string): Promise<void> {
   const { channel, guild } = message;
   const me = guild?.members.me;
   if (!me || channel.isDMBased() || !channel.permissionsFor(me)?.has([PermissionFlagsBits.AddReactions, PermissionFlagsBits.ReadMessageHistory])) return;
-  await message.react("👍").catch(() => undefined);
+  await message.react(emoji).catch(() => undefined);
 }

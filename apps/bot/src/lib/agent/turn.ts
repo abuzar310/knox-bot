@@ -3,7 +3,8 @@
 // reach it through entry.ts; everything here runs only once init.ts has set the runtime.
 import { randomInt } from "node:crypto";
 import { ActionRowBuilder, GuildMember, MessageFlags, type ButtonBuilder, type GuildBasedChannel, type GuildTextBasedChannel, type Message, type TextBasedChannel } from "discord.js";
-import type { GuildSettings } from "@knox/config";
+import { modeAllows, type GuildSettings } from "@knox/config";
+import { hasMinRank } from "@knox/shared";
 import type { KnoxClient } from "../../client.js";
 import { logger } from "../../logger.js";
 import { isConfigUnknown, overrideDecision } from "../../permissions/resolve.js";
@@ -20,10 +21,12 @@ import { capLine, checkTurnCaps, heldBack } from "./caps.js";
 import { buildTurnContent, type TurnSource } from "./context/content.js";
 import { systemFor } from "./context/prompts.js";
 import { soon } from "./context/soon.js";
-import { entryOf, interactionOf, isStop, isThanks, labelled, messageOf, rememberAnswer, thumbsUp, type AgentTurnInput } from "./entry.js";
+import { entryOf, interactionOf, isStop, isThanks, labelled, messageOf, react, rememberAnswer, thumbsUp, type AgentTurnInput } from "./entry.js";
 import { ToolRefusal } from "./errors.js";
-import { AGENT_LIMITS, agentCaps, agentEnabledFor } from "./flags.js";
+import { AGENT_LIMITS, agentCaps, agentEnabledFor, guildAiPolicy } from "./flags.js";
 import { agentRankOf, askerFrom, nonStaffCanView } from "./gate.js";
+import { CHANNEL_CLOSED, modeLine } from "./governance/allowed.js";
+import { loadGovernance, onList, peekGovernance, policyFor, unknownLine, type Governance } from "./governance/policy-cache.js";
 import { runTurn } from "./loop.js";
 import { discordCode } from "./resolve.js";
 import { agentRuntime } from "./runtime.js";
@@ -43,8 +46,10 @@ export type Who = {
   asker: Asker;
   /** the kind of turn this entry point gives them */
   mode: AgentMode;
-  /** AI_AGENT and the provider allow that kind of turn */
+  /** AI_AGENT and the provider allow that kind of turn, and so does the server (closed) */
   enabled: boolean;
+  /** the server's own settings (/ai) forbid it here, or nobody can read them. Then nothing older answers instead either */
+  closed: { why: "mode" | "channel" | "unknown"; line: string } | null;
   /** /safety blocks /ask for them: no answers, at any entry point (staff turns don't depend on it) */
   blocked: boolean;
   /** they are too new here, or the server is under a raid: no answers for now, and this line says why */
@@ -53,8 +58,20 @@ export type Who = {
 
 type Config = { settings: GuildSettings; permissionRows: PermissionRoleRow[]; overrides: CommandOverrideRow[] };
 
+/** what the server's own settings say to this person here. Staff or not is their rank: a mode for staff is for all of them */
+function closedFor(member: GuildMember, asker: Asker, mode: AgentMode, channelId: string, governance: Governance): Who["closed"] {
+  const { guild } = member;
+  const policy = policyFor(guild, governance);
+  if (onList(policy.aiFreeChannelIds, guild, channelId)) return { why: "channel", line: CHANNEL_CLOSED };
+  const line = modeLine(policy.mode, mode === "agent" ? "staffActions" : hasMinRank(asker.rank, "mod") ? "staffAnswers" : "memberAnswers");
+  return line ? { why: "mode", line } : null;
+}
+
+/** the server's settings as far as they are known; runAgentTurn has waited for them, whoAsks takes what is in memory */
+type Rules = { governance: Governance | null; waited: boolean };
+
 /** answersOnly: a button under a member's answer never gives more than that answer did, whatever rank its presser has by now */
-function whoIs(config: Config, member: GuildMember, channelId: string, entry: TurnEntry, answersOnly: boolean): Who | null {
+function whoIs(config: Config, member: GuildMember, channelId: string, entry: TurnEntry, answersOnly: boolean, { governance, waited }: Rules): Who | null {
   if (isConfigUnknown(config.permissionRows) || isConfigUnknown(config.overrides)) return null;
   const asker = askerFrom(member, agentRankOf(member, config.permissionRows), channelId);
   // askerFrom looks the deny up in the settings in memory, which can be gone by now: `config` is what was just read
@@ -65,19 +82,24 @@ function whoIs(config: Config, member: GuildMember, channelId: string, entry: Tu
   if (mode === "agent" && (entry === "slash_ask" || entry === "reply") && !agentEnabledFor("agent")) mode = "answer";
   // decided before anything is said, so a raider learns nothing (§3.2 step 4)
   const held = mode === "answer" ? heldBack(member, asker, config.settings, Date.now()) : null;
+  const closed: Who["closed"] = governance ? closedFor(member, asker, mode, channelId, governance) : waited ? { why: "unknown", line: unknownLine(member.client, member.guild.id, hasMinRank(asker.rank, "mod")) } : null;
+  // staff who get answers only because the server switched the work off: that is less than AI_AGENT=staff gives them. The AI
+  // channel keeps what it had
+  const lessThanWork = mode === "answer" && entry !== "ai_channel" && !denied && !answersOnly && hasMinRank(asker.rank, "mod") && guildAiPolicy(member.guild).agent && !!governance && !modeAllows(governance.policy.mode, "staffActions");
   return {
     asker: { ...asker, mode },
     mode,
-    enabled: agentEnabledFor(mode),
+    enabled: !closed && (agentEnabledFor(mode) || (lessThanWork && agentEnabledFor("agent"))),
+    closed,
     blocked: mode === "answer" && !asker.isGuildOwner && overrideDecision(member, "ask", config.overrides) === "deny",
     heldBack: held && capLine(held.reason, held.retryAt),
   };
 }
 
-/** from the settings already in memory; null while they are still loading */
+/** from the settings already in memory; null while they are still loading. The server's own AI settings may be missing in them: whoever starts a turn waits for those */
 export function whoAsks(client: KnoxClient, member: GuildMember, channelId: string, entry: TurnEntry, answersOnly: boolean): Who | null {
   const config = client.guildConfig.peek(member.guild.id);
-  return config ? whoIs(config, member, channelId, entry, answersOnly) : null;
+  return config ? whoIs(config, member, channelId, entry, answersOnly, { governance: peekGovernance(client, member.guild.id), waited: false }) : null;
 }
 
 /** a member without staff rank can read this channel, or nobody knows yet */
@@ -85,6 +107,29 @@ export function othersCanRead(client: KnoxClient, channel: TextBasedChannel | nu
   const config = channel && !channel.isDMBased() ? client.guildConfig.peek(channel.guild.id) : undefined;
   return !config || isConfigUnknown(config.permissionRows) || nonStaffCanView(channel as GuildBasedChannel, config.permissionRows);
 }
+
+/** reads the server's own AI settings, so whoAsks knows them; it waits this long at most */
+export async function settingsWithin(client: KnoxClient, guildId: string, ms: number): Promise<boolean> {
+  return (await loadGovernance(client, guildId, ms)) !== null;
+}
+
+/** when people in a channel were last told why the AI doesn't answer there */
+const closedTold = new Map<string, number>();
+const CLOSED_AGAIN_MS = 60 * 60_000;
+
+/** somebody called ZARU by its name where the server's settings forbid an answer: one line an hour in a channel, or a sign in one the AI stays out of */
+async function sayClosed(message: Message, { why, line }: NonNullable<Who["closed"]>, say: (line: string) => Promise<void>): Promise<void> {
+  if (why === "channel") return react(message, "🚫");
+  const now = Date.now();
+  for (const [key, at] of closedTold) if (Math.abs(now - at) >= CLOSED_AGAIN_MS) closedTold.delete(key);
+  const key = `${message.channelId}:${why}`;
+  if (closedTold.has(key)) return;
+  closedTold.set(key, now);
+  await say(line);
+}
+
+/** the ways in that name ZARU; a reply, the AI channel and what was missed stay without a word */
+const NAMED: ReadonlySet<TurnEntry> = new Set<TurnEntry>(["zaru_word", "mention", "prefix"]);
 
 // ───────────────────────────────────────────────────────────── one turn per person
 
@@ -122,6 +167,7 @@ export async function stopRunningTurns(waitMs: number): Promise<void> {
 export function resetTurnsForTests(): void {
   running.clear();
   asking.clear();
+  closedTold.clear();
   closing = false;
   resetPlansForTests();
 }
@@ -185,11 +231,16 @@ export async function runAgentTurn(asked: AgentTurnInput): Promise<"handled" | "
   if (!runtime || !guild || !channel?.isTextBased() || channel.isDMBased()) return "legacy";
   const member = from.member instanceof GuildMember ? from.member : (guild.members.cache.get(userId) ?? (await guild.members.fetch(userId).catch(() => null)));
   if (!member) return "legacy";
-  const config = await client.guildConfig.get(guild.id);
-  // the Admin module is the AI's switch in a server; the AI channel has the Community one, which its handler checks
-  if (entry !== "ai_channel" && !config.settings.moduleFlags.admin) return "legacy";
-  const who = whoIs(config, member, channel.id, entry, !!rerun);
-  if (!who?.enabled) return "legacy";
+  // "stop" doesn't wait for anything
+  const stops = source.kind !== "continuation" && !rerun && isStop(input.text) && hasRunningTurn(guild.id, userId);
+  const [config, governance] = await Promise.all([client.guildConfig.get(guild.id), stops ? peekGovernance(client, guild.id) : loadGovernance(client, guild.id)]);
+  const who = whoIs(config, member, channel.id, entry, !!rerun, { governance, waited: !stops });
+  // the server's own settings come first: what they forbid isn't handed to the chat or planner from before
+  if (!who?.closed) {
+    // the Admin module is the AI's switch in a server; the AI channel has the Community one, which its handler checks
+    if (entry !== "ai_channel" && !config.settings.moduleFlags.admin) return "legacy";
+    if (!who?.enabled) return "legacy";
+  }
 
   const say: Turn["say"] = async (line, rows = []) => {
     const body = { content: line, ...(rows.length ? { components: rows } : {}), allowedMentions: NO_PINGS };
@@ -219,7 +270,7 @@ export async function runAgentTurn(asked: AgentTurnInput): Promise<"handled" | "
     if (owesAWord) await refuse(INTERRUPTED);
     return "handled";
   }
-  if (who.blocked) {
+  if (who.blocked && !who.closed) {
     if (owesAWord) await refuse(BLOCKED);
     return "handled";
   }
@@ -242,6 +293,11 @@ export async function runAgentTurn(asked: AgentTurnInput): Promise<"handled" | "
       await say("Stopping after the current step. What's done stays done.");
       return "handled";
     }
+  }
+  if (who.closed) {
+    if (owesAWord) await refuse(who.closed.line);
+    else if (NAMED.has(entry)) await sayClosed(message!, who.closed, say);
+    return "handled";
   }
   if (who.heldBack) {
     if (owesAWord) await refuse(who.heldBack);

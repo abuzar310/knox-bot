@@ -55,9 +55,17 @@ export class GuildConfigCache {
   /** bumped by every invalidate, so a load that started before it can't cache what it read */
   private generations = new Map<string, number>();
 
+  /** others that keep something of a server which changes with its settings */
+  private listeners: Array<(guildId: string) => void> = [];
+
   constructor(private readonly db: KnoxDb) {}
 
+  onInvalidate(listener: (guildId: string) => void) {
+    this.listeners.push(listener);
+  }
+
   invalidate(guildId: string) {
+    for (const listener of this.listeners) listener(guildId);
     this.cache.delete(guildId);
     this.unreadable.delete(guildId);
     this.loading.delete(guildId);

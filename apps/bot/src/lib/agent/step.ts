@@ -15,7 +15,8 @@ import { agentTag, alertOwner, beginAgentWrite } from "./audit.js";
 import { STOPPED, bindActionId, withRequesterLock, withTargetLock } from "./batch.js";
 import { ToolRefusal, type Candidate, type RefusalCode } from "./errors.js";
 import { guildAiPolicy } from "./flags.js";
-import { agentRankOf, askerFrom, bindContextConfig, contextConfig, dragAboveLine, gateTool, loadSelfRolePanels, missingPermsLine } from "./gate.js";
+import { loadGovernance, peekGovernance } from "./governance/policy-cache.js";
+import { actionsOff, agentRankOf, askerFrom, bindContextConfig, contextConfig, dragAboveLine, gateTool, loadSelfRolePanels, missingPermsLine } from "./gate.js";
 import { riskForEffect, stepEffect } from "./policy.js";
 import { maxRisk } from "./registry.js";
 import { createdNameKey, discordCode, parsePendingTargetId } from "./resolve.js";
@@ -92,7 +93,7 @@ export async function contextBaseFor(input: {
   mode?: AgentMode;
 }): Promise<ToolContextBase> {
   const { client, guild, channel, member } = input;
-  const config = await client.guildConfig.get(guild.id);
+  const [config] = await Promise.all([client.guildConfig.get(guild.id), governanceFor(client, guild.id, false)]);
   const asker = askerFrom(member, agentRankOf(member, config.permissionRows), channel.id);
   return {
     client,
@@ -108,7 +109,13 @@ export async function contextBaseFor(input: {
   };
 }
 
-function modeOf(member: GuildMember, rank: ToolContext["rank"], overrides: readonly CommandOverrideRow[]): AgentMode {
+/** how long an Undo waits for the server's AI settings: it runs without them too, but a co-owner's rank stands there */
+const UNDO_WAITS_MS = 500;
+const governanceFor = (client: KnoxClient, guildId: string, undo: boolean) => loadGovernance(client, guildId, undo ? UNDO_WAITS_MS : undefined);
+
+/** an Undo works in every mode of the server */
+function modeOf(member: GuildMember, rank: ToolContext["rank"], overrides: readonly CommandOverrideRow[], undo: boolean): AgentMode {
+  if (!undo && actionsOff(member.guild)) return "answer";
   if (!hasMinRank(rank, "mod") || !guildAiPolicy(member.guild).agent) return "answer";
   if (member.id === member.guild.ownerId) return "agent";
   return overrideDecision(member, "zaru", overrides as CommandOverrideRow[]) === "deny" ? "answer" : "agent";
@@ -141,11 +148,12 @@ export async function makeToolContext(
     throw new ToolRefusal("rank", `I couldn't check what <@${opts.actorId}> may do right now; try again in a moment.`);
   }
   const me = guild.members.me ?? (await guild.members.fetchMe());
-  const config = await client.guildConfig.get(guild.id);
+  const undo = typeof opts.undoOf === "number";
+  const [config] = await Promise.all([client.guildConfig.get(guild.id), governanceFor(client, guild.id, undo)]);
   const rows: readonly PermissionRoleRow[] = config.permissionRows;
   const overrides: readonly CommandOverrideRow[] = config.overrides;
   const rank = agentRankOf(member, rows);
-  const mode = modeOf(member, rank, overrides);
+  const mode = modeOf(member, rank, overrides, undo);
   const ctx: ToolContext = {
     ...base,
     member,
@@ -168,7 +176,7 @@ export async function makeToolContext(
     store: opts.store,
     log: logger.child({ turnId: base.turnId, planId: opts.planId, step: opts.step }),
   };
-  bindContextConfig(ctx, { rows, overrides });
+  bindContextConfig(ctx, { rows, overrides, governance: peekGovernance(client, guild.id) });
   // the sync self-grant check (requireGrantable) reads the self-role panels from a cache: fill it here
   if (mode === "agent") await loadSelfRolePanels(client, guild.id);
   return ctx;

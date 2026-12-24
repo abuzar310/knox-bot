@@ -7,6 +7,7 @@ import { persistGuildSettings } from "../../config/save-settings.js";
 import { knoxEmbed } from "../../interactions/embed.js";
 import { SETTINGS_LOADING_REASON, describeAsker, resolveKnoxRank } from "../../permissions/resolve.js";
 import { standInReason } from "../../config/settings-origin.js";
+import { whyClosed } from "../agent/entry.js";
 import { askJson, type AskOptions } from "../ai-json.js";
 import { aiProvider } from "../ai-moderation.js";
 import { claudePausedUntil } from "../claude.js";
@@ -294,6 +295,9 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
   if (!cached.settings.moduleFlags.admin) {
     return { content: standInReason(cached.settings) === "loading" ? SETTINGS_LOADING_REASON : "The ZARU assistant is off in this server (the Admin module is turned off)." };
   }
+  // the server's own AI settings, before anything here is read or answered
+  const closed = await whyClosed(guild, "staffActions", channel);
+  if (closed) return { content: closed };
   const color = cached.settings.embedColor;
   const key = `${guild.id}:${member.id}`;
   if (Date.now() - (client.assistantCooldown.get(key) ?? 0) < COOLDOWN_MS) {

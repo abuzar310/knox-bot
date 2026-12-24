@@ -186,14 +186,14 @@ describe("/ask", () => {
 });
 
 describe("with AI_AGENT=off", () => {
-  it("there is no /ask, and nothing listens for replies", async () => {
+  it("there is no /ask and no /ai, and nothing listens for replies", async () => {
     vi.stubEnv("AI_AGENT", "off");
     vi.resetModules();
     const { default: before } = (await import("../index.js")) as { default: typeof adminModule };
     vi.unstubAllEnvs();
     expect(before.commands.map((command) => command.data.name)).toEqual(["set-rank-role", "safety", "zaru"]);
     expect(before.events).toHaveLength(1);
-    expect(adminModule.commands.map((command) => command.data.name)).toEqual(["set-rank-role", "safety", "zaru", "ask"]);
+    expect(adminModule.commands.map((command) => command.data.name)).toEqual(["set-rank-role", "safety", "zaru", "ask", "ai"]);
     expect(adminModule.events).toHaveLength(2);
   });
 });

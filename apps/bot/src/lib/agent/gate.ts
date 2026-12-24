@@ -18,6 +18,7 @@ import {
 } from "discord.js";
 import { eq } from "drizzle-orm";
 import { reactionPanels } from "@knox/db";
+import { modeAllows } from "@knox/config";
 import { RANK_ORDER, hasMinRank, type KnoxRank } from "@knox/shared";
 import type { CommandOverrideRow, PermissionRoleRow } from "../../types.js";
 import type { KnoxClient } from "../../client.js";
@@ -28,6 +29,7 @@ import { roleGrantProblem } from "../roles.js";
 import { findPhishingHost } from "../safety/phish-list.js";
 import { ToolRefusal } from "./errors.js";
 import { agentCaps, guildAiPolicy } from "./flags.js";
+import { peekGovernance, peekPolicy, policyFor, unknownLine, type Governance } from "./governance/policy-cache.js";
 import { bitsOf, permissionKeysOf, permissionWord } from "./perm-words.js";
 import { soon } from "./context/soon.js";
 import { cleanText, oneLine } from "./sanitize.js";
@@ -126,7 +128,12 @@ export function commandFamily(...families: CommandFamily[]): readonly string[] {
 
 // ───────────────────────────────────────────────────────────── the config a context was built with
 
-type ContextConfig = { rows: readonly PermissionRoleRow[]; overrides: readonly CommandOverrideRow[] };
+type ContextConfig = {
+  rows: readonly PermissionRoleRow[];
+  overrides: readonly CommandOverrideRow[];
+  /** the server's own AI settings; null: unknown, which refuses every write */
+  governance: Governance | null;
+};
 const contextConfigs = new WeakMap<object, ContextConfig>();
 
 /** makeToolContext records the staff mapping and /safety overrides it read, so the sync helpers below use the same ones */
@@ -139,14 +146,18 @@ export function contextConfig(ctx: ToolContext): ContextConfig | null {
   const bound = contextConfigs.get(ctx);
   if (bound) return bound;
   const cached = (ctx.client as Partial<KnoxClient>).guildConfig?.peek?.(ctx.guild.id);
-  return cached ? { rows: cached.permissionRows, overrides: cached.overrides } : null;
+  return cached ? { rows: cached.permissionRows, overrides: cached.overrides, governance: peekGovernance(ctx.client, ctx.guild.id) } : null;
 }
 
 // ───────────────────────────────────────────────────────────── ranks
 
-/** the guild owner; else the owner's staff mapping (resolveKnoxRank without name guesses); else real Discord powers */
+/**
+ * The guild owner; else the owner's staff mapping (resolveKnoxRank without name guesses); else real Discord powers. Staff
+ * on the owner's own list (/ai trust) count as owner for the AI: the list lifts staff, and never makes anyone staff
+ */
 export function agentRankOf(member: GuildMember, rows: readonly PermissionRoleRow[]): KnoxRank {
-  return resolveKnoxRank(member, rows as PermissionRoleRow[], { guessFromNames: false });
+  const rank = resolveKnoxRank(member, rows as PermissionRoleRow[], { guessFromNames: false });
+  return hasMinRank(rank, "mod") && peekPolicy(member.guild)?.coOwnerIds.includes(member.id) ? "owner" : rank;
 }
 
 const STAFF_RANKS: ReadonlySet<KnoxRank> = new Set<KnoxRank>(["owner", "admin", "mod"]);
@@ -163,6 +174,12 @@ export function isStaffMember(member: GuildMember, rows: readonly PermissionRole
   if (member.id === member.guild.ownerId) return true;
   for (const role of member.roles.cache.values()) if (isStaffRole(role, rows)) return true;
   return false;
+}
+
+/** the server switched the AI's work off (/ai mode). Settings nobody could read yet say nothing here: gateTool refuses on those */
+export function actionsOff(guild: Guild): boolean {
+  const policy = peekPolicy(guild);
+  return !!policy && !modeAllows(policy.mode, "staffActions");
 }
 
 /** the snapshot of who is asking, for prompts and records only: every check re-reads the live member */
@@ -182,7 +199,7 @@ export function askerFrom(member: GuildMember, rank: KnoxRank, channelId: string
     userId: member.id,
     username: oneLine(member.user.username, 40),
     rank,
-    mode: hasMinRank(rank, "mod") && guildAiPolicy(guild).agent && !zaruDenied ? "agent" : "answer",
+    mode: hasMinRank(rank, "mod") && guildAiPolicy(guild).agent && !zaruDenied && !actionsOff(guild) ? "agent" : "answer",
     isGuildOwner,
     roleNames,
   };
@@ -254,10 +271,29 @@ export function requireCommands(ctx: ToolContext, commands: readonly string[]): 
   if (denied) throw new ToolRefusal("rank", deniedLine(denied));
 }
 
+export const ACTIONS_OFF = "ZARU's actions are switched off in this server (`/ai mode`). I can still answer questions.";
+const ALL_OFF = "This server keeps ZARU's AI off (`/ai mode`).";
+
+/** the server's own switch (/ai mode) and settings nobody can read. An Undo works in every mode: it only takes changes back */
+function requireSwitchedOn(tool: AnyAgentTool, ctx: ToolContext, write: boolean): void {
+  if (ctx.undoOf !== null) return;
+  const governance = contextConfig(ctx)?.governance;
+  if (!governance) {
+    if (write) throw new ToolRefusal("settings_loading", unknownLine(ctx.client, ctx.guild.id, hasMinRank(ctx.rank, "mod")));
+    return;
+  }
+  const { mode } = policyFor(ctx.guild, governance);
+  if (mode === "off") throw new ToolRefusal("disabled", ALL_OFF);
+  if (write && tool.targetRule !== "self_only" && hasMinRank(ctx.rank, "mod") && !modeAllows(mode, "staffActions")) throw new ToolRefusal("disabled", ACTIONS_OFF);
+}
+
 /** checks 1-7 of §1.2 with ctx.rank and ctx.mode (live); throws ToolRefusal */
 export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readonly CommandOverrideRow[]): void {
   const write = tool.risk !== "read";
   const isOwner = ctx.member.id === ctx.guild.ownerId;
+
+  // the owner's switch is named first, or staff would read that this is a staff tool
+  requireSwitchedOn(tool, ctx, write);
 
   // 1. the tool belongs to the live mode; members' toolsets have no server-changing tools
   if (!tool.modes.includes(ctx.mode) || (write && tool.targetRule !== "self_only" && ctx.mode !== "agent")) {
@@ -298,7 +334,8 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
 
   // 7. server 2FA: ZARU can't see who uses it, so the owner decides who is trusted (Q12)
   if (ctx.guild.mfaLevel === GuildMFALevel.Elevated && isMfaTool(tool) && !isOwner) {
-    const trusted = agentCaps().mfaTrustedRoleIds;
+    const governance = contextConfig(ctx)?.governance;
+    const trusted = governance ? (policyFor(ctx.guild, governance).mfaTrustedRoleIds ?? agentCaps().mfaTrustedRoleIds) : [];
     if (!trusted.some((id) => ctx.member.roles.cache.has(id))) {
       throw new ToolRefusal(
         "mfa",

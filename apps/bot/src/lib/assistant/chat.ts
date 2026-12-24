@@ -6,6 +6,7 @@
 //    reacts to what people were actually saying.
 import type { Guild, GuildTextBasedChannel, Message } from "discord.js";
 import type { KnoxClient } from "../../client.js";
+import { whyClosed } from "../agent/entry.js";
 import { askText } from "../ai-json.js";
 import { aiProvider } from "../ai-moderation.js";
 import { budgetNotice, checkReply, makeAiBudget, postable } from "../ai-reply-guard.js";
@@ -298,6 +299,9 @@ export async function conversationalReply(input: {
   powers?: string;
 }): Promise<string | null> {
   const { client, guild, channel, speaker, text, prefix } = input;
+  // the server's own settings: a command hears why, a message gets no answer
+  const closedLine = await whyClosed(guild, ["owner", "admin", "mod"].includes(input.rank ?? "") ? "staffAnswers" : "memberAnswers", channel);
+  if (closedLine) return input.alwaysAnswer ? closedLine : null;
   const chName = "name" in channel ? channel.name : "this channel";
   const topic = "topic" in channel && channel.topic ? ` (topic: ${channel.topic.slice(0, 120)})` : "";
   const hello = greetingReply(text);

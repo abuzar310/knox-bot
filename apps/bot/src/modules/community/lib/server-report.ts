@@ -17,7 +17,7 @@ export async function thinkAbout(client: KnoxClient, guild: Guild, force = false
   const cached = client.serverBrain.get(guild.id);
   if (cached && !force && Date.now() - cached.at < BRAIN_TTL_MS) return cached;
   const snapshot = await scanGuild(guild);
-  const analysis = await analyzeServer(snapshot);
+  const analysis = await analyzeServer(snapshot, guild);
   const brain: Brain = { snapshot, analysis, at: Date.now() };
   client.serverBrain.set(guild.id, brain);
   return brain;
