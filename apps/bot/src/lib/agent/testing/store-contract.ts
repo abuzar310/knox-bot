@@ -108,6 +108,24 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.turns.byMessage(h.guildA, snowflake(913))).toBeNull();
       });
 
+      it("lists one person's finished turns of the last minutes, newest first", async () => {
+        const [old, running, other] = [turn(), turn(), turn({ userId: OTHER })];
+        await s.turns.start(old);
+        await s.turns.finish(old.id, h.guildA, finish());
+        await h.advance(3 * HOUR);
+        const made = [turn(), turn()];
+        for (const t of [...made, running, other]) {
+          await s.turns.start(t);
+          await h.advance(1_000);
+          if (t !== running) await s.turns.finish(t.id, h.guildA, finish());
+        }
+        const ask = (over: object = {}) => s.turns.recent(h.guildA, { userId: USER, mode: "agent", sinceMinutes: 120, limit: 5, ...over });
+        expect((await ask()).map((t) => t.id)).toEqual([made[1]!.id, made[0]!.id]);
+        expect((await ask({ limit: 1 })).map((t) => t.id)).toEqual([made[1]!.id]);
+        expect(await ask({ mode: "answer" })).toEqual([]);
+        expect(await s.turns.recent(h.guildB, { userId: USER, mode: "agent", sinceMinutes: 120, limit: 5 })).toEqual([]);
+      });
+
       it("counts one person's turns and a guild's spend for the UTC day", async () => {
         const [a, b, c, d] = [turn(), turn(), turn({ mode: "answer" }), turn({ guildId: h.guildB })];
         for (const t of [a, b, c, d]) await s.turns.start(t);
@@ -242,6 +260,19 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect((await s.plans.get(h.guildA, stuck.id))?.status).toBe("failed");
         expect((await s.plans.get(h.guildA, waiting.id))?.status).toBe("pending");
         expect((await s.plans.get(h.guildA, now.id))?.status).toBe("running");
+      });
+    });
+
+    describe("a person's recent plans", () => {
+      it("come newest first, and one past its time counts as expired", async () => {
+        const first = await card();
+        await h.advance(11 * 60_000);
+        const second = await card();
+        await card({ requesterId: OTHER });
+        const rows = await s.plans.recent(h.guildA, { requesterId: USER, sinceMinutes: 120, limit: 5 });
+        expect(rows.map((p) => [p.id, p.status])).toEqual([[second.id, "pending"], [first.id, "expired"]]);
+        expect(await s.plans.recent(h.guildA, { requesterId: USER, sinceMinutes: 5, limit: 5 })).toHaveLength(1);
+        expect(await s.plans.recent(h.guildB, { requesterId: USER, sinceMinutes: 120, limit: 5 })).toEqual([]);
       });
     });
 

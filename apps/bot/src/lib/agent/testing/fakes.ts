@@ -439,7 +439,7 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     if (!(botPerms(server) & PermissionFlagsBits.ManageChannels)) raise(50013, "Missing Permissions");
     channelLimits(c.body, c.body.type);
     mayChange(server, null, [], c.body.permission_overwrites ?? []);
-    const raw = { id: nextId(), guild_id: m[1], position: server.raw.channels.size, permission_overwrites: [], parent_id: null, ...c.body };
+    const raw = { id: nextId(), guild_id: m[1], position: server.raw.channels.size, permission_overwrites: [], parent_id: null, topic: null, ...c.body };
     server.raw.channels.set(raw.id, raw);
     return raw;
   });

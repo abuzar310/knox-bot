@@ -597,6 +597,8 @@ export interface AgentStore {
     byMessage(guildId: string, messageId: string): Promise<TurnRow | null>;
     get(guildId: string, id: string): Promise<TurnRow | null>;
     /** UTC day counts for caps */
+    /** one person's finished turns of the last `sinceMinutes`, newest first */
+    recent(guildId: string, filter: { userId: string; mode: AgentMode; sinceMinutes: number; limit: number }): Promise<TurnRow[]>;
     countToday(guildId: string, userId: string, mode: AgentMode): Promise<{ turns: number; searchTurns: number }>;
     /** UTC day totals for the guild */
     guildToday(guildId: string): Promise<{ costUsd: number; webSearches: number }>;
@@ -613,6 +615,8 @@ export interface AgentStore {
     cancel(id: string, guildId: string, userId: string): Promise<boolean>;
     get(guildId: string, id: string): Promise<PlanRecord | null>;
     /** pending plans past expiresAt (database clock) become "expired" and are returned (to edit their cards) */
+    /** one person's plans made in the last `sinceMinutes`, newest first; a pending one past expiresAt (database clock) comes back as "expired" */
+    recent(guildId: string, filter: { requesterId: string; sinceMinutes: number; limit: number }): Promise<PlanRecord[]>;
     expireDue(): Promise<PlanRecord[]>;
     /** running plans claimed before `before` (a restart) become "failed" with "interrupted by a restart" and are returned */
     failInterrupted(before: Date): Promise<PlanRecord[]>;
