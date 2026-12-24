@@ -141,7 +141,8 @@ describe("<zaru_context>", () => {
     const last = async (text: string, opts: Opts = {}) => (await build(text, opts)).header.split("\n").at(-2)!;
     const latin = /^letters: the request is written in Latin letters only/;
     const { member } = w.members;
-    for (const text of ["lock this", "10 min mute <@1>", "¿dónde está?"]) expect(await last(text), text).toMatch(latin);
+    for (const text of ["10 min mute <@1>", "¿dónde está?"]) expect(await last(text), text).toMatch(latin);
+    expect(await last("lock this")).toMatch(/^language: the asker writes English/);
     const hinglish = /^language: the asker writes Hinglish \(Hindi in Latin letters\)/;
     expect(await last("is channel ko lock kar do")).toMatch(hinglish);
     expect(await last("bhai rules bata de", { member })).toMatch(hinglish);
@@ -156,7 +157,7 @@ describe("<zaru_context>", () => {
     const asked = await post({ authorId: w.members.mod.id, content: "zaru isko solve karke samjha: x² - 7x + 10 = 0" });
     const said = await post({ authorId: w.discord.botId, content: "x = 2 ya x = 5." }, { to: asked });
     expect((await build("and 3?", { to: said })).header).toMatch(/^language: the asker writes Hinglish/m);
-    expect((await build("and 3?")).header).toMatch(/^letters: /m);
+    expect((await build("and 3?")).header).toMatch(/^language: the asker writes English/m);
   });
 
   it("tells a member's turn to say only what is new when it goes on from ZARU's answer to them", async () => {

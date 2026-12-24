@@ -14,13 +14,17 @@ const HINDI = new Set(
 );
 /** short words that other languages share with Hindi: they only count next to a real one */
 const SHARED = new Set("ki ke ko se pe mein me na h kal ek do de lo ye wo toh ho mat ji".split(" "));
-const ENGLISH = new Set(
+/** English words that no other language here has: one or two of them make a sentence English */
+const SURELY_ENGLISH = new Set(
   (
-    "the a an is are am was were be been i i'm im you your my we they he she it its this that these those what what's when where who whose which why how can could should would will do does did have has had of in on at for from with about and or but not don't dont can't cant to me please there any all if as by " +
-    "make made instead then now also just more much many again after before only first last next give show tell set put get got use change remind need want like know think let's lets good right wrong really very other another same because so up out off no yes"
+    "the are were i'm im your you they he she him his her its it's this that these those what what's whats when where who who's whos whose which why how how's could should would did didn't didnt doesn't doesnt does have haven't had for from with about and but not don't dont can't cant isn't isnt won't wont there any " +
+    "make made instead then now just more much many again after before only give gave show tell told get got need want like know think let's lets good right wrong really very another other because out off anyone everyone someone everybody somebody guy guys going been being translate english"
   ).split(" "),
 );
-export type Told = "hinglish" | "latin" | "other" | "none";
+/** English words that also stand in other languages, or that people take over into theirs */
+const ALSO_ENGLISH = new Set("a an is am was be i we it in on at or to me all if as by of can will do has please also first last next set put use change remind another same so up no yes u ur r my some new than".split(" "));
+
+export type Told = "hinglish" | "english" | "latin" | "other" | "none";
 
 /** without code, links, what stands in quotes, and what Discord itself writes in Latin letters (mentions, emoji, times) */
 const plain = (text: string) =>
@@ -29,26 +33,30 @@ const plain = (text: string) =>
     .replace(/"[^"]*"|“[^”]*”|(?<!\p{L})'[^']*'(?!\p{L})/gu, " ");
 
 function count(text: string) {
-  const words = plain(text).toLowerCase().match(/[\p{L}\p{M}'’]+/gu) ?? [];
+  const words = (plain(text).toLowerCase().match(/[\p{L}\p{M}'’]+/gu) ?? []).filter((word) => word !== "zaru");
   const of = (set: ReadonlySet<string>) => words.filter((word) => set.has(word.replace(/’/g, "'"))).length;
-  return { words: words.length, hindi: of(HINDI), shared: of(SHARED), english: of(ENGLISH) };
+  const sure = of(SURELY_ENGLISH);
+  return { words: words.length, hindi: of(HINDI), shared: of(SHARED), sure, english: sure + of(ALSO_ENGLISH) };
 }
 
-/** hinglish: Hindi in Latin letters; latin: Latin letters, language unknown; other: another script; none: no letters */
+/** hinglish: Hindi in Latin letters; latin: Latin letters, but code can't tell the language; other: another script; none: no letters */
 export function tellLanguage(text: string): Told {
   const words = plain(text);
   if (!/\p{L}/u.test(words)) return "none";
   if (/[^\p{Script=Latin}\P{L}]/u.test(words)) return "other";
-  const { words: all, hindi, shared, english } = count(text);
+  const { words: all, hindi, shared, sure, english } = count(text);
   // "do", "me" and "to" are in both lists: next to a Hindi word they are Hindi
   const enough = hindi >= 2 || (hindi === 1 && (shared >= 1 || all <= 4));
-  return enough && hindi + shared > english - Math.min(english, shared) ? "hinglish" : "latin";
+  if (enough && hindi + shared > english - Math.min(english, shared)) return "hinglish";
+  return sure >= 1 && (english >= 2 || all <= 4) && english / all >= 0.25 ? "english" : "latin";
 }
 
 const HINGLISH =
   "language: the asker writes Hinglish (Hindi in Latin letters). Write the whole answer in Hinglish, in Latin letters only, also when this request is short or a tool's result is in English. Only a text they ask you to translate or write in another language is in that language and its usual script";
+const ENGLISH =
+  "language: the asker writes English. Write the whole answer in plain English, without Hindi or Hinglish words, whatever language names, notes, the chat or earlier messages are in. Only a text they ask you to translate or write in another language is in that language and its usual script";
 const LATIN =
-  "letters: the request is written in Latin letters only, so write the whole answer in Latin letters too. If it isn't English (romanized Hindi, Bengali, Kannada, Tamil or any other), answer in that same language, also when a tool's result is in English. Only a text they ask you to translate or write in another language is in that language's usual script";
+  "letters: the request is written in Latin letters only, so write the whole answer in Latin letters too: in English when it is English, and in that same language when it is another one (romanized Bengali, Kannada, Tamil, Hindi or any other), also when a tool's result is in English. Only a text they ask you to translate or write in another language is in that language's usual script";
 const SHORT =
   "language: this request is too short to show its language, and the asker's earlier lines are not in English. Write the whole answer in the language and letters of those earlier lines, also when a tool's result is in English";
 
@@ -67,7 +75,8 @@ export function languageLine(text: string, earlier: readonly string[] = []): str
   if (unclear && before !== undefined) {
     const was = tellLanguage(before);
     if (was === "hinglish") return hinglish(`${before} ${text}`);
+    if (was === "english") return ENGLISH;
     if (was === "other" || (count(before).words >= 3 && count(before).english === 0)) return SHORT;
   }
-  return now === "latin" ? LATIN : null;
+  return now === "english" ? ENGLISH : now === "latin" ? LATIN : null;
 }

@@ -10,11 +10,18 @@ describe("the language of a request", () => {
     ]) expect(tellLanguage(text), text).toBe("hinglish");
   });
 
-  it("leaves English and other languages in Latin letters alone", () => {
+  it("knows English, with a chat's short forms and Indian names in it", () => {
     for (const text of [
-      "lock this channel", "do what he asks", "give me the rules", "ban him, advertising", "what does kya mean?", "translate 'kya haal hai' to english", "can you do it for me", "is this true?", "mute", "best phone under 20k?",
-      "ok thanks", "who made you?", "rename <#123456789012345678> to meme-dump", "ei server er owner ke?", "amake ektu age mone korie dio", "hola, ¿qué tal?", "I like the main band", "wer ist hier der Chef?",
-    ]) expect(tellLanguage(text), text).toBe("latin");
+      "lock this channel", "do what he asks", "give me the rules", "ban him, advertising", "what does kya mean?", "translate 'kya haal hai' to english", "can you do it for me", "is this true?", "who made you?", "I like the main band",
+      "zaru ban <@123456789012345678> he is abusing", "zaru did u ban him or not", "zaru timeout aman for 10 min", "zaru whats going on in general, last few msgs", "ok timeout that guy 1h", "make it 20 min instead", "who removed my slowmode??",
+    ]) expect(tellLanguage(text), text).toBe("english");
+  });
+
+  it("doesn't guess where code can't tell", () => {
+    for (const text of [
+      "mute", "best phone under 20k?", "ok thanks", "rename <#123456789012345678> to meme-dump", "ei server er owner ke?", "amake ektu age mone korie dio", "mods yaru idare illi", "channel ta lock koro", "10 min age", "zaru",
+      "hola, ¿qué tal?", "no me gusta a mi", "wer ist hier der Chef?", "was ist das", "enna da ithu",
+    ]) expect(["latin", "none"], text).toContain(tellLanguage(text));
   });
 
   it("knows another script, and a request without words", () => {
@@ -25,7 +32,8 @@ describe("the language of a request", () => {
 
   it("tells Claude to stay in Latin letters, and in Hinglish when that is sure", () => {
     expect(languageLine("is channel ko lock kar do")).toMatch(/^language: the asker writes Hinglish/);
-    expect(languageLine("lock this channel")).toMatch(/^letters: the request is written in Latin letters only/);
+    expect(languageLine("lock this channel")).toMatch(/^language: the asker writes English/);
+    expect(languageLine("mods yaru idare illi")).toMatch(/^letters: the request is written in Latin letters only/);
     expect(languageLine("इस चैनल को लॉक करो")).toBeNull();
     expect(languageLine("?")).toBeNull();
   });
@@ -42,8 +50,9 @@ describe("the language of a request", () => {
     expect(languageLine("10 min age", ["amake ektu age mone korie dio"])).toMatch(/earlier lines/);
     expect(languageLine("ok", ["ನಾಳೆ ಏನು ಆಟ ಆಡೋಣ?"])).toMatch(/earlier lines/);
     // they changed to English
-    expect(languageLine("what is the answer then?", talk)).toMatch(/^letters:/);
-    expect(languageLine("make it 20 min instead", talk)).toMatch(/^letters:/);
-    expect(languageLine("and the console version?", ["how big is the update"])).toMatch(/^letters:/);
+    expect(languageLine("what is the answer then?", talk)).toMatch(/writes English/);
+    expect(languageLine("make it 20 min instead", talk)).toMatch(/writes English/);
+    expect(languageLine("the console version?", ["how big is the update"])).toMatch(/writes English/);
+    expect(languageLine("10 min", ["remind me before the event"])).toMatch(/writes English/);
   });
 });
