@@ -15,8 +15,8 @@ import { aiStaysOut, hiddenAuthors } from "../reach.js";
 import { canRead } from "../resolve.js";
 import { cleanText, cut, newNonce, oneLine, stripTrustedTags, untrustedBlock } from "../sanitize.js";
 import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedSource, UntrustedText } from "../types.js";
+import { attachedFiles, type AttachedFiles } from "./files.js";
 import { buildHeader } from "./header.js";
-import { imageBlocks } from "./images.js";
 import { filesOf, readReplyChain, type ChainHop, type ReplyChain } from "./reply-chain.js";
 import { soon } from "./soon.js";
 
@@ -213,9 +213,9 @@ async function earlierTurns(input: ContentInput, channel: GuildTextBasedChannel,
 /** one file, whatever signature its Discord link carries at the moment */
 const fileOf = (url: string): string => url.split("?")[0]!;
 
-/** something another person wrote (or a picture) comes with the request */
-function taintedByOthers(chain: ReplyChain | null, pictures: unknown): boolean {
-  return !!pictures || !!chain?.repliedText || !!chain?.hops.some((hop) => hop.kind !== "asker" && hop.kind !== "zaru");
+/** something another person wrote (or a picture or file) comes with the request */
+function taintedByOthers(chain: ReplyChain | null, files: AttachedFiles): boolean {
+  return files.pictures > 0 || files.texts > 0 || !!chain?.repliedText || !!chain?.hops.some((hop) => hop.kind !== "asker" && hop.kind !== "zaru");
 }
 
 export async function buildTurnContent(input: ContentInput): Promise<BuiltContent> {
@@ -261,7 +261,7 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
   }
   const parentTurnId = rerun?.root ?? carried?.parentTurnId ?? chain?.parentTurnId ?? null;
   const oldAnswer = rerun ? cut(rerun.oldAnswer.trim(), REQUEST_MAX) : "";
-  const [header, memories, pictures, recent] = await Promise.all([
+  const [header, memories, files, recent] = await Promise.all([
     buildHeader({
       client,
       channel,
@@ -287,9 +287,17 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
       logger.warn({ err, guildId: asker.guildId }, "what a member asked ZARU to remember could not be read");
       return [];
     }),
-    // "and what does the second line in it say?" still means the picture they had asked about. Staff send it again: a
-    // picture would put every step of the turn on a card
-    imageBlocks({ own: own.map(({ file }) => file), replied: chain?.attachments ?? [], earlier: agent ? [] : (chain?.askedAbout ?? []), text: input.text, mode: asker.mode }),
+    // "and what does the second line in it say?" still means the picture or file they had asked about. Staff send it again: a
+    // file would put every step of the turn on a card
+    attachedFiles({
+      own: own.map(({ file, messageId }) => ({ file, messageId, authorId: asker.userId })),
+      replied: (chain?.attachments ?? []).map((file) => ({ file, messageId: chain?.replied?.messageId, authorId: chain?.replied?.authorId ?? undefined })),
+      earlier: agent ? [] : (chain?.askedAbout ?? []).map((file) => ({ file, authorId: asker.userId })),
+      text: input.text,
+      mode: asker.mode,
+      job: agent ? "agent" : input.deep ? "deep" : "answer",
+      nonce,
+    }),
     agent ? Promise.resolve(NO_CHAT) : recentChat(client, member, channel, [...asked, ...(typed ? [typed] : []), ...(original ? [original] : [])].map((m) => m.id).concat(rerun?.skip ?? [], input.skipIds ?? [])),
   ]);
 
@@ -301,7 +309,7 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
   // the owner wrote the lessons for the staff: where members read along they are marked, and an answer there about what
   // someone else wrote goes without them (server_faq still has them, behind [Show me])
   const inTheOpen = publicReply && nonStaffCanView(channel, input.rows);
-  const lessons = agent && !(inTheOpen && (carried?.tainted || taintedByOthers(chain, pictures.shown))) ? (settings.features.staffLessons ?? []).slice(-MAX_LESSONS) : [];
+  const lessons = agent && !(inTheOpen && (carried?.tainted || taintedByOthers(chain, files))) ? (settings.features.staffLessons ?? []).slice(-MAX_LESSONS) : [];
   const from = inTheOpen ? "from the server owner, staff only" : "from the server owner";
   const notes = [...trusted.map((row) => `- the asker asked you to remember: ${oneLine(row.text, 300)}`), ...lessons.map((lesson) => `- ${from}: ${oneLine(lesson.text, 400)}`)];
   if (notes.length) say(`<notes>\n${notes.join("\n")}\n</notes>`);
@@ -312,9 +320,10 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
   const used = [...trusted, ...doubtful];
   if (used.length) void store.memories.touch(asker.guildId, used.map((row) => row.id)).catch(() => undefined);
 
-  // 2. pictures come before the question
-  content.push(...pictures.blocks);
-  if (pictures.shown) taints.add("a picture");
+  // 2. pictures and files come before the question
+  content.push(...files.blocks);
+  if (files.pictures) taints.add("a picture");
+  if (files.texts) taints.add("a file");
   if (kept.length) say(`Files from the asker's first request, not shown here; a step can still use them:\n${kept.map((file, i) => `- attachment ${attachments.length + i + 1} "${oneLine(file.name, 60).replace(/"/g, "'")}" from the asker`).join("\n")}`);
 
   // 3. the asker's words, which are said last
@@ -357,6 +366,8 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
     // a button is pressed now, whenever the question was written
     askedAt: carried?.askedAt ?? (rerun && typed ? (input.now ?? new Date()).getTime() : (typed ?? interaction)!.createdTimestamp),
     seenIds: [...seen],
+    // a file may hold links of its own
+    ...(files.texts ? { noFetch: true } : {}),
   };
 
   function hopLine(hop: ChainHop, channelId: string): string {

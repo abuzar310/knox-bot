@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { agentCaps, agentFlag, envFileFlag } from "./flags.js";
+import { AGENT_LIMITS, DEEP_LIMITS, agentCaps, agentFlag, answerSettings, envFileFlag } from "./flags.js";
 
 describe("AI_AGENT", () => {
   it.each([
@@ -38,5 +38,22 @@ describe("agentCaps", () => {
   it("logs expired cards only when asked to", () => {
     expect(agentCaps({}).logExpired).toBe(false);
     expect(agentCaps({ AI_LOG_EXPIRED: "yes" }).logExpired).toBe(true);
+  });
+});
+
+describe("answerSettings", () => {
+  it("has a default for every line, and keeps it when a line can't be read", () => {
+    const usual = { deepDailyUsd: 0.6, answerThreads: true, burstMs: 1_200 };
+    expect(answerSettings({})).toEqual(usual);
+    expect(answerSettings({ AI_DEEP_DAILY_USD: "lots", AI_ANSWER_THREADS: "maybe", AI_BURST_MS: "-5" })).toEqual(usual);
+    expect(answerSettings({ AI_BURST_MS: "60000" }).burstMs).toBe(1_200);
+  });
+
+  it("can switch each of them off", () => {
+    expect(answerSettings({ AI_DEEP_DAILY_USD: "0", AI_ANSWER_THREADS: "off", AI_BURST_MS: "0" })).toEqual({ deepDailyUsd: 0, answerThreads: false, burstMs: 0 });
+  });
+
+  it("gives a deep answer no more steps than an ordinary one", () => {
+    expect([DEEP_LIMITS.maxImmediateWrites, DEEP_LIMITS.maxQueuedSteps]).toEqual([AGENT_LIMITS.answer.maxImmediateWrites, 0]);
   });
 });

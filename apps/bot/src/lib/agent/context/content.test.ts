@@ -2,7 +2,7 @@ import { Attachment, MessageReferenceType, type GuildMember, type GuildTextBased
 import { tempVoiceChannels, tickets } from "@knox/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const pictures = vi.hoisted(() => ({ asked: [] as string[], bytes: Buffer.alloc(0) as Buffer, fail: false }));
+const pictures = vi.hoisted(() => ({ asked: [] as string[], bytes: Buffer.alloc(0) as Buffer, fail: false, text: "line one\n\tline two" }));
 vi.mock("../../assistant/image.js", async (original) => ({
   ...(await original<typeof import("../../assistant/image.js")>()),
   downloadImage: async (url: string) => {
@@ -10,10 +10,15 @@ vi.mock("../../assistant/image.js", async (original) => ({
     if (pictures.fail) throw new Error("no");
     return { bytes: pictures.bytes, type: "image/png" };
   },
+  downloadCdnFile: async (url: string) => {
+    pictures.asked.push(url);
+    return { bytes: Buffer.from(pictures.text), type: "text/plain" };
+  },
 }));
 
 import { resetBatchStateForTests } from "../batch.js";
 import { agentRankOf, askerFrom } from "../gate.js";
+import { resetReachForTests, setReach } from "../reach.js";
 import { resetRestGuardForTests } from "../rest-guard.js";
 import { createWorld, nextId, type MessageSpec, type World } from "../testing/fakes.js";
 import { buildTurnContent, type BuiltContent, type ContentInput, type Continuation, type Rerun, type RerunKind, type TurnSource } from "./content.js";
@@ -32,7 +37,10 @@ beforeEach(() => {
   Object.assign(pictures, { asked: [], bytes: PNG, fail: false });
   vi.stubEnv("AI_HOME_GUILDS", w.guild.id);
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  resetReachForTests();
+});
 
 async function post(spec: MessageSpec, opts: { to?: Message; channel?: GuildTextBasedChannel; files?: Attachment[] } = {}): Promise<Message> {
   const channel = opts.channel ?? w.channels.general;
@@ -494,6 +502,44 @@ describe("pictures", () => {
     expect(pictures.asked).toEqual([]);
     expect((await build("lock the channel", { files: [file({ filename: "SPOILER_cat.png", flags: 1 << 3 })] })).all).toContain("marked as a spoiler");
     expect((await build("what's in the picture?", { files: [file({ filename: "SPOILER_cat.png", flags: 1 << 3 })] })).content.some((b) => b.type === "image")).toBe(true);
+  });
+});
+
+describe("text files", () => {
+  const log = (over: Record<string, unknown> = {}) => file({ filename: "message.txt", content_type: "text/plain", width: undefined, height: undefined, ...over });
+
+  it("are read before the question, as other people's words, also the asker's own", async () => {
+    const built = await build("fix this", { files: [log()] });
+    expect(built.all).toMatch(/message\.txt[\s\S]*file 1:\n<untrusted n="[^"]+" source="attachment"[^>]*>line one\n\tline two<[\s\S]*<request/);
+    expect(built).toMatchObject({ tainted: true, taintSources: ["a file"], noFetch: true });
+    expect(built.attachments).toMatchObject([{ name: "message.txt" }]);
+  });
+
+  it("switch web reading off only when one was read", async () => {
+    expect((await build("see", { files: [file()] })).noFetch).toBeUndefined();
+    const unread = await build("sum it up", { files: [log({ filename: "a.pdf", content_type: "application/pdf" })] });
+    expect(unread.noFetch).toBeUndefined();
+    expect(unread.tainted).toBe(false);
+    expect(unread.all).toContain("not PDFs");
+  });
+
+  it("come from the message the asker replied to as well, but not from somebody who left their messages out", async () => {
+    const ask = async (answerMode: boolean) => build("what is wrong?", { to: await post({ authorId: w.members.vip.id, content: "my log" }, { files: [log()] }), answerMode, ...(answerMode ? { member: w.members.member } : {}) });
+    expect((await ask(true)).all).toContain("line two");
+    setReach({ aiAllowed: async () => true, aiStaysOut: async () => false, hiddenAuthors: async () => new Set([w.members.vip.id]) });
+    pictures.asked = [];
+    expect((await ask(true)).all).not.toContain("line two");
+    expect(pictures.asked).toEqual([]);
+    // staff see everybody's messages in their own turns
+    expect((await ask(false)).all).toContain("line two");
+  });
+
+  it("are still there for the next question about them", async () => {
+    const first = await post({ authorId: w.members.member.id, content: "fix this" }, { files: [log()] });
+    const answer = await post({ authorId: w.discord.botId, content: "Line two is wrong." }, { to: first });
+    const next = await build("why line two?", { member: w.members.member, answerMode: true, to: answer });
+    expect(next.all).toContain("a file from the asker's earlier message, which you answered");
+    expect(next.all).toContain("line two");
   });
 });
 

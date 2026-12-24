@@ -8,10 +8,12 @@ import { postable } from "../../ai-reply-guard.js";
 import { HELD_BACK } from "../../assistant/chat.js";
 import { findPhishingHost } from "../../safety/phish-list.js";
 import type { TurnInteraction } from "../context/content.js";
+import { forThread } from "../more/kinds.js";
 import { discordCode } from "../resolve.js";
 import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
 import type { AgentMode, PlanRecord, TurnResult, TurnUi } from "../types.js";
+import { MAX_THREAD_PAGES, REST_BELOW, giveBackThread, openThread, takeThread } from "./answer-thread.js";
 import { NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, ownTexts, rowsOf, showButton, stopButton, wasPersonal } from "./cards.js";
 import { HELD_NOTICE, SENT_PRIVATELY, holdAnswer } from "./leak-guard.js";
 import { dropLiveEdit, openStream, scheduleEdit } from "./scheduler.js";
@@ -159,6 +161,9 @@ function cutAnswer(answer: string, max: number, note: string): string[] {
   return [...head.pages, [...tail.pages, ...(tail.rest ? [note] : []), ...under].join("\n")];
 }
 
+/** where an answer that goes on in a thread is split: the first page has room for the line that says so */
+const FIRST_PAGE_MAX = PAGE_MAX - REST_BELOW.length - 1;
+
 /** a live snapshot without the link or mention still being typed: it is only shown once it is whole */
 function withoutLooseEnd(text: string): string {
   return text.replace(/(?:https?:|www\.|discord)\S*$|<[^>\s]{0,40}$|\[[^\]\n]{0,200}(?:\](?:\([^)\n]*)?)?$/i, "").trimEnd();
@@ -236,7 +241,7 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
   let typing: ReturnType<typeof setInterval> | null = null;
   let suspect: ReturnType<typeof setTimeout> | null = null;
 
-  const check = (said: string): { text: string; held: string | null } => postable(said, { hasScamLink: (t) => findPhishingHost(t) !== null, blockedWords: opts.blockedWords }, HELD_BACK);
+  const check = (said: string): ReturnType<typeof postable> => postable(said, { hasScamLink: (t) => findPhishingHost(t) !== null, blockedWords: opts.blockedWords }, HELD_BACK);
   /** what this text may be posted as: itself, HELD_BACK, or "" when there is nothing */
   const checked = (said: string): string => (said.trim() ? check(said).text : "");
 
@@ -327,8 +332,9 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
     return page && rest ? `${page}\n-# …` : page;
   }
 
+  /** the stronger model takes its time: also between two look-ups the message says why */
   const statusLines = (): string =>
-    [quiet ? "" : preamble, statusLine]
+    [quiet ? "" : preamble, statusLine || (opts.deep ? "Thinking harder…" : "")]
       .filter(Boolean)
       .map((line) => `-# ${line}`)
       .join("\n");
@@ -466,6 +472,44 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
     return (await cancelled?.catch((err: unknown) => logger.warn({ err, planId: plan.id }, "could not cancel a plan whose card can't be used"))) === true;
   }
 
+  /**
+   * A public answer that is longer than two messages: the first page stays in the channel, the rest goes in a thread
+   * under it, with the buttons on the last one. What was done stays in the channel. null: no thread was wanted or
+   * possible, nothing of it stands, and the caller posts the answer the usual way
+   */
+  async function putWithThread(answer: string, end: Partial<Payload>): Promise<Pick<FinishedTurn, "messageIds" | "thread"> | null> {
+    // long addresses under a short answer are no reason for one
+    if (!isPublic || !splitAnswer(answer, PUBLIC_PAGES).rest || !cutAnswer(answer, PUBLIC_PAGES, CUT_SHORT).at(-1)!.includes(CUT_SHORT)) return null;
+    const place = takeThread(channel as never);
+    if (!place) return null;
+    const { pages: [first = ""], rest } = splitAnswer(answer, 1, FIRST_PAGE_MAX);
+    const head = checkedPages(first, 1, null);
+    const more = checkedPages(rest, MAX_THREAD_PAGES, null);
+    // one page that is held back holds back all of it, and there is nothing to open a thread for
+    if (head.pages[0] === HELD_BACK || more.pages[0] === HELD_BACK) {
+      giveBackThread(place);
+      return { messageIds: await putPages([HELD_BACK], end) };
+    }
+    const message = await put({ content: `${head.pages[0]}\n${REST_BELOW}`, embeds: end.embeds, buttons: end.buttons });
+    const thread = message && (await openThread(message, opts.question, (title) => check(title).text === title));
+    if (!message || !thread) {
+      giveBackThread(place);
+      return null;
+    }
+    const messageIds: string[] = [];
+    try {
+      for (const [i, page] of more.pages.entries()) {
+        const isLast = i === more.pages.length - 1;
+        messageIds.push((await thread.send(bodyOf({ content: page, ...(isLast ? { rows: forThread(end.rows ?? []), file: more.file } : {}) }))).id);
+      }
+    } catch (err) {
+      logger.warn({ err, turnId: opts.turnId, channelId }, "the thread of a long AI answer could not be filled: the answer goes in the channel");
+      await thread.delete("ZARU AI · the answer is in the channel").catch(() => undefined);
+      return null;
+    }
+    return { messageIds: [message.id], thread: { id: thread.id, messageIds } };
+  }
+
   /** the messages of an answer after the first one, in order */
   async function sendPages(pages: readonly string[], last: Partial<Payload>): Promise<string[]> {
     const ids: string[] = [];
@@ -509,6 +553,8 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
         const message = await put({ ...end, content: HELD_NOTICE, buttons: [showButton(opts.turnId), ...end.buttons] });
         return { messageIds: message ? [message.id] : [], cardChannelId: null, cardMessageId: null };
       }
+      const threaded = await putWithThread(answer, end);
+      if (threaded) return { ...threaded, cardChannelId: null, cardMessageId: null };
       const { pages, file } = answerPages(answer);
       return { messageIds: await putPages(pages.length || done ? pages : [NO_ANSWER], { ...end, file }), cardChannelId: null, cardMessageId: null };
     }
@@ -591,6 +637,8 @@ export function createStreamer(target: StreamTarget, opts: StreamerOptions): Tur
       }
       return finished(head ? [head.id] : []);
     }
+    const threaded = plan ? null : await putWithThread(answer, end);
+    if (threaded) return { ...finished(threaded.messageIds), ...(threaded.thread ? { thread: threaded.thread } : {}) };
     const { pages, file } = answerPages(answer);
     const said = pages.length || done ? pages : [plan ? ON_THE_CARD : NO_ANSWER];
     const ids = await putPages(said, { ...end, file });

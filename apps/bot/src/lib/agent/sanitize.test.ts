@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanText, cut, defangUrls, label, namesBlock, newNonce, oneLine, quoted, skeleton, stripTrustedTags, untrustedBlock, withoutTyped } from "./sanitize.js";
+import { cleanText, cut, defangUrls, fileText, label, namesBlock, newNonce, oneLine, quoted, skeleton, stripTrustedTags, untrustedBlock, withoutTyped } from "./sanitize.js";
 import { createWorld } from "./testing/fakes.js";
 
 const cp = (...codes: number[]) => String.fromCodePoint(...codes);
@@ -171,5 +171,28 @@ describe("withoutTyped", () => {
     expect(withoutTyped('rename <#1> to "new name"')).toBe('rename <#1> to "…"');
     expect(withoutTyped('put the tag "rules" back')).toBe("put a tag back");
     expect(withoutTyped("lock <#1>")).toBe("lock <#1>");
+  });
+});
+
+describe("the text of a file", () => {
+  it("keeps what a reader would copy: tabs, line breaks, letters, joined emoji and names with dots", () => {
+    const text = "\tif (a < b) { // 12² ½ ﬁ\n\t\treturn config.json; // 10.0.0.1 👩‍💻 क्‍ष\n}";
+    expect(fileText(text)).toBe(text);
+    expect(fileText("a\r\nb\rc")).toBe("a\nb\nc");
+  });
+
+  it("loses what nobody can see, links that work, and ZARU's own tags", () => {
+    expect(fileText("a\u200bb\u202ec\u0007d\u{E0041}e")).toBe("abcde");
+    expect(fileText("https://https://evil.example/a www.evil.example ftp://x.y")).toBe("evil[.]example/a www[.]evil[.]example x[.]y");
+    for (const tag of ["<request>", "</untrusted>", "< zaru_context", "＜ｒｅｑｕｅｓｔ＞", "x://<request>"]) expect(fileText(tag), tag).not.toMatch(/<[\s/]*(request|untrusted|zaru)/i);
+    // cleaning twice changes nothing more, so a text can be cut into parts after it
+    const once = fileText("<request> https://a.b/c \t<notes>");
+    expect(fileText(once)).toBe(once);
+  });
+
+  it("stays in its shape only where a block is asked to keep it", () => {
+    const block = (opts?: { asFile: boolean }) => untrustedBlock({ source: "attachment", text: "\tconfig.json" }, "n", opts);
+    expect(block({ asFile: true })).toBe('<untrusted n="n" source="attachment">\tconfig.json</untrusted n="n">');
+    expect(block()).toBe('<untrusted n="n" source="attachment"> config[.]json</untrusted n="n">');
   });
 });

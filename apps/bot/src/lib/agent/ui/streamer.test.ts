@@ -6,6 +6,7 @@ import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, discordError, fakeTool, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlanRecord, TurnResult } from "../types.js";
+import { resetAnswerThreadsForTests } from "./answer-thread.js";
 import { ticketButton } from "./cards.js";
 import { HELD_NOTICE, SENT_PRIVATELY, heldAnswer, resetLeakGuardForTests, type HeldAnswer } from "./leak-guard.js";
 import { EDIT_LIMIT, EDIT_WINDOW_MS, resetSchedulerForTests } from "./scheduler.js";
@@ -30,7 +31,11 @@ afterEach(() => {
   resetSchedulerForTests();
   resetLeakGuardForTests();
   clearAgentRuntimeForTests();
+  resetAnswerThreadsForTests();
+  vi.unstubAllEnvs();
 });
+/** the text of an answer that stays in the channel; what goes in a thread is tested in answer-thread.test.ts */
+const noThreads = () => vi.stubEnv("AI_ANSWER_THREADS", "off");
 
 type Opts = Partial<Parameters<typeof createStreamer>[1]>;
 const streamer = (opts: Opts = {}, message = question) => createStreamer({ kind: "reply", message }, { turnId: TURN, askerId: w.members.member.id, question: "hi", mode: "answer", deep: false, publicReply: true, showStop: false, blockedWords: [], ...opts });
@@ -231,6 +236,7 @@ describe("the finished answer", () => {
   });
 
   it("stops after two messages where members read along, and says how to get the rest", async () => {
+    noThreads();
     const text = "A sentence of some length. ".repeat(400);
     const out = await done(streamer().finish(result({ text }), { color: "#112233" }));
     expect(out.messageIds).toHaveLength(2);
@@ -240,6 +246,7 @@ describe("the finished answer", () => {
   });
 
   describe("a long answer with sources, cut in a public channel", () => {
+    beforeEach(() => void noThreads());
     const FOOTER = "-# AI answer · check links before you click";
     const long = "A sentence of some length. ".repeat(210).trim();
     const site = (name: string, length = 0) => ({ url: `https://${name}.example/${"p".repeat(length)}`, title: name });
@@ -791,5 +798,20 @@ describe("slash commands", () => {
     await done(s.finish(result({ status: "queued", text: "I'd kick them.", plan, tainted: true }), { color: "#112233" }));
     expect(said.at(-1)!.body.content).toMatch(/nothing was queued[^\n]*\n\nI'd kick them\.$/);
     expect(buttonIds(bodies().at(-1))).toEqual([]);
+  });
+});
+
+describe("an answer on the stronger model", () => {
+  it("says that it takes longer whenever nothing else is said", async () => {
+    const live = streamer({ deep: true });
+    live.status("Searching the web…");
+    await settle(3_000);
+    expect(contents().at(-1)).toBe("-# Searching the web…");
+    live.text("Let me look that up");
+    live.demoteText();
+    await settle(3_000);
+    expect(contents().at(-1)).toBe("-# Let me look that up\n-# Thinking harder…");
+    await done(live.finish(result(), { color: "#112233" }));
+    expect(contents().at(-1)).toBe("Hello there.");
   });
 });
