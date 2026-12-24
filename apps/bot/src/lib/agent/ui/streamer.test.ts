@@ -101,6 +101,13 @@ describe("splitting an answer", () => {
 });
 
 describe("a live answer", () => {
+  it("answers without the reply link where ZARU can't read the history", async () => {
+    question.reply = () => Promise.reject(discordError(160002, "Cannot reply without permission to read message history"));
+    const s = streamer();
+    await done(s.finish(result({ text: "Hello." }), { color: "#112233" }));
+    expect(w.discord.postsIn(w.channels.general.id).at(-1)).toMatchObject({ content: "Hello.", allowed_mentions: { parse: [] } });
+  });
+
   it("types, then replies once and edits that reply", async () => {
     const s = streamer({ showStop: true });
     await settle();
@@ -426,6 +433,18 @@ describe("slash commands", () => {
     const { said, s } = slash(false, { followUp: async () => Promise.reject(discordError(50027, "Invalid Webhook Token")) });
     await done(s.finish(result({ text: "They said X.", sensitive: true }), { color: "#112233" }));
     expect(said.at(-1)!.body.content).toBe(HELD_NOTICE);
+    expect((heldAnswer(TURN, w.guild.id) as HeldAnswer).pages).toEqual(["They said X."]);
+  });
+
+  it("sends nothing after the public thinking line when that one couldn't be replaced", async () => {
+    let tries = 0;
+    const said: any[] = [];
+    const { s } = slash(false, {
+      editReply: async (body: any) => (++tries === 1 ? Promise.reject(discordError(500, "Internal")) : (said.push(body), { id: "reply1", channelId: w.channels.general.id })),
+      followUp: async (body: any) => (said.push(body), { id: "reply2", channelId: w.channels.general.id }),
+    });
+    await done(s.finish(result({ text: "They said X.", sensitive: true }), { color: "#112233" }));
+    expect(said.map((body) => body.content)).toEqual([HELD_NOTICE]);
     expect((heldAnswer(TURN, w.guild.id) as HeldAnswer).pages).toEqual(["They said X."]);
   });
 

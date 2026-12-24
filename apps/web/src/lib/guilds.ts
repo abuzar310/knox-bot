@@ -101,6 +101,11 @@ export async function ensureGuildRow(
 }
 
 export async function getGuildSettings(guildId: string): Promise<GuildSettings> {
+  return (await loadGuildSettings(guildId)).settings;
+}
+
+/** the settings, plus the keys whose stored value this build can't read (they show as their defaults) */
+export async function loadGuildSettings(guildId: string): Promise<{ settings: GuildSettings; badKeys: string[] }> {
   const { db } = getDb();
   const [row] = await db
     .select()
@@ -109,12 +114,12 @@ export async function getGuildSettings(guildId: string): Promise<GuildSettings> 
     .limit(1);
 
   if (!row) {
-    return parseGuildSettings({ moduleFlags: DEFAULT_MODULE_FLAGS });
+    return { settings: parseGuildSettings({ moduleFlags: DEFAULT_MODULE_FLAGS }), badKeys: [] };
   }
 
   // a value this build rejects (a bot or dashboard on another version wrote it) shows as its default instead of
   // breaking every page; saving that page writes a valid value over it, and nothing else on the row is touched
-  const { settings, problems } = salvageGuildSettings({
+  const { settings, problems, badKeys } = salvageGuildSettings({
     locale: row.locale,
     embedColor: row.embedColor,
     logChannelId: row.logChannelId,
@@ -126,7 +131,7 @@ export async function getGuildSettings(guildId: string): Promise<GuildSettings> 
   if (problems.length) {
     console.warn(`guild ${guildId} settings have values this dashboard can't read:`, problems.slice(0, 20));
   }
-  return settings;
+  return { settings, badKeys };
 }
 
 /** `column || changed`: Postgres merges the top-level keys in one statement, so keys this save didn't touch stay as they are */

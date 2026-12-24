@@ -45,7 +45,8 @@ function parentOf(message: Message): string | null {
 
 async function read(channel: GuildTextBasedChannel, id: string): Promise<Message | null> {
   const cached = channel.messages.cache.get(id);
-  if (cached) return cached;
+  // a partial one (from a reaction or an edit) has no author or text yet
+  if (cached && !cached.partial) return cached;
   try {
     await aiReadSlot();
     return await channel.messages.fetch(id);

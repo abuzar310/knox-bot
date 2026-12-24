@@ -6,6 +6,7 @@ import {
   type ChatInputCommandInteraction,
   type Guild,
   type GuildBasedChannel,
+  type GuildMember,
   type NewsChannel,
   type TextChannel,
 } from "discord.js";
@@ -33,6 +34,8 @@ export type LockdownResult =
       channelIds: string[];
       /** the channels `include` left alone: open ones when locking, still locked and still recorded ones when ending */
       skippedIds: string[];
+      /** the ones Discord refused to change; when ending, only told apart from the rest with `include` */
+      failedIds: string[];
     }
   | { ok: false; error: string };
 
@@ -56,6 +59,19 @@ export function openChannels(guild: Guild): LockableChannel[] {
       const everyone = c.permissionsFor(guild.roles.everyone);
       return everyone.has(PermissionFlagsBits.ViewChannel) && everyone.has(PermissionFlagsBits.SendMessages);
     });
+}
+
+/** whether something other than @everyone lets ZARU write in this channel */
+function writesByItself(channel: LockableChannel, me: GuildMember): boolean {
+  if (me.permissions.has(PermissionFlagsBits.Administrator)) return true;
+  return [me.id, ...me.roles.cache.keys()].some((id) => id !== channel.guild.id && channel.permissionOverwrites.cache.get(id)?.allow.has(PermissionFlagsBits.SendMessages));
+}
+
+/** ZARU's own entry when it holds nothing but the Send Messages a lockdown gave it */
+function ownLockdownEntry(channel: GuildBasedChannel, me: GuildMember) {
+  if (channel.isThread()) return null;
+  const own = channel.permissionOverwrites.cache.get(me.id);
+  return own && own.allow.bitfield === PermissionFlagsBits.SendMessages && own.deny.bitfield === 0n ? own : null;
 }
 
 /** lock (or reopen) every public text channel; `actorTag` is written into the audit reason and the log line */
@@ -87,6 +103,7 @@ export async function lockdownGuild(
     const recorded = (ids: string[]) => [...new Set([...already, ...ids])];
     const reason = reasonRaw?.trim() || "Lockdown";
     const locked: string[] = [];
+    const failed: string[] = [];
     // a channel open to everyone is not under /lock, whatever an old record says (a lock undone by hand): the record
     // goes, so ending the lockdown opens that channel again
     const lockRecords = await channelLockIds(client, guild.id);
@@ -102,8 +119,15 @@ export async function lockdownGuild(
       const ok = await channel.permissionOverwrites
         .edit(guild.roles.everyone, { SendMessages: false }, { reason: opts.auditReason ?? `Lockdown by ${actorTag}: ${reason}` })
         .then(() => true, () => false);
-      if (!ok) continue;
+      if (!ok) {
+        failed.push(channel.id);
+        continue;
+      }
       locked.push(channel.id);
+      // the channel's "no" to @everyone also holds for ZARU: without this it can't post the notice or answer there
+      if (!writesByItself(channel, me)) {
+        await channel.permissionOverwrites.edit(me, { SendMessages: true }, { reason: opts.auditReason ?? `Lockdown by ${actorTag}: ${reason}` }).catch((err: unknown) => logger.warn({ err, guildId: guild.id, channelId: channel.id }, "ZARU can't write in a channel it locked"));
+      }
       if (lockRecords.has(channel.id)) await forgetChannelLock(client, guild.id, channel.id);
       await channel.send({ embeds: [knoxEmbed("#ff5c5c").setTitle("🔒 Channel locked").setDescription(reason)] }).catch(() => undefined);
     }
@@ -111,7 +135,7 @@ export async function lockdownGuild(
     // the list from before the lockdown is what has to be written back
     await persistGuildSettings(client, guild.id, { ...saved, moderation: { ...saved.moderation, lockdownChannelIds: recorded(locked) } });
     await logLine(guild, cached.settings, "Lockdown on", `${locked.length} channels locked by ${actorTag} · ${reason}`, 0xff5c5c);
-    return { ok: true, count: locked.length, message: `Locked ${locked.length} channel${locked.length === 1 ? "" : "s"}. /raidmode lockdown off opens them again.`, channelIds: locked, skippedIds };
+    return { ok: true, count: locked.length, message: `Locked ${locked.length} channel${locked.length === 1 ? "" : "s"}. /raidmode lockdown off opens them again.${failed.length ? ` Discord refused ${failed.length}, still open: ${failed.slice(0, 10).map((id) => `<#${id}>`).join(" ")}` : ""}`, channelIds: locked, skippedIds, failedIds: failed };
   }
 
   if (!mod.lockdownChannelIds.length) return { ok: false, error: "No lockdown is on." };
@@ -143,6 +167,7 @@ export async function lockdownGuild(
       continue;
     }
     unlocked.push(id);
+    await ownLockdownEntry(channel, me)?.delete(opts.auditReason ?? `Lockdown ended by ${actorTag}`).catch(() => undefined);
     if (channel.isTextBased()) await channel.send({ embeds: [knoxEmbed("#3ddc84").setTitle("🔓 Channel unlocked")] }).catch(() => undefined);
   }
   await persistGuildSettings(client, guild.id, { ...cached.settings, moderation: { ...mod, lockdownChannelIds: include ? [...skippedIds, ...failedIds] : [] } });
@@ -154,6 +179,7 @@ export async function lockdownGuild(
     message: `Unlocked ${unlocked.length} channel${unlocked.length === 1 ? "" : "s"}.${keptNote}`,
     channelIds: unlocked,
     skippedIds,
+    failedIds,
   };
 }
 

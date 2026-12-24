@@ -59,6 +59,76 @@ export class FormError extends Error {
   }
 }
 
+const DISCORD_ID = /^\d{17,20}$/;
+
+/** a whole number from a form field; anything else is refused (never rounded, clamped or swapped for a default) */
+export function formInt(raw: unknown, field: { label: string; min: number; max: number }): number {
+  const typed = String(raw ?? "").trim();
+  const n = /^\d+$/.test(typed) ? Number(typed) : NaN;
+  if (!(n >= field.min && n <= field.max)) {
+    throw new FormError(`${field.label}: use a whole number between ${field.min} and ${field.max}`);
+  }
+  return n;
+}
+
+/** a trimmed text field; one that is too long is refused, because cutting it could split an emoji in half */
+export function formText(raw: unknown, field: { label: string; max: number }): string {
+  const typed = String(raw ?? "").trim();
+  if (typed.length > field.max) throw new FormError(`${field.label}: use at most ${field.max} characters`);
+  return typed;
+}
+
+/** a Discord id, or null for an empty field */
+export function formId(raw: unknown, label: string): string | null {
+  const typed = String(raw ?? "").trim();
+  if (!typed) return null;
+  if (!DISCORD_ID.test(typed)) throw new FormError(`${label}: that doesn't look like a Discord id (17 to 20 digits)`);
+  return typed;
+}
+
+/** comma separated Discord ids, each kept once */
+export function formIdList(raw: unknown, field: { label: string; max?: number }): string[] {
+  const ids = [...new Set(splitList(raw))];
+  if (ids.some((id) => !DISCORD_ID.test(id))) {
+    throw new FormError(`${field.label}: use Discord ids (17 to 20 digits), comma separated`);
+  }
+  if (field.max !== undefined && ids.length > field.max) throw new FormError(`${field.label}: ${field.max} is the limit`);
+  return ids;
+}
+
+const splitList = (raw: unknown) =>
+  String(raw ?? "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+/** the words of an automod rule; the detector skips one-letter words, so they are refused instead of dropped */
+export function formWords(raw: unknown): string[] {
+  const words = [...new Set(splitList(raw))];
+  const wrong = words.find((word) => word.length < 2 || word.length > 40);
+  if (wrong !== undefined) throw new FormError(`Words: "${wrong.slice(0, 60)}" must be 2 to 40 characters`);
+  if (words.length > 30) throw new FormError("Words: 30 is the limit");
+  return words;
+}
+
+/** a self-role message's lines, "emoji role-id" each; a line that can't be used is named instead of dropped */
+export function formRolePairs(raw: unknown): Array<{ emoji: string; roleId: string }> {
+  const pairs = String(raw ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [emoji = "", roleId = "", ...rest] = line.split(/\s+/);
+      if (rest.length || emoji.length > 64 || !DISCORD_ID.test(roleId)) {
+        throw new FormError(`Pairs: "${line.slice(0, 60)}" should be an emoji, a space, then a role id`);
+      }
+      return { emoji, roleId };
+    });
+  if (!pairs.length) throw new FormError("Add one pair per line: emoji then role id");
+  if (pairs.length > 20) throw new FormError("Pairs: 20 is the limit");
+  return pairs;
+}
+
 type ZodLikeIssue = { path?: ReadonlyArray<string | number>; message?: string };
 
 /**

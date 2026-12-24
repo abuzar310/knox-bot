@@ -195,6 +195,7 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     }
     requireRoleChange(ctx, member, role, input.action);
     const has = member.roles.cache.has(role.id);
+    if (!has && input.action === "remove" && isQuarantined(ctx.guild.id, member.id)) throw new ToolRefusal("protected", `<@${member.id}> is quarantined: ZARU keeps their roles and gives them back at the release. Release them first, then take <@&${role.id}>.`);
     if (has === (input.action === "add")) throw new ToolRefusal("invalid", has ? `<@${member.id}> already has <@&${role.id}>.` : `<@${member.id}> doesn't have <@&${role.id}>.`);
     const adding = input.action === "add";
     const diff = await memberRolesDiff(ctx, member, adding ? { add: role.id } : { remove: role.id });

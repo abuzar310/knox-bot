@@ -136,7 +136,9 @@ async function runLockdown(ctx: ToolContext, plan: SecurityPlan): Promise<{ summ
   // an undo leaves the other channels alone on purpose: only what this person can't manage is worth saying
   const skipped = result.skippedIds.filter((id) => !only || only.has(id));
   const left = skipped.length ? ` · skipped ${skipped.length} you or ZARU can't manage: ${skippedLine(ctx, skipped)}` : "";
-  return { summary: `${on ? "locked" : "opened"} ${plural(result.count, "channel")}${left}`, ids: result.channelIds };
+  const refused = result.failedIds.length ? ` · Discord refused ${result.failedIds.length}: ${skippedLine(ctx, result.failedIds)}` : "";
+  const open = on ? "; threads, forums and voice chats stay open" : "";
+  return { summary: `${on ? "locked" : "opened"} ${plural(result.count, "channel")}${open}${left}${refused}`, ids: result.channelIds };
 }
 
 // ───────────────────────────────────────────────────────────── Discord's incident actions

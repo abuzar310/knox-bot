@@ -139,8 +139,24 @@ describe("with a channel filter", () => {
 
   it("records no channel that Discord wouldn't lock", async () => {
     w.rest.fail("PUT", new RegExp(`^/channels/${chat.id}/permissions/`), 50013);
-    expect(await lock(only(chat, news))).toMatchObject({ ok: true, count: 1, channelIds: [news.id] });
+    expect(await lock(only(chat, news))).toMatchObject({ ok: true, count: 1, channelIds: [news.id], failedIds: [chat.id], message: expect.stringContaining(`Discord refused 1, still open: <#${chat.id}>`) });
     expect(recorded()).toEqual([news.id]);
+  });
+
+  it("keeps ZARU able to write there, and takes that back at the end", async () => {
+    const zaru = () => chat.permissionOverwrites.cache.get(w.guild.members.me!.id);
+    const writes = () => chat.permissionsFor(w.guild.members.me!)!.has("SendMessages");
+    await lock(only(chat));
+    expect(writable(chat.id)).toBe(false);
+    expect(writes()).toBe(true);
+    await unlock();
+    expect(zaru()).toBeUndefined();
+    expect(writes()).toBe(true);
+    // a role of its own that may write there is enough
+    w.home.setOverwrites(chat.id, [{ id: w.roles.zaru.id, allow: ["SendMessages"] }]);
+    await lock(only(chat));
+    expect(zaru()).toBeUndefined();
+    expect(writes()).toBe(true);
   });
 
   it("never remembers more channels than the settings can hold", async () => {

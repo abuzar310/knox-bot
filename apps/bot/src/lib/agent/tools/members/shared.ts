@@ -7,6 +7,7 @@ import { hasMinRank } from "@knox/shared";
 import type { PermissionRoleRow } from "../../../../types.js";
 import type { Action } from "../../../assistant/actions.js";
 import { runLegacyAction } from "../../../assistant/execute.js";
+import { quarantineRoleOf } from "../../../role-guard.js";
 import { accessDataOf, memberPermissionsIn, rolesPermissionsIn, type AccessData, type AccessEdit } from "../../access-diff.js";
 import { ToolRefusal } from "../../errors.js";
 import { DANGEROUS_PERMS, contextConfig, grantsDanger } from "../../gate.js";
@@ -134,6 +135,11 @@ export async function untilSeen(seen: () => boolean, ms = 2_000): Promise<void> 
   for (const end = Date.now() + ms; !seen() && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 50));
 }
 
+/** the Quarantined role opens nothing, or a quarantine stops working */
+export function refuseOpeningQuarantine(ctx: ToolContext, roleId: string): void {
+  if (quarantineRoleOf(ctx.guild.id) === roleId) throw new ToolRefusal("protected", "That's the Quarantined role: it gives nothing, or quarantine stops working.");
+}
+
 /** what an entry gives compared with the live one: the permissions it newly allows, and the denies it lifts */
 export function given(channel: AreaChannel, entry: OverwriteSnapshot): { allowed: bigint; lifted: bigint } {
   const live = channel.permissionOverwrites.cache.get(entry.id);
@@ -155,6 +161,8 @@ function dataAfter(ctx: ToolContext, channel: AreaChannel, entries: readonly Ove
 
 /** what ZARU needs in a channel for the next overwrite write there */
 const TO_WRITE = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ManageRoles;
+/** in a voice or stage channel nothing else works without Connect */
+const toWriteIn = (channel: AreaChannel): bigint => (channel.isVoiceBased() ? TO_WRITE | PermissionFlagsBits.Connect : TO_WRITE);
 
 /**
  * The order these entries are written in. Each is a request of its own, and Discord refuses the next one once ZARU
@@ -166,10 +174,11 @@ export function inSafeOrder(ctx: ToolContext, channel: AreaChannel, entries: rea
   const left = [...entries].sort((a, b) => Number(a.id === ctx.me.id) - Number(b.id === ctx.me.id));
   const data = accessDataOf(ctx.guild, rowsOf(ctx));
   const { overwrites } = data.channels.get(channel.id)!;
+  const needs = toWriteIn(channel);
   const canGoOn = (entry: OverwriteSnapshot): boolean => {
     const was = overwrites.get(entry.id);
     applyEntry(data, channel.id, entry);
-    const can = (memberPermissionsIn(data, ctx.me.id, channel.id) & TO_WRITE) === TO_WRITE;
+    const can = (memberPermissionsIn(data, ctx.me.id, channel.id) & needs) === needs;
     if (was) overwrites.set(entry.id, was);
     else overwrites.delete(entry.id);
     return can;
@@ -177,7 +186,7 @@ export function inSafeOrder(ctx: ToolContext, channel: AreaChannel, entries: rea
   const ordered: OverwriteSnapshot[] = [];
   while (left.length) {
     const next = left.findIndex(canGoOn);
-    if (next < 0) throw new ToolRefusal("bot_permission", `ZARU would lose its own access to <#${channel.id}> that way, so I left it alone. Give ZARU's role **View Channel** and **Manage Roles** there first.`);
+    if (next < 0) throw new ToolRefusal("bot_permission", `ZARU would lose its own access to <#${channel.id}> that way, so I left it alone. Give ZARU's role **View Channel**${channel.isVoiceBased() ? ", **Connect**" : ""} and **Manage Roles** there first.`);
     const entry = left.splice(next, 1)[0]!;
     applyEntry(data, channel.id, entry);
     ordered.push(entry);

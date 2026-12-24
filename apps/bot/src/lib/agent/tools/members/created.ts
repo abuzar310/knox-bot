@@ -36,6 +36,8 @@ async function usedBy(ctx: ToolContext, channel: GuildBasedChannel): Promise<str
   if (channel.isVoiceBased() && channel.members.size) return "people are in it";
   if ("threads" in channel && channel.threads.cache.size) return "it has threads now";
   if (!channel.isTextBased()) return null;
+  // without it Discord answers with an empty list instead of an error, and "nobody wrote here" would be a guess
+  await requireChannelPerms(ctx, channel, ["ReadMessageHistory"], "bot");
   const recent = await channel.messages.fetch({ limit: 20 });
   return recent.some(byPerson(ctx)) ? "people have written in it" : null;
 }

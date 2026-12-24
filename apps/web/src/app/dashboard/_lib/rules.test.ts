@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { FormError, TtlCache, discordRetryAfterMs, formErrorMessage, rankMappingAccess } from "./rules.ts";
+import {
+  FormError,
+  TtlCache,
+  discordRetryAfterMs,
+  formErrorMessage,
+  formId,
+  formIdList,
+  formInt,
+  formRolePairs,
+  formText,
+  formWords,
+  rankMappingAccess,
+} from "./rules.ts";
 
 const MANAGE_GUILD = String(0x20);
 const ADMINISTRATOR = String(0x8 | 0x20);
@@ -95,5 +107,52 @@ describe("TtlCache", () => {
     assert.equal(cache.size, 2);
     assert.equal(cache.get("a"), undefined);
     assert.equal(cache.get("c"), 3);
+  });
+});
+
+describe("form fields", () => {
+  const says = (text: RegExp) => (err: unknown) => err instanceof FormError && text.test(err.message);
+
+  it("takes whole numbers in range and refuses the rest instead of changing them", () => {
+    const volume = { label: "Volume", min: 1, max: 100 };
+    assert.equal(formInt(" 40 ", volume), 40);
+    for (const wrong of ["", "abc", "50.5", "-1", "0", "101", "1e1", null]) {
+      assert.throws(() => formInt(wrong, volume), says(/^Volume: use a whole number between 1 and 100$/), String(wrong));
+    }
+  });
+
+  it("refuses text that is too long, so an emoji is never cut in half", () => {
+    assert.equal(formText("  hi ", { label: "Title", max: 80 }), "hi");
+    assert.throws(() => formText("t".repeat(79) + "\u{1F3AE}", { label: "Title", max: 80 }), says(/^Title: use at most 80/));
+  });
+
+  it("names the field with a wrong Discord id", () => {
+    assert.equal(formId("", "Voice log"), null);
+    assert.equal(formId(" 300000000000000001 ", "Voice log"), "300000000000000001");
+    assert.throws(() => formId("general", "Voice log"), says(/^Voice log: /));
+  });
+
+  it("reads id lists of any length and keeps each id once", () => {
+    const ids = Array.from({ length: 200 }, (_, i) => String(300000000000000000n + BigInt(i)));
+    assert.deepEqual(formIdList([...ids, ids[0]].join(", "), { label: "Channels" }), ids);
+    assert.throws(() => formIdList(ids.join(","), { label: "Channels", max: 20 }), says(/^Channels: 20 is the limit$/));
+    assert.throws(() => formIdList("x", { label: "Channels" }), says(/^Channels: use Discord ids/));
+  });
+
+  it("refuses words the detector would skip", () => {
+    assert.deepEqual(formWords("bad, worse,, bad"), ["bad", "worse"]);
+    assert.throws(() => formWords("ok, a"), says(/"a" must be 2 to 40/));
+    assert.throws(() => formWords("w".repeat(41)), says(/must be 2 to 40/));
+  });
+
+  it("names the self-role line it can't use", () => {
+    const role = "400000000000000001";
+    assert.deepEqual(formRolePairs(`x ${role}\n\n y  ${role} `), [
+      { emoji: "x", roleId: role },
+      { emoji: "y", roleId: role },
+    ]);
+    assert.throws(() => formRolePairs(`x ${role}\ny nope`), says(/"y nope"/));
+    assert.throws(() => formRolePairs(" "), says(/one pair per line/));
+    assert.throws(() => formRolePairs(Array(21).fill(`x ${role}`).join("\n")), says(/20 is the limit/));
   });
 });

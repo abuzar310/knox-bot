@@ -57,6 +57,18 @@ describe("create_event", () => {
     expect(await refusal(w, "create_event", w.members.admin, event({ channel: "Closed", location: "" }))).toMatch(/can't find|no channel/i);
   });
 
+  it("a stage event takes what a stage moderator has, for the asker and for ZARU", async () => {
+    w.home.addChannel({ name: "Town Hall", type: ChannelType.GuildStageVoice });
+    const stage = event({ channel: "Town Hall", location: "" });
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild", "CreateEvents", "ManageChannels", "MoveMembers"]);
+    expect(await refusal(w, "create_event", w.members.admin, stage)).toMatch(/You need \*\*Mute Members/);
+    expect((await step(w, "create_event", w.members.admin, event({ channel: "Lounge", location: "" }))).risk).toBe("low");
+    w.home.setPerms(w.roles.admin.id, ["ManageGuild", "CreateEvents", "ManageChannels", "MoveMembers", "MuteMembers"]);
+    expect((await step(w, "create_event", w.members.admin, stage)).risk).toBe("low");
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((perm) => perm !== "MoveMembers"));
+    expect(await refusal(w, "create_event", w.members.admin, stage)).toMatch(/ZARU.*Move Members/);
+  });
+
   it("wants a real time with its offset, and clean text", async () => {
     expect(await refusal(w, "create_event", w.members.admin, event({ start: "tomorrow" }))).toMatch(/date and time/);
     expect(await refusal(w, "create_event", w.members.admin, event({ start: "2030-01-01T18:00:00" }))).toMatch(/offset/);
