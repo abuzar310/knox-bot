@@ -1,5 +1,6 @@
 // The database store: the SQL of its claims and sweeps, always; and against a real Postgres when TEST_DATABASE_URL
 // names a server this user may create databases on (CI does): each run works in a scratch database it drops again.
+import net from "node:net";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,7 +9,7 @@ import { applyMigrations, createDb, guilds, type KnoxDb, type KnoxPool } from "@
 import { eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentTables, createDbStore } from "./store-db.js";
+import { agentTables, createDbStore, withAnswerLimit } from "./store-db.js";
 import { snowflake } from "./testing/ids.js";
 import { storeContract } from "./testing/store-contract.js";
 import type { AgentStore, NewActionRow, NewPlan, NewTurn, TurnFinish, UndoPlan } from "./types.js";
@@ -117,7 +118,7 @@ describe("the database store's SQL", () => {
     expect(plans).toMatch(new RegExp(String.raw`^ where \("ai_plans"\."status" = \$\d and "ai_plans"\."decided_at" < ${ago}\)$`));
     expect(actions).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."status" = \$\d and "ai_actions"\."created_at" < ${ago}\)$`));
     expect(undos).toMatch(new RegExp(String.raw`^ where \("ai_actions"\."undo_state" = \$\d and \("ai_actions"\."undone_at" is null or "ai_actions"\."undone_at" < ${ago}\)\)$`));
-    expect(sent[3]!.sql).toContain(OFFERED_AGAIN);
+    expect(sent[3]!.sql).toMatch(/"undo_state" = case when exists \(select 1 from "ai_actions" as back where .* and back\.status = 'undo'\) then 'done' when "ai_actions"\."undo_expires_at" > now\(\) then 'available' else 'expired' end/);
   });
 
   it("offers an Undo that didn't work again, by the database's clock and only while somebody holds it", async () => {
@@ -140,6 +141,15 @@ describe("the database store's SQL", () => {
     expect(sent[1]!.sql).toMatch(/"ai_actions"\."created_ids" @> \$\d/);
     for (const s of sent) expect(s.sql).toMatch(/"ai_actions"\."guild_id" = \$1/);
   });
+});
+
+it("passes answers and errors on, and stops waiting after its limit", async () => {
+  const active = vi.fn<() => Promise<null>>();
+  const store = withAnswerLimit({ holds: { active } } as unknown as AgentStore, 20);
+  active.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("down")).mockReturnValueOnce(new Promise(() => undefined));
+  expect(await store.holds.active("g", "u")).toBeNull();
+  await expect(store.holds.active("g", "u")).rejects.toThrow("down");
+  await expect(store.holds.active("g", "u")).rejects.toThrow("did not answer holds.active within 20 ms");
 });
 
 describe.skipIf(!SERVER)("the database store on Postgres", () => {
@@ -229,6 +239,33 @@ describe.skipIf(!SERVER)("the database store on Postgres", () => {
       await rm(older, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("settles every call on a line that stopped carrying anything", async () => {
+    const to = new URL(await scratch());
+    const real = { port: Number(to.port || 5432), host: to.hostname };
+    let quiet = false;
+    const sockets: net.Socket[] = [];
+    const line = net.createServer((near) => {
+      const far = net.connect(real);
+      sockets.push(near, far);
+      near.on("data", (data) => void (quiet || far.write(data)));
+      far.on("data", (data) => void (quiet || near.write(data)));
+      for (const socket of [near, far]) socket.on("error", () => undefined);
+    });
+    await new Promise<void>((resolve) => line.listen(0, "127.0.0.1", resolve));
+    to.hostname = "127.0.0.1";
+    to.port = String((line.address() as net.AddressInfo).port);
+    const { db: far, pool } = createDb(to.href);
+    try {
+      await far.execute(sql`select 1`);
+      quiet = true;
+      await expect(createDbStore(far, { answerMs: 200 }).holds.active("g", "u")).rejects.toThrow("did not answer");
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await pool.end({ timeout: 0 });
+      line.close();
+    }
+  });
 
   it("gives one of many simultaneous taps the plan, and one the Undo", async () => {
     const guildId = await guild();

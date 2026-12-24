@@ -43,6 +43,14 @@ describe("the invalid-request guard", () => {
     expect(aiDiscordPausedUntil()).toBeNull();
   });
 
+  it("pauses for ten minutes when the clock was set back too, and counts afresh from there", () => {
+    for (let i = 0; i < INVALID_TRIP; i++) noteRestResponse(403);
+    vi.setSystemTime(START - 24 * 3_600_000);
+    expect(aiDiscordPausedUntil()).toBeNull();
+    noteRestResponse(403);
+    expect(invalidRequestCount()).toBe(1);
+  });
+
   it("listens to the bot's own REST responses, once", () => {
     const { client } = createFakeDiscord();
     watchInvalidRequests(client);

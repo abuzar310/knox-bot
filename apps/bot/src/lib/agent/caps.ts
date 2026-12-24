@@ -4,7 +4,7 @@
 import type { Guild, GuildMember } from "discord.js";
 import type { KnoxClient } from "../../client.js";
 import { AI_LIMITS, makeAiBudget } from "../ai-reply-guard.js";
-import { blockedFor, claudePausedUntil } from "../claude.js";
+import { blockedFor, claudeOnlyBusy, claudePausedUntil } from "../claude.js";
 import { agentCaps, guildAiPolicy, webEnabled, type AgentCaps } from "./flags.js";
 import type { AgentMode, AgentStore, Asker } from "./types.js";
 
@@ -66,15 +66,18 @@ export function resetCapsForTests(): void {
   hourly = makeAiBudget(AI_LIMITS, () => hourlyClock);
 }
 
+/** still to come; one further off than an hour (the longest it is ever set for) is from before the PC's clock was set back */
+const ahead = (until: number | undefined, at: number): boolean => until !== undefined && until > at && until - at < HOUR + MINUTE;
+
 /** drops what is over, so these maps stay as small as the last hour was busy */
 function tidy(at: number): void {
-  if (told.size > 500) for (const [key, until] of told) if (until <= at) told.delete(key);
-  if (channelAnswers.size > 200) for (const [key, times] of channelAnswers) if (times.every((t) => at - t >= MINUTE)) channelAnswers.delete(key);
-  if (refusals.size > 200) for (const [key, times] of refusals) if (times.every((t) => at - t >= HOUR)) refusals.delete(key);
-  if (pausedUntil.size > 200) for (const [key, until] of pausedUntil) if (until <= at) pausedUntil.delete(key);
+  if (told.size > 500) for (const [key, until] of told) if (!ahead(until, at)) told.delete(key);
+  if (channelAnswers.size > 200) for (const [key, times] of channelAnswers) if (!recent(times, at, MINUTE).length) channelAnswers.delete(key);
+  if (refusals.size > 200) for (const [key, times] of refusals) if (!recent(times, at, HOUR).length) refusals.delete(key);
+  if (pausedUntil.size > 200) for (const [key, until] of pausedUntil) if (!ahead(until, at)) pausedUntil.delete(key);
 }
 
-const recent = (times: readonly number[] | undefined, at: number, window: number): number[] => (times ?? []).filter((t) => at - t < window);
+const recent = (times: readonly number[] | undefined, at: number, window: number): number[] => (times ?? []).filter((t) => t <= at && at - t < window);
 
 /**
  * Claude declined a member's question. Five in an hour rest that member's AI for an hour; true exactly when this one
@@ -149,7 +152,7 @@ const SILENT: ReadonlySet<CapReason> = new Set(["new_member", "raid", "channel_r
 
 /** true the first time in an hour for this person */
 function tellOnce(key: string, at: number): boolean {
-  if ((told.get(key) ?? 0) > at) return false;
+  if (ahead(told.get(key), at)) return false;
   told.set(key, at + HOUR);
   return true;
 }
@@ -184,10 +187,10 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
       if (moderation.raidMode && !(raidEnds <= at)) return no("raid", Number.isFinite(raidEnds) ? raidEnds : null);
       if (moderation.lockdownChannelIds.length) return no("raid", null);
     }
-    const rests = pausedUntil.get(who) ?? 0;
-    if (rests > at) return no("paused", rests);
+    const rests = pausedUntil.get(who);
+    if (ahead(rests, at)) return no("paused", rests!);
   }
-  if (blockedFor(mode)) return no("budget", claudePausedUntil(mode));
+  if (blockedFor(mode)) return no(claudeOnlyBusy(mode) ? "busy" : "budget", claudePausedUntil(mode));
 
   // taken before the first question to the database, so a burst can't slip past while the answers are on their way
   const release = takeSlot(guild.id, mode, caps);

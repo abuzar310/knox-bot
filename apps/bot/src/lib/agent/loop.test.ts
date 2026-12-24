@@ -19,6 +19,7 @@ import { createRegistry, readTool } from "./registry.js";
 import { resolveMember, targetOf } from "./resolve.js";
 import { resetRestGuardForTests } from "./rest-guard.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "./runtime.js";
+import { withAnswerLimit } from "./store-db.js";
 import { baseFor, createWorld, fakeTool, nextId, type World } from "./testing/fakes.js";
 import {
   calls,
@@ -421,10 +422,29 @@ describe("endings", () => {
     expect(claude.requests).toHaveLength(0);
   });
 
+  it.each(["record", "finish"] as const)("ends within its time when the ledger doesn't answer (%s)", async (call) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.spyOn(w.store.actions, call).mockReturnValue(new Promise<never>(() => undefined));
+    w.store = withAnswerLimit(w.store, 15_000);
+    let ended = false;
+    const asked = turn([calls(toolUse("fake_poke", { id: "a" })), says("ok")]).finally(() => (ended = true));
+    await vi.advanceTimersByTimeAsync(AGENT_LIMITS.agent.wallClockMs);
+    expect(ended).toBe(true);
+    expect((await asked).result.status).toBe("answered");
+  });
+
   it("says when AI is back when the day's budget is used up", async () => {
+    vi.stubEnv("AI_DAILY_BUDGET_USD", "0");
     const { result } = await turn([new ClaudeError("budget", "daily budget reached")]);
+    vi.unstubAllEnvs();
     expect(result.status).toBe("budget");
     expect(result.text).toMatch(/AI rests until <t:\d+:t>/);
+  });
+
+  it("says it is busy when only calls still running fill the budget", async () => {
+    const { result } = await turn([new ClaudeError("budget", "the rest of the daily budget is kept back")]);
+    expect(result.status).toBe("failed");
+    expect(result.text).toBe("I'm busy with other questions right now. Ask me again in a minute.");
   });
 
   it("fails the turn on a 400 of its second request instead of changing its tools", async () => {

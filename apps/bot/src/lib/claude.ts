@@ -196,6 +196,8 @@ type Day = { day: string; usd: number; calls: number; byJob: Partial<Record<Clau
 /** today's spend, total and per job, on disk when a file is given so a restart does not reset it */
 export class SpendLedger {
   private state: Day | null = null;
+  /** the last few other days: a PC clock that jumps to another day and back finds that day's total again */
+  private others: Day[] = [];
   private warnedSave = false;
   constructor(
     private readonly file: string | null,
@@ -210,15 +212,21 @@ export class SpendLedger {
     const day = this.today();
     if (!this.state && this.file) {
       try {
-        const saved = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Day>;
-        if (saved.day === day && typeof saved.usd === "number" && Number.isFinite(saved.usd)) {
-          this.state = { day, usd: saved.usd, calls: Number(saved.calls) || 0, byJob: saved.byJob && typeof saved.byJob === "object" ? saved.byJob : {} };
-        }
+        const { others, ...last } = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Day> & { others?: Array<Partial<Day>> };
+        this.others = [...(Array.isArray(others) ? others : []), last].flatMap((saved) =>
+          typeof saved.day === "string" && typeof saved.usd === "number" && Number.isFinite(saved.usd)
+            ? [{ day: saved.day, usd: saved.usd, calls: Number(saved.calls) || 0, byJob: saved.byJob && typeof saved.byJob === "object" ? saved.byJob : {} }]
+            : [],
+        );
       } catch {
         // no file yet, or an unreadable one: start the day at zero
       }
     }
-    if (!this.state || this.state.day !== day) this.state = { day, usd: 0, calls: 0, byJob: {} };
+    if (this.state?.day !== day) {
+      const seen = [...this.others, ...(this.state ? [this.state] : [])];
+      this.state = seen.find((d) => d.day === day) ?? { day, usd: 0, calls: 0, byJob: {} };
+      this.others = seen.filter((d) => d.day !== day).slice(-3);
+    }
     return this.state;
   }
 
@@ -231,7 +239,7 @@ export class SpendLedger {
     try {
       // written beside the real file, then renamed over it: a crash mid-write cannot leave half a file
       const tmp = `${this.file}.tmp`;
-      writeFileSync(tmp, JSON.stringify(day));
+      writeFileSync(tmp, JSON.stringify({ ...day, ...(this.others.length ? { others: this.others } : {}) }));
       renameSync(tmp, this.file);
     } catch (err) {
       if (!this.warnedSave) {
@@ -316,6 +324,11 @@ export function claudePausedUntil(job: ClaudeJob): number | null {
   if (!blockedFor(job)) return null;
   // held back only by calls that are still running: it opens again once they settle, not at midnight
   return stopFor(job, 0) ? nextUtcMidnight() : Date.now() + 60_000;
+}
+
+/** true when the budget itself has room for this job: only calls that are still running hold it back, for a moment */
+export function claudeOnlyBusy(job: ClaudeJob): boolean {
+  return stopFor(job, 0) === null;
 }
 
 /** what Claude has cost today (UTC), for logs and staff commands */

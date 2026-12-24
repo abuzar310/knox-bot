@@ -7,7 +7,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { randomInt } from "node:crypto";
 import type { GuildBasedChannel } from "discord.js";
 import { logger } from "../../logger.js";
-import { ClaudeError, claudePausedUntil, claudeToolRequest, type ClaudeToolResponse } from "../claude.js";
+import { ClaudeError, claudeOnlyBusy, claudePausedUntil, claudeToolRequest, type ClaudeToolResponse } from "../claude.js";
 import { logLine } from "../../modules/moderation/lib/modlog.js";
 import { aiReadSlot } from "./batch.js";
 import { noteRefusedAnswer } from "./caps.js";
@@ -423,6 +423,7 @@ class Turn {
     const because = "something went wrong";
     switch (failure?.reason) {
       case "budget": {
+        if (claudeOnlyBusy(this.mode)) return { status: "failed", text: "I'm busy with other questions right now. Ask me again in a minute.", because: "I was busy with other questions", why };
         const until = claudePausedUntil(this.mode) ?? this.now() + 60_000;
         return { status: "budget", text: `AI rests until <t:${Math.ceil(until / 1000)}:t>: today's AI budget is used up.`, because: "today's AI budget is used up", why };
       }

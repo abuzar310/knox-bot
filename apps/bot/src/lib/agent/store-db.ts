@@ -55,7 +55,22 @@ const actionRow = (row: typeof aiActions.$inferSelect) => row as ActionRow;
 const memoryRow = (row: typeof aiMemories.$inferSelect) => row as MemoryRow;
 const holdRow = (row: typeof aiHolds.$inferSelect): HoldRow => row;
 
-export function createDbStore(db: KnoxDb): AgentStore {
+/** a line to the database that went silent gives no answer and no error: after this long, waiting for one has failed */
+const ANSWER_MS = 15_000;
+
+/** the same store, whose every call settles within `ms`: its callers hold locks and turn slots while they wait */
+export function withAnswerLimit(store: AgentStore, ms: number): AgentStore {
+  const limited = (name: string, run: (...args: unknown[]) => Promise<unknown>) => (...args: unknown[]) =>
+    new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`the database did not answer ${name} within ${ms} ms`)), ms);
+      run(...args).then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  return Object.fromEntries(
+    Object.entries(store).map(([group, methods]) => [group, Object.fromEntries(Object.entries(methods).map(([name, run]) => [name, limited(`${group}.${name}`, run as (...args: unknown[]) => Promise<unknown>)]))]),
+  ) as unknown as AgentStore;
+}
+
+export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): AgentStore {
   const undoUntil = (undo: UndoPlan) => fromNow(undo.ttlHours ?? agentCaps().undoHours, "hour");
   const turnIs = (guildId: string, id: string) => and(eq(aiTurns.id, id), eq(aiTurns.guildId, guildId));
   const planIs = (guildId: string, id: string) => and(eq(aiPlans.id, id), eq(aiPlans.guildId, guildId));
@@ -73,7 +88,7 @@ export function createDbStore(db: KnoxDb): AgentStore {
     return row ? actionRow(row) : null;
   };
 
-  return {
+  const store: AgentStore = {
     turns: {
       async start(row) {
         await db.insert(aiTurns).values(storable({ ...row, question: cut(row.question, QUESTION_MAX) }));
@@ -269,9 +284,15 @@ export function createDbStore(db: KnoxDb): AgentStore {
           .set({ status: "failed", error: INTERRUPTED })
           .where(and(eq(aiActions.status, "running"), lt(aiActions.createdAt, onDatabaseClock(before))))
           .returning({ id: aiActions.id });
+        const reversed = sql`exists (select 1 from ${aiActions} as back where back.guild_id = ${aiActions}.guild_id and back.undoes_action_id = ${aiActions}.id and back.status = 'undo')`;
         const undos = await db
           .update(aiActions)
-          .set(offerAgain)
+          .set({
+            // its reverse had finished: only this row's own end is missing
+            undoState: sql`case when ${reversed} then 'done' when ${aiActions.undoExpiresAt} > now() then 'available' else 'expired' end`,
+            undoneBy: sql`case when ${reversed} then ${aiActions.undoneBy} end`,
+            undoneAt: sql`case when ${reversed} then ${aiActions.undoneAt} end`,
+          })
           .where(and(eq(aiActions.undoState, "running"), or(isNull(aiActions.undoneAt), lt(aiActions.undoneAt, onDatabaseClock(before)))))
           .returning({ id: aiActions.id });
         return { actions: actions.length, undos: undos.length };
@@ -354,4 +375,5 @@ export function createDbStore(db: KnoxDb): AgentStore {
       },
     },
   };
+  return withAnswerLimit(store, opts.answerMs ?? ANSWER_MS);
 }

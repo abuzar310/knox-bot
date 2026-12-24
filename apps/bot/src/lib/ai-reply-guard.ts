@@ -94,7 +94,7 @@ export function makeAiBudget(limits: { perMemberPerHour: number; perServerPerDay
       const used = server?.day === today ? server.count : 0;
       if (used >= limits.perServerPerDay) return refusal(`server:${guildId}`, "server", (today + 1) * 24 * HOUR);
       const key = `${guildId}:${userId}`;
-      const recent = (members.get(key) ?? []).filter((t) => at - t < HOUR);
+      const recent = (members.get(key) ?? []).filter((t) => t <= at && at - t < HOUR);
       if (recent.length >= limits.perMemberPerHour) {
         members.set(key, recent);
         return refusal(`member:${key}`, "member", recent[0]! + HOUR);
