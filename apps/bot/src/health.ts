@@ -4,6 +4,7 @@ import { logger } from "./logger.js";
 export function startHealthServer(
   port: number,
   status?: () => boolean | { ready?: boolean; wsPing?: number; voice?: string | null; voicePing?: { udp?: number; ws?: number } | null },
+  host = "127.0.0.1",
 ) {
   const server = http.createServer((req, res) => {
     const path = req.url?.split("?")[0] ?? "";
@@ -34,8 +35,8 @@ export function startHealthServer(
     res.end();
   });
 
-  server.listen(port, "0.0.0.0", () => {
-    logger.info({ port }, "health server listening");
+  server.listen(port, host, () => {
+    logger.info({ port, host }, "health server listening");
   });
 
   return server;

@@ -74,7 +74,7 @@ startHealthServer(env.healthPort, () => ({
       .map((guild) => guild.members.me?.voice.channelId)
       .find(Boolean) ?? null,
   voicePing: client.music?.voicePing() ?? null,
-}));
+}), env.healthHost);
 startKeepAlive();
 client.rest.on("rateLimited", (info) => {
   logger.warn(info, "discord rate limited");

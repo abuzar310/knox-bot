@@ -44,6 +44,8 @@ services:
     environment:
       DATABASE_URL: postgresql://knox:${POSTGRES_PASSWORD:-knox}@postgres:5432/knox
       BOT_HEALTH_PORT: 3080
+      # inside the container the published port needs every interface (the bot defaults to 127.0.0.1)
+      BOT_HEALTH_HOST: 0.0.0.0
     ports:
       - "3080:3080"
     depends_on:
