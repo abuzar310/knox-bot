@@ -18,14 +18,20 @@ function pickAttachment(own: readonly AttachmentRef[], ref: string): AttachmentR
   return own.find((a) => a.url === want || a.name.toLowerCase() === want.toLowerCase()) ?? null;
 }
 
+function requireType(type: string | null, types: readonly string[] | undefined): void {
+  if (!types || !type || types.includes(type.split(";")[0]!.trim().toLowerCase())) return;
+  throw new ToolRefusal("invalid", `Discord takes only ${types.map((t) => (EXTENSION[t] ?? t).toUpperCase()).join(", ")} for that.`);
+}
+
 /** the asker's own attachment (by name, number or url; "" = the first), or a public https image downloaded with the usual checks */
-export async function assetFromTurn(ctx: ToolContext, ref: string, maxBytes: number): Promise<{ attachment: Buffer | string; name: string }> {
+export async function assetFromTurn(ctx: ToolContext, ref: string, maxBytes: number, types?: readonly string[]): Promise<{ attachment: Buffer | string; name: string }> {
   const own = ctx.attachments.filter((a) => a.authorId === ctx.asker.userId);
   const raw = String(ref ?? "").trim();
   const picked = pickAttachment(own, raw);
   if (picked) {
     if (picked.size > maxBytes) throw new ToolRefusal("invalid", `That file is ${sizeLine(picked.size)}; the most this takes is ${sizeLine(maxBytes)}.`);
     if (picked.contentType && !picked.contentType.toLowerCase().startsWith("image/")) throw new ToolRefusal("invalid", "That attachment isn't an image.");
+    requireType(picked.contentType, types);
     // the asker's own upload on Discord's CDN: discord.js uploads it as it is
     return { attachment: picked.url, name: picked.name };
   }
@@ -34,8 +40,10 @@ export async function assetFromTurn(ctx: ToolContext, ref: string, maxBytes: num
   }
   try {
     const { bytes, type } = await downloadImage(raw, maxBytes);
+    requireType(type, types);
     return { attachment: bytes, name: `image.${EXTENSION[type] ?? "png"}` };
   } catch (err) {
+    if (err instanceof ToolRefusal) throw err;
     throw new ToolRefusal("invalid", err instanceof Error ? err.message : "I couldn't download that image.");
   }
 }

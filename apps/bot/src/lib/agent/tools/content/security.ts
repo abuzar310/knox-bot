@@ -1,7 +1,7 @@
 // security_action (design.md §2.6): the server-wide emergency switches. Turning a protection on runs at once for a
 // mod; turning it off, or undoing that it was turned on, needs an admin and a card. A lockdown touches only channels
 // the asker can see and manage; the others stay as they are and are listed.
-import { PermissionFlagsBits, Routes, type APIGuild, type GuildBasedChannel } from "discord.js";
+import { GuildFeature, PermissionFlagsBits, Routes, type APIGuild, type GuildBasedChannel } from "discord.js";
 import { z } from "zod";
 import { RANK_ORDER } from "@knox/shared";
 import { DEFAULT_RAID_MINUTES } from "../../../../modules/moderation/lib/raid.js";
@@ -143,7 +143,8 @@ async function runLockdown(ctx: ToolContext, plan: SecurityPlan): Promise<{ summ
 
 // ───────────────────────────────────────────────────────────── Discord's incident actions
 
-type Pauses = { invites: Date | null; dms: Date | null };
+/** `off`: invites paused without an end time, a server setting of its own */
+type Pauses = { invites: Date | null; dms: Date | null; off: boolean };
 
 /** the pauses in force now, straight from Discord: the cached ones may be hours old */
 async function livePauses(ctx: ToolContext): Promise<Pauses> {
@@ -152,8 +153,8 @@ async function livePauses(ctx: ToolContext): Promise<Pauses> {
     return date && date.getTime() > Date.now() ? date : null;
   };
   try {
-    const { incidents_data: data } = (await ctx.client.rest.get(Routes.guild(ctx.guild.id))) as APIGuild;
-    return { invites: future(data?.invites_disabled_until), dms: future(data?.dms_disabled_until) };
+    const { incidents_data: data, features } = (await ctx.client.rest.get(Routes.guild(ctx.guild.id))) as APIGuild;
+    return { invites: future(data?.invites_disabled_until), dms: future(data?.dms_disabled_until), off: !!features?.includes(GuildFeature.InvitesDisabled) };
   } catch {
     throw new ToolRefusal("not_found", "I couldn't check what is paused right now; try again in a moment.");
   }
@@ -167,6 +168,7 @@ async function preparePause(ctx: ToolContext, action: SecurityName, opts: { hour
   const now = isInvites(action) ? live.invites : live.dms;
   const base = { action, reason: opts.reason, minutes: 0, only: null };
   if (LOWERS.has(action)) {
+    if (!now && isInvites(action) && live.off && !ctx.settings.moderation.raidMode) throw new ToolRefusal("invalid", "Someone paused invites without an end time, which I don't lift; switch them on again in Discord.");
     if (!now) throw new ToolRefusal("invalid", `${isInvites(action) ? "Invites aren't" : "Direct messages aren't"} paused.${isInvites(action) && ctx.settings.moderation.raidMode ? " Raid mode is what keeps invites off: raid_mode_off ends it." : ""}`);
     return {
       input: { ...base, until: null, before: now.toISOString() },

@@ -27,6 +27,11 @@ describe("create_event", () => {
     expect(w.events.size).toBe(0);
   });
 
+  it("says when the server has a hundred already", async () => {
+    w.rest.fail("POST", /scheduled-events/, 30038);
+    expect((await perform(w, "create_event", w.members.admin, event())).executed.line).toMatch(/100 planned events/);
+  });
+
   it("leaves an event that has started, or is gone, alone", async () => {
     const done = await perform(w, "create_event", w.members.admin, event());
     const row = [...w.events.values()][0]!;
