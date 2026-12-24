@@ -1,13 +1,14 @@
-import { PermissionFlagsBits, SlashCommandBuilder } from "discord.js";
+import { PermissionFlagsBits, RESTJSONErrorCodes, SlashCommandBuilder } from "discord.js";
 import { and, eq } from "drizzle-orm";
 import { modCases } from "@knox/db";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/router.js";
 import { persistGuildSettings } from "../../../config/save-settings.js";
 import { evidenceRefusal } from "../lib/audit-cases.js";
-import { getCase } from "../lib/cases.js";
+import { getCase, reasonEditRefusal, voidRefusal, voidWarn } from "../lib/cases.js";
 import { formatDuration } from "../lib/duration.js";
-import { logLine } from "../lib/modlog.js";
+import { canModerate, logLine } from "../lib/modlog.js";
+import { askYesNo } from "../lib/yes-no.js";
 
 export const caseCommand: KnoxCommand = {
   moduleId: "moderation",
@@ -38,6 +39,13 @@ export const caseCommand: KnoxCommand = {
         .addStringOption((o) =>
           o.setName("text").setDescription("A message link, an image link, or a short note").setRequired(true).setMaxLength(1000),
         ),
+    )
+    .addSubcommand((s) =>
+      s
+        .setName("void")
+        .setDescription("Take back a warning that was a mistake: it stays on record but no longer counts")
+        .addIntegerOption((o) => o.setName("number").setDescription("Case number").setRequired(true).setMinValue(1))
+        .addStringOption((o) => o.setName("why").setDescription("Why it was a mistake").setRequired(true).setMaxLength(500)),
     )
     .addSubcommand((s) =>
       s
@@ -108,18 +116,55 @@ export const caseCommand: KnoxCommand = {
     }
 
     if (sub === "edit") {
-      const refusal = evidenceRefusal(modCase, by, "change the reason on");
+      const reason = interaction.options.getString("reason", true);
+      const refusal = evidenceRefusal(modCase, by, "change the reason on") ?? reasonEditRefusal(modCase, reason);
       if (refusal) {
         await interaction.reply({ content: refusal, ephemeral: true });
         return;
       }
-      const reason = interaction.options.getString("reason", true);
       await ctx.client.db
         .update(modCases)
         .set({ reason })
         .where(and(eq(modCases.guildId, interaction.guild.id), eq(modCases.caseNumber, number)));
       await interaction.reply({ content: `Case #${number}: reason updated.`, ephemeral: true });
       await logLine(interaction.guild, ctx.settings, "Case edited", `${interaction.user.tag} changed the reason on case #${number} to: ${reason}`);
+      return;
+    }
+
+    if (sub === "void") {
+      const { guild, user } = interaction;
+      const why = interaction.options.getString("why", true);
+      const check = async (): Promise<string | null> => {
+        const now = await getCase(ctx.client.db, guild.id, number);
+        if (!now) return `Case #${number} not found.`;
+        if (now.targetId === user.id) return "That case is about you, so someone else has to do that.";
+        const refusal = evidenceRefusal(now, by, "void") ?? voidRefusal(now);
+        if (refusal) return refusal;
+        const asker = await guild.members.fetch(user.id);
+        try {
+          return canModerate(asker, await guild.members.fetch(now.targetId));
+        } catch (err) {
+          // nobody is above someone who left; any other answer says nothing about them
+          return (err as { code?: unknown }).code === RESTJSONErrorCodes.UnknownMember ? null : "I couldn't check that member right now; try again in a moment.";
+        }
+      };
+      const refusal = await check();
+      if (refusal) {
+        await interaction.reply({ content: refusal, ephemeral: true });
+        return;
+      }
+      await askYesNo(
+        interaction,
+        `Void the warning of case #${number}? It stays on record, but it no longer counts.`,
+        async () => {
+          // someone may have changed the case while the question waited
+          const changed = await check();
+          if (changed || !(await voidWarn(ctx.client.db, guild.id, number, user.id))) return { content: changed ?? `Case #${number} was changed in the meantime.`, embeds: [] };
+          await logLine(guild, ctx.settings, "Case voided", `${user.tag} voided case #${number}: ${why}`);
+          return { content: `Case #${number} is void: it no longer counts.`, embeds: [] };
+        },
+        ctx.settings?.embedColor,
+      );
       return;
     }
 

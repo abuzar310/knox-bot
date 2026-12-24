@@ -1,4 +1,4 @@
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, type ChatInputCommandInteraction, type Message, type TextChannel } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, type AnyThreadChannel, type ChatInputCommandInteraction, type Message, type TextChannel } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HELD_BACK } from "../../assistant/chat.js";
 import { stepEffect } from "../policy.js";
@@ -116,6 +116,20 @@ describe("a live answer", () => {
     const s = streamer();
     await done(s.finish(result({ text: "Hello." }), { color: "#112233" }));
     expect(w.discord.postsIn(w.channels.general.id).at(-1)).toMatchObject({ content: "Hello.", allowed_mentions: { parse: [] } });
+  });
+
+  it("a thread that the turn archived is opened for the answer and archived again", async () => {
+    const thread = w.threads.open as unknown as AnyThreadChannel;
+    const asked = await thread.messages.fetch(w.home.addMessage(thread.id, { authorId: w.members.mod.id, content: "zaru, archive this thread" }));
+    w.rest.clear();
+    const s = streamer({ showStop: true }, asked);
+    s.status("Working…");
+    await settle();
+    await thread.setArchived(true, "x");
+    await done(s.finish(result({ text: "Archived." }), { color: "#112233" }));
+    expect(bodies(thread.id).map((body) => body.content)).toEqual(["-# Working…", "Archived."]);
+    expect(w.rest.writes(/^\/channels\/\d+$/).map((call) => call.body.archived)).toEqual([true, false, true]);
+    expect(thread.archived).toBe(true);
   });
 
   it("types, then replies once and edits that reply", async () => {
@@ -718,6 +732,71 @@ describe("slash commands", () => {
         expect(bodies()[0].embeds[0].description).toContain(`↳ with this text (${SECRET.length} characters):\n> ${SECRET}`);
         expect(said.at(-1)!.body.embeds).toEqual([]);
       });
+    });
+  });
+
+  describe("a DM from the staff, asked for in private", () => {
+    const SENT = "✅ handled a message from the staff";
+    const TEXT = "your appeal was accepted";
+    const sentTo = (over: Partial<ExecutedStep> = {}) => step({ tool: "dm_member", line: `✅ sent <@${w.members.vip.id}> a message from the staff`, ...over });
+    const withDm = (texts: string[] = [TEXT], over: Partial<PlanRecord> = {}) =>
+      planned({ replyVisibility: "private", steps: texts.map((text, i) => ({ step: i + 1, tool: "dm_member", rawInput: {}, prepared: { input: {}, summary: `send <@${w.members.vip.id}> a message from the staff`, risk: "confirm" as const, targets: [], text, effect: stepEffect({}) }, why: "risk" as const })), ...over });
+
+    it.each([["arrived", {}], ["met closed DMs", { ok: false, line: "❌ their DMs are closed", undoable: false }]])("says in the open neither to whom nor that it %s", async (_what, over) => {
+      const { said, s } = slash(true);
+      const ran = sentTo(over);
+      await done(s.finish(result({ text: "Done.", executed: [ran] }), { color: "#112233" }));
+      expect(bodies()).toHaveLength(1);
+      expect(bodies()[0].embeds.map((e: any) => e.description)).toEqual([SENT]);
+      expect(buttonIds(bodies()[0])).toEqual([]);
+      // the asker reads all of it, with its Undo
+      const { body } = said.at(-1)!;
+      expect(body.embeds.map((e: any) => e.data.description)).toEqual([ran.line]);
+      expect(body.components).toHaveLength(ran.undoable ? 1 : 0);
+    });
+
+    it("other steps of the turn stay as they are", async () => {
+      const { said, s } = slash(true);
+      await done(s.finish(result({ executed: [sentTo(), step({ step: 2 })] }), { color: "#112233" }));
+      expect(bodies()[0].embeds[0].description).toBe(`1. ${SENT}\n2. ✅ locked <#${w.channels.general.id}>`);
+      expect(buttonIds(bodies()[0])).toEqual([`knox:ai:undo:t:${TURN}`]);
+      expect(said.at(-1)!.body.embeds.map((e: any) => e.data.description)).toEqual([`1. ✅ sent <@${w.members.vip.id}> a message from the staff`]);
+    });
+
+    it("among staff it reads as it is", async () => {
+      const { s } = slash(true, { channelId: w.channels.staff.id, channel: w.channels.staff });
+      await done(s.finish(result({ executed: [sentTo()] }), { color: "#112233" }));
+      expect(bodies(w.channels.staff.id)[0].embeds[0].description).toBe(sentTo().line);
+    });
+
+    it("its card never stands where members read", async () => {
+      const plan = await withDm();
+      const { said, s } = slash(true);
+      const out = await done(s.finish(result({ status: "queued", text: "Queued.", plan }), { color: "#112233" }));
+      expect(bodies()).toEqual([]);
+      expect(said.at(-1)!.body.content).toContain("Ask me in a staff channel.");
+      expect(out.cardMessageId).toBeNull();
+      expect((await w.store.plans.get(w.guild.id, plan.id))?.status).toBe("cancelled");
+    });
+
+    it("among staff its card has the whole text, and long ones come as a file with it", async () => {
+      const { s } = slash(true, { channelId: w.channels.staff.id, channel: w.channels.staff });
+      const send = vi.spyOn(w.channels.staff, "send");
+      const plan = await withDm(["a", "b", "c"].map((c) => `${c} long text `.repeat(110)));
+      const out = await done(s.finish(result({ status: "queued", text: "", plan }), { color: "#112233" }));
+      expect(out.cardMessageId).not.toBeNull();
+      const { files } = send.mock.calls[0]![0] as unknown as { files: Array<{ attachment: Buffer }> };
+      for (const c of ["a", "b", "c"]) expect(files[0]!.attachment.toString()).toContain(`${c} long text `.repeat(110));
+    });
+
+    it("a card its file can't go with is no card", async () => {
+      const plan = await withDm(["a", "b", "c"].map((c) => `${c} long text `.repeat(110)), { replyVisibility: "public" });
+      w.rest.fail("POST", /\/messages$/, 50013);
+      const { said, s } = slash(false);
+      const out = await done(s.finish(result({ status: "queued", text: "", plan }), { color: "#112233" }));
+      expect(out.cardMessageId).toBeNull();
+      expect(said.at(-1)!.body.content).toContain("nothing was queued");
+      expect((await w.store.plans.get(w.guild.id, plan.id))?.status).toBe("cancelled");
     });
   });
 

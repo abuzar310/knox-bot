@@ -61,7 +61,8 @@ const buttonsOf = (post: any): string[] => (post.components ?? []).flatMap((row:
 const questions = () => store.questions.since(w.guild.id, 30);
 
 beforeEach(async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  // six in the morning (UTC), so that a test that lets hours pass stays within one day
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: Math.floor(Date.now() / 86_400_000) * 86_400_000 + 6 * 3_600_000 });
   vi.stubEnv("AI_AGENT", "");
   vi.stubEnv("ANTHROPIC_API_KEY", "test");
   w = createWorld();

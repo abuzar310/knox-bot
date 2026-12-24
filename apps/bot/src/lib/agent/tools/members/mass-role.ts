@@ -98,7 +98,8 @@ function membersCharge(members: readonly GuildMember[]): VelocityCharge {
   return { kind: "members", established: members.length - fresh, fresh };
 }
 
-const someOf = (ids: readonly string[]): string => (ids.length <= 5 ? mentions(ids, "@") : plural(ids.length, "member"));
+/** up to five people by mention, more by their number */
+export const someOf = (ids: readonly string[]): string => (ids.length <= 5 ? mentions(ids, "@") : plural(ids.length, "member"));
 
 function massStep(ctx: ToolContext, input: Bound, role: Role, members: readonly GuildMember[], access: { grants: boolean; lines: string[] }): Prepared<Bound> {
   const adding = input.action === "add";

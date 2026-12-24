@@ -221,6 +221,14 @@ describe("requireNoNewerAction", () => {
     }
   });
 
+  it("leaves out the cases the action wrote itself, however long it took", async () => {
+    const first = await act({ targetIds: ["77", "78"] });
+    const later = (caseNumber: number, targetId: string) => ({ guildId: w.guild.id, caseNumber, moderatorId: ctx.member.id, targetId, createdAt: new Date(first.createdAt.getTime() + 20 * 60_000) });
+    w.db.rows.set(modCases, [later(4, "77"), later(5, "78"), later(6, "78")]);
+    expect(await changedSince(ctx, first, ["77", "78"])).toEqual(new Set(["77", "78"]));
+    expect(await changedSince(ctx, first, ["77", "78"], [4, 5])).toEqual(new Set(["78"]));
+  });
+
   it("counts every newer step, whatever the bot's clock says", async () => {
     const first = await act();
     const newer = await act();

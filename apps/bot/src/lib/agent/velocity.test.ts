@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VELOCITY_KINDS, checkPlanVelocity, checkVelocity, velocityLimits } from "./velocity.js";
+import { CARD_BAN_MAX, VELOCITY_KINDS, checkPlanVelocity, checkVelocity, roomLeft, velocityLimits } from "./velocity.js";
 import { contextFor, createWorld, type World } from "./testing/fakes.js";
 import { createMemoryStore } from "./testing/memory-store.js";
 import type { ToolContext, VelocityCharge, VelocityKind } from "./types.js";
@@ -139,6 +139,30 @@ describe("checkVelocity", () => {
   });
 });
 
+describe("roomLeft", () => {
+  it("is what the minute and the hour leave, the lower of the two", async () => {
+    expect(await roomLeft(mod, "ban")).toEqual({ established: 4, fresh: 30 });
+    await checkVelocity(mod, charge("ban", 3, 12));
+    expect(await roomLeft(mod, "ban")).toEqual({ established: 1, fresh: 18 });
+    expect(await roomLeft(mod, "kick")).toEqual(await roomLeft(await contextFor(w, w.members.mod2), "kick"));
+    for (let i = 0; i < 5; i++) {
+      wait(61_000);
+      await checkVelocity(mod, charge("ban", 3));
+    }
+    wait(61_000);
+    // 18 in the hour already
+    expect((await roomLeft(mod, "ban")).established).toBe(2);
+  });
+
+  it("records nothing, has no end for the guild owner, and refuses when it can't tell", async () => {
+    await roomLeft(mod, "punish");
+    expect(await sums(mod)).toEqual({});
+    expect(await roomLeft(owner, "ban")).toEqual({ established: Infinity, fresh: Infinity });
+    vi.spyOn(w.store.velocity, "sum").mockRejectedValue(new Error("down"));
+    await expect(roomLeft(mod, "ban")).rejects.toMatchObject({ code: "limit" });
+  });
+});
+
 describe("checkPlanVelocity", () => {
   const deletes = (n: number) => Array.from({ length: n }, () => charge("channel_delete")[0]!);
 
@@ -154,6 +178,18 @@ describe("checkPlanVelocity", () => {
   it("refuses a plan that alone passes a per-minute limit", async () => {
     await expect(checkPlanVelocity(mod, Array.from({ length: 5 }, () => charge("ban")[0]!))).rejects.toMatchObject({ code: "limit", reason: expect.stringContaining("5 bans") });
     await checkPlanVelocity(mod, Array.from({ length: 4 }, () => charge("ban")[0]!));
+  });
+
+  it("takes 10 people to ban or kick on one card, new accounts too, and more only from the owner", async () => {
+    expect(CARD_BAN_MAX).toEqual({ owner: 200, others: 10 });
+    const both = (bans: number, kicks: number) => [...charge("ban", 0, bans), ...charge("kick", 0, kicks)];
+    await checkPlanVelocity(mod, both(6, 4));
+    await checkPlanVelocity(mod, [...both(5, 1), ...charge("ban", 4)]);
+    for (const plan of [both(10, 1), both(0, 11), [...both(7, 0), ...charge("kick", 4)]]) {
+      await expect(checkPlanVelocity(mod, plan)).rejects.toMatchObject({ code: "limit", reason: expect.stringContaining("bans or kicks 11 people; one card takes 10") });
+    }
+    await checkPlanVelocity(mod, [...both(10, 0), ...charge("punish", 0, 20)]);
+    await checkPlanVelocity(owner, both(150, 50));
   });
 
   it("refuses a held requester, passes the owner and records nothing", async () => {

@@ -1,11 +1,11 @@
-import { ButtonStyle, Embed, type EmbedBuilder, type Message } from "discord.js";
+import { ButtonStyle, Embed, type AnyThreadChannel, type EmbedBuilder, type Message } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stepEffect } from "../policy.js";
 import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, fakeTool, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlannedStep, PlanRecord, Prepared } from "../types.js";
-import { CANCELLED, CARD_TITLE, REPLACED, approvalCard, approveButtons, closeCard, closedCard, cutLine, doneBlock, markUndone, ownTexts, progressCard, resultCard, rowsOf, safeLine, showButton, ticketButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
+import { CANCELLED, CARD_TITLE, REPLACED, approvalCard, approveButtons, closeCard, closedCard, cutLine, doneBlock, editMessage, markUndone, ownTexts, progressCard, resultCard, rowsOf, safeLine, showButton, ticketButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
 const ASKER = "500000000000000001";
@@ -174,6 +174,68 @@ describe("the approval card", () => {
     expect(body).toContain("<@500000000000000119> (@user9) and 4 more");
     expect(body).not.toContain("@user10)");
     expect(body).toContain("lowers a protection");
+  });
+
+  describe("a step for many people", () => {
+    const crowd = (n: number, name: (i: number) => string) => Array.from({ length: n }, (_, i) => ({ kind: "member" as const, id: `5000000000000${10_000 + i}`, label: `@${name(i)}` }));
+    const mass = (n: number, count: number, name: (i: number) => string, over: Partial<Prepared> = {}) => step(1, { summary: `ban ${count} members`, count, targets: crowd(n, name), effect: stepEffect({ punishes: true, fanout: count }), ...over });
+    /** the names a card shows, and how many it says there are besides */
+    const shownOn = (text: string) => ({ names: text.match(/\(@[^)]*\)/g)?.length ?? 0, more: Number(/ and ([\d,]+) more$/m.exec(text)?.[1]?.replace(",", "") ?? 0) });
+
+    it("shows the first ten of 24 with the longest names there are, and counts the rest", () => {
+      const body = approvalCard(plan([mass(20, 24, (i) => `${String(i).padStart(2, "0")}${"n".repeat(30)}`)]), {}).embed.data.description!;
+      expect(shownOn(body)).toEqual({ names: 10, more: 14 });
+      for (let i = 0; i < 10; i++) expect(body).toContain(`(@0${i}${"n".repeat(30)})`);
+    });
+
+    it("200 people fit on one card", () => {
+      const { embed, buttons } = approvalCard(plan([mass(20, 200, () => "w".repeat(32), { warnings: Array.from({ length: 8 }, (_, i) => `left out ${i}: ${"<@500000000000000009>, ".repeat(12)}`) })]), {});
+      expect(embed.data.description!.length).toBeLessThanOrEqual(4_096);
+      expect(embed.data.description).toContain("affects about 200 members");
+      expect(shownOn(embed.data.description!)).toEqual({ names: 10, more: 190 });
+      expect(buttons[0]!.toJSON()).toMatchObject({ label: "Approve" });
+    });
+
+    it("on a fuller card whole names go and are counted, never half of one", () => {
+      for (const others of [4, 7, 10, 14]) {
+        const rest = Array.from({ length: others }, (_, i) => step(i + 2, { summary: `post ${"word ".repeat(30)}`, text: "t".repeat(400) }));
+        const body = approvalCard(plan([mass(20, 60, (i) => `${i}_${"_".repeat(29)}`), ...rest]), {}).embed.data.description!;
+        const { names, more } = shownOn(body);
+        expect(names ? names + more : 60).toBe(60);
+        expect(body).toContain("affects about 60 members");
+      }
+    });
+  });
+
+  describe("a DM from the staff", () => {
+    const TEXT = `Hi, ${"please read this. ".repeat(84).slice(0, 1_489)}THE END`;
+    const dm = (n: number, text = TEXT, over: Partial<Prepared> = {}) => step(n, { summary: `send <@${THEM}> a message from the staff`, text, targets: [{ kind: "member", id: THEM, label: "@some\\_one" }], ...over }, { tool: "dm_member" });
+    const labels = (buttons: ReturnType<typeof approveButtons>) => buttons.map((b) => (b.toJSON() as { label: string }).label);
+
+    it("stands on the card in full, also beside other steps, with its links on lines of their own", () => {
+      const { embed, buttons, file } = approvalCard(plan([dm(1, TEXT, { warnings: ["It links to https://discord.gg/abc"] }), ...Array.from({ length: 6 }, (_, i) => step(i + 2, { text: "t".repeat(900) }))]), {});
+      expect(TEXT).toHaveLength(1_500);
+      expect(embed.data.description).toContain(`   ↳ this text (1,500 characters):\n> ${TEXT}`);
+      expect(embed.data.description).toContain("   ↳ ⚠️ It links to https://discord.gg/abc");
+      expect(labels(buttons)).toEqual(["Approve", "Change...", "Cancel"]);
+      expect(file).toBeNull();
+    });
+
+    it("several long ones go in a file, posted with the card", () => {
+      const steps = [dm(1), dm(2, TEXT.replace("Hi", "Yo")), dm(3)];
+      const { embed, buttons, file } = approvalCard(plan(steps), { sendsFile: true });
+      expect(embed.data.description).toContain("The full texts of its DMs are in the file.");
+      expect(embed.data.description).toContain("the first 300 of 1,500 characters");
+      expect(labels(buttons)).toContain("Approve");
+      for (const one of steps) expect(file).toContain(`Step ${one.step}, to @some_one (${THEM}):\n\n${one.prepared.text}`);
+    });
+
+    it("where no file can go with the card, nobody approves what the card doesn't show", () => {
+      const { embed, buttons, file } = approvalCard(plan([dm(1), dm(2), dm(3)]), {});
+      expect(embed.data.description).toContain("too long to show here, so this card can't be approved");
+      expect(labels(buttons)).toEqual(["Change...", "Cancel"]);
+      expect(file).toBeNull();
+    });
   });
 
   it("puts Claude's words below the steps, and leaves them out of a tainted plan", () => {
@@ -380,6 +442,22 @@ describe("editing a posted card", () => {
     const marked = markUndone(doneBlock(steps, { turnId: "t" })!.embed.data.description!, new Set(steps.map((s) => s.step)), THEM);
     // beside the fullest card there can be
     expect(marked.length + "Done".length + 4_096 + CARD_TITLE.length + 40).toBeLessThanOrEqual(6_000);
+  });
+
+  it("opens an archived thread just for an edit that stays, where ZARU may archive it again", async () => {
+    const thread = w.threads.open as unknown as AnyThreadChannel;
+    const card = await thread.send("the card");
+    await thread.setArchived(true);
+    w.rest.clear();
+    const archived = () => w.rest.writes(/^\/channels\/\d+$/).map((call) => call.body.archived);
+    const shows = async () => (await thread.messages.fetch({ message: card.id, force: true })).content;
+    // progress is not worth it
+    expect(await editMessage(card, () => ({ content: "step 1" }) as never, false)).toBe(false);
+    expect(await editMessage(card, () => ({ content: "done" }) as never)).toBe(true);
+    expect([await shows(), archived(), thread.archived]).toEqual(["done", [false, true], true]);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.me.id, type: "member", deny: ["ManageThreads"] }]);
+    expect(await editMessage(card, () => ({ content: "undone" }) as never)).toBe(false);
+    expect([await shows(), archived()]).toEqual(["done", [false, true]]);
   });
 
   it("adds a note to an alert and takes its button away", async () => {

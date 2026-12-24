@@ -9,7 +9,7 @@ import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import { asQuarantine, isQuarantined, markQuarantined, setQuarantineRole } from "../../../lib/role-guard.js";
 import { createCase } from "./cases.js";
-import { canModerate, logLine, protectedBlock, sendModLog } from "./modlog.js";
+import { DM_NOT_DELIVERED, canModerate, logLine, protectedBlock, sendModLog } from "./modlog.js";
 import {
   APPEAL_CHANNEL_NAME,
   HIDDEN_PERMISSIONS,
@@ -171,13 +171,13 @@ function leaks(guild: Guild, member: GuildMember, keptRoleIds: readonly string[]
 /**
  * Puts a member in quarantine. The remembered roles are written before any role changes, and merged with an
  * earlier record: that list is the only copy. `auditReason` is the whole audit-log reason, instead of
- * "Quarantined by <moderator>: <reason>".
+ * "Quarantined by <moderator>: <reason>". `dmFirst` sends the DM before the mod-log post, which then says how it went.
  */
 export async function quarantineMember(
   client: KnoxClient,
   guild: Guild,
   member: GuildMember,
-  input: { moderator: User; reason: string; ms: number | null; evidence?: string | null; settings: GuildSettings | null; byHand?: boolean; auditReason?: string },
+  input: { moderator: User; reason: string; ms: number | null; evidence?: string | null; settings: GuildSettings | null; byHand?: boolean; auditReason?: string; dmFirst?: boolean },
 ) {
   const config = await getQuarantineConfig(client, guild.id);
   if (!config) throw new QuarantineError("Quarantine isn't set up here yet: run `/quarantine setup` first.");
@@ -221,6 +221,14 @@ export async function quarantineMember(
     evidence: input.evidence ?? null,
   });
   await client.db.update(quarantines).set({ caseNumber: modCase.caseNumber }).where(and(eq(quarantines.guildId, guild.id), eq(quarantines.userId, member.id)));
+  const tell = () =>
+    member.user
+      .send({ content: quarantineNotice({ server: guild.name, reason: input.reason, caseNumber: modCase.caseNumber, until, appealChannelId: config.appealChannelId }), allowedMentions: { parse: [] } })
+      .then(
+        () => true,
+        () => false,
+      );
+  const early = input.dmFirst ? await tell() : null;
   await sendModLog(guild, input.settings, {
     title: input.byHand ? "Member quarantined (by hand)" : "Member quarantined",
     caseNumber: modCase.caseNumber,
@@ -230,13 +238,9 @@ export async function quarantineMember(
     reason: input.reason,
     durationMs: input.ms,
     color: 0x4f545c,
+    note: early === false ? DM_NOT_DELIVERED : undefined,
   }).catch(() => undefined);
-  const told = await member.user
-    .send({ content: quarantineNotice({ server: guild.name, reason: input.reason, caseNumber: modCase.caseNumber, until, appealChannelId: config.appealChannelId }), allowedMentions: { parse: [] } })
-    .then(
-      () => true,
-      () => false,
-    );
+  const told = early ?? (await tell());
   const keptRoleIds = stays.filter((id) => id !== config.roleId);
   return { caseNumber: modCase.caseNumber, until, told, stillSees: leaks(guild, member, keptRoleIds, config.appealChannelId), appealChannelId: config.appealChannelId };
 }

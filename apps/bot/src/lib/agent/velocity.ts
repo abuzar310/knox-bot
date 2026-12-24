@@ -22,6 +22,9 @@ export const VELOCITY_KINDS: readonly VelocityKind[] = ["ban", "kick", "punish",
 /** kinds whose fresh targets (raid accounts) have their own, higher limits */
 const FRESH_KINDS: ReadonlySet<VelocityKind> = new Set(["ban", "kick", "punish"]);
 
+/** how many people one card may ban and kick, for the server owner and for everyone else */
+export const CARD_BAN_MAX = { owner: 200, others: 10 } as const;
+
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 
@@ -133,6 +136,28 @@ function part(counts: Counts, which: Over["which"]): number {
 
 const CANT_CHECK = "I can't check my safety limits right now, so I won't do that; try again in a minute.";
 
+/**
+ * How many more targets of this kind the requester may act on right now: the lower of what the minute and the hour
+ * leave, for long-time members and for new accounts. Infinity for the guild owner. Reads only; refuses when it can't
+ */
+export async function roomLeft(ctx: ToolContext, kind: "ban" | "kick" | "punish"): Promise<Counts> {
+  const requesterId = ctx.member.id;
+  if (requesterId === ctx.guild.ownerId) return { established: Infinity, fresh: Infinity };
+  const { perMinute, perMinuteFresh, perHour } = velocityLimits(ctx.settings)[kind];
+  const now = Date.now();
+  let minute: Sums;
+  let hour: Sums;
+  try {
+    minute = await ctx.store.velocity.sum(ctx.guild.id, requesterId, new Date(now - MINUTE_MS));
+    hour = await ctx.store.velocity.sum(ctx.guild.id, requesterId, new Date(now - HOUR_MS));
+  } catch {
+    throw new ToolRefusal("limit", CANT_CHECK);
+  }
+  const left = (which: keyof Counts, aMinute: number | null | undefined): number =>
+    Math.max(0, Math.min((aMinute ?? Infinity) - (minute[kind]?.[which] ?? 0), (perHour?.[which] ?? Infinity) - (hour[kind]?.[which] ?? 0)));
+  return { established: left("established", perMinute), fresh: left("fresh", perMinuteFresh) };
+}
+
 function heldRefusal(hold: HoldRow): ToolRefusal {
   return new ToolRefusal("held", `Your AI actions are paused since <t:${Math.floor(hold.createdAt.getTime() / 1000)}:R> (${hold.reason}). Only the server owner can lift it.`);
 }
@@ -235,8 +260,9 @@ export async function checkVelocity(ctx: ToolContext, charges: readonly Velocity
 
 /**
  * A whole plan, before its card is stored and again before Approve runs step 1 (design.md §4.3): the guild owner passes;
- * a held requester is refused ("held"); charges that alone pass a per-minute limit, or with the requester's last hour
- * pass an hourly ceiling, are refused ("limit"). Records nothing: each step is still counted by checkVelocity.
+ * a held requester is refused ("held"); charges that alone pass a per-minute limit, bans and kicks of more people than
+ * one card takes, and charges that with the requester's last hour pass an hourly ceiling are refused ("limit"). Records
+ * nothing: each step is still counted by checkVelocity.
  */
 export async function checkPlanVelocity(ctx: ToolContext, charges: readonly VelocityCharge[]): Promise<void> {
   const guildId = ctx.guild.id;
@@ -257,6 +283,9 @@ export async function checkPlanVelocity(ctx: ToolContext, charges: readonly Velo
     const over = overMinute(kind, limits[kind], sums[kind]!);
     if (over) throw new ToolRefusal("limit", `That plan has ${words(kind, over.count)}; one person can do ${over.limit} a minute through ZARU. The server owner can do it.`);
   }
+  // whichever tools they come from, and new accounts too
+  const removed = (["ban", "kick"] as const).reduce((n, kind) => n + part(sums[kind] ?? { established: 0, fresh: 0 }, "total"), 0);
+  if (removed > CARD_BAN_MAX.others) throw new ToolRefusal("limit", `That plan bans or kicks ${removed} people; one card takes ${CARD_BAN_MAX.others}. Ask for ${CARD_BAN_MAX.others} first and for the rest once they are done.`);
   let hour: Sums;
   try {
     hour = await ctx.store.velocity.sum(guildId, requesterId, new Date(Date.now() - HOUR_MS));

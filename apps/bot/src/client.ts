@@ -1,4 +1,4 @@
-import { ActivityType, Client, Collection, GatewayIntentBits, Partials } from "discord.js";
+import { ActivityType, Client, Collection, Events, GatewayIntentBits, Partials } from "discord.js";
 import type { KnoxDb, KnoxPool } from "@knox/db";
 import type { KnoxCommand, KnoxModule } from "./types.js";
 import { GuildConfigCache } from "./config/guild-cache.js";
@@ -58,6 +58,16 @@ export function sweepStaleMaps(maps: SweptMaps, now = Date.now()) {
   for (const [key, brain] of maps.serverBrain) if (now - brain.at > HOUR_MS) maps.serverBrain.delete(key);
 }
 
+/**
+ * Discord sends a server anew after a start, a new session or an outage of it, and what happened before that may be
+ * missing. After a mere resume it sends the missed events instead, so the time stays.
+ */
+export function trackMembersSince(client: Pick<KnoxClient, "on" | "membersSince">): void {
+  const note = (guild: { id: string }) => void client.membersSince.set(guild.id, Date.now());
+  client.on(Events.GuildAvailable, note);
+  client.on(Events.GuildCreate, note);
+}
+
 export class KnoxClient extends Client {
   commands = new Collection<string, KnoxCommand>();
   modules = new Map<string, KnoxModule>();
@@ -73,6 +83,8 @@ export class KnoxClient extends Client {
   afk = new Map<string, Set<string>>();
   /** guild:user keys the join gate decided to turn away, so the welcome and invite credit are skipped */
   gatedJoins = new Set<string>();
+  /** since when ZARU has had this server's events without a gap: every join after it is in the member cache (see trackMembersSince) */
+  membersSince = new Map<string, number>();
   /** recent join times per guild, for raid detection */
   joinTimes = new Map<string, number[]>();
   /** sticky notes per channel (lib/engagement.ts), loaded once at start */

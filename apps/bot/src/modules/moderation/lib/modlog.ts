@@ -1,5 +1,6 @@
 import {
   EmbedBuilder,
+  escapeMarkdown,
   type Guild,
   type GuildMember,
   type User,
@@ -26,14 +27,10 @@ export async function sendModLog(
     reason: string;
     durationMs?: number | null;
     color?: number;
+    /** one more line about how it went (DM_NOT_DELIVERED) */
+    note?: string;
   },
 ) {
-  const channelId = settings?.logChannelId;
-  if (!channelId) return;
-
-  const channel = await guild.channels.fetch(channelId).catch(() => null);
-  if (!channel || !channel.isTextBased() || channel.isDMBased()) return;
-
   const embed = new EmbedBuilder()
     .setColor(input.color ?? 0xe8ff47)
     .setTitle(input.title)
@@ -61,8 +58,43 @@ export async function sendModLog(
       inline: true,
     });
   }
+  if (input.note) embed.addFields({ name: "Note", value: input.note.slice(0, 1000) });
 
+  await postCase(guild, settings, embed);
+}
+
+async function postCase(guild: Guild, settings: GuildSettings | null, embed: EmbedBuilder): Promise<void> {
+  const channelId = settings?.logChannelId;
+  if (!channelId) return;
+  const channel = await guild.channels.fetch(channelId).catch(() => null);
+  if (!channel || !channel.isTextBased() || channel.isDMBased()) return;
   await channel.send({ embeds: [embed] }).catch((err: unknown) => logger.debug({ err, guildId: guild.id, channelId }, "mod log post failed"));
+}
+
+const MASS_LOG_PEOPLE = 40;
+
+/** one post for a step on many members: who, by whom and why, and the first 40 of them. Never throws, like sendModLog */
+export async function sendMassModLog(
+  guild: Guild,
+  settings: GuildSettings | null,
+  input: { title: string; cases: { from: number; to: number } | null; people: readonly { id: string; name: string }[]; moderator: User; reason: string; durationMs?: number | null; color?: number },
+) {
+  const { cases, people } = input;
+  const shown = people.slice(0, MASS_LOG_PEOPLE).map(({ id, name }) => `${escapeMarkdown(name.replace(/\s+/g, " ").slice(0, 32))} (\`${id}\`)`);
+  if (people.length > shown.length) shown.push(`and ${people.length - shown.length} more`);
+  const embed = new EmbedBuilder()
+    .setColor(input.color ?? 0xe8ff47)
+    .setTitle(input.title)
+    .setDescription(shown.join("\n").slice(0, 4000) || null)
+    .addFields(
+      { name: "Cases", value: !cases ? "none" : cases.from === cases.to ? `#${cases.from}` : `#${cases.from} to #${cases.to}`, inline: true },
+      { name: "Members", value: String(people.length), inline: true },
+      { name: "Moderator", value: `${input.moderator.tag} (\`${input.moderator.id}\`)`, inline: false },
+      { name: "Reason", value: (input.reason || "No reason provided").slice(0, 1000) },
+    )
+    .setTimestamp(new Date());
+  if (input.durationMs) embed.addFields({ name: "Duration", value: formatDuration(input.durationMs), inline: true });
+  await postCase(guild, settings, embed);
 }
 
 /** a one-line entry in the log channel for actions that have no case (purge, lock, slowmode, lifted bans) */
@@ -80,12 +112,18 @@ export async function logLine(
   });
 }
 
-/** tells the member what happened, by DM, best effort (send it before a kick or ban: afterwards the DM can't open) */
-export async function notifyTarget(user: User, guild: Guild, what: string, reason: string, durationMs?: number | null) {
+/** the note on a case's post when the member's DMs are closed */
+export const DM_NOT_DELIVERED = "DM not delivered";
+
+/** tells the member what happened, by DM, best effort (send it before a kick or ban: afterwards the DM can't open). False when it didn't arrive */
+export async function notifyTarget(user: User, guild: Guild, what: string, reason: string, durationMs?: number | null): Promise<boolean> {
   const when = durationMs ? ` for **${formatDuration(durationMs)}**` : "";
-  await user
+  return user
     .send({ content: `**${guild.name}:** you were ${what}${when}.\nReason: ${(reason || "No reason provided").slice(0, 500)}`, allowedMentions: { parse: [] } })
-    .catch(() => undefined);
+    .then(
+      () => true,
+      () => false,
+    );
 }
 
 /** a protected role cannot be kicked, banned, muted, or disconnected by ZARU */

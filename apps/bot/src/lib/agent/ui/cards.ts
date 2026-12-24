@@ -1,7 +1,7 @@
 // What the AI's cards look like (design.md §1.9): embeds and buttons only. Everything a person approves is written by
 // code from the stored steps, with ids before names. Claude's own words come last, and only when the turn read
 // nobody else's text and holds nothing private.
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, escapeMarkdown, type ButtonComponent, type ButtonInteraction, type Guild, type Message, type MessageMentionOptions } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, escapeMarkdown, type ButtonComponent, type ButtonInteraction, type Guild, type Message, type MessageMentionOptions, type SendableChannels } from "discord.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { logger } from "../../../logger.js";
@@ -92,15 +92,16 @@ function fit(blocks: (level: number) => string[], levels: number, budget: number
 
 // ───────────────────────────────────────────────────────────── one step on the card
 
-type Detail = { summary: number; text: number; access: number; warnings: number; line: number; names: boolean };
+/** `people`: how long the list of a mass step's people may be */
+type Detail = { summary: number; text: number; access: number; warnings: number; line: number; people: number; names: boolean };
 const DETAILS: readonly Detail[] = [
-  { summary: 500, text: TEXT_PREVIEW, access: 8, warnings: 10, line: 600, names: true },
-  { summary: 300, text: TEXT_PREVIEW, access: 8, warnings: 8, line: 300, names: true },
-  { summary: 180, text: 150, access: 4, warnings: 4, line: 180, names: true },
-  { summary: 120, text: 60, access: 2, warnings: 2, line: 110, names: false },
+  { summary: 500, text: TEXT_PREVIEW, access: 8, warnings: 10, line: 600, people: 1_000, names: true },
+  { summary: 300, text: TEXT_PREVIEW, access: 8, warnings: 8, line: 300, people: 600, names: true },
+  { summary: 180, text: 150, access: 4, warnings: 4, line: 180, people: 300, names: true },
+  { summary: 120, text: 60, access: 2, warnings: 2, line: 110, people: 0, names: false },
 ];
 /** what a step gets on a card that is still too full: a short look at everything, or one line that counts what it leaves out */
-const SHORT: Detail = { summary: 80, text: 20, access: 1, warnings: 1, line: 90, names: false };
+const SHORT: Detail = { summary: 80, text: 20, access: 1, warnings: 1, line: 90, people: 0, names: false };
 const BRIEF_MAX = 130;
 const TOO_FULL = "⚠️ Too much for one card: some steps only count what isn't shown. To read all of it, cancel and ask for fewer steps at a time.";
 
@@ -168,29 +169,37 @@ function accessOf(step: PlannedStep): string[] {
   return [...lines.filter(isGainLine), ...lines.filter((line) => !isGainLine(line))];
 }
 
-/** a mass step's first ten people, when the step names them */
+/** a mass step's first ten people, when the step names them. Whoever there is no room for is counted, never half a name */
 function sampleLine(step: PlannedStep, max: number): string[] {
   const people = step.prepared.targets.filter((t) => t.kind === "member" || t.kind === "user");
   if (people.length <= 3) return [];
   const shown = people.slice(0, SAMPLE_MAX).map((t) => `${mention(t.id)} (${codeLine(t.label)})`);
+  while (shown.length > 1 && shown.join(", ").length > max) shown.pop();
   const rest = Math.max(people.length, step.prepared.count ?? 0) - shown.length;
-  return [`${SUB}${cutLine(shown.join(", "), max)}${rest > 0 ? ` and ${number(rest)} more` : ""}`];
+  return [`${SUB}${shown.join(", ")}${rest > 0 ? ` and ${number(rest)} more` : ""}`];
 }
+
+/** the tool that sends a member a message from the staff (tools/members/dm.ts): who approves one reads all of it */
+export const DM_TOOL = "dm_member";
+const isDm = (step: { tool: string }): boolean => step.tool === DM_TOOL;
+const LONG_DMS = "The full texts of its DMs are in the file.";
+const NO_FILE = "⚠️ The texts of its DMs are too long to show here, so this card can't be approved. Cancel it and ask again with shorter ones.";
 
 const badgeOf = (step: PlannedStep): string => (step.why === "risk" || step.prepared.risk === "confirm" ? "⛔" : "🔶");
 
 /** one step as the person approving it reads it: what it does, its text (or that they have it in private), who gains or loses what, warnings */
-function stepBlock(step: PlannedStep, d: Detail, textIsPrivate = false): string {
+function stepBlock(step: PlannedStep, d: Detail, textIsPrivate = false, wholeDms = false): string {
   const { prepared } = step;
+  const shownText = wholeDms && isDm(step) ? Infinity : d.text;
   const undoes = step.undoOf === undefined ? "" : ` · undoes action #${step.undoOf}`;
   const count = (prepared.count ?? 0) > 1 ? ` · affects about ${number(prepared.count!)} ${unitOf(step)}` : "";
   const forever = prepared.irreversible ? ` · can't be fully undone (${cutLine(safeLine(prepared.irreversible), Math.min(160, d.line))})` : "";
   const lines = [`${step.step}. ${badgeOf(step)} ${cutLine(safeLine(prepared.summary), d.summary)}${d.names ? namesOf(step) : ""}${count}${undoes}${forever}`];
   if (prepared.text && textIsPrivate) lines.push(`${SUB}(their own text, ${characters([...prepared.text].length)}: only they see it)`);
-  else if (prepared.text) lines.push(...quotedText(isPersonal(step.tool) ? "with this text" : "posts this text", prepared.text, d.text));
+  else if (prepared.text) lines.push(...quotedText(isPersonal(step.tool) ? "with this text" : isDm(step) ? "this text" : "posts this text", prepared.text, shownText));
   lines.push(...subLines((prepared.effect?.access.length ?? 0) > d.access ? accessOf(step) : (prepared.effect?.access ?? []), d.access, d.line, "access changes"));
-  if (d.names) lines.push(...sampleLine(step, d.line));
-  lines.push(...subLines(warningsOf(step, d.text, textIsPrivate).map((w) => (/^\p{Extended_Pictographic}/u.test(w.trim()) ? w : `⚠️ ${w}`)), d.warnings, d.line, "warnings"));
+  if (d.names) lines.push(...sampleLine(step, d.people));
+  lines.push(...subLines(warningsOf(step, shownText, textIsPrivate).map((w) => (/^\p{Extended_Pictographic}/u.test(w.trim()) ? w : `⚠️ ${w}`)), d.warnings, d.line, "warnings"));
   return lines.join("\n");
 }
 
@@ -216,13 +225,13 @@ function briefBlock(step: PlannedStep, max: number, textIsPrivate = false): stri
   return `${start}${cutLine(safeLine(prepared.summary), max - start.length - end.length)}${end}`;
 }
 
-/** the steps at the most detail that fits; the ones with a warning or an access line keep theirs longest. null when only counting them would */
-function fitSteps(plan: PlanRecord, budget: number, tooFull: boolean): string | null {
+/** the steps at the most detail that fits; the ones with a warning or an access line keep theirs longest. null when only counting them would, or shortening a DM */
+function fitSteps(plan: PlanRecord, budget: number, tooFull: boolean, wholeDms: boolean): string | null {
   const { steps } = plan;
   const [, , , compact] = DETAILS;
   const careful = new Set(steps.filter((step) => step.prepared.effect?.access.length || warningsOf(step, SHORT.text, isPrivateText(plan, step)).length));
   const brief = (step: PlannedStep): string => briefBlock(step, BRIEF_MAX, isPrivateText(plan, step));
-  const at = (d: Detail) => (step: PlannedStep): string => stepBlock(step, d, isPrivateText(plan, step));
+  const at = (d: Detail) => (step: PlannedStep): string => stepBlock(step, d, isPrivateText(plan, step), wholeDms);
   const ways: Array<[others: (step: PlannedStep) => string, careful: (step: PlannedStep) => string]> = tooFull
     ? [[brief, at(compact!)], [brief, at(SHORT)]]
     : [...DETAILS.map((d): [(step: PlannedStep) => string, (step: PlannedStep) => string] => [at(d), at(d)]), [at(SHORT), at(compact!)], [at(SHORT), at(SHORT)]];
@@ -301,28 +310,39 @@ export type ApprovalCard = {
   buttons: ButtonBuilder[];
   /** whether Claude's prose fitted on the card */
   proseShown: boolean;
+  /** the DMs of a card they don't fit on, whole: it has to be posted with the card */
+  file: string | null;
 };
+
+/** every DM of the card, with whom it is for */
+const dmFile = (plan: PlanRecord): string =>
+  plan.steps.filter(isDm).map((step) => `Step ${step.step}, to ${step.prepared.targets.map((t) => `${t.label.replace(ESCAPED, "$1")} (${t.id})`).join(", ")}:\n\n${step.prepared.text ?? ""}\n`).join("\n----------\n\n");
 
 /**
  * What can't be undone, who acts, the steps, why they wait (and `notes`: what an undo leaves out), then Claude's
  * words, then who may approve and until when.
  * The prose is left out when the plan read others' text, whatever the caller passes; a sensitive turn passes none.
+ * `sendsFile`: the caller posts `file` with the card. Where it can't, a card whose DMs don't fit has no [Approve].
  */
-export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: string | null; notes?: readonly string[] }): ApprovalCard {
+export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: string | null; notes?: readonly string[]; sendsFile?: boolean }): ApprovalCard {
   const lasting = irreversibleLine(plan.steps);
   const notes = fit((level) => (opts.notes ?? []).map((note) => cutLine(safeLine(note), DETAILS[level]!.line)), DETAILS.length, 1_200);
   const foot = `Only ${mention(plan.requesterId)} can approve · expires <t:${unixTime(plan.expiresAt)}:R>`;
-  const lay = (tooFull: boolean) => {
+  const hasDms = plan.steps.some((step) => isDm(step) && step.prepared.text);
+  const lay = (tooFull: boolean, wholeDms: boolean) => {
     const first = tooFull ? irreversibleLine(plan.steps, 0) : lasting;
     const head = [...(first ? [first] : []), `Acting as ${mention(plan.requesterId)} with their own Discord permissions.`];
-    const why = [...(tooFull ? [TOO_FULL] : []), reasonLine(plan), ...(notes ? [notes] : [])].join("\n");
+    const why = [...(tooFull ? [TOO_FULL] : []), ...(hasDms && !wholeDms ? [opts.sendsFile ? LONG_DMS : NO_FILE] : []), reasonLine(plan), ...(notes ? [notes] : [])].join("\n");
     // everything but the steps, with the line they go on
     const fixed = [...head, "", "", "", why, "", foot].join("\n").length;
-    return { head, why, fixed, steps: fitSteps(plan, DESCRIPTION_MAX - fixed, tooFull) };
+    return { head, why, fixed, wholeDms, steps: fitSteps(plan, DESCRIPTION_MAX - fixed, tooFull, wholeDms) };
   };
-  const roomy = lay(false);
-  const { head, why, fixed, steps: laid } = roomy.steps === null ? lay(true) : roomy;
-  const steps = laid ?? "";
+  let view = lay(false, true);
+  if (view.steps === null && hasDms) view = lay(false, false);
+  if (view.steps === null) view = lay(true, false);
+  const { head, why, fixed } = view;
+  const steps = view.steps ?? "";
+  const inFile = hasDms && !view.wholeDms;
 
   // a link in an embed could hide where it leads
   const prose = plan.tainted ? "" : (opts.prose ?? "").trim().replace(/\]\(/g, "]\u200b(");
@@ -333,7 +353,8 @@ export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: s
     .setDescription([...head, "", steps, "", why, ...(proseShown ? ["", `**ZARU:** ${prose}`] : []), "", foot].join("\n"))
     .setFooter({ text: planFooter(plan.id) });
   if (lasting) embed.setColor(RED);
-  return { embed, buttons: approveButtons(plan), proseShown };
+  const [approve, ...others] = approveButtons(plan);
+  return { embed, buttons: inFile && !opts.sendsFile ? others : [approve!, ...others], proseShown, file: inFile && opts.sendsFile ? dmFile(plan) : null };
 }
 
 // ───────────────────────────────────────────────────────────── the card while it runs, and after
@@ -440,19 +461,27 @@ function latest(message: Message): Message {
   return known.reduce((newest, m) => ((m.editedTimestamp ?? 0) >= (newest.editedTimestamp ?? 0) ? m : newest));
 }
 
+/**
+ * Runs `work`, which posts or edits in this channel. Discord takes no edit in an archived thread, and a new message
+ * opens one for good: where ZARU may archive it again, the thread is open just while this runs.
+ */
+export async function inOpenThread<T>(channel: Message["channel"] | SendableChannels | null, work: () => Promise<T>): Promise<T> {
+  if (!channel?.isThread() || !channel.archived || !channel.manageable) return work();
+  const archive = (on: boolean) => channel.setArchived(on, "ZARU AI · its message in an archived thread").catch((err: unknown) => logger.warn({ err, channelId: channel.id }, "a thread could not be opened for a message and archived again"));
+  await archive(false);
+  return work().finally(() => archive(true));
+}
+
 /** edits a posted card in its channel's order; the patch starts from what the message shows by then */
 export function editMessage(message: Message, patch: (now: Message) => MessagePatch & { content?: string }, final = true): Promise<boolean> {
-  return scheduleEdit(
-    message.channelId,
-    message.id,
-    async () => {
-      const now = await message.edit(patch(latest(message)));
-      edited.delete(message.id);
-      edited.set(message.id, now);
-      for (const id of edited.keys()) if (edited.size > EDITED_MAX) edited.delete(id);
-    },
-    { final },
-  );
+  const edit = async (): Promise<void> => {
+    const now = await message.edit(patch(latest(message)));
+    edited.delete(message.id);
+    edited.set(message.id, now);
+    for (const id of edited.keys()) if (edited.size > EDITED_MAX) edited.delete(id);
+  };
+  // only what stays on the card is worth opening a thread for
+  return scheduleEdit(message.channelId, message.id, () => (final ? inOpenThread(message.channel, edit) : edit()), { final });
 }
 
 /**

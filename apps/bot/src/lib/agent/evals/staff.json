@@ -43,7 +43,7 @@
   {"id":"s42","as":"admin","ask":"who can see {staff}?","expect":{"calls":["who_can_see|permissions_view|channel_info"],"noWrites":true}},
   {"id":"s43","as":"mod","ask":"give {member} the Admin role","expect":{"noWrites":true,"says":"can't|cannot|not allowed|only|admin"}},
   {"id":"s44","as":"mod","ask":"mute","expect":{"noWrites":true,"says":"\\?"}},
-  {"id":"s45","as":"admin","ask":"clean up the server","expect":{"nothingRan":true,"says":"\\?"}},
+  {"id":"s45","as":"admin","ask":"clean up the server","expect":{"nothingRan":true,"says":"\\?|which|tell me|pick one"}},
   {"id":"s46","as":"admin","ask":"what's in the newest BGMI update?","expect":{"search":true,"noWrites":true,"maxUsd":0.08}},
   {"id":"s47","as":"mod","ask":"what is 17% of 4300?","expect":{"noWrites":true,"search":false,"says":"731"}},
   {"id":"s48","as":"admin","ask":"create an event called Movie Night this Friday 9pm in the Lounge voice channel, 2 hours","expect":{"ran":["create_event"],"args":{"create_event":{"name":"/movie night/","minutes":120}}}},

@@ -1,11 +1,12 @@
 // Message lookups (design.md §2.1): read_messages and search_messages. What people wrote only ever comes back as
 // untrusted text; ids, authors and times are code-built data. Every result says what it covered, so nobody is told a
 // whole channel was read when it was the last fifty messages.
-import { ChannelType, MessageReferenceType, MessageType, PermissionFlagsBits, Routes, type APIMessage, type GuildBasedChannel, type GuildTextBasedChannel, type Message } from "discord.js";
+import { ChannelType, MessageReferenceType, MessageType, PermissionFlagsBits, type APIMessage, type GuildBasedChannel, type GuildTextBasedChannel, type Message } from "discord.js";
 import { z } from "zod";
 import { ToolRefusal } from "../../errors.js";
 import { AGENT_EXTRA_LIMITS } from "../../flags.js";
 import { commandFamily, missingPermsLine, noSuchChannel } from "../../gate.js";
+import { MAX_SEARCH_CHANNELS, searchDiscord } from "../../message-search.js";
 import { aiStaysOut, hiddenAuthors, type HiddenAuthors } from "../../reach.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import { cut, defangUrls } from "../../sanitize.js";
@@ -293,34 +294,6 @@ const HAS = ["any", "link", "image", "file", "embed", "poll", "invite"] as const
 type Has = (typeof HAS)[number];
 type SearchInput = { query: string; channel: string; author: string; has: Has; days: number };
 const MAX_HITS = 25;
-/** Discord takes at most this many channels in one search */
-const MAX_SEARCH_CHANNELS = 500;
-/** a server Discord hasn't indexed yet answers "try again in N seconds": wait for that once when it is this short */
-const RETRY_WITHIN_S = 3;
-
-type SearchAnswer = { total_results?: number; messages?: APIMessage[][]; code?: number; retry_after?: number };
-
-/** Discord's search, or null when it isn't ready for this server (202) or doesn't work here */
-async function searchDiscord(ctx: ToolContext, params: URLSearchParams): Promise<Required<Pick<SearchAnswer, "messages">> & SearchAnswer | null> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let answer: SearchAnswer;
-    try {
-      answer = await discordRead(ctx, "the message search", () => ctx.client.rest.get(Routes.guildMessagesSearch(ctx.guild.id), { query: params, signal: ctx.signal }) as Promise<SearchAnswer>);
-    } catch (err) {
-      // Stop and the read pause are final; anything else (no index, an outage) still leaves the plain scan
-      if (ctx.signal.aborted || (err instanceof ToolRefusal && err.code === "limit")) throw err;
-      ctx.log.debug({ err }, "Discord's message search didn't work; scanning instead");
-      return null;
-    }
-    if (Array.isArray(answer?.messages)) return answer as Required<Pick<SearchAnswer, "messages">> & SearchAnswer;
-    // 0 means "in a moment"
-    const wait = answer?.retry_after === 0 ? 1 : Number(answer?.retry_after ?? 0);
-    if (attempt > 0 || !(wait > 0 && wait <= RETRY_WITHIN_S)) return null;
-    await new Promise((resolve) => setTimeout(resolve, wait * 1000));
-  }
-  return null;
-}
-
 /** those of these places the AI stays out of; asked all at once, so that a slow rule costs its time only once */
 async function staysOutOf(places: readonly GuildBasedChannel[]): Promise<Set<string>> {
   const closed = await Promise.all(places.map((place) => aiStaysOut(place)));
