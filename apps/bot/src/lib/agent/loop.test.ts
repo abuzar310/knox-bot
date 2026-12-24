@@ -575,6 +575,15 @@ describe("the approval card", () => {
     expect(result.plan!.steps.map((s) => [s.step, s.tool, s.why])).toEqual([[1, "fake_drop", "risk"], [2, "fake_poke", "after_queued"]]);
   });
 
+  it("leaves out giving someone a role whose powers an earlier step on the card changes", async () => {
+    const role = (id: string) => ({ kind: "role" as const, id, label: "r" });
+    const powers = { ...confirmTool({ targets: [role("1")], effect: stepEffect({ lowers: true }) }), name: "fake_powers" };
+    const give = (id: string) => poke({ targets: [{ kind: "member", id: "9", label: "m" }, role(id)] }, { name: `fake_give_${id}` });
+    const { result, claude } = await turn([calls(toolUse("fake_powers", { id: "a" }), toolUse("fake_give_1", { id: "b" }), toolUse("fake_give_2", { id: "c" })), says("ok")], { tools: [powers, give("1"), give("2")] });
+    expect(result.plan!.steps.map((s) => s.tool)).toEqual(["fake_powers", "fake_give_2"]);
+    expect(toolResults(claude.requests[1]!)[1]).toMatchObject({ failed: true, text: expect.stringContaining("approve the card first and then ask for this again") });
+  });
+
   it("queues the writes of a turn that read someone's words, and says whose", async () => {
     const { result, claude } = await turn([calls(toolUse("look", { q: "a" })), calls(toolUse("fake_poke", { id: "a" })), says("ok")], { tools: [lookup(untrustedMessage()), poke()] });
     expect(toolResults(claude.requests[1]!)[0]!.text).toContain('<untrusted n="n0nce" source="message"');

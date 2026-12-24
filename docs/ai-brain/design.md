@@ -183,7 +183,7 @@ Each Discord turn is a **fresh API conversation**: two system blocks and one use
 
 **The user message** holds these blocks, in order:
 1. **`<notes>`** (facts, never instructions; the prompts say so):
-   - the asker's own remembered facts (≤ 10). Rows saved by a turn that had read others' text (`originTainted`) go into an `<untrusted source="memory">` block instead, which taints agent turns;
+   - the asker's own remembered facts (≤ 10). Rows saved by a turn that had read others' text (`originTainted`) go into an `<untrusted source="memory">` block in answers, and are left out of agent turns: one would taint every turn of that person for as long as it is kept. `my_memory` lists them;
    - **staff turns only:** the guild owner's lessons (`features.staffLessons`, ≤ 20; written only by the owner through today's teaching rule in `run.ts`, so they don't taint). Where members can read the reply they are marked "staff only", and the prompt keeps them out of the answer.
    - Server facts are **not** preloaded. `server_faq` serves them on demand: members get public facts only, and facts written by anyone other than the guild owner or the asker come back untrusted.
 2. **Images:** the asker's attachments (≤ 5 staff, ≤ 3 members) and the images of the message they replied to.
@@ -192,7 +192,8 @@ Each Discord turn is a **fresh API conversation**: two system blocks and one use
    - **In agent mode any image taints the turn**, the asker's own included: a screenshot carries other people's text.
 3. **`<request from="<@id>">…</request>`**: the asker's words, ≤ 4,000 chars, as they typed them (12² stays 12²), without unseen characters. Only when the cleaned text holds one of ZARU's own tags is that text used instead. URLs here stay intact, so a link the asker pasted can be fetched.
 4. **`<conversation>`**: the reply chain, walking `message.reference` up to 6 hops.
-   - The asker's own messages go in as text.
+   - The asker's own messages go in as text, with "[picture]" or "[file]" for what was attached. When the reply is to ZARU's answer to one of them, a member's turn gets that message's pictures again; a staff turn doesn't, because a picture taints.
+   - A ZARU answer that replies to nothing (a command's, or a further part of a long one) is preceded by what that turn's asker had asked (`ai_turns.question`), when it is the same person.
    - A ZARU answer (found through `ai_turn_messages` → `ai_turns`) is trusted only when its turn was an **agent** turn of **this same asker** that finished **untainted**.
    - Anything else (someone else's message, a ZARU answer to another person, an answer-mode, tainted or still-running turn, a ZARU card or log) becomes `<untrusted source="reply_chain">` or `<untrusted source="zaru_answer">` and taints. This is what stops a member from making ZARU say something in `/ask` that a mod then approves with a reply.
 5. **`<untrusted source="replied_message" author_id=… message_id=…>`**: the text of the message the asker replied to, when someone else wrote it. This taints.
@@ -966,7 +967,7 @@ export type MemoryRow = {
   authorId: string;
   /** server facts: who may be told (answer mode reads "public" only); ignored for self memories, which only their subject's turns see */
   audience: MemoryAudience;
-  /** saved by a turn that had read others' text: always shown as untrusted, and taints agent turns */
+  /** saved by a turn that had read others' text: shown as untrusted in answers, left out of agent turns */
   originTainted: boolean;
   sourceMessageId: string | null;
   createdAt: Date;
@@ -2174,12 +2175,14 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 - Input: `name` s · `kind` e(text|voice|category|announcement|forum|stage) · `category` s · `private_to_role` s · `topic` s.
 - Undo: delete it if still empty and unchanged (delete-created).
 - Executor: **LEGACY create_channel / create_category**. `creates` is registered so later queued steps can refer to it. Velocity `channel`.
+- A category an earlier step of the same request made can be filled in that request also when it is private to a role the asker doesn't have; it gives them no more than `private_to_role` does.
 
 **`edit_channel`** · mod (admin for every setting except topic and slowmode) · ManageChannels in the channel · low (nsfw off: confirm) · slowmode · none · strict
 > Change one setting of a channel: name, topic, slowmode_seconds, nsfw (true/false), user_limit, bitrate_kbps, voice_region, position (top, bottom or a number) or category (move it into another category). Mods may change topic and slowmode; the rest needs an admin. Turning age restriction off goes on the approval card.
 - Input: `channel` s · `setting` e(name|topic|slowmode_seconds|nsfw|user_limit|bitrate_kbps|voice_region|position|category) · `value` s.
 - Undo: field (drift).
 - `category` may name one that an earlier step on the same card creates.
+- Discord takes about two new names or topics per channel in 10 minutes and discord.js would wait for the next slot, so ZARU counts its own (the Undo too) and refuses the third at once with the time (`limit`).
 - Executor: **LEGACY rename_channel / set_topic / set_slowmode / set_nsfw / set_user_limit / set_bitrate / set_voice_region / set_channel_position / move_channel**.
 
 **`delete_channel`** · admin · ManageChannels · confirm · — · none · strict
@@ -2237,10 +2240,11 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 - Executor: **LEGACY edit_role**, plus **LEGACY move_role** for moves. Confirm when renaming to a staff-like name in a server without a staff mapping, or when moving a rank-mapped or protected role.
 
 **`set_role_permissions`** · admin · ManageRoles; role in reach; the asker holds each added permission · low or confirm · — · none · strict
-> Add or remove permissions on a role (permission words). Adding any permission, or taking permissions from a role several members hold, goes on the approval card with who gains or loses what and how many members hold the role; taking permissions from @everyone runs at once.
+> Add or remove permissions on a role (permission words). Adding any permission, or taking permissions from a role several members hold, goes on the approval card with who gains or loses what and how many members hold the role; taking permissions from @everyone runs at once. To make a role with powers for someone, give them the role first (member_role), then add the permissions.
 - Input: `role` s · `add` s[] · `remove` s[].
 - Undo: restore the previous bitfield (full, drift-checked; stored as a decimal string).
 - Executor: NEW. `accessDiff({kind: "role_permissions"})` decides the effect (a gain lowers or grants; a loss raises for @everyone and touches every holder otherwise) and gives the lines, including the holder count (RA2). Velocity `grant` when a dangerous permission is added.
+- Giving that same role to someone, or taking it, can't follow on the same card: who gets what would be judged against the role as it was. The loop refuses that step and says to ask for it after the card. The other order (give the role first, then the powers) takes one tap.
 
 **`delete_role`** · admin · ManageRoles · confirm · — · none · strict
 > Delete a role. Goes on the approval card. Staff roles (mapped to ZARU ranks) and protected roles can only be deleted by the server owner. Undo can't bring a deleted role back yet.

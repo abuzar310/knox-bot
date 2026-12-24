@@ -107,6 +107,9 @@ function pendingPings(ctx: ToolContext, text: string): string[] {
   return [...(everywhere && /@(everyone|here)\b/.test(text) ? ["This may ping @everyone or @here."] : []), ...roles.map((id) => `This may ping <@&${id}>.`)];
 }
 
+/** others' links reach Claude broken (example[.]org), so words of theirs that are posted again would carry a dead link */
+const brokenLink = (text: string): string[] => (text.includes("[.]") ? ["A link in this text is written broken ([.]), so nobody can open it. Paste the link yourself if it should work."] : []);
+
 type Post = { tool: string; what: string; channelId: string | null; body: Omit<MessageCreateOptions, "allowedMentions">; text: string; fidelity: "full" | "partial"; notes?: readonly string[] };
 
 /** sends one message as ZARU and returns the outcome every posting tool shares: the link, the created id and the Undo */
@@ -183,7 +186,7 @@ export const sendMessage: AgentTool<SendMessageInput, SendMessagePlan> = {
       risk: "low",
       targets: [target],
       text,
-      warnings: [...warnings, ...notes],
+      warnings: [...warnings, ...notes, ...brokenLink(text)],
       effect: stepEffect({}),
     };
   },
@@ -310,6 +313,7 @@ export const sendEmbed: AgentTool<SendEmbedInput, SendEmbedPlan> = {
       risk: "low",
       targets: [place.target],
       text: [shown, image ?? ""].filter(Boolean).join("\n"),
+      warnings: brokenLink(shown),
       effect: stepEffect({}),
     };
   },

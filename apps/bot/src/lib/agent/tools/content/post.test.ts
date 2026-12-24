@@ -53,6 +53,10 @@ describe("send_message", () => {
     const admin = await perform(w, "send_message", w.members.admin, message({ text }));
     expect(w.discord.postsIn(w.channels.general.id)[1].allowed_mentions).toMatchObject({ parse: ["users", "everyone"], roles: [closed.id, open.id] });
     expect(admin.prepared.warnings).toContain("This pings @everyone or @here.");
+    // a member's link reaches Claude broken: whoever approves the post is told
+    const repost = (text: string) => step(w, "send_message", w.members.mod, message({ text }));
+    expect((await repost("Sign up: forms[.]example[.]org/x")).warnings).toEqual([expect.stringContaining("written broken")]);
+    expect((await repost("Sign up: https://forms.example.org/x")).warnings).toEqual([]);
   });
 
   it("refuses scam links and blocked words", async () => {

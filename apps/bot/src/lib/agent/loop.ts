@@ -215,6 +215,14 @@ export async function runTurn(spec: TurnSpec, deps: { request?: typeof claudeToo
   return turn.run();
 }
 
+/** `earlier` changes the powers of a role that `later` gives to a person or takes from one: by the time that runs, its card would no longer be true */
+function changesPowersOf(earlier: Prepared, later: Prepared): boolean {
+  if (!earlier.effect?.lowers && !earlier.effect?.grants) return false;
+  const onPerson = (step: Prepared) => step.targets.some((target) => target.kind === "member" || target.kind === "user");
+  if (onPerson(earlier) || !onPerson(later)) return false;
+  return later.targets.some((target) => target.kind === "role" && earlier.targets.some((changed) => changed.kind === "role" && changed.id === target.id));
+}
+
 class Turn {
   private readonly base: TurnSpec["base"];
   private readonly mode: AgentMode;
@@ -813,6 +821,8 @@ class Turn {
       ctx.log.error({ tool: tool.name, problems: lossy.slice(0, 5) }, "agent step can't be stored on a card");
       return [`${tool.name} failed on my side, so it isn't on the card. Tell the asker it didn't work.`, true];
     }
+    const sooner = this.queued.find((earlier) => changesPowersOf(earlier.prepared, prepared));
+    if (sooner) return [`Not on the card: step ${sooner.step} changes what that role may do, so who gets or loses it has to be judged after that. Tell the asker to approve the card first and then ask for this again.`, true];
     const step = this.queued.length + 1;
     this.queued.push({ step, tool: tool.name, rawInput, prepared, why });
     // later steps of this plan may name what this one will create
