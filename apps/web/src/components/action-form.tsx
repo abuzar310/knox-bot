@@ -40,6 +40,8 @@ export function ActionForm({
   // alone); `action` stays so the form still posts before the page's script has loaded.
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // a double click would run the save twice, and the "add" forms would add the same thing twice
+    if (pending) return;
     const formData = new FormData(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter);
     startTransition(() => formAction(formData));
   }

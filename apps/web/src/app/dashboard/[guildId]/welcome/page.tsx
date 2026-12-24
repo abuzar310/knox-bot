@@ -6,6 +6,7 @@ import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
 import { getUserGuilds } from "@/app/dashboard/_lib/discord";
 import { ActionForm } from "@/components/action-form";
+import { SavedSelect } from "@/components/saved-select";
 
 export default async function WelcomePage({ params }: { params: Promise<{ guildId: string }> }) {
   const { guildId } = await params;
@@ -49,10 +50,10 @@ export default async function WelcomePage({ params }: { params: Promise<{ guildI
         </label>
         <label>
           Avatar side
-          <select name="welcomeAvatarSide" defaultValue={community.welcomeAvatarSide}>
+          <SavedSelect name="welcomeAvatarSide" defaultValue={community.welcomeAvatarSide}>
             <option value="left">Left</option>
             <option value="right">Right</option>
-          </select>
+          </SavedSelect>
         </label>
         <label>
           Photo darkness (0–80)
