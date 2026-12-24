@@ -415,3 +415,29 @@ describe("the asker's cards that didn't run", () => {
     expect((await build("done?", { now: new Date(), member: w.members.mod2 })).header).not.toContain("ban_user");
   });
 });
+
+describe("a database that doesn't answer", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each([["staff", false], ["a member", true]] as const)("costs seconds, and what it would have told is left out (%s)", async (_who, answerMode) => {
+    const never: any = Object.assign(new Promise(() => undefined), { from: () => never, where: () => never });
+    vi.spyOn(w.client.db, "select").mockReturnValue(never);
+    const reads = [vi.spyOn(w.store.actions, "recent"), vi.spyOn(w.store.plans, "recent"), vi.spyOn(w.store.memories, "list"), vi.spyOn(w.store.turns, "recent"), vi.spyOn(w.store.turns, "byMessage")];
+    for (const read of reads) read.mockReturnValue(never);
+    const to = await post({ authorId: w.discord.botId, content: "It opens at ten." });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const built = build("and when does it close?", { answerMode, to });
+    for (let s = 0; s < 16; s++) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const { all, header, tainted } = await built;
+    expect(all).toContain("and when does it close?");
+    // nobody knows whose answer that was, so it counts as other people's words
+    expect(tainted).toBe(true);
+    if (!answerMode) expect(header).toContain("could not be read just now");
+  });
+});

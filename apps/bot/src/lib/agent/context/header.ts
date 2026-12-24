@@ -14,6 +14,7 @@ import { MODERATION_POWERS, audienceCovers, nonStaffCanView } from "../gate.js";
 import { canView, channelKind } from "../resolve.js";
 import { oneLine, quoted as inQuotes } from "../sanitize.js";
 import type { ActionRow, AgentStore, Asker, PlanRecord, TurnEntry } from "../types.js";
+import { soon } from "./soon.js";
 
 const MAX_CHANNELS = 60;
 const MAX_ACTIONS = 8;
@@ -67,8 +68,8 @@ const quoted = (name: string): string => inQuotes(oneLine(name, 100));
 async function memberNamedPlaces(client: KnoxClient, guildId: string, settings: GuildSettings): Promise<(channel: GuildBasedChannel) => boolean> {
   const made = new Set<string>();
   const [rooms, open] = await Promise.allSettled([
-    client.db.select().from(tempVoiceChannels).where(eq(tempVoiceChannels.guildId, guildId)),
-    client.db.select().from(tickets).where(and(eq(tickets.guildId, guildId), eq(tickets.open, true))),
+    soon(client.db.select().from(tempVoiceChannels).where(eq(tempVoiceChannels.guildId, guildId))),
+    soon(client.db.select().from(tickets).where(and(eq(tickets.guildId, guildId), eq(tickets.open, true)))),
   ]);
   if (rooms.status === "fulfilled") for (const row of rooms.value) if (row.channelId) made.add(row.channelId);
   if (open.status === "fulfilled") for (const row of open.value) if (row.channelId) made.add(row.channelId);
@@ -165,16 +166,16 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
       return channelId === where.id || (!!place && (!input.publicReply || audienceCovers(place, where)));
     };
     const [recent, plans] = await Promise.all([
-      Promise.all([
+      soon(Promise.all([
         input.store.actions.recent(guild.id, { channelId: where.id, sinceHours: 24, limit: MAX_ACTIONS }),
         input.store.actions.recent(guild.id, { requesterId: asker.userId, sinceHours: 24, limit: MAX_ACTIONS }),
-      ])
+      ]))
         .then((lists) => [...new Map(lists.flat().filter((row) => mayName(row.channelId)).map((row) => [row.id, row])).values()].sort((a, b) => b.id - a.id).slice(0, MAX_ACTIONS))
         .catch((err: unknown) => {
           logger.warn({ err, guildId: guild.id }, "the AI's recent actions could not be read for its context");
           return null;
         }),
-      input.store.plans.recent(guild.id, { requesterId: asker.userId, sinceMinutes: CARDS_MINUTES, limit: 20 }).catch((err: unknown) => {
+      soon(input.store.plans.recent(guild.id, { requesterId: asker.userId, sinceMinutes: CARDS_MINUTES, limit: 20 })).catch((err: unknown) => {
         logger.warn({ err, guildId: guild.id }, "the asker's cards could not be read for the AI's context");
         return [];
       }),
