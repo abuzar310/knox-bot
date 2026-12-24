@@ -7,6 +7,7 @@ import { logger } from "../../../logger.js";
 import { aiReadSlot } from "../batch.js";
 import { isZaruCard } from "../resolve.js";
 import type { AgentStore } from "../types.js";
+import { soon } from "./soon.js";
 
 export const MAX_HOPS = 6;
 const HOP_MAX = 1_500;
@@ -92,7 +93,7 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
       // only what they typed: an embed under their message is the linked page's words
       out.hops.push({ kind: "asker", text: current.content.trim().slice(0, HOP_MAX) || "(no text)", ...base });
     } else if (authorId === botId) {
-      const turn = await store.turns.byMessage(guildId, current.id).catch((err: unknown) => {
+      const turn = await soon(store.turns.byMessage(guildId, current.id)).catch((err: unknown) => {
         logger.warn({ err, guildId }, "the AI turn behind a replied-to answer could not be read: it counts as other people's words");
         return null;
       });

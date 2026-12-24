@@ -29,6 +29,7 @@ import { findPhishingHost } from "../safety/phish-list.js";
 import { ToolRefusal } from "./errors.js";
 import { agentCaps, guildAiPolicy } from "./flags.js";
 import { bitsOf, permissionKeysOf, permissionWord } from "./perm-words.js";
+import { soon } from "./context/soon.js";
 import { cleanText, oneLine } from "./sanitize.js";
 import type { AnyAgentTool, Asker, PermissionKey, TargetRule, ToolContext } from "./types.js";
 
@@ -447,7 +448,7 @@ export async function loadSelfRolePanels(client: KnoxClient, guildId: string, no
   const cached = panelCache.get(guildId);
   if (cached && now - cached.at < PANEL_TTL_MS) return;
   try {
-    const rows = await client.db.select({ mapping: reactionPanels.mapping }).from(reactionPanels).where(eq(reactionPanels.guildId, guildId));
+    const rows = await soon(client.db.select({ mapping: reactionPanels.mapping }).from(reactionPanels).where(eq(reactionPanels.guildId, guildId)));
     const ids = new Set<string>();
     for (const row of rows) for (const entry of row.mapping ?? []) if (entry?.roleId) ids.add(entry.roleId);
     panelCache.set(guildId, { at: now, roleIds: ids });

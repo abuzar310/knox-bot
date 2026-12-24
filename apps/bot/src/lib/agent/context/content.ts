@@ -16,6 +16,7 @@ import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedSource, Untr
 import { buildHeader } from "./header.js";
 import { imageBlocks } from "./images.js";
 import { readReplyChain, type ChainHop, type ReplyChain } from "./reply-chain.js";
+import { soon } from "./soon.js";
 
 export type TurnSource = { kind: "message"; message: Message } | { kind: "interaction"; interaction: ChatInputCommandInteraction; attachment: Attachment | null };
 
@@ -80,7 +81,7 @@ async function recentChat(client: KnoxClient, member: GuildMember, channel: Guil
   try {
     if (!(await canRead(member, channel))) return NO_CHAT;
     await aiReadSlot();
-    const { window } = await loadRecentChat(client, channel, excludeId);
+    const { window } = await soon(loadRecentChat(client, channel, excludeId));
     // who is who: the asker's and ZARU's lines are marked, the others carry their mention
     const text = window
       .map((line) => (line.authorId === client.user?.id ? renderChatLine(undefined, { ...line, authorName: "you (ZARU)" }) : renderChatLine(client.user?.id, { ...line, authorName: line.authorId === member.id ? `${line.authorName} (the asker)` : `${line.authorName} <@${line.authorId}>` })))
@@ -100,7 +101,7 @@ async function earlierTurns(input: ContentInput, channel: GuildTextBasedChannel,
   const { asker, store } = input;
   const now = (input.now ?? new Date()).getTime();
   try {
-    const rows = await store.turns.recent(asker.guildId, { userId: asker.userId, mode: "agent", sinceMinutes: EARLIER_MINUTES, limit: EARLIER_TURNS });
+    const rows = await soon(store.turns.recent(asker.guildId, { userId: asker.userId, mode: "agent", sinceMinutes: EARLIER_MINUTES, limit: EARLIER_TURNS }));
     return rows.reverse().flatMap((row) => {
       const place = channel.guild.channels.cache.get(row.channelId);
       if (row.channelId !== channel.id && !(place && (!publicReply || audienceCovers(place, channel)))) return [];
@@ -161,7 +162,7 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
       publicReply,
       now: input.now ?? new Date(),
     }),
-    store.memories.list(asker.guildId, "self", asker.userId, { limit: MAX_NOTES }).catch((err: unknown) => {
+    soon(store.memories.list(asker.guildId, "self", asker.userId, { limit: MAX_NOTES })).catch((err: unknown) => {
       logger.warn({ err, guildId: asker.guildId }, "what a member asked ZARU to remember could not be read");
       return [];
     }),
