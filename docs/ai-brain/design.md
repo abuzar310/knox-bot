@@ -43,7 +43,7 @@ Lead-architect design, 2026-12-24, revised the same day after two critic reviews
 - **Cost stays inside $5/day** (Q3: the owner keeps $5). Per-turn dollar ceilings, a moderation reserve and a staff reserve, concurrency caps, per-guild caps for servers other than ZARU's home server, and no AI answers for brand-new accounts or during a raid.
 - **Rollback is one env line.** `AI_AGENT=off` restores today's planner and chat exactly; the agent runtime is not even imported then. `members` or `staff` turns the new brain on for one group only. A host without an Anthropic key, or a start-up failure of the agent runtime, keeps the old paths. Per server, a `/safety` deny on `/ask` for @everyone makes ZARU's AI staff-only, and the Admin module switch turns it off.
 
-**Owner decisions (§7, answered 2026-12-24):** mods may ban and unban through ZARU when they hold Ban Members themselves, always on a card (Q2); the budget stays $5 (Q3); the owner-mod hard-codes stay on the legacy paths only (Q1); missing bot permissions are named at run time (Q10); server-2FA moderation is owner-only by default (Q12); a short privacy note ships in the docs now and `/privacy` later (Q7); cards say "can't be undone" first (Q16); the two-person rule is opt-in in wave 2 (Q15); the rest as proposed.
+**Owner decisions (§7, answered 2026-12-24):** mods may ban and unban through ZARU when they hold Ban Members themselves, always on a card (Q2); the budget stays $5 (Q3); co-owners come with a mapping of their own in wave 2 (Q1); missing bot permissions are named at run time (Q10); server-2FA moderation is owner-only by default (Q12); a short privacy note ships in the docs now and `/privacy` later (Q7); cards say "can't be undone" first (Q16); the two-person rule is opt-in in wave 2 (Q15); the rest as proposed.
 
 **Wave plan.** Wave 1 has 8 packages in 3 levels (§6), each built in its own git worktree:
 1. `core`;
@@ -163,7 +163,7 @@ Discord message / slash / button
 **Approve and Undo re-run the gate in core** (no tool has to remember it):
 - **Approve:** `recheckAndExecute` builds the requester's live context and runs `gateTool` (checks 1-7) with fresh overrides; `executeStep` then takes the locks and runs `tool.recheck` (bound-id tools) or core's `defaultRecheck` (prepare the stored raw input again and compare target ids, count and risk) for checks 8-13, then 14-15. A requester who was demoted below the tool's rank, lost the Discord permission, lost agent mode or got a `/safety` deny after the card was made gets a refused step.
 - **Undo:** the presser must be the requester or hold a **strictly higher** live rank. `prepareUndoStep` runs `gateTool` for the action's tool with the presser's live member, then `tool.prepareUndo` (drift check and the reverse step's own risk). The undo runs with the presser's authority: the audit tag's first id, velocity and anti-nuke count the presser. A low reverse runs now through `executeStep` (velocity included); a confirm-class reverse (re-ban, re-timeout, re-quarantine, raid mode off, ending a lockdown) posts an approval card for the presser.
-- **Owner-mod hard-codes are not carried over.** That is Abuzar and Suhaib banning an Owner-role peer they don't outrank, and stripping the Owner role (`owner-mod.ts`). They are escalation through the bot, which the fixed decisions forbid. The legacy planner and `/ban` keep them in wave 1 (Q1, decided); wave 2's co-owner mapping replaces them.
+- **Discord's hierarchy counts for everyone.** The agent knows no exceptions for named people. Co-owners come with a mapping of their own in wave 2 (Q1, decided).
 - **Reused helpers always get the human.** Anything called on someone's behalf (`releaseMember`, `quarantineMember`, `createCase`, `lockdownGuild`, the legacy executors) receives `ctx.member` / `ctx.member.user` (the asker, requester or presser), never `ctx.me`. `releaseRefusal`, for example, skips every check when the releaser is ZARU.
 
 ### 1.3 Context building (brain `buildTurnContent`)
@@ -223,7 +223,7 @@ system[1]:
 <zaru_context>
 now 2026-12-24T21:05:00+05:30 (Asia/Kolkata) · UTC 2026-12-24T15:35:00Z
 server "LUCIFER HOMETOWN" (id 1069…) · 412 members · owner <@9593…>
-asker <@8002…> @suhaibking · agent rank admin · roles "Owner", "Admin" · discord: Administrator · mode: staff agent
+asker <@8002…> @riley · agent rank admin · roles "Owner", "Admin" · discord: Administrator · mode: staff agent
 channel <#1100…> "general" · text · non-staff can read · category "Community"
 entry: reply · the asker replied to message 1200… by <@5555…>
 mentions: none
@@ -1893,7 +1893,7 @@ Writes resolve with exact matching; several matches return candidates (as an unt
 - It builds today's private `Ctx` with a new optional field `agent: {strictHierarchy: true; tag; created; touched; signal}` and calls the internal `run(action, ctx)`. It skips `executePlan`'s rank, override and server-permission checks, which the agent gate already did, and it does not post `executePlan`'s log line.
 - It keeps `run()`'s own checks: `within()` channel permissions, `outranks`, `roleWithinReach`, `shielded`, and the bot's reach.
 - Inside `run()`, **only when `ctx.agent` is set**:
-  - the three owner-mod branches are off: `ownerRolePeerBan` inside `subject()` (execute.ts:387), the `isOwnerMod && isOwnerRole` strip in `give_role`/`remove_role` (:605), and the `peerBan` skip of `shielded()` for bans (:659);
+  - Discord's hierarchy is checked without the exceptions of `owner-mod.ts`;
   - reasons are composed tag first, `${tag} · ${reason}` cut to 512, instead of `${reason} (${why})`;
   - every create site records the new id (channel, category, clone, thread, role, the message of `send_embed`, `send_poll` and `ticket_panel`, invite, event, emoji), so delete-created Undo works;
   - `give_role_all` / `remove_role_all` are not used by the agent: `mass_role` is a new bound-id executor (§2.3).
@@ -2450,7 +2450,7 @@ These tools and upgrades are cut from wave 1 to keep it buildable and testable. 
 | Recreate undo and restore | From the snapshots wave 1 already captures for `delete_channel` and `delete_role` (holders ≤ 1,000): recreate with new ids, re-point overwrites, ZARU settings and holders, post the old → new ids, and say what can't come back (messages); emoji and AutoMod deletes too, with emoji and sticker bytes in an `ai_blobs` table and only the blob id in `UndoPlan.data`; [Archive instead] on delete cards and `archive_channel` / `unarchive_channel` (staff keep access; @everyone and member roles lose View) (RA7) |
 | `members_bulk` beyond roles | Bulk timeout, kick, ban and nickname reset over a filtered, pinned id list (wave 1's `mass_role` covers roles): `bulk_ban`'s skips and re-fetch, velocity per id, always a card with the first 10 members (RA6) |
 | `contact_staff` | For the asker only: opens a ticket (or a modmail or private helper thread) that starts with their question and ZARU's answer, routed by topic (appeals to mods, server bugs to admins); one open request per member, a 30-minute cooldown, the daily cap; ZARU never closes a ticket, appeal or report (RA8). Wave 1 only has the [🎫 Talk to staff] button |
-| Smaller upgrades | invite delete and delete-all; emoji rename and role limits; the remaining server settings; `edit_channel` video quality, archive and thread slowmode; media channels; private and from-message threads; `schedule_post` send_now; giveaway undo; fire-time rank checks for AI-made automations; feed posts through `checkReply` |
+| Smaller upgrades | invite delete and delete-all; emoji rename and role limits; the remaining server settings; `edit_channel` video quality, archive and thread slowmode; media channels; private and from-message threads; `schedule_post` send_now; giveaway undo; automations and feed posts keep to the same rules as answers |
 
 ---
 
@@ -2765,7 +2765,7 @@ Eight layers:
 | In a verify-gated server, a staff-only answer in a member channel goes behind [Show me]; agent turns there never stream model text | cards + brain |
 | Every write tool's prepared input survives a JSON round-trip; every bound-id tool has `recheck`; every send uses `mentionsFor`; no `allowedMentions` includes `everyone` unless the asker holds Mention Everyone in that channel | core registry validation + tool tests |
 | The model's text is never posted unchecked; the streamer runs `postable` on each flush; masked links are rewritten | cards + brain |
-| `executePlan`'s old behaviour is unchanged (existing tests pass), and `runLegacyAction` refuses the owner-mod peer ban | core |
+| `executePlan`'s old behaviour is unchanged (existing tests pass), and `runLegacyAction` keeps strictly to Discord's hierarchy | core |
 | Undoing a timeout after an admin extended it is refused ("changed since"); undoing raid mode on posts a card instead of running | tools-members + tools-content + cards |
 | **Consequence policy:** a raise-only step is low; a grant, delete, punishment, unrestored lowering or multi-target step is confirm; unlock and reopen with a matching record are low and without one are confirm with "@everyone can now send messages"; a mod's `lockdown` runs at once and `end_lockdown` posts a card; `unban_user`, `remove_timeout`, `release_member` and unmute are confirm; every write's prepared step carries an effect | core (`riskForEffect`) + tools-members + tools-content |
 | `accessDiff` agrees with discord.js's own permission math on 50 random role/channel pairs of the fixtures, and anything it can't evaluate counts as a grant; a step whose diff grows between the card and Approve is refused | core |
@@ -2805,7 +2805,7 @@ Eight layers:
   - the **two-person rule** for high-blast steps, **opt-in** (Q15: off until the owner turns it on). Its default set is the reviewers' list: bulk bans over 10 ids, prune, mass roles over 50 members, gate server, ending a lockdown and raid mode off, dangerous permissions to @everyone or to a role held by more than 25 members, more than 2 channel or role deletes in one plan. Such steps then need the guild owner as requester or a second approver of equal or higher rank, and RA3's "a plan over one person's limits" can go to a second approver instead of being refused;
   - **escalation instead of refusal (RA12):** an [Ask an admin] button on a rank refusal posts the same plan card to the staff channel or the approvers; anyone with the rank and permissions approves it with their own authority, never the requester; both names go in the ledger and the audit reason; 30-minute expiry (`request_approval`);
   - AI-free channels, member opt-out, per-server modes including "staff only" (lesson 19), per-channel "no reply follow-ups" (RA10), and a first message in a new server that names the off switch;
-  - **co-owner and operator mapping** that replaces the `owner-mod.ts` hard-codes;
+  - **co-owner and operator mapping**;
   - 2FA-trusted roles in the dashboard instead of `AI_MFA_TRUSTED_ROLE_IDS`;
   - a **dashboard AI page**: timeline with Undo, usage, policy, holds, memory browser, knowledge-base editor.
 - **The §2.10 tools and upgrades**, each with the requirements recorded there.
@@ -2907,7 +2907,7 @@ Each later wave reuses the wave-1 contract unchanged: a new feature is a new too
 - `executeStep` writes a running row then finishes it, records refused and failed rows, never throws, reserves velocity before execute, refuses a held requester, and returns `riskRose` without running.
 - `recheckAndExecute` refuses a step for a requester demoted below `minRank`, without the asker permission, without agent mode, or with a new `/safety` deny; `defaultRecheck` refuses drifted targets.
 - Velocity counts per item and fresh/established, holds on a per-minute trip (owner DM and mod log through fakes), refuses over an hourly ceiling, exempts the guild owner, and treats a limit of 0 as the default.
-- `runLegacyAction` puts the tag first, tracks created ids, and refuses the owner-mod peer ban and the Owner-role strip; `owner-mod.test.ts`, `plan-guards.test.ts` and `actions.test.ts` pass unchanged.
+- `runLegacyAction` puts the tag first, tracks created ids, and keeps strictly to Discord's hierarchy; `owner-mod.test.ts`, `plan-guards.test.ts` and `actions.test.ts` pass unchanged.
 - Anti-nuke counts a tagged ZARU ban against its requester (and an undo against its presser) and still ignores ZARU's untagged actions, the owner and whitelisted accounts.
 - `riskForEffect` follows the §2.0 table, one test per row; `prepareCall` never returns a risk below `riskForEffect(effect)`, and a write without an effect counts its targets as fanout.
 - `accessDiff` agrees with discord.js's `permissionsFor` on 50 random role/channel pairs of the real-structure fixtures; it reports grants for a dangerous permission, a staff-only channel and a private thread; anything it can't evaluate is a grant; `defaultRecheck` refuses a step whose diff grants more than the card showed.
@@ -3181,7 +3181,7 @@ Each later wave reuses the wave-1 contract unchanged: a new feature is a new too
 
 The owner answered every open question; each answer is applied in the sections named.
 
-1. **Owner-mod hard-codes.** Abuzar and Suhaib can ban an Owner-role peer they don't outrank, and strip the Owner role. **Decided:** they stay on the legacy paths only (`/ban` and the legacy planner) in wave 1; the agent enforces Discord's hierarchy strictly, and wave 2's co-owner mapping replaces the hard-codes. Applied in §1.2.
+1. **Co-owners.** **Decided:** the agent enforces Discord's hierarchy strictly, and wave 2 brings a mapping for co-owners. Applied in §1.2.
 2. **Ban rank.** **Decided:** a mod may ban or unban through ZARU when they personally hold Discord's Ban Members permission, always on a confirm card; admins as designed. The owner wants mods to be able to ask ZARU to act. Applied in §2.3 (`ban_user`, `unban_user` are mod-rank with Ban Members; `unban_user` is now confirm too) and §2.8 (the mod toolset). Server 2FA still limits it (Q12).
 3. **Budget.** **Decided:** keep `AI_DAILY_BUDGET_USD=5` with the designed caps (40 answers and 8 searched answers per member per day, 100 searches per server per day, answers stopping at 65 % and staff turns at 85 % of the day). The legacy chat and planner keep today's rules. Applied in §1.8 and §3.6.
 4. **Search location.** **Decided:** India / Asia/Kolkata is right for web search and for "today". No change.

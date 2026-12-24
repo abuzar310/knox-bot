@@ -17,23 +17,25 @@ Risky actions go on a one-tap confirm card first. Every action is logged, and ge
 - **`build-workflow.js`**: the workflow that builds the packages. Each package is built, reviewed and fixed up, then the whole repo is integrated, then reviewed for security and fixed.
 - **`claude-api.md`** and **`agent-loop-recipe.ts`**: the Claude API rules for the tool loop on `@anthropic-ai/sdk` 1.20.0. The recipe type-checks against the installed SDK.
 - **`research/`**: the research behind the design. `features.md` ranks the features, `discord-surface.md` lists everything a Discord bot can control, `map-features.md` maps every ZARU command and setting, and `reach-github.md`, `reach-youtube.md` and `reach-community.md` hold the Agent Reach sweeps of GitHub, YouTube and Reddit/X.
+- **`wave2/`**: the design, plan and drafts of wave 2.
 - **`workflows/`**: the research and design workflow scripts that produced all this, so any step can be re-run.
 
 ## State on 2026-12-24
 
 - **Branch:** `claude/sleepy-hypatia-isr1bj`. It holds the Claude client (`apps/bot/src/lib/claude.ts`), about 170 bug fixes, the deploy fixes and the brain. It is not merged into `main`; that needs the owner's OK.
 - **The brain is built and integrated:** all 8 packages, in `apps/bot/src/lib/agent/`, with 79 tools, `/ask`, approval cards and Undo. How to use it, its settings and the way back are in [`docs/ai-agent.md`](../ai-agent.md).
-- **Not done yet:** a run of the practice questions against the real Claude (`pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --yes`; it costs a few dollars), and a first try in a real server.
+- **Practice with the real Claude:** 168 single questions (`apps/bot/scripts/agent-eval.ts`) and 40 long talks (`apps/bot/scripts/eval-conversations.ts`, graded with `evals/conversation-grading.md`). With the owner's models and medium effort: 163 of 168 questions on the last full run, all 97 staff cases after the fixes that followed, 12 of 20 staff talks and 9 of 20 member talks. A run costs a few dollars and needs a key of its own in the environment.
+- **Not done yet:** a first try in a real server.
+- **Wave 2 is being built**, level by level, from [`wave2/design-wave2.md`](wave2/design-wave2.md) and [`wave2/plan.json`](wave2/plan.json). Level 0 (`base`: tables, seams, the practice talks) is in; nothing people can see changed with it. Next: `cards`, `answers`, `timeline`.
 - **The bot runs on the owner's Windows PC (Node 24):**
-  - Checkout: `D:\zaru verce\knox-bot\knox-bot`.
-  - Settings: `D:\zaru verce\project-envs\knox-bot.env`. It holds `ANTHROPIC_API_KEY`, `AI_DAILY_BUDGET_USD=5`, and the owner's models: `CLAUDE_PLAN_MODEL` / `CLAUDE_SCAN_MODEL` = `claude-sonnet-5-5`, `CLAUDE_CHAT_MODEL` / `CLAUDE_MODERATION_MODEL` = `claude-haiku-5-5`.
+  - The settings file lies outside the checkout. It holds `ANTHROPIC_API_KEY`, `AI_DAILY_BUDGET_USD=5`, and the owner's models: `CLAUDE_PLAN_MODEL` / `CLAUDE_SCAN_MODEL` = `claude-sonnet-5-5`, `CLAUDE_CHAT_MODEL` / `CLAUDE_MODERATION_MODEL` = `claude-haiku-5-5`.
   - A launcher, `_tools\zaru-bot\run-zaru.ps1`, restarts the bot when it stops.
   - **Install** with `pnpm install --frozen-lockfile`. `@discordjs/opus` is optional now, so its native build may fail without breaking the install.
   - **Build** with `pnpm -r --filter "@knox/bot..." run build`, because turbo can't find pnpm through corepack on that PC.
 
 ## How a new session should continue
 
-1. Read this file, `docs/ai-agent.md`, and §0, §5 and §7 of `design.md`. Wave 2 is listed in §2.10 and §5.
+1. Read this file, `docs/ai-agent.md`, and §0, §5 and §7 of `design.md`. For wave 2 read `wave2/design-wave2.md` and the package's entry in `wave2/plan.json`.
 2. After a change, build packages/shared, packages/config and packages/db; run `pnpm --filter @knox/bot lint`, `pnpm --filter @knox/web exec tsc --noEmit -p tsconfig.json`, and the bot, shared, config and web tests. Set `TEST_DATABASE_URL` to a Postgres, or the tests of the database code are skipped.
 3. Commit in small steps and push to `claude/sleepy-hypatia-isr1bj`.
 4. Deploy on the PC: `git pull`, `pnpm install --frozen-lockfile`, the build command above, then restart the bot. The new database tables are created automatically when the bot starts. `AI_AGENT=off` in the settings file brings back the planner and chat from before in one line.
