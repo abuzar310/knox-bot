@@ -12,6 +12,8 @@ let rows: readonly PermissionRoleRow[];
 
 beforeEach(async () => {
   w = createWorld();
+  // the diff is about people: ZARU sees every channel, or Discord would hide the closed ones from it
+  w.home.setPerms(w.roles.zaru.id, ["Administrator"]);
   rows = contextConfig(await contextFor(w, w.members.owner))!.rows;
 });
 
@@ -320,9 +322,8 @@ describe("sync, role permissions and member roles", () => {
 
 describe("what a change reaches", () => {
   it("names the channels that follow a category", () => {
-    const { category } = w.channels;
     const hide = [{ id: w.guild.id, deny: ["ViewChannel" as const] }];
-    w.home.setOverwrites(category.id, hide);
+    const category = w.home.addChannel({ name: "Area", type: ChannelType.GuildCategory, overwrites: hide });
     const kids = Array.from({ length: 3 }, (_, i) => w.home.addChannel({ name: `k${i}`, parentId: category.id, overwrites: hide }));
     const apart = w.home.addChannel({ name: "apart", parentId: category.id, overwrites: [...hide, { id: w.roles.mod.id, allow: ["ViewChannel"] }] });
     const open = () => overwrites(category, { id: w.guild.id, type: "role", remove: true });

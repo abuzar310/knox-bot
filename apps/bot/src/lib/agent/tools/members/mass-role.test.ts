@@ -128,7 +128,7 @@ describe("mass_role", () => {
     w.home.setOverwrites(w.channels.vault.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: newbie, allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
     const step = await w.prepare("mass_role", mass({ has_role: `<@&${w.roles.member.id}>` }), w.members.admin);
     expect(step.prepared.effect!.access).toEqual([expect.stringMatching(new RegExp(`^they gain View.* in <#${w.channels.vault.id}>$`))]);
-    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: newbie, allow: ["ViewChannel"] }]);
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: newbie, allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
     const ran = await w.approve(step);
     expect(ran.ok).toBe(false);
     expect(ran.line).toContain("changed since the card was made");
