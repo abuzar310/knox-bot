@@ -15,15 +15,15 @@ type CreateEventInput = { name: string; start: string; minutes: number; channel:
 type CreateEventPlan = { name: string; startAt: string; endAt: string; channelId: string | null; stage: boolean; location: string | null; description: string | null };
 
 /** what Discord asks for in the channel: a stage event is started by its moderators */
-const channelNeeds = (stage: boolean): PermissionKey[] => ["ViewChannel", "Connect", "CreateEvents", ...(stage ? (["ManageChannels", "MuteMembers", "MoveMembers"] as const) : [])];
+export const channelNeeds = (stage: boolean): PermissionKey[] => ["ViewChannel", "Connect", "CreateEvents", ...(stage ? (["ManageChannels", "MuteMembers", "MoveMembers"] as const) : [])];
 
 /** the event as Discord made it; an older action's undo has no name or description */
 const undoSchema = z.object({ eventId: z.string(), startAt: z.string(), name: z.string().optional(), description: z.string().nullable().optional() }).strict();
 
 /** Discord takes events up to five years ahead */
-const MAX_AHEAD_MS = 5 * 365 * 86_400_000;
+export const MAX_AHEAD_MS = 5 * 365 * 86_400_000;
 
-async function fetchEvent(ctx: ToolContext, id: string): Promise<GuildScheduledEvent> {
+export async function fetchEvent(ctx: ToolContext, id: string): Promise<GuildScheduledEvent> {
   try {
     return await ctx.guild.scheduledEvents.fetch({ guildScheduledEvent: id, force: true });
   } catch (err) {

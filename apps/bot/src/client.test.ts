@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { sweepStaleMaps } from "./client.js";
+import { EventEmitter } from "node:events";
+import { describe, expect, it, vi } from "vitest";
+import { sweepStaleMaps, trackMembersSince } from "./client.js";
 
 const DAY = 24 * 60 * 60_000;
 
@@ -42,5 +43,24 @@ describe("sweepStaleMaps (levels-economy-24)", () => {
     expect([...m.assistantPending.keys()]).toEqual(["live"]);
     expect(m.assistantHistory.size).toBe(0);
     expect(m.serverBrain.size).toBe(0);
+  });
+});
+
+describe("since when a server's members are complete", () => {
+  it("starts anew each time Discord sends the server", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_000 });
+    try {
+      const client = Object.assign(new EventEmitter(), { membersSince: new Map<string, number>() });
+      trackMembersSince(client as never);
+      client.emit("guildCreate", { id: "a" });
+      client.emit("guildAvailable", { id: "b" });
+      vi.setSystemTime(5_000);
+      client.emit("guildAvailable", { id: "b" });
+      // a mere resume brings the missed events instead
+      client.emit("shardResume", 0, 3);
+      expect([...client.membersSince]).toEqual([["a", 1_000], ["b", 5_000]]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

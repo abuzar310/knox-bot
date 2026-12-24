@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { discordError } from "../../testing/fakes.js";
 import { toolNamed, toolWorld, type ToolWorld } from "./testing/world.js";
@@ -9,7 +9,10 @@ beforeEach(() => {
   w = toolWorld();
   general = w.channels.general.id;
 });
-afterEach(() => clearAgentRuntimeForTests());
+afterEach(() => {
+  clearAgentRuntimeForTests();
+  vi.restoreAllMocks();
+});
 
 const DAY = 86_400_000;
 const purge = (over: Record<string, unknown> = {}) => ({ channel: `<#${general}>`, count: 100, author: "", contains: "", filter: "any", keep_newest: 0, ...over });
@@ -269,6 +272,170 @@ describe("purge_messages: what it counts", () => {
     const step = await w.prepare("purge_messages", purge(), w.members.mod);
     w.guild.channels.cache.delete(general);
     expect((await w.approve(step)).line).toContain("That channel is gone.");
+  });
+});
+
+describe("purge_messages: one person's messages everywhere", () => {
+  const theirs = (over: Record<string, unknown> = {}) => purge({ channel: "everywhere", author: `<@${w.members.member.id}>`, ...over });
+  const SEARCHED = "ℹ️ Only channels you can manage are searched.";
+  type Hit = { id: string; channel: string; content?: string; author?: string; pinned?: boolean; attachments?: number; type?: number };
+  let hits: Hit[];
+  /** a message that stands in the channel and that Discord's search finds */
+  const wrote = (channel: string, minutes: number, over: Partial<Hit> = {}): string => {
+    const id = say(over.content ?? "x", { at: ago(minutes), authorId: over.author ?? w.members.member.id }, channel);
+    hits.push({ id, channel, ...over });
+    return id;
+  };
+  const pins = (ids: string[] = []) => w.rest.on("GET", /\/messages\/pins$/, () => ({ items: ids.map((id) => ({ pinned_at: new Date().toISOString(), message: { id, channel_id: general, author: { id: w.members.member.id, username: "x" }, content: "", attachments: [], embeds: [], mentions: [], type: 0, timestamp: new Date().toISOString() } })), has_more: false }));
+  const searches = () => w.rest.calls.filter((call) => call.route.endsWith("/messages/search"));
+  const deletes = () => w.rest.writes(/\/(?:messages\/\d+|bulk-delete)$/);
+
+  beforeEach(() => {
+    hits = [];
+    pins();
+    // Discord's search: newest first, 25 at a time, of the channels asked for
+    w.rest.on("GET", /messages\/search$/, (call) => {
+      const asked = call.query!;
+      const fit = hits.filter((hit) => asked.getAll("channel_id").includes(hit.channel) && BigInt(hit.id) < BigInt(asked.get("max_id")!) && BigInt(hit.id) > BigInt(asked.get("min_id")!)).sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? 1 : -1));
+      return {
+        total_results: fit.length,
+        messages: fit.slice(0, 25).map((hit) => [{ id: hit.id, channel_id: hit.channel, author: { id: hit.author ?? w.members.member.id, username: "x" }, content: hit.content ?? "x", attachments: Array(hit.attachments ?? 0).fill({}), embeds: [], pinned: hit.pinned ?? false, mention_everyone: false, type: hit.type ?? 0 }]),
+      };
+    });
+  });
+
+  it("deletes what the search finds in the channels both can clear, as one card", async () => {
+    const ids = [wrote(general, 9), wrote(general, 8), wrote(w.channels.staff.id, 7)];
+    const other = say("someone else", { authorId: w.members.vip.id });
+    const step = await w.prepare("purge_messages", theirs(), w.members.mod);
+    expect(step.prepared).toMatchObject({ risk: "confirm", count: 3, velocity: [{ kind: "messages", established: 3 }] });
+    expect(step.prepared.targets.map((t) => t.id).sort()).toEqual([...ids].sort());
+    expect(step.prepared.summary).toContain(`delete 3 messages by <@${w.members.member.id}> in`);
+    expect(step.prepared.warnings).toContain(SEARCHED);
+    const asked = searches()[0]!.query!;
+    expect(asked.get("author_id")).toBe(w.members.member.id);
+    expect(asked.get("include_nsfw")).toBe("true");
+    const late = say("after the card");
+    const ran = await w.approve(step);
+    expect(ran.outcome!.summary).toBe(`deleted about 3 messages by <@${w.members.member.id}> in 2 channels`);
+    expect(await w.left(general)).toEqual([other, late]);
+    expect(await w.left(w.channels.staff.id)).toEqual([]);
+    for (const { reason } of deletes()) expect(reason).toMatch(new RegExp(`^ZARU AI · ${w.members.mod.id} .* · purge$`));
+  });
+
+  it("asks only about channels the asker can clear, and the card reads the same when there is more elsewhere", async () => {
+    const hidden = w.home.addChannel({ name: "hidden", overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }] });
+    wrote(general, 5);
+    const before = await w.prepare("purge_messages", theirs(), w.members.mod);
+    wrote(hidden.id, 4);
+    const after = await w.prepare("purge_messages", theirs(), w.members.mod);
+    const asked = searches().at(-1)!.query!.getAll("channel_id");
+    expect(asked).toContain(general);
+    for (const id of [hidden.id, w.channels.log.id]) expect(asked).not.toContain(id);
+    expect(after.prepared.warnings).toEqual(before.prepared.warnings);
+    expect(after.prepared.summary).toBe(before.prepared.summary);
+  });
+
+  it("drops a hit from a channel it didn't ask about, without a word", async () => {
+    const id = wrote(general, 5);
+    const outside = { id: say("x", {}, w.channels.log.id), channel_id: w.channels.log.id };
+    const real = { author: { id: w.members.member.id }, content: "x", attachments: [], embeds: [], pinned: false, type: 0 };
+    let asked = 0;
+    w.rest.on("GET", /messages\/search$/, () => ({ messages: asked++ ? [] : [[{ ...real, ...outside }], [{ ...real, id, channel_id: general }]] }));
+    const { prepared } = await w.prepare("purge_messages", theirs(), w.members.mod);
+    expect(prepared.targets.map((t) => t.id)).toEqual([id]);
+    expect(JSON.stringify(prepared)).not.toContain(w.channels.log.id);
+  });
+
+  it("goes page by page until it has enough, keeps the newest when asked, and leaves pins and system posts", async () => {
+    for (let i = 0; i < 60; i++) wrote(general, 100 - i);
+    wrote(general, 2, { pinned: true });
+    wrote(general, 1, { type: 3 });
+    const all = await w.prepare("purge_messages", theirs(), w.members.mod);
+    expect(all.prepared.count).toBe(60);
+    expect(all.prepared.warnings).toContain("ℹ️ 1 pinned message stays");
+    const some = await w.prepare("purge_messages", theirs({ count: 30, keep_newest: 2 }), w.members.mod);
+    expect(some.prepared.count).toBe(30);
+    expect(some.prepared.targets.map((t) => t.id)).not.toContain(hits[59]!.id);
+    expect((await w.prepare("purge_messages", theirs({ contains: "needle" }), w.members.mod).catch((err: Error) => err.message))).toContain("I found no messages by");
+  });
+
+  it("the other filters work, but not bots or people", async () => {
+    wrote(general, 5, { content: "see https://example.com/x" });
+    wrote(general, 4, { attachments: 1 });
+    for (const filter of ["links", "attachments"]) expect((await w.prepare("purge_messages", theirs({ filter }), w.members.mod)).prepared.count).toBe(1);
+    for (const filter of ["bots", "humans"]) expect(await w.refusalCode("purge_messages", theirs({ filter }), w.members.mod)).toBe("invalid");
+  });
+
+  it("looks through the newest 100 of each channel while the search isn't ready, and says so", async () => {
+    w.rest.on("GET", /messages\/search$/, () => ({ code: 110000, retry_after: 60 }));
+    const ids = [wrote(general, 5), wrote(w.channels.staff.id, 4)];
+    const step = await w.prepare("purge_messages", theirs(), w.members.mod);
+    expect(step.prepared.targets.map((t) => t.id).sort()).toEqual(ids.sort());
+    expect(step.prepared.warnings).toContain("ℹ️ Discord's search isn't ready, so I looked through the newest 100 messages of each channel");
+  });
+
+  it("the asker's own messages and those of someone who left work; someone above doesn't", async () => {
+    wrote(general, 5, { author: w.members.mod.id });
+    expect((await w.prepare("purge_messages", theirs({ author: "me" }), w.members.mod)).prepared.count).toBe(1);
+    expect(await w.refusalCode("purge_messages", theirs({ author: `<@${w.members.admin.id}>` }), w.members.mod)).toBe("hierarchy");
+    const gone = w.discord.addUser({ username: "gone" });
+    wrote(general, 5, { author: gone });
+    const step = await w.prepare("purge_messages", theirs({ author: `<@${gone}>` }), w.members.mod);
+    expect((await w.approve(step)).ok).toBe(true);
+  });
+
+  it("checks the author again at Approve, in every channel and in one", async () => {
+    for (const input of [theirs(), purge({ author: `<@${w.members.member.id}>` })]) {
+      wrote(general, 5);
+      const step = await w.prepare("purge_messages", input, w.members.mod);
+      const roles = [...w.members.member.roles.cache.keys()];
+      w.home.setRoles(w.members.member.id, [w.roles.admin.id]);
+      expect((await w.approve(step)).line).toContain("at or above yours");
+      w.home.setRoles(w.members.member.id, roles);
+      vi.spyOn(w.guild.members, "fetch").mockRejectedValueOnce(new Error("timeout"));
+      expect((await w.approve(step)).line).toContain("try again in a moment");
+      expect(deletes()).toEqual([]);
+      expect(await w.approve(step)).toMatchObject({ ok: true });
+      w.rest.clear();
+    }
+  });
+
+  it("leaves what was pinned since the card, reading each channel's pins once", async () => {
+    const [kept, goes] = [wrote(general, 5), wrote(general, 4)];
+    const step = await w.prepare("purge_messages", theirs(), w.members.mod);
+    pins([kept]);
+    w.rest.clear();
+    const ran = await w.approve(step);
+    expect(ran.outcome!.data).toMatchObject({ deleted: 1 });
+    expect(await w.left(general)).toEqual([kept]);
+    expect(w.rest.calls.filter((call) => call.route.endsWith("/messages/pins"))).toHaveLength(1);
+    expect(deletes().map((call) => call.route)).toEqual([`/channels/${general}/messages/${goes}`]);
+  });
+
+  it("a message that is gone already doesn't stop the next channel, nor does one that Discord refuses", async () => {
+    const extra = w.home.addChannel({ name: "extra" });
+    const places = [general, w.channels.staff.id, extra.id];
+    const ids = places.map((channel, i) => wrote(channel, 9 - i));
+    const step = await w.prepare("purge_messages", theirs(), w.members.mod);
+    const order = (step.prepared.input as { areas: Array<{ channel: string }> }).areas.map((area) => area.channel);
+    const idIn = (channel: string) => ids[places.indexOf(channel)]!;
+    w.rest.fail("DELETE", new RegExp(`/messages/${idIn(order[0]!)}$`), 10008);
+    w.rest.fail("DELETE", new RegExp(`/messages/${idIn(order[1]!)}$`), 50013);
+    const ran = await w.approve(step);
+    expect(ran.outcome!.summary).toBe(`deleted about 1 message by <@${w.members.member.id}> in 1 channel; 1 channel refused; 1 already gone`);
+    expect(await w.left(order[2]!)).toEqual([]);
+  });
+
+  it("stops after three channels in a row that Discord refuses", async () => {
+    const channels = [general, ...Array.from({ length: 4 }, (_, i) => w.home.addChannel({ name: `extra${i}` }).id)];
+    channels.forEach((channel, i) => wrote(channel, 20 - i));
+    const step = await w.prepare("purge_messages", theirs(), w.members.mod);
+    w.rest.fail("DELETE", /\/messages\/\d+$/, 50013);
+    const ran = await w.approve(step);
+    expect(ran).toMatchObject({ ok: false });
+    expect(ran.outcome!.summary).toContain("3 channels refused; I stopped there");
+    expect(deletes()).toHaveLength(3);
   });
 });
 

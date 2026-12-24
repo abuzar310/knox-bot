@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { modCases } from "@knox/db";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { memberDailyMessages, modCases } from "@knox/db";
+import { dayKeyAgo } from "../../../stats.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { discordError } from "../../testing/fakes.js";
 import { toolNamed, toolWorld, type ToolWorld } from "./testing/world.js";
@@ -164,6 +165,65 @@ describe("kick_member", () => {
     expect(ran).toMatchObject({ ok: true, undoable: false });
     expect(w.guild.members.cache.has(w.members.member.id)).toBe(false);
     expect(cases("kick")).toHaveLength(1);
+  });
+});
+
+describe("kick_member with their messages (a softban)", () => {
+  const softban = (who: { id: string }, days = 1) => ({ member: at(who), reason: "raid", delete_message_days: days });
+  const wrote = (messages: number) => w.tables.add(memberDailyMessages, { guildId: w.guild.id, userId: w.members.member.id, day: dayKeyAgo(0), messages });
+
+  it("bans and unbans on a card, and counts as a ban and as the messages it deletes", async () => {
+    wrote(40);
+    const step = await w.prepare("kick_member", softban(w.members.member, 2), w.members.mod);
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { punishes: true }, velocity: [{ kind: "ban", established: 1 }, { kind: "messages", established: 40 }] });
+    expect(step.prepared.summary).toBe(`remove ${at(w.members.member)} and delete their last 2 days of messages; they may rejoin (reason: raid)`);
+    const ran = await w.approve(step);
+    expect(ran).toMatchObject({ ok: true, undoable: false, line: `✅ removed ${at(w.members.member)} and deleted their last 2 days of messages (case #1)` });
+    expect(w.rest.find("PUT", /\/bans\//)!.body).toMatchObject({ delete_message_seconds: 2 * 86_400 });
+    expect(w.home.raw.bans.size).toBe(0);
+    expect(cases()).toMatchObject([{ type: "kick", active: false }]);
+  });
+
+  it("never someone of their own rank", async () => {
+    expect(await w.refusalCode("kick_member", softban(w.members.mod2), w.members.mod)).toBe("hierarchy");
+  });
+
+  it("takes Ban Members, and obeys a /safety deny of /ban, while a plain kick still works", async () => {
+    w.home.override("ban", "deny", { userId: w.members.mod.id });
+    expect(await w.refusal("kick_member", softban(w.members.member), w.members.mod)).toContain("/ban");
+    expect((await w.prepare("kick_member", { member: at(w.members.member), reason: "" }, w.members.mod)).prepared.risk).toBe("confirm");
+    w.home.setPerms(w.roles.mod.id, ["KickMembers", "ManageMessages"]);
+    expect(await w.refusalCode("kick_member", softban(w.members.member), w.members.mod2)).toBe("asker_permission");
+  });
+
+  it("is refused for a mod without 2FA where the server asks for it", async () => {
+    clearAgentRuntimeForTests();
+    w = toolWorld({ mfa: true });
+    expect(await w.refusal("kick_member", softban(w.members.member), w.members.mod)).toContain("requires 2FA");
+  });
+
+  it("is refused when nobody can tell how many messages it would delete", async () => {
+    vi.spyOn(w.client.db, "select").mockImplementation(() => {
+      throw new Error("down");
+    });
+    expect(await w.refusalCode("kick_member", softban(w.members.member), w.members.mod)).toBe("limit");
+  });
+});
+
+describe("a member whose DMs are closed", () => {
+  const notes = () => w.discord.postsIn(w.channels.log.id).map((post) => post.embeds[0].fields.find((field: { name: string }) => field.name === "Note")?.value);
+
+  it.each([
+    ["warn_member", { reason: "rude" }],
+    ["timeout_member", { minutes: 60, reason: "spam" }],
+  ])("%s says so in the answer and on the case's post", async (tool, input) => {
+    const told = await w.run(tool, { member: at(w.members.vip), ...input }, w.members.mod);
+    expect(told.outcome!.summary).not.toContain("DMs");
+    w.rest.fail("POST", /^\/users\/@me\/channels$/, 50007);
+    const untold = await w.run(tool, { member: at(w.members.member), ...input }, w.members.mod);
+    expect(untold).toMatchObject({ ok: true });
+    expect(untold.outcome!.summary).toContain("their DMs are closed, so they didn't get it");
+    expect(notes()).toEqual([undefined, "DM not delivered"]);
   });
 });
 

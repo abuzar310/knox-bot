@@ -139,7 +139,7 @@ type LaterCase = { caseNumber: number; moderatorId: string; targetId: string; cr
 const cantCheck = () => new ToolRefusal("drift", "I can't check whether someone changed it since, so I won't undo it right now; try again in a minute.");
 
 /** the ZARU actions and mod cases that reached any of these ids after the action and still count; each is read once, when asked for */
-function changesSince(ctx: ToolContext, action: Since, wanted: readonly string[]) {
+function changesSince(ctx: ToolContext, action: Since, wanted: readonly string[], ownCases: ReadonlySet<number> = new Set()) {
   const idSet = new Set(wanted);
   const guildId = ctx.guild.id;
   const { actions } = ctx.store;
@@ -196,6 +196,7 @@ function changesSince(ctx: ToolContext, action: Since, wanted: readonly string[]
       (c) =>
         c.guildId === guildId &&
         idSet.has(c.targetId) &&
+        !ownCases.has(c.caseNumber) &&
         c.createdAt.getTime() > action.createdAt.getTime() &&
         !(original && madeBy({ requesterId: original.requesterId, createdAt: action.createdAt }, c)),
     );
@@ -226,14 +227,14 @@ export async function requireNoNewerAction(ctx: ToolContext, action: Since, ids:
 /**
  * Which of these ids a newer ai_action or mod case touched after the action: the rule of requireNoNewerAction for each
  * one, read once for all of them, so the Undo of a mass step can leave those out and still do the rest. Refuses with
- * "drift" when it can't be checked
+ * "drift" when it can't be checked. `ownCases`: the numbers of the cases the action wrote itself, however long it took
  */
-export async function changedSince(ctx: ToolContext, action: Since, ids: readonly string[]): Promise<ReadonlySet<string>> {
+export async function changedSince(ctx: ToolContext, action: Since, ids: readonly string[], ownCases?: readonly number[]): Promise<ReadonlySet<string>> {
   const wanted = [...new Set(ids.filter(Boolean))];
   const changed = new Set<string>();
   if (!wanted.length) return changed;
   const idSet = new Set(wanted);
-  const since = changesSince(ctx, action, wanted);
+  const since = changesSince(ctx, action, wanted, new Set(ownCases));
   if (await since.newest()) {
     for (const row of await since.real()) for (const id of [...row.targetIds, ...row.progressIds]) if (idSet.has(id)) changed.add(id);
   }

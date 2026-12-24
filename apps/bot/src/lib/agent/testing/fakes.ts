@@ -3,6 +3,7 @@
 // like Discord and moves the caches the way the gateway would. Nothing here ever touches the network. Tests only.
 import {
   ButtonInteraction,
+  ChannelFlags,
   ChannelType,
   ClientUser,
   ComponentType,
@@ -145,7 +146,7 @@ type Config = { settings: GuildSettings; permissionRows: PermissionRoleRow[]; ov
 
 export type RoleSpec = { id?: string; name: string; perms?: PermissionKey[]; position?: number; managed?: boolean; botId?: string; mentionable?: boolean };
 export type OverwriteSpec = { id: string; type?: "role" | "member"; allow?: PermissionKey[]; deny?: PermissionKey[] };
-export type ChannelSpec = { id?: string; name: string; type?: ChannelType; parentId?: string | null; position?: number; overwrites?: OverwriteSpec[]; topic?: string; slowmode?: number; userLimit?: number };
+export type ChannelSpec = { id?: string; name: string; type?: ChannelType; parentId?: string | null; position?: number; overwrites?: OverwriteSpec[]; topic?: string; slowmode?: number; userLimit?: number; /** a forum's tags; `needsTag`: every post must have one */ tags?: string[]; needsTag?: boolean };
 export type MemberSpec = { id?: string; username: string; nick?: string | null; globalName?: string | null; roles?: string[]; bot?: boolean; joinedAt?: number };
 export type ThreadSpec = { id?: string; name: string; parentId: string; private?: boolean; ownerId?: string; memberIds?: string[] };
 export type MessageSpec = { id?: string; authorId: string; content?: string; at?: number; embeds?: Raw[]; components?: Raw[]; webhookId?: string };
@@ -436,6 +437,21 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
   def("DELETE", /^\/guilds\/(\d+)\/bans\/(\d+)$/, (_c, m) => {
     if (!serverOf(m[1]!).raw.bans.delete(m[2]!)) raise(10026, "Unknown Ban");
   });
+  // who is banned already or nobody knows is "failed"; Discord asks for Manage Server here too
+  def("POST", /^\/guilds\/(\d+)\/bulk-ban$/, (c, m) => {
+    const server = serverOf(m[1]!);
+    const needs = PermissionFlagsBits.BanMembers | PermissionFlagsBits.ManageGuild;
+    if ((botPerms(server) & needs) !== needs) raise(50013, "Missing Permissions");
+    const ids: string[] = c.body.user_ids;
+    if (!ids.length || ids.length > 200) raise(50035, "Invalid Form Body: 1-200 users");
+    const banned = ids.filter((id) => users.has(id) && !server.raw.bans.has(id));
+    if (!banned.length) raise(500000, "Failed to ban users");
+    for (const id of banned) {
+      server.raw.bans.set(id, { reason: c.reason, user: users.get(id) });
+      server.removeMember(id);
+    }
+    return { banned_users: banned, failed_users: ids.filter((id) => !banned.includes(id)) };
+  });
   def("GET", /^\/guilds\/(\d+)\/roles\/member-counts$/, (_c, m) => {
     const counts: Record<string, number> = {};
     for (const raw of serverOf(m[1]!).raw.members.values()) for (const id of raw.roles) counts[id] = (counts[id] ?? 0) + 1;
@@ -478,6 +494,11 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     server.raw.channels.set(raw.id, raw);
     return raw;
   });
+  /** a forum's rules for the tags of one post */
+  const checkTags = (forum: Raw, ids: string[]) => {
+    if (ids.length > 5 || ids.some((id) => !forum.available_tags?.some((tag: Raw) => tag.id === id))) raise(50035, "Invalid Form Body: applied_tags");
+    if (!ids.length && (forum.flags ?? 0) & ChannelFlags.RequireTag) raise(40067, "A tag is required to create a forum post in this channel");
+  };
   const channelLimits = (body: Raw = {}, type: ChannelType) => {
     within("name", body.name, 100, 1);
     within("topic", body.topic, type === ChannelType.GuildForum || type === ChannelType.GuildMedia ? 4_096 : 1_024);
@@ -493,9 +514,12 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     mustHold({ server, raw }, raw.thread_metadata ? "ManageThreads" : "ManageChannels", ...(next === undefined ? [] : (["ManageRoles"] as const)));
     channelLimits(rest, raw.type);
     if (next) mayChange(server, raw, raw.permission_overwrites, next);
+    if (raw.thread_metadata?.archived && archived !== false) raise(50083, "Thread is archived");
+    if (rest.applied_tags) checkTags(server.raw.channels.get(raw.parent_id)!, rest.applied_tags);
     Object.assign(raw, rest);
     if (next) overwrite(server, raw, next);
     if (raw.thread_metadata) Object.assign(raw.thread_metadata, archived === undefined ? {} : { archived }, locked === undefined ? {} : { locked });
+    if (archived) raw.flags &= ~ChannelFlags.Pinned;
     return raw;
   });
   def("DELETE", /^\/channels\/(\d+)$/, (_c, m) => {
@@ -525,6 +549,8 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     if (place) mustHold(place, place.raw.thread_metadata ? "SendMessagesInThreads" : "SendMessages");
     if (place && c.body?.message_reference && !(botPerms(place.server, place.raw) & PermissionFlagsBits.ReadMessageHistory)) raise(160002, "Cannot reply without permission to read message history");
     checkMessage(c.body);
+    // a new message opens a thread that was archived
+    if (place?.raw.thread_metadata) place.raw.thread_metadata.archived = false;
     return newMessage(m[1]!, c.body);
   });
   def("GET", /^\/channels\/(\d+)\/messages$/, (c, m) => {
@@ -547,6 +573,7 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
   });
   def("PATCH", /^\/channels\/(\d+)\/messages\/(\d+)$/, (c, m) => {
     const raw = messageOf(m[1]!, m[2]!);
+    if (placeOf(m[1]!)?.raw.thread_metadata?.archived) raise(50083, "Thread is archived");
     checkMessage(c.body, false);
     for (const key of ["content", "embeds", "components"]) if (c.body?.[key] !== undefined) raw[key] = c.body[key];
     return raw;
@@ -569,11 +596,31 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     if (!raw.fakeMembers?.includes(m[2]!)) raise(10007, "Unknown Member");
     return { id: m[1], user_id: m[2], join_timestamp: new Date().toISOString(), flags: 0 };
   });
+  def("PUT", /^\/channels\/(\d+)\/thread-members\/(\d+)$/, (_c, m) => {
+    const { server, raw } = channelOf(m[1]!);
+    mustHold({ server, raw }, "SendMessagesInThreads");
+    memberOf(server, m[2]!);
+    raw.fakeMembers = [...new Set([...(raw.fakeMembers ?? []), m[2]])];
+  });
+  def("DELETE", /^\/channels\/(\d+)\/thread-members\/(\d+)$/, (_c, m) => {
+    const { server, raw } = channelOf(m[1]!);
+    mustHold({ server, raw }, "ManageThreads");
+    raw.fakeMembers = (raw.fakeMembers ?? []).filter((id: string) => id !== m[2]);
+  });
   def("GET", /^\/channels\/(\d+)\/thread-members$/, (_c, m) => (channelOf(m[1]!).raw.fakeMembers ?? []).map((id: string) => ({ id: m[1], user_id: id, join_timestamp: new Date().toISOString(), flags: 0 })));
   def("POST", /^\/channels\/(\d+)(?:\/messages\/\d+)?\/threads$/, (c, m) => {
     const { server, raw: parent } = channelOf(m[1]!);
-    mustHold({ server, raw: parent }, c.body.type === ChannelType.PrivateThread ? "CreatePrivateThreads" : "CreatePublicThreads");
     within("name", c.body.name, 100, 1);
+    if (parent.available_tags) {
+      // a forum post: the thread and its first message, which has the thread's own id
+      mustHold({ server, raw: parent }, "SendMessages");
+      checkMessage(c.body.message);
+      checkTags(parent, c.body.applied_tags ?? []);
+      const post: Raw = { ...rawThread({ name: c.body.name, parentId: parent.id, ownerId: botId }, server.guild.id), applied_tags: c.body.applied_tags ?? [] };
+      server.raw.channels.set(post.id!, post);
+      return { ...post, message: newMessage(post.id!, c.body.message, { id: post.id }) };
+    }
+    mustHold({ server, raw: parent }, c.body.type === ChannelType.PrivateThread ? "CreatePrivateThreads" : "CreatePublicThreads");
     const raw = rawThread({ name: c.body.name, parentId: parent.id, private: c.body.type === ChannelType.PrivateThread, ownerId: botId }, server.guild.id);
     server.raw.channels.set(raw.id!, raw);
     return raw;
@@ -735,6 +782,8 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
       member_count: memberIds.length,
       total_message_sent: 0,
       rate_limit_per_user: 0,
+      applied_tags: [],
+      flags: 0,
       thread_metadata: { archived: false, locked: false, invitable: false, auto_archive_duration: 1440, archive_timestamp: new Date().toISOString(), create_timestamp: new Date().toISOString() },
       fakeMembers: memberIds,
     };
@@ -822,7 +871,7 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
           nsfw: false,
           rate_limit_per_user: c.slowmode ?? 0,
           ...(type === ChannelType.GuildVoice || type === ChannelType.GuildStageVoice ? { bitrate: 64000, user_limit: c.userLimit ?? 0, rtc_region: null } : {}),
-          ...(type === ChannelType.GuildForum ? { available_tags: [], default_reaction_emoji: null, default_sort_order: null, default_forum_layout: 0 } : {}),
+          ...(type === ChannelType.GuildForum ? { available_tags: (c.tags ?? []).map((name) => ({ id: nextId(), name, moderated: false, emoji_id: null, emoji_name: null })), flags: c.needsTag ? ChannelFlags.RequireTag : 0, default_reaction_emoji: null, default_sort_order: null, default_forum_layout: 0 } : {}),
         };
         raw.channels.set(row.id, row);
         const channel = (client.channels as any)._add(shown(server, row), guild) as NonThreadGuildBasedChannel;

@@ -41,6 +41,14 @@ describe("quarantine_member", () => {
     expect(reasons).toEqual([expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.mod.id} .* · raid account$`)), expect.stringMatching(new RegExp(`^ZARU AI · ${w.members.mod.id} .* · Undo of case #1$`))]);
   });
 
+  it("says so when their DMs are closed, also on the case's post", async () => {
+    const notes = () => w.discord.postsIn(w.channels.log.id).map((post) => post.embeds[0].fields.find((field: { name: string }) => field.name === "Note")?.value);
+    expect((await w.run("quarantine_member", q(w.members.vip), w.members.mod)).outcome!.summary).not.toContain("DMs");
+    w.rest.fail("POST", /^\/users\/@me\/channels$/, 50007);
+    expect((await w.run("quarantine_member", q(w.members.member), w.members.mod)).outcome!.summary).toContain("their DMs are closed, so they didn't get it");
+    expect(notes()).toEqual([undefined, "DM not delivered"]);
+  });
+
   it("the Undo is refused when a role that comes back is above the presser, and when the quarantine changed", async () => {
     const helper = w.home.addRole({ name: "Senior", position: 6 });
     w.home.setRoles(w.members.member.id, [helper.id]);

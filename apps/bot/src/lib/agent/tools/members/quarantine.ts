@@ -16,6 +16,7 @@ import { p, toolSchema } from "../../registry.js";
 import { resolveMember, resolveUser, targetOf } from "../../resolve.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, Prepared, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
+import { DMS_CLOSED } from "./dm.js";
 import { MEMBER_REF, MODES, caseLine, caseNote, caseReason, charge, cleanReason, fingerprint, freshMember, isServerOwner, mappedRank, memberStillHere, mentions, reasonRef, roleCarriesDanger, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
@@ -74,7 +75,7 @@ async function runRelease(ctx: ToolContext, userId: string, reason: string): Pro
 
 async function runQuarantine(ctx: ToolContext, member: GuildMember, reason: string, ms: number | null) {
   try {
-    return await quarantineMember(ctx.client, ctx.guild, member, { moderator: ctx.member.user, reason, ms, settings: ctx.settings, auditReason: auditReason(ctx.auditReason, reason) });
+    return await quarantineMember(ctx.client, ctx.guild, member, { moderator: ctx.member.user, reason, ms, settings: ctx.settings, auditReason: auditReason(ctx.auditReason, reason), dmFirst: true });
   } catch (err) {
     if (err instanceof QuarantineError) throw new ToolRefusal("bot_permission", err.message.replace(/`/g, ""));
     throw err;
@@ -144,7 +145,7 @@ const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, QuarantineStep>
     const sees = result.stillSees.length ? `; they can still see ${mentions(result.stillSees, "#")}` : "";
     return {
       ok: true,
-      summary: `quarantined <@${input.member}>${until}${caseNote(result.caseNumber)}${result.told ? "" : "; their DMs are closed, so they weren't told"}${sees}`,
+      summary: `quarantined <@${input.member}>${until}${caseNote(result.caseNumber)}${result.told ? "" : `; ${DMS_CLOSED}`}${sees}`,
       data: { case: result.caseNumber, until: result.until?.toISOString() ?? null },
       // changing a running quarantine has no simple reverse
       ...(input.running
