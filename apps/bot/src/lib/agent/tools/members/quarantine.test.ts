@@ -1,0 +1,94 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { modCases, quarantineConfig, quarantines } from "@knox/db";
+import { markQuarantined, setQuarantineRole } from "../../../role-guard.js";
+import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { toolWorld, type ToolWorld } from "./testing/world.js";
+
+let w: ToolWorld;
+let cage: string;
+beforeEach(() => {
+  w = toolWorld();
+  cage = w.home.addRole({ name: "Quarantined", position: 3 }).id;
+  w.tables.add(quarantineConfig, { guildId: w.guild.id, roleId: cage });
+  setQuarantineRole(w.guild.id, cage);
+});
+afterEach(() => {
+  for (const member of Object.values(w.members)) markQuarantined(w.guild.id, member.id, false);
+  setQuarantineRole(w.guild.id, null);
+  clearAgentRuntimeForTests();
+});
+
+const at = (who: { id: string }) => `<@${who.id}>`;
+const q = (who: { id: string }, hours = 0) => ({ member: at(who), reason: "raid account", hours });
+const rolesOf = (who: { roles: { cache: Map<string, unknown> } }) => [...who.roles.cache.keys()].filter((id) => id !== w.guild.id);
+
+describe("quarantine_member", () => {
+  it("takes the roles on a card, with the asker as the moderator; the Undo gives them back at once", async () => {
+    const step = await w.prepare("quarantine_member", q(w.members.member), w.members.mod);
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { punishes: true }, velocity: [{ kind: "punish" }] });
+    expect(step.prepared.summary).toBe(`quarantine ${at(w.members.member)} until someone releases them (reason: raid account)`);
+    const ran = await w.approve(step);
+    expect(ran.ok).toBe(true);
+    expect(rolesOf(w.members.member)).toEqual([cage]);
+    expect(w.tables.rows(modCases)).toMatchObject([{ type: "quarantine", moderatorId: w.members.mod.id }]);
+
+    const undone = await w.undo(ran, w.members.mod);
+    expect(undone).toMatchObject({ ok: true, risk: "low" });
+    expect(rolesOf(w.members.member)).toEqual([w.roles.member.id]);
+    expect(w.tables.rows(modCases)[1]).toMatchObject({ type: "unquarantine", moderatorId: w.members.mod.id });
+  });
+
+  it("the Undo is refused when a role that comes back is above the presser, and when the quarantine changed", async () => {
+    const helper = w.home.addRole({ name: "Senior", position: 6 });
+    w.home.setRoles(w.members.member.id, [helper.id]);
+    const ran = await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    // the kept role sits above the mod's own
+    expect(await w.refusal("release_member", { member: at(w.members.member), reason: "" }, w.members.mod)).toContain("above your own top role");
+    w.tables.rows(quarantines)[0]!.caseNumber = 77;
+    expect(await w.undoRefusal(ran, w.members.admin)).toContain("Changed since");
+  });
+
+  it("a dangerous role coming back keeps the card on the Undo", async () => {
+    const helper = w.home.addRole({ name: "Helper", position: 3, perms: ["ManageMessages"] });
+    w.home.setRoles(w.members.member.id, [helper.id]);
+    const ran = await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    const { prepared } = await w.prepareUndo(ran, w.members.admin);
+    expect(prepared).toMatchObject({ risk: "confirm", effect: { grants: true, access: [`${at(w.members.member)} will gain back <@&${helper.id}>`] } });
+  });
+
+  it("refuses the owner, bots, higher members and protected roles, and a server without a quarantine", async () => {
+    const code = (who: { id: string }) => w.refusalCode("quarantine_member", q(who), w.members.mod);
+    expect(await code(w.members.owner)).toBe("owner");
+    expect(await code(w.members.bot)).toBe("protected");
+    expect(await code(w.members.mod2)).toBe("hierarchy");
+    w.settings.features.protectedRoleIds = [w.roles.vip.id];
+    expect(await code(w.members.vip)).toBe("protected");
+    w.tables.rows(quarantineConfig).length = 0;
+    expect(await w.refusal("quarantine_member", q(w.members.member), w.members.mod)).toContain("/quarantine setup");
+  });
+
+  it("a second quarantine warns and has no Undo; a long one is 28 days", async () => {
+    await w.run("quarantine_member", q(w.members.member), w.members.mod);
+    const step = await w.prepare("quarantine_member", q(w.members.member, 8_760), w.members.mod);
+    expect(step.prepared.warnings![0]).toContain("already quarantined");
+    expect(step.prepared.summary).toMatch(/for (28d|4w)/);
+    expect((await w.approve(step)).undoable).toBe(false);
+  });
+});
+
+describe("release_member", () => {
+  it("lifts it on a card that names the roles coming back; the Undo quarantines again on a card", async () => {
+    await w.run("quarantine_member", q(w.members.member), w.members.mod);
+    const step = await w.prepare("release_member", { member: at(w.members.member), reason: "cleared" }, w.members.mod2);
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { lowers: true, restores: false, access: [`${at(w.members.member)} will gain back <@&${w.roles.member.id}>`] } });
+    expect(step.prepared.warnings).toEqual(["🧾 case #1: raid account"]);
+    const ran = await w.approve(step);
+    expect(rolesOf(w.members.member)).toEqual([w.roles.member.id]);
+    expect(await w.undo(ran, w.members.mod2)).toMatchObject({ ok: true, risk: "confirm" });
+    expect(rolesOf(w.members.member)).toEqual([cage]);
+  });
+
+  it("is refused for someone who isn't quarantined", async () => {
+    expect(await w.refusalCode("release_member", { member: at(w.members.member), reason: "" }, w.members.mod)).toBe("invalid");
+  });
+});

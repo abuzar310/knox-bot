@@ -1,0 +1,288 @@
+import { ChannelType } from "discord.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { createdRegistry } from "../../step.js";
+import { bits } from "../../testing/fakes.js";
+import { PLANTED, toolWorld, type ToolWorld } from "./testing/world.js";
+
+let w: ToolWorld;
+beforeEach(() => {
+  w = toolWorld();
+});
+afterEach(() => clearAgentRuntimeForTests());
+
+const ch = (channel: { id: string }) => `<#${channel.id}>`;
+const create = (over: Record<string, unknown> = {}) => ({ name: "plans", kind: "text", category: "", private_to_role: "", topic: "", ...over });
+const edit = (channel: { id: string }, setting: string, value: string) => ({ channel: ch(channel), setting, value });
+const named = (name: string) => w.guild.channels.cache.find((c) => c.name === name)!;
+const overwrite = (channelId: string, id: string) => {
+  const channel = w.guild.channels.cache.get(channelId)!;
+  if (channel.isThread()) throw new Error("a thread");
+  const ow = channel.permissionOverwrites.cache.get(id);
+  return ow ? [ow.allow.bitfield.toString(), ow.deny.bitfield.toString()] : null;
+};
+
+describe("create_channel", () => {
+  it("creates at once and says which id it made; the Undo deletes it while nobody has used it", async () => {
+    const step = await w.prepare("create_channel", create({ topic: "what we do next" }), w.members.admin);
+    expect(step.prepared).toMatchObject({ risk: "low", creates: [{ kind: "channel", name: "plans" }], velocity: [{ kind: "channel" }] });
+    const ran = await w.run("create_channel", create(), w.members.admin);
+    const made = named("plans");
+    expect(ran.line).toBe(`✅ created ${ch(made)}`);
+    expect(ran.outcome!.created).toEqual([{ kind: "channel", name: "plans", id: made.id }]);
+    expect(ran.row!.createdIds).toEqual([made.id]);
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true, risk: "low" });
+    expect(w.guild.channels.cache.has(made.id)).toBe(false);
+  });
+
+  it("the Undo leaves a channel people wrote in, or that was changed", async () => {
+    const ran = await w.run("create_channel", create(), w.members.admin);
+    const made = named("plans");
+    w.message(made.id, { authorId: w.members.member.id, content: "hi" });
+    expect(await w.undoRefusal(ran, w.members.admin)).toContain("people have written in it");
+    const other = await w.run("create_channel", create({ name: "second" }), w.members.admin);
+    w.home.setOverwrites(named("second").id, [{ id: w.guild.id, deny: ["ViewChannel"] }]);
+    expect(await w.undoRefusal(other, w.members.admin)).toContain("Changed since");
+  });
+
+  it("private to a role: hidden from everyone else, for a category too", async () => {
+    await w.run("create_channel", create({ private_to_role: `<@&${w.roles.vip.id}>` }), w.members.admin);
+    expect(overwrite(named("plans").id, w.guild.id)).toEqual(["0", bits("ViewChannel")]);
+    const ran = await w.run("create_channel", create({ name: "VIP area", kind: "category", private_to_role: "VIP" }), w.members.admin);
+    expect(ran.outcome!.created![0]!.kind).toBe("category");
+    expect(overwrite(named("VIP area").id, w.guild.id)).toEqual(["0", bits("ViewChannel")]);
+    expect(overwrite(named("VIP area").id, w.roles.vip.id)![1]).toBe("0");
+  });
+
+  it("in a category it starts with that category's permissions", async () => {
+    w.home.setOverwrites(w.channels.category.id, [{ id: w.guild.id, deny: ["SendMessages"] }]);
+    const ran = await w.run("create_channel", create({ category: "Main" }), w.members.admin);
+    expect(ran.ok).toBe(true);
+    expect(named("plans").parentId).toBe(w.channels.category.id);
+    expect(overwrite(named("plans").id, w.guild.id)).toEqual(["0", bits("SendMessages")]);
+  });
+
+  describe("in a private category", () => {
+    const shut = (...zaruDenies: "ManageRoles"[]) => w.home.setOverwrites(w.channels.category.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"], deny: zaruDenies }]);
+    const inMain = () => create({ category: "Main" });
+
+    it("is as private as the category from the first write on", async () => {
+      shut();
+      const ran = await w.run("create_channel", inMain(), w.members.admin);
+      expect(ran.line).toBe(`✅ created ${ch(named("plans"))}`);
+      expect(overwrite(named("plans").id, w.guild.id)).toEqual(["0", bits("ViewChannel")]);
+      expect(overwrite(named("plans").id, w.roles.zaru.id)).toEqual([bits("ViewChannel"), "0"]);
+      expect(w.rest.writes(/\/permissions\//)).toEqual([]);
+    });
+
+    it("is refused when ZARU can't manage permissions there", async () => {
+      shut("ManageRoles");
+      expect(await w.refusalCode("create_channel", inMain(), w.members.admin)).toBe("bot_permission");
+    });
+
+    it("goes away again when the permissions can't be copied, and says so when it can't", async () => {
+      shut();
+      w.rest.fail("PATCH", /^\/channels\/\d+$/, 50013);
+      const ran = await w.run("create_channel", inMain(), w.members.admin);
+      expect(ran).toMatchObject({ ok: false, undoable: false });
+      expect(ran.line).toContain("so I removed it again");
+      expect(named("plans")).toBeUndefined();
+      w.rest.fail("DELETE", /^\/channels\/\d+$/, 50013);
+      const stuck = await w.run("create_channel", inMain(), w.members.admin);
+      expect(stuck.ok).toBe(false);
+      expect(stuck.line).toContain(`more people can see ${ch(named("plans"))} than its category`);
+      expect(stuck.row!.createdIds).toEqual([named("plans").id]);
+    });
+  });
+
+  it("the category must be one the asker and ZARU manage channels in, for a move and a copy too", async () => {
+    const lead = w.home.addRole({ name: "Lead", position: 7, perms: ["ManageChannels", "ManageRoles", "ViewChannel", "SendMessages"] });
+    w.home.mapRank(lead.id, "admin");
+    const person = w.home.addMember({ username: "leader", roles: [lead.id] });
+    const area = w.home.addChannel({ name: "Area", type: ChannelType.GuildCategory });
+    const inside = w.home.addChannel({ name: "inside", parentId: area.id });
+    const moved = await w.run("edit_channel", edit(inside, "category", "none"), person);
+    const steps = [["create_channel", create({ category: "Area" })], ["edit_channel", edit(w.channels.general, "category", "Area")]] as const;
+    for (const [id, code] of [[lead.id, "asker_permission"], [w.roles.zaru.id, "bot_permission"]] as const) {
+      w.home.setOverwrites(area.id, [{ id, deny: ["ManageChannels"] }]);
+      for (const [tool, input] of steps) expect(await w.refusalCode(tool, input, person), tool).toBe(code);
+      expect(await w.undoRefusal(moved, person)).toContain("Manage Channels");
+    }
+    const kept = w.home.addChannel({ name: "kept", parentId: area.id });
+    expect(await w.refusalCode("clone_channel", { channel: ch(kept), name: "kept-2" }, person)).toBe("bot_permission");
+  });
+
+  it("can go in a category an earlier step on the card creates", async () => {
+    const created = createdRegistry();
+    created.set("category", "Events", "pending");
+    const step = await w.prepare("create_channel", create({ category: "Events" }), w.members.admin, { created });
+    expect(step.prepared.summary).toContain('in the new category "Events"');
+    const made = w.home.addChannel({ name: "Events", type: ChannelType.GuildCategory });
+    created.set("category", "Events", made.id);
+    expect((await w.approve(step)).ok).toBe(true);
+    expect(named("plans").parentId).toBe(made.id);
+  });
+
+  it("refuses what Discord wouldn't do, and a mod", async () => {
+    expect(await w.refusalCode("create_channel", create({ kind: "forum" }), w.members.admin)).toBe("unsupported");
+    expect(await w.refusalCode("create_channel", create({ kind: "voice", topic: "x" }), w.members.admin)).toBe("invalid");
+    expect(await w.refusalCode("create_channel", create({ kind: "category", category: "Main" }), w.members.admin)).toBe("invalid");
+    expect(await w.refusalCode("create_channel", create({ name: "" }), w.members.admin)).toBe("invalid");
+    expect(await w.refusalCode("create_channel", create({ category: "Nowhere" }), w.members.admin)).toBe("not_found");
+    expect(await w.refusal("create_channel", create(), w.members.mod)).toContain("admin");
+  });
+});
+
+describe("edit_channel", () => {
+  it("changes one setting at once and puts it back; refused after someone else changed it", async () => {
+    const ran = await w.run("edit_channel", edit(w.channels.general, "name", "lobby"), w.members.admin);
+    expect(w.channels.general.name).toBe("lobby");
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true, risk: "low" });
+    expect(w.channels.general.name).toBe("general");
+    const again = await w.run("edit_channel", edit(w.channels.general, "topic", "new topic"), w.members.mod);
+    await (w.channels.general as any).setTopic("by hand");
+    expect(await w.undoRefusal(again, w.members.mod)).toContain("Changed since");
+  });
+
+  it("the old name or topic is someone's text: only the person on the card reads it", async () => {
+    for (const [channel, setting] of [[w.channels.general, "topic"], [w.threads.open, "name"]] as const) {
+      const ran = await w.run("edit_channel", edit(channel, setting, "new words"), w.members.admin);
+      expect(ran.outcome!.data).toEqual({ channel: channel.id, setting });
+      const { prepared } = await w.prepareUndo(ran, w.members.admin);
+      expect(prepared.summary).toBe(`put the ${setting} of ${ch(channel)} back`);
+      expect(prepared.warnings).toEqual([`ℹ️ the old ${setting}: ${PLANTED}`]);
+      expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
+    }
+    expect([(w.channels.general as any).topic, w.threads.open.name]).toEqual([PLANTED, PLANTED]);
+  });
+
+  it("mods change the topic and slowmode, only admins the rest", async () => {
+    for (const [setting, value] of [["name", "x"], ["nsfw", "true"], ["position", "top"], ["category", "none"]] as const) {
+      expect(await w.refusalCode("edit_channel", edit(w.channels.general, setting, value), w.members.mod)).toBe("rank");
+    }
+    expect((await w.prepare("edit_channel", edit(w.channels.general, "slowmode_seconds", "30"), w.members.mod)).prepared).toMatchObject({ risk: "low", effect: { raises: true } });
+  });
+
+  it("slowmode down stays low, turning the age restriction off waits for a card", async () => {
+    await w.run("edit_channel", edit(w.channels.general, "slowmode_seconds", "5m"), w.members.mod);
+    expect((w.channels.general as any).rateLimitPerUser).toBe(300);
+    expect((await w.prepare("edit_channel", edit(w.channels.general, "slowmode_seconds", "off"), w.members.mod)).prepared.risk).toBe("low");
+    await w.run("edit_channel", edit(w.channels.general, "nsfw", "true"), w.members.admin);
+    expect((await w.prepare("edit_channel", edit(w.channels.general, "nsfw", "false"), w.members.admin)).prepared).toMatchObject({ risk: "confirm", effect: { lowers: true } });
+  });
+
+  it("sets slowmode in threads and voice rooms too", async () => {
+    const thread = await w.run("edit_channel", edit(w.threads.open, "slowmode_seconds", "10"), w.members.mod);
+    expect(thread.ok).toBe(true);
+    expect((w.threads.open as any).rateLimitPerUser).toBe(10);
+    expect((await w.run("edit_channel", edit(w.channels.voice, "slowmode_seconds", "10"), w.members.mod)).ok).toBe(true);
+  });
+
+  it("voice settings, category and position", async () => {
+    const voice = w.channels.voice as any;
+    await w.run("edit_channel", edit(voice, "user_limit", "5"), w.members.admin);
+    await w.run("edit_channel", edit(voice, "bitrate_kbps", "96"), w.members.admin);
+    await w.run("edit_channel", edit(voice, "voice_region", "Rotterdam"), w.members.admin);
+    expect([voice.userLimit, voice.bitrate, voice.rtcRegion]).toEqual([5, 96_000, "rotterdam"]);
+    const moved = await w.run("edit_channel", edit(w.channels.general, "category", "none"), w.members.admin);
+    expect(w.channels.general.parentId).toBeNull();
+    await w.undo(moved, w.members.admin);
+    expect(w.channels.general.parentId).toBe(w.channels.category.id);
+
+    const before = w.channels.log.position;
+    const top = await w.run("edit_channel", edit(w.channels.log, "position", "top"), w.members.admin);
+    expect(w.channels.log.position).toBe(0);
+    expect(await w.undo(top, w.members.admin)).toMatchObject({ ok: true });
+    expect(w.channels.log.position).toBe(before);
+  });
+
+  it("refuses values Discord wouldn't take, settings the channel hasn't, and no change", async () => {
+    const code = (channel: { id: string }, setting: string, value: string) => w.refusalCode("edit_channel", edit(channel, setting, value), w.members.admin);
+    expect(await code(w.channels.general, "slowmode_seconds", "99999")).toBe("invalid");
+    expect(await code(w.channels.general, "user_limit", "5")).toBe("invalid");
+    expect(await code(w.channels.voice, "bitrate_kbps", "500")).toBe("invalid");
+    expect(await code(w.channels.general, "name", "general")).toBe("invalid");
+    expect(await code(w.channels.general, "nsfw", "maybe")).toBe("invalid");
+    expect(await code(w.channels.voice, "topic", "x")).toBe("invalid");
+  });
+});
+
+describe("delete_channel", () => {
+  it("waits for a card, then leaves a snapshot with everything but the messages", async () => {
+    const room = w.home.addChannel({ name: "old-room", parentId: w.channels.category.id, topic: "bye", slowmode: 30, overwrites: [{ id: w.roles.vip.id, allow: ["SendMessages"], deny: ["AddReactions"] }] });
+    (w.settings as any).welcomeChannelId = room.id;
+    const step = await w.prepare("delete_channel", { channel: ch(room) }, w.members.admin);
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { destroys: true }, irreversible: "its messages are gone for good" });
+    expect(step.prepared.velocity!.map((v) => v.kind)).toEqual(["channel", "channel_delete"]);
+    const ran = await w.approve(step);
+    expect(ran).toMatchObject({ ok: true, undoable: false });
+    expect(w.guild.channels.cache.has(room.id)).toBe(false);
+    expect(ran.outcome!.snapshot).toMatchObject({
+      what: "channel", id: room.id, kind: "text", name: "old-room", topic: "bye", slowmode: 30, nsfw: false, category: w.channels.category.id,
+      overwrites: [{ id: w.roles.vip.id, type: "role", allow: bits("SendMessages"), deny: bits("AddReactions") }],
+      settings: ["welcomeChannelId"],
+    });
+    expect(ran.row!.snapshot).toMatchObject({ name: "old-room" });
+  });
+
+  it("keeps voice and forum details", async () => {
+    const voice = await w.run("delete_channel", { channel: "Lounge" }, w.members.admin);
+    expect(voice.outcome!.snapshot).toMatchObject({ kind: "voice", bitrate: 64_000, userLimit: 0, region: null });
+    const forum = w.home.addChannel({ name: "ideas", type: ChannelType.GuildForum });
+    expect((await w.run("delete_channel", { channel: ch(forum) }, w.members.admin)).outcome!.snapshot).toMatchObject({ kind: "forum", forum: { tags: [], layout: 0 } });
+  });
+
+  it("refuses log channels for everyone, the channel asked in, its category, full categories and threads", async () => {
+    for (const who of [w.members.admin, w.members.owner]) expect(await w.refusalCode("delete_channel", { channel: ch(w.channels.log) }, who)).toBe("protected");
+    expect(await w.refusalCode("delete_channel", { channel: "here" }, w.members.admin)).toBe("protected");
+    expect(await w.refusalCode("delete_channel", { channel: "Main" }, w.members.admin)).toBe("protected");
+    const full = w.home.addChannel({ name: "Full", type: ChannelType.GuildCategory });
+    w.home.addChannel({ name: "inner", parentId: full.id });
+    expect(await w.refusalCode("delete_channel", { channel: "Full" }, w.members.admin)).toBe("invalid");
+    expect(await w.refusalCode("delete_channel", { channel: ch(w.threads.open) }, w.members.admin)).toBe("unsupported");
+    expect(await w.refusalCode("delete_channel", { channel: "" }, w.members.admin)).toBe("invalid");
+  });
+});
+
+describe("clone_channel", () => {
+  it("copies at once and can delete the copy again", async () => {
+    const ran = await w.run("clone_channel", { channel: ch(w.channels.staff), name: "staff-2" }, w.members.admin);
+    const copy = named("staff-2");
+    expect(ran.outcome!.created).toEqual([{ kind: "channel", name: "staff-2", id: copy.id }]);
+    expect(overwrite(copy.id, w.guild.id)).toEqual(overwrite(w.channels.staff.id, w.guild.id));
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true, risk: "low" });
+    expect(w.guild.channels.cache.has(copy.id)).toBe(false);
+  });
+});
+
+describe("create_thread", () => {
+  const thread = (over: Record<string, unknown> = {}) => ({ channel: "here", name: "Bug reports", first_message: "", ...over });
+  beforeEach(() => w.home.setPerms(w.guild.id, ["ViewChannel", "SendMessages", "ReadMessageHistory", "CreatePublicThreads", "SendMessagesInThreads"]));
+
+  it("starts a thread with a first message that pings nobody; the Undo deletes it while nobody posted", async () => {
+    const step = await w.prepare("create_thread", thread({ first_message: "Post bugs here" }), w.members.mod);
+    expect(step.prepared).toMatchObject({ risk: "low", text: "Post bugs here", velocity: [{ kind: "channel" }], creates: [{ kind: "thread", name: "Bug reports" }] });
+    const ran = await w.run("create_thread", thread({ first_message: "Post bugs here" }), w.members.mod);
+    const id = ran.outcome!.created![0]!.id;
+    expect(w.discord.postsIn(id)).toMatchObject([{ content: "Post bugs here", allowed_mentions: { parse: [] } }]);
+    expect(await w.undo(ran, w.members.mod)).toMatchObject({ ok: true, risk: "low" });
+    expect(w.guild.channels.cache.has(id)).toBe(false);
+  });
+
+  it("the Undo leaves a thread people posted in", async () => {
+    const ran = await w.run("create_thread", thread(), w.members.mod);
+    w.message(ran.outcome!.created![0]!.id, { authorId: w.members.member.id, content: "me first" });
+    expect(await w.undoRefusal(ran, w.members.mod)).toContain("people have posted");
+  });
+
+  it("says when the first message couldn't be sent", async () => {
+    w.rest.fail("POST", /\/messages$/, 50013);
+    expect((await w.run("create_thread", thread({ first_message: "x" }), w.members.mod)).line).toContain("couldn't post the first message");
+  });
+
+  it("needs a text channel and the right to start threads there", async () => {
+    expect(await w.refusalCode("create_thread", thread({ channel: "Lounge" }), w.members.mod)).toMatch(/not_found|unsupported|invalid/);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.mod.id, deny: ["CreatePublicThreads"] }]);
+    expect(await w.refusalCode("create_thread", thread(), w.members.mod)).toBe("asker_permission");
+  });
+});

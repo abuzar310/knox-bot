@@ -17,7 +17,7 @@ export async function applyWarnEscalation(client: KnoxClient, guild: Guild, memb
   const rows = await client.db
     .select({ id: modCases.id })
     .from(modCases)
-    .where(and(eq(modCases.guildId, guild.id), eq(modCases.targetId, member.id), eq(modCases.type, "warn"), gte(modCases.createdAt, since)));
+    .where(and(eq(modCases.guildId, guild.id), eq(modCases.targetId, member.id), eq(modCases.type, "warn"), eq(modCases.active, true), gte(modCases.createdAt, since)));
   const count = rows.length;
 
   // act the moment a threshold is reached (exact match), most severe first

@@ -1,0 +1,212 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { modCases } from "@knox/db";
+import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { discordError } from "../../testing/fakes.js";
+import { toolWorld, type ToolWorld } from "./testing/world.js";
+
+let w: ToolWorld;
+beforeEach(() => {
+  w = toolWorld();
+});
+afterEach(() => clearAgentRuntimeForTests());
+
+const at = (who: { id: string }) => `<@${who.id}>`;
+const cases = (type?: string) => w.tables.rows(modCases).filter((c) => !type || c.type === type);
+const timeout = (who: { id: string }, minutes = 60) => ({ member: at(who), minutes, reason: "spam" });
+const warn = (who: { id: string }, reason = "rude") => ({ member: at(who), reason });
+
+describe("who can be punished", () => {
+  it("never the owner, ZARU, a bot, oneself, or someone at or above the asker", async () => {
+    const { mod, mod2, admin, bot, boss } = w.members;
+    const code = (who: { id: string }, asker = mod) => w.refusalCode("timeout_member", timeout(who), asker);
+    expect(await code(w.members.owner)).toBe("owner");
+    expect(await code(w.me)).toBe("protected");
+    expect(await code(bot)).toBe("protected");
+    expect(await code(mod)).toBe("self");
+    expect(await code(mod2)).toBe("hierarchy");
+    expect(await code(admin)).toBe("hierarchy");
+    // above ZARU: the asker outranks them, Discord won't let ZARU touch them
+    expect(await code(boss, w.members.owner)).toBe("hierarchy");
+  });
+
+  it("never someone with a protected role, for warn, timeout, kick and nickname", async () => {
+    w.settings.features.protectedRoleIds = [w.roles.vip.id];
+    const vip = at(w.members.vip);
+    expect(await w.refusalCode("warn_member", { member: vip, reason: "" }, w.members.admin)).toBe("protected");
+    expect(await w.refusalCode("timeout_member", timeout(w.members.vip), w.members.admin)).toBe("protected");
+    expect(await w.refusalCode("kick_member", { member: vip, reason: "" }, w.members.admin)).toBe("protected");
+    expect(await w.refusalCode("set_nickname", { member: vip, nickname: "x" }, w.members.admin)).toBe("protected");
+  });
+
+  it("needs the exact name, and an id the turn has seen", async () => {
+    expect((await w.prepare("kick_member", { member: "plainuser", reason: "" }, w.members.mod)).prepared.targets[0]!.id).toBe(w.members.member.id);
+    expect(await w.refusalCode("kick_member", { member: "plainus", reason: "" }, w.members.mod)).toBe("not_found");
+    expect(await w.refusalCode("kick_member", { member: w.members.member.id, reason: "" }, w.members.mod, { seenIds: new Set() })).toBe("not_found");
+  });
+});
+
+describe("timeout_member", () => {
+  it("always waits for a card, makes a case and tells them", async () => {
+    const step = await w.prepare("timeout_member", timeout(w.members.member), w.members.mod);
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { punishes: true }, velocity: [{ kind: "punish", established: 1 }], summary: `time out ${at(w.members.member)} for 1h (reason: spam)` });
+    const ran = await w.approve(step);
+    expect(ran.line).toMatch(new RegExp(`^✅ timed out ${at(w.members.member)} until <t:\\d+:f> \\(case #1\\)$`));
+    expect(cases("mute")).toMatchObject([{ caseNumber: 1, moderatorId: w.members.mod.id, targetId: w.members.member.id, active: true }]);
+    expect(w.discord.dmsTo(w.members.member.id).length).toBe(1);
+    expect(w.rest.find("PATCH", new RegExp(`/members/${w.members.member.id}$`))!.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.mod.id}`));
+  });
+
+  it("its Undo ends it at once; refused after an admin changed the end", async () => {
+    const ran = await w.run("timeout_member", timeout(w.members.member), w.members.mod);
+    const undone = await w.undo(ran, w.members.mod);
+    expect(undone).toMatchObject({ ok: true, risk: "low" });
+    expect(w.members.member.communicationDisabledUntil).toBeNull();
+    expect(cases("mute")[0]!.active).toBe(false);
+
+    const again = await w.run("timeout_member", timeout(w.members.vip), w.members.mod);
+    await w.members.vip.timeout(3 * 3_600_000, "admin");
+    expect(await w.undoRefusal(again, w.members.mod)).toContain("Changed since");
+  });
+
+  it("over a running timeout, its Undo puts the earlier end back", async () => {
+    await w.members.member.timeout(3 * 3_600_000, "by hand");
+    const until = w.members.member.communicationDisabledUntilTimestamp!;
+    const step = await w.prepare("timeout_member", timeout(w.members.member, 10), w.members.mod);
+    expect(step.prepared.warnings![0]).toContain("already timed out");
+    const undone = await w.undo(await w.approve(step), w.members.mod);
+    // longer again than now: that is a punishment, so it waits for a card
+    expect(undone).toMatchObject({ ok: true, risk: "confirm" });
+    expect(Math.abs(w.members.member.communicationDisabledUntilTimestamp! - until)).toBeLessThan(5_000);
+  });
+
+  it("is refused when they have left, and when Approve finds them promoted", async () => {
+    const step = await w.prepare("timeout_member", timeout(w.members.member), w.members.mod);
+    w.home.setRoles(w.members.member.id, [w.roles.admin.id]);
+    expect((await w.approve(step)).ok).toBe(false);
+    const other = await w.prepare("timeout_member", timeout(w.members.vip), w.members.mod);
+    w.home.removeMember(w.members.vip.id);
+    expect((await w.approve(other)).ok).toBe(false);
+    expect(cases()).toEqual([]);
+  });
+});
+
+describe("remove_timeout", () => {
+  it("lifts a punishment: a card with the case, and the Undo puts the rest of the time back on a card", async () => {
+    await w.run("timeout_member", timeout(w.members.member), w.members.mod);
+    const step = await w.prepare("remove_timeout", { member: at(w.members.member), reason: "said sorry" }, w.members.mod2);
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { lowers: true, restores: false } });
+    expect(step.prepared.warnings).toEqual(["🧾 case #1: spam"]);
+    const ran = await w.approve(step);
+    expect(ran.ok).toBe(true);
+    expect(w.members.member.isCommunicationDisabled()).toBe(false);
+    const undone = await w.undo(ran, w.members.mod2);
+    expect(undone).toMatchObject({ ok: true, risk: "confirm" });
+    expect(w.members.member.isCommunicationDisabled()).toBe(true);
+  });
+
+  it("is refused when nobody timed them out", async () => {
+    expect(await w.refusalCode("remove_timeout", { member: at(w.members.member), reason: "" }, w.members.mod)).toBe("invalid");
+  });
+});
+
+describe("kick_member", () => {
+  it("kicks after a card, with no Undo", async () => {
+    const step = await w.prepare("kick_member", { member: at(w.members.member), reason: "raid" }, w.members.mod);
+    expect(step.prepared).toMatchObject({ risk: "confirm", irreversible: "they can rejoin with an invite", velocity: [{ kind: "kick" }] });
+    const ran = await w.approve(step);
+    expect(ran).toMatchObject({ ok: true, undoable: false });
+    expect(w.guild.members.cache.has(w.members.member.id)).toBe(false);
+    expect(cases("kick")).toHaveLength(1);
+  });
+});
+
+describe("warn_member", () => {
+  beforeEach(() => {
+    Object.assign(w.settings.moderation, { warnEscalation: true, warnWindowDays: 7, warnMuteAt: 3, warnMuteMinutes: 30, warnKickAt: 5, warnBanAt: 0 });
+  });
+
+  it("below a threshold it runs at once and counts as a punishment", async () => {
+    const step = await w.prepare("warn_member", warn(w.members.member), w.members.mod);
+    expect(step.prepared).toMatchObject({ risk: "low", effect: { punishes: false }, velocity: [{ kind: "punish" }] });
+    const ran = await w.run("warn_member", warn(w.members.member), w.members.mod);
+    expect(ran.line).toBe(`✅ warned ${at(w.members.member)} (case #1)`);
+    expect(ran.undoable).toBe(true);
+  });
+
+  it("the warn that reaches a threshold says what follows and waits for a card", async () => {
+    await w.run("warn_member", warn(w.members.member), w.members.mod);
+    await w.run("warn_member", warn(w.members.member), w.members.mod);
+    const step = await w.prepare("warn_member", warn(w.members.member), w.members.mod);
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { punishes: true } });
+    expect(step.prepared.summary).toContain("ZARU will then time them out for 30m automatically (3 warns in 7 days)");
+    const ran = await w.approve(step);
+    expect(ran.summary).toContain("time them out");
+    expect(ran.line).toContain("auto-muted for 30 min");
+    expect(w.members.member.isCommunicationDisabled()).toBe(true);
+    // taking back only the warn would hide why the timeout is there
+    expect(ran.undoable).toBe(false);
+  });
+
+  it("two warns prepared at the same count: the second one learns the risk rose and waits for a tap", async () => {
+    w.tables.add(modCases, { guildId: w.guild.id, caseNumber: 1, type: "warn", targetId: w.members.member.id, moderatorId: w.members.mod.id, reason: "old" });
+    const both = await Promise.all([w.run("warn_member", warn(w.members.member, "one"), w.members.mod), w.run("warn_member", warn(w.members.member, "two"), w.members.mod2)]);
+    expect(both.filter((r) => r.ok)).toHaveLength(1);
+    expect(both.find((r) => !r.ok)!.line).toContain("needs a tap on a card");
+    expect(cases("warn")).toHaveLength(2);
+    expect(w.members.member.isCommunicationDisabled()).toBe(false);
+  });
+
+  it("its Undo voids the case: it says who did it and no longer counts", async () => {
+    await w.run("warn_member", warn(w.members.member), w.members.mod);
+    const second = await w.run("warn_member", warn(w.members.member, "second"), w.members.mod);
+    const undone = await w.undo(second, w.members.mod);
+    expect(undone).toMatchObject({ ok: true, risk: "low" });
+    expect(cases("warn")[1]).toMatchObject({ active: false, reason: expect.stringMatching(new RegExp(`^\\[void by ${w.members.mod.id} \\d{4}-\\d\\d-\\d\\d\\] second$`)) });
+    // one warn left: the next one is the second, not the third
+    expect((await w.prepare("warn_member", warn(w.members.member), w.members.mod)).prepared.risk).toBe("low");
+  });
+
+  it("its Undo is refused when a newer case exists for them, and only ever voids a warn", async () => {
+    const ran = await w.run("warn_member", warn(w.members.member), w.members.mod);
+    const row = w.tables.add(modCases, { guildId: w.guild.id, caseNumber: 9, type: "mute", targetId: w.members.member.id, moderatorId: w.members.admin.id, reason: "later" });
+    expect(await w.undoRefusal(ran, w.members.mod)).toContain("case #9 is newer");
+    w.tables.rows(modCases).splice(w.tables.rows(modCases).indexOf(row), 1);
+    cases("warn")[0]!.type = "ban";
+    expect(await w.undoRefusal(ran, w.members.mod)).toContain("isn't that warn");
+  });
+});
+
+describe("set_nickname", () => {
+  it("an admin renames someone, anyone listed renames themselves, and the Undo checks for changes", async () => {
+    const ran = await w.run("set_nickname", { member: at(w.members.vip), nickname: "Sunny" }, w.members.admin);
+    expect(ran).toMatchObject({ ok: true, undoable: true });
+    expect(w.members.vip.nickname).toBe("Sunny");
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true, risk: "low" });
+    expect(w.members.vip.nickname).toBe("Very Important");
+
+    const other = await w.run("set_nickname", { member: at(w.members.member), nickname: "A" }, w.members.admin);
+    await w.members.member.setNickname("by hand");
+    expect(await w.undoRefusal(other, w.members.admin)).toContain("another nickname");
+    expect((await w.prepare("set_nickname", { member: "me", nickname: "Boss" }, w.members.admin)).prepared.risk).toBe("low");
+  });
+
+  it("refuses the owner, a mod, and a name that changes nothing", async () => {
+    expect(await w.refusalCode("set_nickname", { member: at(w.members.owner), nickname: "x" }, w.members.admin)).toBe("owner");
+    expect(await w.refusalCode("set_nickname", { member: "me", nickname: "x" }, w.members.owner)).toBe("owner");
+    expect(await w.refusal("set_nickname", { member: "me", nickname: "x" }, w.members.mod)).toContain("admin");
+    const plain = w.home.addMember({ username: "plain" });
+    expect(await w.refusalCode("set_nickname", { member: at(plain), nickname: "" }, w.members.admin)).toBe("invalid");
+    expect(await w.refusalCode("set_nickname", { member: at(w.members.member), nickname: "x".repeat(33) }, w.members.admin)).toBe("invalid");
+  });
+});
+
+describe("a Discord refusal", () => {
+  it("is a failed step with a readable reason, not a crash", async () => {
+    w.rest.on("PATCH", new RegExp(`/members/${w.members.member.id}$`), () => {
+      throw discordError(50013, "Missing Permissions");
+    });
+    const ran = await w.run("timeout_member", timeout(w.members.member), w.members.mod);
+    expect(ran.ok).toBe(false);
+    expect(ran.line).toMatch(/^❌ /);
+  });
+});
