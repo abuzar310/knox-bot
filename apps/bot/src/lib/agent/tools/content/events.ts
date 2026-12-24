@@ -99,6 +99,9 @@ export const createEvent: AgentTool<CreateEventInput, CreateEventPlan> = {
       ...(input.channelId ? { channel: input.channelId } : { entityMetadata: { location: input.location! } }),
       ...(input.description ? { description: input.description } : {}),
       reason: ctx.auditReason,
+    }).catch((err: unknown) => {
+      if (discordCode(err) === 30038) throw new ToolRefusal("limit", "This server already has 100 planned events, Discord's limit; one has to go first.");
+      throw err;
     });
     const url = `https://discord.com/events/${ctx.guild.id}/${event.id}`;
     return {

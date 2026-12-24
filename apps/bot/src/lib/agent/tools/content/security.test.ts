@@ -167,6 +167,9 @@ describe("Discord's incident actions", () => {
 
   it("resumes on an admin's card", async () => {
     expect(await refusal(w, "security_action", w.members.admin, act("resume_invites"))).toMatch(/aren't paused/);
+    w.guildRaw.features = ["INVITES_DISABLED"];
+    expect(await refusal(w, "security_action", w.members.admin, act("resume_invites"))).toMatch(/without an end time/);
+    w.guildRaw.features = [];
     w.incidents.invites_disabled_until = inHours(4);
     expect(await refusal(w, "security_action", w.members.mod, act("resume_invites"))).toMatch(/admin/);
     const done = await perform(w, "security_action", w.members.admin, act("resume_invites"));
