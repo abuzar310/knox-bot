@@ -2,7 +2,7 @@ import { ChannelType } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { createdRegistry } from "../../step.js";
-import { ZARU_PERMS, bits } from "../../testing/fakes.js";
+import { ZARU_PERMS, bits, nextId } from "../../testing/fakes.js";
 import { PLANTED, toolWorld, type ToolWorld } from "./testing/world.js";
 
 let w: ToolWorld;
@@ -109,8 +109,20 @@ describe("create_channel", () => {
       expect(await w.refusalCode("create_channel", inMain(), w.members.admin)).toBe("bot_permission");
     });
 
+    it("starts with the category's permissions in the very request that makes it", async () => {
+      shut();
+      await w.run("create_channel", inMain(), w.members.admin);
+      expect(w.rest.find("POST", /\/channels$/)!.body.permission_overwrites).toHaveLength(2);
+      expect(w.rest.writes(/^\/channels\//)).toEqual([]);
+    });
+
     it("goes away again when the permissions can't be copied, and says so when it can't", async () => {
       shut();
+      w.rest.on("POST", /^\/guilds\/\d+\/channels$/, (call) => {
+        const raw = { ...call.body, id: nextId(), guild_id: w.guild.id, position: 9, permission_overwrites: [] };
+        w.home.raw.channels.set(raw.id, raw);
+        return raw;
+      });
       w.rest.fail("PATCH", /^\/channels\/\d+$/, 50013);
       const ran = await w.run("create_channel", inMain(), w.members.admin);
       expect(ran).toMatchObject({ ok: false, undoable: false });
@@ -223,6 +235,22 @@ describe("edit_channel", () => {
     expect(w.channels.log.position).toBe(0);
     expect(await w.undo(top, w.members.admin)).toMatchObject({ ok: true });
     expect(w.channels.log.position).toBe(before);
+  });
+
+  it("top, bottom and numbers count among the channels Discord sorts together", async () => {
+    const at = async (channel: { id: string }, value: string) => {
+      await w.run("edit_channel", edit(channel, "position", value), w.members.admin);
+      return (w.guild.channels.cache.get(channel.id) as { position: number }).position;
+    };
+    // beside general: one text channel and two voice rooms
+    w.home.addChannel({ name: "second", parentId: w.channels.category.id });
+    for (const name of ["Den", "Attic"]) w.home.addChannel({ name, type: ChannelType.GuildVoice, parentId: w.channels.category.id });
+    expect(await at(w.channels.general, "bottom")).toBe(1);
+    await at(w.channels.general, "top");
+    expect(await at(w.channels.general, "40")).toBe(1);
+    // five categories, and fewer or more loose channels than that
+    for (const name of ["A", "B", "C", "D"]) w.home.addChannel({ name, type: ChannelType.GuildCategory });
+    expect(await at(w.channels.category, "bottom")).toBe(4);
   });
 
   it("refuses values Discord wouldn't take, settings the channel hasn't, and no change", async () => {
