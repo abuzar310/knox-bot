@@ -1,0 +1,344 @@
+// The AgentStore on Postgres (design.md §1.6, §1.10). Every read and claim is bound to a guild, a claim is one
+// UPDATE … RETURNING so two taps can never both win, and all stored times come from the database's clock.
+// Only this file takes the ai_* tables from @knox/db, and it is loaded dynamically: a stale @knox/db build must not
+// stop the bot from starting (§4.6).
+import { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity, type KnoxDb } from "@knox/db";
+import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNull, lt, lte, sql, sum, type SQL } from "drizzle-orm";
+import { agentCaps } from "./flags.js";
+import { cut } from "./sanitize.js";
+import type { ActionRow, AgentStore, HoldRow, MemoryRow, MemoryScope, PlanRecord, StepResult, TurnRow, UndoPlan, VelocityKind } from "./types.js";
+
+/** the tables, for retention.ts */
+export const agentTables = { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity };
+
+const INTERRUPTED = "interrupted by a restart";
+const QUESTION_MAX = 300;
+const ANSWER_MAX = 500;
+const INSTRUCTION_MAX = 500;
+const MEMORY_MAX = 300;
+
+const now = sql`now()`;
+const fromNow = (amount: number, unit: "minute" | "hour") => sql`now() + ${amount}::float8 * ${sql.raw(`interval '1 ${unit}'`)}`;
+/** the start of the UTC day */
+const today = sql`date_trunc('day', now(), 'UTC')`;
+
+/**
+ * A moment on the bot's clock as the same moment on the database's. Stored times are the database's, and the PC the
+ * bot runs on may be fast or slow: compared directly, a clock a minute ahead would empty the one-minute speed limit.
+ */
+const onDatabaseClock = (at: Date) => sql`now() - ${Date.now() - at.getTime()}::float8 * interval '1 millisecond'`;
+
+/**
+ * What a row's serial id can be. Ids also come from the model and from buttons, and Postgres raises an error for a
+ * number that doesn't fit the column instead of finding nothing.
+ */
+const isRowId = (id: number) => Number.isInteger(id) && id > 0 && id <= 2_147_483_647;
+const idIs = (column: typeof aiActions.id | typeof aiMemories.id | typeof aiHolds.id, id: number): SQL => (isRowId(id) ? eq(column, id) : sql`false`);
+
+/** Postgres refuses U+0000, and half an emoji inside JSON: such a character must not cost ZARU the whole row */
+function storable<T>(value: T): T {
+  if (typeof value === "string") return value.replace(/\0|\p{Surrogate}/gu, "\uFFFD") as T;
+  if (Array.isArray(value)) return value.map(storable) as T;
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, inner]) => [storable(key), storable(inner)])) as T;
+  return value;
+}
+
+// ───────────────────────────────────────────────────────────── rows as the contract's types (JSON columns are cast here)
+
+/** what a turn gains when it ends is absent, not null, until then */
+const turnRow = (row: typeof aiTurns.$inferSelect): TurnRow => {
+  const nullable = row.status === null ? ["parentTurnId"] : ["parentTurnId", "model", "planId"];
+  return Object.fromEntries(Object.entries(row).filter(([key, value]) => value !== null || nullable.includes(key))) as TurnRow;
+};
+const planRecord = (row: typeof aiPlans.$inferSelect) => row as PlanRecord;
+const actionRow = (row: typeof aiActions.$inferSelect) => row as ActionRow;
+const memoryRow = (row: typeof aiMemories.$inferSelect) => row as MemoryRow;
+const holdRow = (row: typeof aiHolds.$inferSelect): HoldRow => row;
+
+export function createDbStore(db: KnoxDb): AgentStore {
+  const undoUntil = (undo: UndoPlan) => fromNow(undo.ttlHours ?? agentCaps().undoHours, "hour");
+  const turnIs = (guildId: string, id: string) => and(eq(aiTurns.id, id), eq(aiTurns.guildId, guildId));
+  const planIs = (guildId: string, id: string) => and(eq(aiPlans.id, id), eq(aiPlans.guildId, guildId));
+  const actionIs = (guildId: string, id: number) => and(idIs(aiActions.id, id), eq(aiActions.guildId, guildId));
+  const memoriesOf = (guildId: string, scope: MemoryScope, subjectId: string | null) =>
+    and(eq(aiMemories.guildId, guildId), eq(aiMemories.scope, scope), subjectId === null ? isNull(aiMemories.subjectId) : eq(aiMemories.subjectId, subjectId));
+
+  const newestAction = async (where: SQL | undefined) => {
+    const [row] = await db.select().from(aiActions).where(where).orderBy(desc(aiActions.id)).limit(1);
+    return row ? actionRow(row) : null;
+  };
+
+  return {
+    turns: {
+      async start(row) {
+        await db.insert(aiTurns).values(storable({ ...row, question: cut(row.question, QUESTION_MAX) }));
+      },
+      async finish(id, guildId, patch) {
+        await db
+          .update(aiTurns)
+          .set(storable({ ...patch, answer: cut(patch.answer, ANSWER_MAX) }))
+          .where(turnIs(guildId, id));
+      },
+      async linkMessages(turnId, guildId, channelId, messageIds) {
+        const rows = [...new Set(messageIds)].map((messageId) => ({ messageId, turnId, guildId, channelId }));
+        if (!rows.length) return;
+        await db
+          .insert(aiTurnMessages)
+          .values(rows)
+          .onConflictDoUpdate({ target: aiTurnMessages.messageId, set: { turnId }, setWhere: eq(aiTurnMessages.guildId, guildId) });
+      },
+      async byMessage(guildId, messageId) {
+        const [row] = await db
+          .select({ turn: aiTurns })
+          .from(aiTurnMessages)
+          .innerJoin(aiTurns, eq(aiTurns.id, aiTurnMessages.turnId))
+          .where(and(eq(aiTurnMessages.messageId, messageId), eq(aiTurnMessages.guildId, guildId), eq(aiTurns.guildId, guildId)));
+        return row ? turnRow(row.turn) : null;
+      },
+      async get(guildId, id) {
+        const [row] = await db.select().from(aiTurns).where(turnIs(guildId, id));
+        return row ? turnRow(row) : null;
+      },
+      async countToday(guildId, userId, mode) {
+        const [row] = await db
+          .select({ turns: count(), searchTurns: sql<number>`count(*) filter (where ${aiTurns.webSearches} > 0)`.mapWith(Number) })
+          .from(aiTurns)
+          .where(and(eq(aiTurns.guildId, guildId), eq(aiTurns.userId, userId), eq(aiTurns.mode, mode), gte(aiTurns.createdAt, today)));
+        return row ?? { turns: 0, searchTurns: 0 };
+      },
+      async guildToday(guildId) {
+        const [row] = await db
+          .select({ costUsd: sum(aiTurns.costUsd).mapWith(Number), webSearches: sum(aiTurns.webSearches).mapWith(Number) })
+          .from(aiTurns)
+          .where(and(eq(aiTurns.guildId, guildId), gte(aiTurns.createdAt, today)));
+        return { costUsd: row?.costUsd ?? 0, webSearches: row?.webSearches ?? 0 };
+      },
+      async failInterrupted(before) {
+        const rows = await db
+          .update(aiTurns)
+          // nothing says what the turn had read by then: a turn that continues it must assume the worst
+          .set({ status: "failed", tainted: true, sensitive: true })
+          .where(and(isNull(aiTurns.status), lt(aiTurns.createdAt, onDatabaseClock(before))))
+          .returning({ id: aiTurns.id });
+        return rows.length;
+      },
+    },
+
+    plans: {
+      async create({ ttlMinutes, ...plan }) {
+        const [row] = await db
+          .insert(aiPlans)
+          .values({ ...storable({ ...plan, instruction: cut(plan.instruction, INSTRUCTION_MAX) }), expiresAt: fromNow(ttlMinutes, "minute") })
+          .returning();
+        return planRecord(row!);
+      },
+      async setCard(id, guildId, channelId, messageId) {
+        await db.update(aiPlans).set({ cardChannelId: channelId, cardMessageId: messageId }).where(planIs(guildId, id));
+      },
+      async claim({ id, guildId, userId, cardMessageId }) {
+        const [row] = await db
+          .update(aiPlans)
+          .set({ status: "running", decidedBy: userId, decidedAt: now })
+          .where(
+            and(planIs(guildId, id), eq(aiPlans.requesterId, userId), eq(aiPlans.cardMessageId, cardMessageId), eq(aiPlans.status, "pending"), gt(aiPlans.expiresAt, now)),
+          )
+          .returning();
+        return row ? planRecord(row) : null;
+      },
+      async finish(id, guildId, status, results) {
+        await db
+          .update(aiPlans)
+          .set({ status, results: storable(results) })
+          .where(and(planIs(guildId, id), eq(aiPlans.status, "running")));
+      },
+      async cancel(id, guildId, userId) {
+        const rows = await db
+          .update(aiPlans)
+          .set({ status: "cancelled", decidedBy: userId, decidedAt: now })
+          .where(and(planIs(guildId, id), eq(aiPlans.requesterId, userId), eq(aiPlans.status, "pending")))
+          .returning({ id: aiPlans.id });
+        return rows.length > 0;
+      },
+      async get(guildId, id) {
+        const [row] = await db.select().from(aiPlans).where(planIs(guildId, id));
+        return row ? planRecord(row) : null;
+      },
+      async expireDue() {
+        const rows = await db
+          .update(aiPlans)
+          .set({ status: "expired" })
+          .where(and(eq(aiPlans.status, "pending"), lte(aiPlans.expiresAt, now)))
+          .returning();
+        return rows.map(planRecord);
+      },
+      async failInterrupted(before) {
+        const results: StepResult[] = [{ step: 0, ok: false, line: `❌ ${INTERRUPTED}`, actionId: null }];
+        const rows = await db
+          .update(aiPlans)
+          .set({ status: "failed", results: sql`case when ${aiPlans.results} = '[]'::jsonb then ${JSON.stringify(results)}::jsonb else ${aiPlans.results} end` })
+          .where(and(eq(aiPlans.status, "running"), lt(aiPlans.decidedAt, onDatabaseClock(before))))
+          .returning();
+        return rows.map(planRecord);
+      },
+    },
+
+    actions: {
+      async record(row) {
+        const undo = row.status === "done" ? row.undo : null;
+        const [made] = await db
+          .insert(aiActions)
+          .values({ ...storable(row), ...(undo ? { undoState: "available", undoExpiresAt: undoUntil(undo) } : {}) })
+          .returning({ id: aiActions.id });
+        return made!.id;
+      },
+      async finish(id, guildId, { status, undo, ...patch }) {
+        await db
+          .update(aiActions)
+          .set({
+            ...storable({ ...patch, undo }),
+            // the reverse of an earlier action ends as "undo" when it worked
+            status: status === "done" ? sql`case when ${aiActions.undoesActionId} is null then 'done' else 'undo' end` : status,
+            ...(undo ? { undoState: "available", undoExpiresAt: undoUntil(undo) } : {}),
+          })
+          .where(and(actionIs(guildId, id), eq(aiActions.status, "running")));
+      },
+      async progress(id, guildId, doneIds) {
+        await db.update(aiActions).set({ progressIds: doneIds }).where(actionIs(guildId, id));
+      },
+      async get(guildId, id) {
+        return newestAction(actionIs(guildId, id));
+      },
+      async recent(guildId, f) {
+        const rows = await db
+          .select()
+          .from(aiActions)
+          .where(
+            and(
+              eq(aiActions.guildId, guildId),
+              f.requesterId === undefined ? undefined : eq(aiActions.requesterId, f.requesterId),
+              f.channelId === undefined ? undefined : eq(aiActions.channelId, f.channelId),
+              f.planId === undefined ? undefined : eq(aiActions.planId, f.planId),
+              f.turnId === undefined ? undefined : eq(aiActions.turnId, f.turnId),
+              f.undoable ? and(eq(aiActions.undoState, "available"), gt(aiActions.undoExpiresAt, now)) : undefined,
+              f.sinceHours === undefined ? undefined : gte(aiActions.createdAt, fromNow(-f.sinceHours, "hour")),
+            ),
+          )
+          .orderBy(desc(aiActions.id))
+          .limit(f.limit);
+        return rows.map(actionRow);
+      },
+      async newerTouching(guildId, afterId, ids) {
+        if (!ids.length) return null;
+        return newestAction(
+          and(eq(aiActions.guildId, guildId), gt(aiActions.id, afterId), inArray(aiActions.status, ["done", "undo"]), arrayOverlaps(aiActions.targetIds, [...ids])),
+        );
+      },
+      async creatorOf(guildId, createdId) {
+        return newestAction(and(eq(aiActions.guildId, guildId), eq(aiActions.status, "done"), arrayContains(aiActions.createdIds, [createdId])));
+      },
+      async claimUndo(guildId, id, by) {
+        const [row] = await db
+          .update(aiActions)
+          .set({ undoState: "running", undoneBy: by })
+          .where(and(actionIs(guildId, id), eq(aiActions.undoState, "available"), gt(aiActions.undoExpiresAt, now)))
+          .returning();
+        return row ? actionRow(row) : null;
+      },
+      async finishUndo(guildId, id, ok, note) {
+        await db
+          .update(aiActions)
+          .set({ undoState: ok ? "done" : "failed", undoneAt: now, undoNote: storable(note) })
+          .where(and(actionIs(guildId, id), eq(aiActions.undoState, "running")));
+      },
+      async failInterrupted(before) {
+        const actions = await db
+          .update(aiActions)
+          .set({ status: "failed", error: INTERRUPTED })
+          .where(and(eq(aiActions.status, "running"), lt(aiActions.createdAt, onDatabaseClock(before))))
+          .returning({ id: aiActions.id });
+        const undos = await db
+          .update(aiActions)
+          .set({ undoState: sql`case when ${aiActions.undoExpiresAt} > now() then 'available' else 'expired' end`, undoneBy: null })
+          .where(eq(aiActions.undoState, "running"))
+          .returning({ id: aiActions.id });
+        return { actions: actions.length, undos: undos.length };
+      },
+    },
+
+    memories: {
+      async add(row) {
+        const [made] = await db
+          .insert(aiMemories)
+          .values(storable({ ...row, text: cut(row.text, MEMORY_MAX) }))
+          .returning();
+        return memoryRow(made!);
+      },
+      async list(guildId, scope, subjectId, { limit, audience }) {
+        const rows = await db
+          .select()
+          .from(aiMemories)
+          .where(and(memoriesOf(guildId, scope, subjectId), scope === "server" && audience ? eq(aiMemories.audience, audience) : undefined))
+          .orderBy(desc(aiMemories.id))
+          .limit(limit);
+        return rows.map(memoryRow);
+      },
+      async remove(guildId, scope, subjectId, id) {
+        const [row] = await db
+          .delete(aiMemories)
+          .where(and(idIs(aiMemories.id, id), memoriesOf(guildId, scope, subjectId)))
+          .returning();
+        return row ? memoryRow(row) : null;
+      },
+      async count(guildId, scope, subjectId) {
+        return db.$count(aiMemories, memoriesOf(guildId, scope, subjectId));
+      },
+      async touch(guildId, ids) {
+        const known = ids.filter(isRowId);
+        if (!known.length) return;
+        await db
+          .update(aiMemories)
+          .set({ lastUsedAt: now })
+          .where(and(eq(aiMemories.guildId, guildId), inArray(aiMemories.id, known)));
+      },
+    },
+
+    velocity: {
+      async record({ guildId, requesterId, charges, actionId }) {
+        const rows = charges.map(({ kind, established, fresh }) => ({ guildId, requesterId, kind, established, fresh, actionId }));
+        if (rows.length) await db.insert(aiVelocity).values(rows);
+      },
+      async sum(guildId, requesterId, since) {
+        const rows = await db
+          .select({ kind: aiVelocity.kind, established: sum(aiVelocity.established).mapWith(Number), fresh: sum(aiVelocity.fresh).mapWith(Number) })
+          .from(aiVelocity)
+          .where(and(eq(aiVelocity.guildId, guildId), eq(aiVelocity.requesterId, requesterId), gte(aiVelocity.createdAt, onDatabaseClock(since))))
+          .groupBy(aiVelocity.kind);
+        return Object.fromEntries(rows.map(({ kind, established, fresh }) => [kind as VelocityKind, { established, fresh }]));
+      },
+    },
+
+    holds: {
+      async active(guildId, userId) {
+        const [row] = await db
+          .select()
+          .from(aiHolds)
+          .where(and(eq(aiHolds.guildId, guildId), eq(aiHolds.userId, userId), isNull(aiHolds.liftedAt)))
+          .orderBy(asc(aiHolds.id))
+          .limit(1);
+        return row ? holdRow(row) : null;
+      },
+      async add(row) {
+        const [made] = await db.insert(aiHolds).values(storable(row)).returning();
+        return holdRow(made!);
+      },
+      async lift(guildId, id, by) {
+        const rows = await db
+          .update(aiHolds)
+          .set({ liftedBy: by, liftedAt: now })
+          .where(and(idIs(aiHolds.id, id), eq(aiHolds.guildId, guildId), isNull(aiHolds.liftedAt)))
+          .returning({ id: aiHolds.id });
+        return rows.length > 0;
+      },
+    },
+  };
+}

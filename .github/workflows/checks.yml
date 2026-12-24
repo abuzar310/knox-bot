@@ -19,6 +19,19 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      # the AI store's tests run against a real Postgres; they make and drop their own databases in it
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -38,6 +51,8 @@ jobs:
       - name: Type-check the dashboard
         run: pnpm --filter @knox/web exec tsc --noEmit -p tsconfig.json
       - name: Tests
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: |
           pnpm --filter @knox/shared test
           pnpm --filter @knox/config test
