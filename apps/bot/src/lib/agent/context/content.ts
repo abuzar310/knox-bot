@@ -107,7 +107,8 @@ async function earlierTurns(input: ContentInput, channel: GuildTextBasedChannel,
       const asked = ownWords(row.question, 300);
       if (!asked || row.id === repliedTurn || shown.includes(asked)) return [];
       const minutes = Math.max(0, Math.round((now - row.createdAt.getTime()) / 60_000));
-      const mayShow = row.status !== undefined && row.tainted === false && !(row.sensitive && publicReply);
+      // a private answer was never judged for who else may read it
+      const mayShow = row.status !== undefined && row.tainted === false && !(publicReply && (row.sensitive || row.entry.startsWith("slash_")));
       return [`the asker, ${minutes} min ago${row.channelId === channel.id ? "" : ` in <#${row.channelId}>`}: ${asked}`, mayShow && row.answer ? `you, then: ${ownWords(row.answer, 500)}` : "you, then: (answered, not shown here)"];
     });
   } catch (err) {

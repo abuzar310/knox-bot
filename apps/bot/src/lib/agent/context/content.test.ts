@@ -17,6 +17,7 @@ import { agentRankOf, askerFrom } from "../gate.js";
 import { resetRestGuardForTests } from "../rest-guard.js";
 import { createWorld, nextId, type MessageSpec, type World } from "../testing/fakes.js";
 import { buildTurnContent, type BuiltContent, type ContentInput, type TurnSource } from "./content.js";
+import type { TurnEntry } from "../types.js";
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16)]);
 const NOW = new Date("2026-12-24T15:35:00Z");
@@ -355,9 +356,9 @@ describe("pictures", () => {
 });
 
 describe("a staff member's earlier requests", () => {
-  type Earlier = { id: string; question: string; answer?: string; tainted?: boolean; sensitive?: boolean; channel?: string; user?: string };
-  const earlier = async ({ id, question, answer = "Done.", tainted = false, sensitive = false, channel = w.channels.general.id, user = w.members.mod.id }: Earlier) => {
-    await w.store.turns.start({ id, guildId: w.guild.id, channelId: channel, userId: user, mode: "agent", entry: "zaru_word", parentTurnId: null, question });
+  type Earlier = { id: string; question: string; answer?: string; tainted?: boolean; sensitive?: boolean; channel?: string; user?: string; entry?: TurnEntry };
+  const earlier = async ({ id, question, answer = "Done.", tainted = false, sensitive = false, channel = w.channels.general.id, user = w.members.mod.id, entry = "zaru_word" }: Earlier) => {
+    await w.store.turns.start({ id, guildId: w.guild.id, channelId: channel, userId: user, mode: "agent", entry, parentTurnId: null, question });
     await w.store.turns.finish(id, w.guild.id, { status: "answered", answer, model: "m", requests: 1, tools: [], webSearches: 0, costUsd: 0, tainted, sensitive, planId: null, ms: 1 });
   };
 
@@ -372,9 +373,11 @@ describe("a staff member's earlier requests", () => {
   it("never show an answer that had read others' words, or that this channel may not read", async () => {
     await earlier({ id: "t1", question: "one", answer: "PLANTED", tainted: true });
     await earlier({ id: "t2", question: "two", answer: "SECRET", sensitive: true });
+    await earlier({ id: "t3", question: "three", answer: "PRIVATE", entry: "slash_zaru" });
     const { all } = await build("and now?", { now: new Date() });
     expect(all).toContain("the asker, 0 min ago: two");
-    expect(all).not.toMatch(/PLANTED|SECRET/);
+    expect(all).toContain("the asker, 0 min ago: three");
+    expect(all).not.toMatch(/PLANTED|SECRET|PRIVATE/);
   });
 
   it("leave out other people's, and what was asked where this channel's readers can't look", async () => {
