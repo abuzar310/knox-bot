@@ -189,7 +189,11 @@ export async function runPlan(input: { client: KnoxClient; guild: Guild; runtime
       });
       job.catch(() => undefined);
       // Stop also works while it waits: the job then finds the stop and does nothing
-      const halted = new Promise<void>((resolve) => signal.addEventListener("abort", () => (started ? undefined : resolve()), { once: true }));
+      const halted = new Promise<void>((resolve) => {
+        const halt = () => (started ? undefined : resolve());
+        if (signal.aborted) halt();
+        else signal.addEventListener("abort", halt, { once: true });
+      });
       await Promise.race([job, halted]);
     } else {
       await run();

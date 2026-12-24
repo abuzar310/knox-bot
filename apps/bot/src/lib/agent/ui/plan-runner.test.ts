@@ -247,6 +247,20 @@ describe("Approve", () => {
     expect(runningPlan(w.guild.id, plan.id)).toBeNull();
   });
 
+  it("ends at once when Stop came just before the wait for another job", async () => {
+    let free = (): void => undefined;
+    void withGuildJob(w.guild.id, () => new Promise<void>((resolve) => (free = resolve)));
+    const { plan, message } = await card([stepOf(1, "a", { count: 2 })]);
+    vi.spyOn(w.store.holds, "active").mockImplementationOnce(async () => {
+      runningPlan(w.guild.id, plan.id)!.controller.abort(stopReason(w.members.mod.id));
+      return null;
+    });
+    await approve(w.members.mod, message, plan.id);
+    expect(ran).toEqual([]);
+    expect(lastCard().embeds[0].title).toBe("Stopped");
+    free();
+  });
+
   it("queues only mass plans behind the server's running job, and Stop works while one waits", async () => {
     let free = (): void => undefined;
     const job = withGuildJob(w.guild.id, () => new Promise<void>((resolve) => (free = resolve)));
