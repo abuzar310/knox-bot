@@ -284,9 +284,15 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
           .set({ status: "failed", error: INTERRUPTED })
           .where(and(eq(aiActions.status, "running"), lt(aiActions.createdAt, onDatabaseClock(before))))
           .returning({ id: aiActions.id });
+        const reversed = sql`exists (select 1 from ${aiActions} as back where back.guild_id = ${aiActions}.guild_id and back.undoes_action_id = ${aiActions}.id and back.status = 'undo')`;
         const undos = await db
           .update(aiActions)
-          .set(offerAgain)
+          .set({
+            // its reverse had finished: only this row's own end is missing
+            undoState: sql`case when ${reversed} then 'done' when ${aiActions.undoExpiresAt} > now() then 'available' else 'expired' end`,
+            undoneBy: sql`case when ${reversed} then ${aiActions.undoneBy} end`,
+            undoneAt: sql`case when ${reversed} then ${aiActions.undoneAt} end`,
+          })
           .where(and(eq(aiActions.undoState, "running"), or(isNull(aiActions.undoneAt), lt(aiActions.undoneAt, onDatabaseClock(before)))))
           .returning({ id: aiActions.id });
         return { actions: actions.length, undos: undos.length };

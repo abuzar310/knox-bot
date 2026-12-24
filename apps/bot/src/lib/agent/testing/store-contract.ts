@@ -464,6 +464,16 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.actions.get(h.guildA, later)).toMatchObject({ undoState: "available", undoneBy: null, undoneAt: null });
       });
 
+      it("counts an undo as done when its reverse had finished before the restart", async () => {
+        const first = await s.actions.record(action());
+        await s.actions.finish(first, h.guildA, done({ undo: UNDO }));
+        const at = (await s.actions.claimUndo(h.guildA, first, USER))!.undoneAt!;
+        const back = await s.actions.record(action({ undoesActionId: first }));
+        await s.actions.finish(back, h.guildA, done());
+        expect(await s.actions.failInterrupted(new Date(at.getTime() + 60_000))).toEqual({ actions: 0, undos: 1 });
+        expect(await s.actions.get(h.guildA, first)).toMatchObject({ undoState: "done", undoneBy: USER });
+      });
+
       it("leaves an undo alone that was claimed after the restart", async () => {
         const rowId = await s.actions.record(action());
         await s.actions.finish(rowId, h.guildA, done({ undo: { ...UNDO, ttlHours: 10 } }));
