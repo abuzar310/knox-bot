@@ -11,6 +11,7 @@ import { ClaudeError, answerText, claudeOnlyBusy, claudePausedUntil, claudeToolR
 import { logLine } from "../../modules/moderation/lib/modlog.js";
 import { aiReadSlot } from "./batch.js";
 import { noteRefusedAnswer } from "./caps.js";
+import { isEnglishSentence, otherLanguage } from "./context/language.js";
 import { ToolRefusal, type Candidate } from "./errors.js";
 import { AGENT_EXTRA_LIMITS, agentCaps } from "./flags.js";
 import { audienceCovers } from "./gate.js";
@@ -92,13 +93,30 @@ export function echoable(content: readonly Block[]): BlockParam[] {
   }) as unknown as BlockParam[];
 }
 
-/** the words of one message, joined as they were while it streamed */
+/** names and numbers: what a sentence says, whatever language stands around them */
+const factsIn = (sentence: string) => (sentence.replace(/^\P{L}*\p{L}+/u, "").match(/\p{Lu}[\p{L}\p{N}-]{2,}|\d[\d,.]*\d|\d{2,}/gu) ?? []).map((fact) => fact.toLowerCase());
+
+/**
+ * Sometimes a sentence of ZARU's own is followed at once by the page's sentence it was made from, as a cited block of its
+ * own. It begins right behind the last letter, and its names and numbers were all just said.
+ */
+export function isPageEcho(said: string, block: { text: string; citations?: readonly unknown[] | null }): boolean {
+  if (!block.citations?.length || block.text.length < 50 || !/[\p{L}\p{N}.!?।)%]$/u.test(said) || !/^\p{Lu}/u.test(block.text)) return false;
+  const facts = factsIn(block.text);
+  const paragraph = said.slice(said.lastIndexOf("\n") + 1).toLowerCase();
+  return facts.length >= 2 && facts.filter((fact) => paragraph.includes(fact)).length >= facts.length * 0.7;
+}
+
+/** the words of one message, joined as they were while it streamed, without what the pages say a second time */
 function textOf(content: readonly Block[]): string {
   const said = answerText();
   let text = "";
   for (const block of content) {
     said.block(block.type);
-    if (block.type === "text") text = said.add(block.text);
+    if (block.type !== "text") continue;
+    if (!isPageEcho(text, block)) text = said.add(block.text);
+    // the echo often holds the full stop that the sentence before it was still missing
+    else if (/[\p{L}\p{N})%]$/u.test(text)) text = said.add(".");
   }
   return text;
 }
@@ -848,9 +866,34 @@ class Turn {
 
   // ─────────────────────────────────────────────── the end
 
+  /**
+   * A cited sentence tends to come in the page's English, also in a Hindi answer. When it did, Claude writes the answer
+   * once more in its own words. Whatever goes wrong with that, the first answer stands.
+   */
+  private async inOwnWords(message: Message): Promise<string | null> {
+    const { maxRequests, maxUsd, maxTokens } = this.spec.limits;
+    const language = otherLanguage(this.base.instruction);
+    if (!language || !message.content.some((b) => b.type === "text" && b.citations?.length && isEnglishSentence(b.text))) return null;
+    if (this.usage.requests + 1 >= maxRequests || this.usage.costUsd > maxUsd / 2 || this.stopEnding()) return null;
+    this.ui(() => this.spec.ui.demoteText());
+    this.messages.push({ role: "assistant", content: echoable(message.content) }, { role: "user", content: `From ZARU's code, not from the asker: parts of that answer are English sentences copied from web pages. Write the same answer again, all of it in ${language}, as short as before, in sentences of your own. Names, numbers and dates stay. Don't search again and don't mention this note.` });
+    try {
+      const { message: again } = await this.ask(maxTokens);
+      this.noteWebResults(again.content);
+      return (again.stop_reason === "end_turn" && textOf(again.content).trim()) || null;
+    } catch (err) {
+      logger.warn({ err, turnId: this.base.turnId }, "an answer could not be put into the asker's language");
+      return null;
+    }
+  }
+
   private async answered(message: Message): Promise<Ending> {
-    const text = textOf(message.content).trim();
+    let text = textOf(message.content).trim();
     const sources = citedSources(message.content, this.fetched);
+    if (text && !this.queued.length) {
+      text = (await this.inOwnWords(message)) ?? text;
+      if (this.signal.aborted) return this.stopEnding()!;
+    }
     if (this.queued.length) return this.storePlan(text, sources);
     if (text) return { status: "answered", text, sources };
     if (this.executed.length) return { status: "answered", text: this.executed.every((step) => step.ok) ? "Done." : "See what happened below.", sources };

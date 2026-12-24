@@ -13,7 +13,7 @@ import { ClaudeError, type ToolJob } from "../claude.js";
 import { resetBatchStateForTests } from "./batch.js";
 import { ToolRefusal } from "./errors.js";
 import { AGENT_LIMITS } from "./flags.js";
-import { echoable, runTurn } from "./loop.js";
+import { echoable, isPageEcho, runTurn } from "./loop.js";
 import { stepEffect } from "./policy.js";
 import { createRegistry, readTool } from "./registry.js";
 import { resolveMember, targetOf } from "./resolve.js";
@@ -105,6 +105,7 @@ type Setup = {
   signal?: AbortSignal;
   costUsd?: number;
   job?: ToolJob;
+  instruction?: string;
 } & Partial<Pick<TurnSpec, "tainted" | "taintSources" | "seenIds" | "forceCard" | "content" | "sensitive" | "editsPlan">>;
 
 async function setup(replies: ScriptedReply[], opts: Setup = {}) {
@@ -114,6 +115,7 @@ async function setup(replies: ScriptedReply[], opts: Setup = {}) {
   const flags = { strict: true, web: true, fallbacks: true };
   const rank = mode === "agent" ? "mod" : "member";
   const base = await baseFor(w, member, { channel: opts.channel, replyVisibility: opts.replyVisibility });
+  if (opts.instruction) base.instruction = opts.instruction;
   const ui = fakeUi();
   const claude = scriptedClaude(replies, { costUsd: opts.costUsd });
   const spec: TurnSpec = {
@@ -247,6 +249,55 @@ describe("an answer in several blocks", () => {
     expect(one.ui.of("text").at(-1)).toBe("They won by three runs.");
     const two = await turn([message([text("Let me look."), fallbackBlock(), ...webSearch("x", [{ url: "https://a.example/p" }]), text("Three runs.")])], { mode: "answer" });
     expect(two.result.text).toContain("Let me look.\n\nThree runs.");
+  });
+
+  it("leaves out the page's own sentence when it only repeats the one before it", async () => {
+    const cited = (words: string) => ({ ...text(words), citations: [{ type: "web_search_result_location", url: "https://a.example/p", title: "P", cited_text: words, encrypted_index: "x" }] }) as unknown as ReturnType<typeof text>;
+    const page = "Fast bowler Arun Rao emerged as the biggest name after Delhi Kites secured him for ₹28 crore in the auction.";
+    const own = "Delhi Kites ne Arun Rao ko ₹28 crore me liya.";
+    const said = async (...blocks: Array<ReturnType<typeof text>>) => (await turn([message([...webSearch("x", [{ url: "https://a.example/p" }]), ...blocks], { webSearches: 1 })], { mode: "answer" })).result.text;
+    expect(await said(text(own), cited(page))).not.toContain("emerged");
+    // the full stop came with the echo
+    expect(await said(text(own.slice(0, -1)), cited(page), text(" Baaki kal."))).toContain("₹28 crore me liya. Baaki kal.");
+    // something new stays, with the space it came without
+    const other = "Tickets for the final at Eden Park go on sale on 14 March from ₹900.";
+    expect(await said(text(own), cited(other))).toContain(`liya. ${other}`);
+    // a cited part of a sentence is no echo
+    expect(isPageEcho("Delhi Kites ne ", cited(page) as never)).toBe(false);
+    expect(isPageEcho(own, text(page) as never)).toBe(false);
+  });
+
+  describe("a cited sentence in the page's English", () => {
+    const page = "The game came out on Thursday, November 19, 2026, on both of the new consoles.";
+    const first = () => message([...webSearch("x", [{ url: "https://a.example/p", title: "P" }]), text("Haan, aa gaya hai. "), text(page, [{ url: "https://a.example/p", title: "P" }])], { webSearches: 1 });
+    const own = "Haan, 19 November 2026 ko dono naye consoles par aa gaya.";
+    const ask = (instruction: string, then: Parameters<typeof turn>[0] = [says(own)]) => turn([first(), ...then], { mode: "answer", instruction });
+
+    it("is written again in the asker's language, with the same source", async () => {
+      const { result, claude, ui } = await ask("zaru game aa gaya kya");
+      expect(result).toMatchObject({ status: "answered", usage: { requests: 2 } });
+      expect(result.text).toContain(own);
+      expect(result.text).not.toContain("came out");
+      expect(result.sources).toEqual([{ url: "https://a.example/p", title: "P" }]);
+      expect(JSON.stringify(claude.requests[1]!.messages.at(-1))).toContain("all of it in Hinglish, in Latin letters");
+      expect(ui.of("demoteText")).toHaveLength(1);
+    });
+
+    it("stays for an asker who writes English, and when code can't tell", async () => {
+      for (const words of ["is the game out?", "best console?"]) {
+        const { result, claude } = await ask(words);
+        expect(result.text).toContain(page);
+        expect(claude.requests).toHaveLength(1);
+      }
+    });
+
+    it("stays when the second try fails, says nothing or was cut off", async () => {
+      for (const then of [new ClaudeError("busy", "x"), says(" "), message([text("Haan, 19")], { stop: "max_tokens" })]) {
+        const { result } = await ask("zaru game aa gaya kya", [then as never]);
+        expect(result.status).toBe("answered");
+        expect(result.text).toContain(page);
+      }
+    });
   });
 
   it("drops a source line whose link was taken out", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { languageLine, tellLanguage } from "./language.js";
+import { isEnglishSentence, languageLine, otherLanguage, tellLanguage } from "./language.js";
 
 describe("the language of a request", () => {
   it("knows Hindi in Latin letters, however short", () => {
@@ -36,6 +36,17 @@ describe("the language of a request", () => {
     expect(languageLine("mods yaru idare illi")).toMatch(/^letters: the request is written in Latin letters only/);
     expect(languageLine("इस चैनल को लॉक करो")).toBeNull();
     expect(languageLine("?")).toBeNull();
+  });
+
+  it("says which language it is only when it surely is not English", () => {
+    expect(otherLanguage("ipl me sabse mehnga kaun bika")).toBe("Hinglish, in Latin letters");
+    expect(otherLanguage("नया अपडेट कब आएगा?")).toBe("the language and letters of the request");
+    for (const text of ["what's new in the update", "best phone under 20k?", "mods yaru idare illi", "👍"]) expect(otherLanguage(text), text).toBeNull();
+  });
+
+  it("tells an English sentence from names and terms in another language's sentence", () => {
+    for (const text of ["Grand Theft Auto VI came out on Thursday, November 19, 2026, on PlayStation 5.", "Google Play doesn't list a size, and the notes give none of it."]) expect(isEnglishSentence(text), text).toBe(true);
+    for (const text of ["Grand Theft Auto VI PS5 aur Xbox Series X|S par 19 November ko aaya.", "PlayStation 5, Xbox Series X|S", "4.8 का साइज़ लगभग 1.4 GB है", "Season 1 Reloaded, the Black Ops 7 update"]) expect(isEnglishSentence(text), text).toBe(false);
   });
 
   it("asks for the informal you, unless they write the formal one", () => {

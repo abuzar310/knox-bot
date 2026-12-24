@@ -51,8 +51,23 @@ export function tellLanguage(text: string): Told {
   return sure >= 1 && (english >= 2 || all <= 4) && english / all >= 0.25 ? "english" : "latin";
 }
 
+/** the language of a request that is surely not English, in the words Claude is told it with; null when code can't tell */
+export function otherLanguage(text: string): string | null {
+  const told = tellLanguage(text);
+  return told === "hinglish" ? "Hinglish, in Latin letters" : told === "other" ? "the language and letters of the request" : null;
+}
+
+const LINKING = new Set("the of is are was were for and with has have it its that from by at as be an after will this which on in to not".split(" "));
+
+/** a whole English sentence, or most of one: names and terms alone are not */
+export function isEnglishSentence(text: string): boolean {
+  const words = text.toLowerCase().match(/[\p{L}\p{M}'’]+/gu) ?? [];
+  const linking = words.filter((word) => LINKING.has(word)).length;
+  return words.length >= 7 && linking >= 2 && linking / words.length >= 0.18 && count(text).hindi <= 1;
+}
+
 const HINGLISH =
-  "language: the asker writes Hinglish (Hindi in Latin letters). Write the whole answer in Hinglish, in Latin letters only, also when this request is short or a tool's result is in English. Only a text they ask you to translate or write in another language is in that language and its usual script";
+  "language: the asker writes Hinglish (Hindi in Latin letters). Write the whole answer in Hinglish, in Latin letters only, also when this request is short or a tool's result is in English: what a web page says goes into your own Hinglish sentence, its English sentence is never copied into the answer. Only a text they ask you to translate or write in another language is in that language and its usual script";
 const ENGLISH =
   "language: the asker writes English. Write the whole answer in plain English, without Hindi or Hinglish words, whatever language names, notes, the chat or earlier messages are in. Only a text they ask you to translate or write in another language is in that language and its usual script";
 const LATIN =

@@ -770,9 +770,11 @@ export function answerText() {
   let said = "";
   let gap = false;
   let carriesOn = false;
+  let begins = false;
   return {
     /** a block of this type begins */
     block(type: string): void {
+      begins = type === "text" && !carriesOn;
       if (type === "fallback") carriesOn = true;
       else if (type === "text") carriesOn = false;
       else if (!carriesOn || !type.endsWith("thinking")) {
@@ -787,8 +789,9 @@ export function answerText() {
         // the line breaks a paragraph opens with may come on their own
         if (!start) return said;
         said = `${said.trimEnd()}\n\n${start}`;
-      } else said += delta;
+      } else said += begins && /[.!?।]$/.test(said) && /^\p{Lu}/u.test(delta) ? ` ${delta}` : delta; // a cited sentence often comes without the space before it
       gap = false;
+      if (delta) begins = false;
       return said;
     },
   };
