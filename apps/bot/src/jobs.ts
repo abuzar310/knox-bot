@@ -52,8 +52,8 @@ export function startJobs(client: KnoxClient) {
 
 export async function tick(client: KnoxClient) {
   // first and on its own: a job that throws further down must never keep someone quarantined past their time
-  await runQuarantineExpiry(client).catch((err) => logger.warn({ err }, "quarantine expiry failed"));
-  await runModmailReminders(client).catch((err) => logger.warn({ err }, "mod-mail reminder failed"));
+  await step("quarantine expiry", () => runQuarantineExpiry(client));
+  await step("mod-mail reminders", () => runModmailReminders(client));
   // every job runs on its own: one that throws (a slow database, one server's bad data) is logged and the rest
   // still run, so a broken giveaway can never hold back tempban lifts, reminders or voice XP
   await step("sweeps", async () => {
@@ -202,7 +202,7 @@ export async function tick(client: KnoxClient) {
       }
     });
     await step("anniversaries", () => runAnniversaries(client, now));
-    await pruneStats(client).catch((err) => logger.debug({ err }, "stats prune failed"));
+    await step("stats prune", () => pruneStats(client).catch((err) => logger.debug({ err }, "stats prune failed")));
     if (now.getUTCDay() === 1) await step("weekly digest", () => runWeeklyDigest(client, now));
   }
 
@@ -240,12 +240,30 @@ export async function tick(client: KnoxClient) {
   void pollFeeds(client).catch((err) => logger.warn({ err }, "feed poll failed"));
 }
 
+/** how long the other jobs wait for one that doesn't end */
+const STEP_MS = 60_000;
+/** jobs the tick went on without: they run on, and don't start again before they have ended */
+const late = new Set<string>();
+
 async function step(name: string, run: () => Promise<unknown>) {
-  try {
-    await run();
-  } catch (err) {
-    logger.warn({ err, job: name }, "job failed");
-  }
+  if (late.has(name)) return;
+  // `then`, so that a job that throws before its first await fails like any other
+  const work = Promise.resolve()
+    .then(run)
+    .catch((err: unknown) => logger.warn({ err, job: name }, "job failed"));
+  let timer: NodeJS.Timeout | undefined;
+  const waited = new Promise<"late">((resolve) => {
+    timer = setTimeout(() => resolve("late"), STEP_MS);
+  });
+  const ended = await Promise.race([work, waited]);
+  clearTimeout(timer);
+  if (ended !== "late") return;
+  logger.error({ job: name }, "a job doesn't end: the others go on without it, and it starts again once it has ended");
+  late.add(name);
+  void work.then(() => {
+    late.delete(name);
+    logger.info({ job: name }, "the job that took so long has ended");
+  });
 }
 
 /** today's birthday days: a 29 February birthday is wished on the 28th in years without a 29th */

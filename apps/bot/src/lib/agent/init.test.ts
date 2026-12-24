@@ -453,18 +453,40 @@ describe("the AI's jobs", () => {
     expect(loaded.prune).toHaveBeenCalledTimes(2);
   });
 
+  it("go on without a job that doesn't end, and start it again only after it has", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: Date.UTC(2031, 0, 7, 0, 1) });
+    let end = (): void => undefined;
+    loaded.prune.mockImplementationOnce(() => new Promise<void>((resolve) => (end = resolve)));
+    const first = tick(w.client);
+    await vi.waitFor(() => expect(loaded.prune).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(61_000);
+    await first;
+    expect(errors).toHaveBeenCalledWith({ job: "AI records" }, expect.stringContaining("doesn't end"));
+    const again = async () => {
+      vi.setSystemTime(Date.now() + 61 * 60_000);
+      await tick(w.client);
+    };
+    await again();
+    expect(loaded.prune).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.UTC(2031, 0, 8, 0, 0));
+    end();
+    await vi.advanceTimersByTimeAsync(0);
+    await again();
+    expect(loaded.prune).toHaveBeenCalledTimes(2);
+  });
+
   it("try again the same day when the old records couldn't be cleared", async () => {
-    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2031, 0, 8, 0, 1) });
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2031, 0, 9, 0, 1) });
     loaded.prune.mockRejectedValueOnce(new Error("the database is down"));
     await tick(w.client);
     // not on every tick
     await tick(w.client);
     expect(loaded.prune).toHaveBeenCalledTimes(1);
-    vi.setSystemTime(Date.UTC(2031, 0, 8, 1, 2));
+    vi.setSystemTime(Date.UTC(2031, 0, 9, 1, 2));
     await tick(w.client);
     await tick(w.client);
     expect(loaded.prune).toHaveBeenCalledTimes(2);
-    vi.setSystemTime(Date.UTC(2031, 0, 8, 12, 0));
+    vi.setSystemTime(Date.UTC(2031, 0, 9, 12, 0));
     await tick(w.client);
     expect(loaded.prune).toHaveBeenCalledTimes(2);
   });
