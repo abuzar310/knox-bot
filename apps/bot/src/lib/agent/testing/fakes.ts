@@ -402,6 +402,7 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     if (!raw.fakeMembers?.includes(m[2]!)) raise(10007, "Unknown Member");
     return { id: m[1], user_id: m[2], join_timestamp: new Date().toISOString(), flags: 0 };
   });
+  def("GET", /^\/channels\/(\d+)\/thread-members$/, (_c, m) => (channelOf(m[1]!).raw.fakeMembers ?? []).map((id: string) => ({ id: m[1], user_id: id, join_timestamp: new Date().toISOString(), flags: 0 })));
   def("POST", /^\/channels\/(\d+)(?:\/messages\/\d+)?\/threads$/, (c, m) => {
     const { server, raw: parent } = channelOf(m[1]!);
     const raw = rawThread({ name: c.body.name, parentId: parent.id, private: c.body.type === ChannelType.PrivateThread, ownerId: botId }, server.guild.id);
