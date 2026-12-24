@@ -5,7 +5,7 @@ import { lockEdit } from "../../../../modules/moderation/lib/lock-kit.js";
 import { findChannelLock, rememberChannelLock } from "../../../../modules/moderation/lib/lockdown.js";
 import { setQuarantineRole } from "../../../role-guard.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
-import { bits, type OverwriteSpec } from "../../testing/fakes.js";
+import { ZARU_PERMS, bits, type OverwriteSpec } from "../../testing/fakes.js";
 import type { PermissionKey } from "../../types.js";
 import { toolWorld, type ToolWorld } from "./testing/world.js";
 
@@ -77,10 +77,11 @@ describe("lock_channel", () => {
     expect((await w.prepare("lock_channel", lock(w.channels.general, false), w.members.mod)).prepared.risk).toBe("confirm");
   });
 
-  it("inside a lockdown, opening one channel waits for a card", async () => {
+  it("inside a lockdown, opening one channel is for admins, on a card", async () => {
     await w.run("lock_channel", lock(w.channels.general), w.members.mod);
     w.settings.moderation.lockdownChannelIds = [w.channels.general.id];
-    const step = await w.prepare("lock_channel", lock(w.channels.general, false), w.members.mod);
+    expect(await w.refusalCode("lock_channel", lock(w.channels.general, false), w.members.mod)).toBe("rank");
+    const step = await w.prepare("lock_channel", lock(w.channels.general, false), w.members.admin);
     expect(step.prepared.risk).toBe("confirm");
     expect(step.prepared.warnings![0]).toContain("lockdown");
   });
@@ -117,6 +118,58 @@ describe("lock_channel", () => {
     await w.run("lock_channel", lock(w.threads.open, false), w.members.mod);
     await (w.threads.open as any).setLocked(true);
     expect((await w.prepare("lock_channel", lock(w.threads.open, false), w.members.mod)).prepared).toMatchObject({ risk: "confirm", effect: { lowers: true, restores: false } });
+  });
+
+  it("an unlock also takes back the entry the lock gave ZARU, so the channel follows its category again", async () => {
+    const general = w.channels.general as any;
+    expect(general.permissionsLocked).toBe(true);
+    // ZARU can write there only as everyone can
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((key) => key !== "SendMessages"));
+    w.home.setPerms(w.guild.id, ["ViewChannel", "SendMessages", "SendMessagesInThreads", "AddReactions", "ReadMessageHistory"]);
+    await w.run("lock_channel", lock(general), w.members.mod);
+    expect(ow(general, w.me.id)).not.toBeNull();
+    const unlocked = await w.run("lock_channel", lock(general, false), w.members.mod);
+    expect(ow(general, w.me.id)).toBeNull();
+    expect(general.permissionsLocked).toBe(true);
+    // the Undo of the unlock lets ZARU back in too
+    expect(await w.undo(unlocked, w.members.mod)).toMatchObject({ ok: true });
+    expect(general.permissionsFor(w.guild.members.me).has("SendMessages")).toBe(true);
+  });
+
+  it("an unlock leaves ZARU's entry alone once someone changed it", async () => {
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((key) => key !== "SendMessages"));
+    w.home.setPerms(w.guild.id, ["ViewChannel", "SendMessages", "SendMessagesInThreads", "AddReactions", "ReadMessageHistory"]);
+    await w.run("lock_channel", lock(w.channels.general), w.members.mod);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: LOCKED }, { id: w.me.id, type: "member", allow: ["SendMessages", "AttachFiles"] }]);
+    expect((await w.run("lock_channel", lock(w.channels.general, false), w.members.mod)).ok).toBe(true);
+    expect(ow(w.channels.general, w.me.id)).toEqual({ allow: bits("SendMessages", "AttachFiles"), deny: "0" });
+  });
+
+  it("says which roles can still write in the locked channel, leaving out staff and bots", async () => {
+    const helper = w.home.addRole({ name: "Helper", position: 3, botId: w.members.bot.id });
+    w.home.setOverwrites(w.channels.general.id, [w.roles.vip, w.roles.mod, w.roles.zaru, helper].map((r) => ({ id: r.id, allow: ["SendMessages"] })));
+    const ran = await w.run("lock_channel", lock(w.channels.general), w.members.mod);
+    expect(ran.line).toBe(`✅ locked ${ch(w.channels.general)}; ${role(w.roles.vip)} can still write or react there through its own access`);
+    expect(can("SendMessages", w.channels.general, w.members.vip)).toBe(true);
+  });
+
+  it("names what ZARU lacks before it tries: Discord lets it set only permissions its role has", async () => {
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((key) => key !== "SendMessagesInThreads" && key !== "AddReactions"));
+    w.home.setPerms(w.guild.id, ["ViewChannel", "SendMessages"]);
+    const missing = "Send Messages in Threads and Add Reactions";
+    expect(await w.refusalCode("lock_channel", lock(w.channels.general), w.members.mod)).toBe("bot_permission");
+    expect(await w.refusal("lock_channel", lock(w.channels.general), w.members.mod)).toContain(missing);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: LOCKED }]);
+    expect(await w.refusal("lock_channel", lock(w.channels.general, false), w.members.mod)).toContain(missing);
+    // what is that way already isn't written
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["SendMessagesInThreads", "AddReactions"] }]);
+    expect((await w.run("lock_channel", lock(w.channels.general), w.members.mod)).ok).toBe(true);
+  });
+
+  it("threads: ZARU's own lock still opens at once after another change to the thread", async () => {
+    await w.run("lock_channel", lock(w.threads.open), w.members.mod);
+    expect((await w.run("edit_channel", { channel: ch(w.threads.open), setting: "slowmode_seconds", value: "10" }, w.members.mod)).ok).toBe(true);
+    expect((await w.prepare("lock_channel", lock(w.threads.open, false), w.members.mod)).prepared).toMatchObject({ risk: "low", effect: { restores: true } });
   });
 
   it("never a channel ZARU logs to, and not without Manage Permissions there", async () => {
@@ -336,6 +389,39 @@ describe("make_private", () => {
     await w.run("make_private", priv(w.channels.general, false), w.members.admin);
     expect([ow(w.channels.general, w.guild.id), ow(w.channels.general, w.roles.vip.id)]).toEqual(before);
     expect(ow(w.channels.general, w.me.id)).toBeNull();
+  });
+
+  it("still opens to what was there after the topic changed, but not after its permissions did", async () => {
+    await w.run("make_private", priv(w.channels.general), w.members.mod);
+    const topic = { channel: ch(w.channels.general), setting: "topic", value: "news" };
+    expect((await w.run("edit_channel", topic, w.members.admin)).ok).toBe(true);
+    const step = await w.prepare("make_private", priv(w.channels.general, false), w.members.admin);
+    expect(step.prepared).toMatchObject({ risk: "low", effect: { restores: true }, input: { exact: true } });
+    await w.run("set_channel_access", { channel: ch(w.channels.general), who: role(w.roles.member), allow: [], deny: ["attach"], reset: [] }, w.members.admin);
+    await w.run("edit_channel", { ...topic, value: "more news" }, w.members.admin);
+    expect((await w.prepare("make_private", priv(w.channels.general, false), w.members.admin)).prepared).toMatchObject({ risk: "confirm", input: { exact: false } });
+  });
+
+  it("says who still sees it through access of their own: roles and members", async () => {
+    const own: OverwriteSpec[] = [{ id: w.roles.member.id, allow: ["ViewChannel"] }, { id: w.members.mod2.id, type: "member", allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }, { id: w.roles.mod.id, allow: ["SendMessages"] }];
+    w.home.setOverwrites(w.channels.general.id, own);
+    const still = `${role(w.roles.member)} and <@${w.members.mod2.id}> can still see it through access of their own`;
+    expect((await w.prepare("make_private", priv(w.channels.general), w.members.owner)).prepared.warnings).toContain(`${still} there.`);
+    const ran = await w.run("make_private", priv(w.channels.general), w.members.owner);
+    expect(ran.line).toBe(`✅ made ${ch(w.channels.general)} visible only to ${role(w.roles.vip)}; ${still}`);
+  });
+
+  it("on a category, names the channels that keep permissions of their own and stay visible", async () => {
+    const area = w.home.addChannel({ name: "Area", type: ChannelType.GuildCategory });
+    const follows = w.home.addChannel({ name: "follows", parentId: area.id });
+    const lobby = w.home.addChannel({ name: "lobby", parentId: area.id, overwrites: [{ id: w.guild.id, deny: ["AttachFiles"] }] });
+    const club = w.home.addChannel({ name: "club", parentId: area.id, overwrites: hidden({ id: w.roles.member.id, allow: ["ViewChannel"] }) });
+    w.home.addChannel({ name: "office", parentId: area.id, overwrites: hidden({ id: w.roles.mod.id, allow: ["ViewChannel"] }) });
+    const line = `2 channels in it keep their own permissions and stay visible (${ch(lobby)} and ${ch(club)}); ask me to sync them`;
+    expect((await w.prepare("make_private", priv(area), w.members.owner)).prepared.warnings).toContain(`${line}.`);
+    const ran = await w.run("make_private", priv(area), w.members.owner);
+    expect(ran.line).toContain(`visible only to ${role(w.roles.vip)}; ${line}`);
+    expect([can("ViewChannel", follows), can("ViewChannel", lobby)]).toEqual([false, true]);
   });
 
   it("opening what ZARU didn't close waits for a card that says who will see it", async () => {

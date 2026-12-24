@@ -50,7 +50,8 @@ export async function prepareCreatedChannelUndo(data: JsonValue, ctx: ToolContex
   if (channel.name !== plan.name || channel.parentId !== plan.parent || !sameJson(sorted(snapshotOverwrites(channel)), plan.overwrites)) {
     throw new ToolRefusal("drift", `Changed since: <#${channel.id}> isn't the way ZARU made it any more.`);
   }
-  await requireChannelPerms(ctx, channel, ["ManageChannels"]);
+  // ZARU's own channel, made for them: they may not see it themselves when it is private to a role they don't have
+  await requireChannelPerms(ctx, channel, ["ManageChannels"], "bot");
   const used = await usedBy(ctx, channel);
   if (used) throw new ToolRefusal("drift", `I left <#${channel.id}> alone: ${used}.`);
   await requireNoNewerAction(ctx, row, [channel.id]);

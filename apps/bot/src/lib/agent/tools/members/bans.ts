@@ -90,8 +90,10 @@ const banInput = z
   .object({ user: z.string(), reason: z.string(), delete_message_days: z.number().int().min(0).max(7), duration_hours: z.number().int().min(0).max(8_760) })
   .strict();
 const banUndo = z.object({ user: z.string(), case: z.number().nullable() }).strict();
+/** `running`: the temporary ban this one replaces */
+type BanStep = { user: string; member: boolean; reason: string; deleteDays: number; hours: number; running: { case: number; ends: string } | null };
 
-const banUser: AgentTool<z.infer<typeof banInput>, { user: string; member: boolean; reason: string; deleteDays: number; hours: number; replaces: boolean }> = {
+const banUser: AgentTool<z.infer<typeof banInput>, BanStep> = {
   name: "ban_user",
   group: "moderation",
   description:
@@ -115,18 +117,19 @@ const banUser: AgentTool<z.infer<typeof banInput>, { user: string; member: boole
     const who = await resolveUser(ctx, input.user);
     if (who.member) requireMemberTarget(ctx, who.member, { rule: "punish", protectedApplies: true, botNeeds: "ban" });
     const banned = who.member ? null : await fetchBan(ctx, who.id);
+    let running: BanStep["running"] = null;
     if (banned) {
       const [latest] = await activeBanCases(ctx.client.db, ctx.guild.id, who.id);
-      const temporary = !!latest?.durationMs;
-      if (input.duration_hours === 0 && !temporary) throw new ToolRefusal("invalid", `<@${who.id}> is already banned.`);
+      if (latest?.durationMs) running = { case: latest.caseNumber, ends: new Date(latest.createdAt.getTime() + latest.durationMs).toISOString() };
+      if (input.duration_hours === 0 && !running) throw new ToolRefusal("invalid", `<@${who.id}> is already banned.`);
       // a temporary ban on top would lift the permanent one when it runs out
-      if (input.duration_hours > 0 && !temporary) throw new ToolRefusal("invalid", `<@${who.id}> is already banned without an end date. Unban them first if the ban should end.`);
+      if (input.duration_hours > 0 && !running) throw new ToolRefusal("invalid", `<@${who.id}> is already banned without an end date. Unban them first if the ban should end.`);
     }
     const reason = cleanReason(input.reason);
     const length = input.duration_hours > 0 ? `for ${formatDuration(input.duration_hours * HOUR_MS)}` : "permanently";
     const wipe = input.delete_message_days > 0 ? `, deleting their last ${plural(input.delete_message_days, "day")} of messages` : "";
     return {
-      input: { user: who.id, member: who.member !== null, reason, deleteDays: input.delete_message_days, hours: input.duration_hours, replaces: banned !== null },
+      input: { user: who.id, member: who.member !== null, reason, deleteDays: input.delete_message_days, hours: input.duration_hours, running },
       summary: withReason(`ban <@${who.id}> ${length}${wipe}`, reason),
       risk: "confirm",
       targets: [who.member ? targetOf(who.member) : { kind: "user", id: who.id, label: who.label }],
@@ -136,6 +139,15 @@ const banUser: AgentTool<z.infer<typeof banInput>, { user: string; member: boole
       velocity: [charge("ban", who.member ?? { createdAt: who.createdAt })],
     };
   },
+  async recheck(prepared, ctx) {
+    const { user, reason, deleteDays, hours, running } = prepared.input;
+    const fresh = await banUser.prepare({ user: `<@${user}>`, reason, delete_message_days: deleteDays, duration_hours: hours }, ctx);
+    const now = fresh.input.running;
+    if (now && hours > 0 && now.case !== running?.case && Date.parse(now.ends) > Date.now() + hours * HOUR_MS) {
+      throw new ToolRefusal("drift", `<@${user}> is banned until ${stamp(Date.parse(now.ends))} by now (case #${now.case}), and this would end it sooner.`);
+    }
+    return fresh;
+  },
   async execute({ input }, ctx) {
     const durationMs = input.hours > 0 ? input.hours * HOUR_MS : null;
     const { caseNumber } = await runBan(ctx, { user: input.user, reason: input.reason, deleteDays: input.deleteDays, durationMs });
@@ -143,7 +155,7 @@ const banUser: AgentTool<z.infer<typeof banInput>, { user: string; member: boole
     const lost = caseNumber === null ? (durationMs === null ? "; the case couldn't be saved" : "; the case couldn't be saved, so the ban will NOT end by itself: unban them by hand") : "";
     const outcome: ToolOutcome = { ok: true, summary: `banned <@${input.user}>${length}${caseNote(caseNumber)}${lost}`, data: { case: caseNumber } };
     // a ban that replaced another has no simple reverse
-    if (!input.replaces) {
+    if (!input.running) {
       outcome.undo = {
         tool: "ban_user",
         data: { user: input.user, case: caseNumber },

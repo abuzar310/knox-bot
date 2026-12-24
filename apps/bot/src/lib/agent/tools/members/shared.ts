@@ -2,7 +2,9 @@
 // log-channel refusal, the bridge to today's executors, exact overwrite writes and the checks every Undo starts with.
 import { createHash } from "node:crypto";
 import { OverwriteType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type NonThreadGuildBasedChannel, type Role } from "discord.js";
+import { and, eq } from "drizzle-orm";
 import type { ZodType } from "zod";
+import { tickets } from "@knox/db";
 import { hasMinRank } from "@knox/shared";
 import type { PermissionRoleRow } from "../../../../types.js";
 import type { Action } from "../../../assistant/actions.js";
@@ -75,7 +77,7 @@ export const caseNote = (n: number | null): string => (n === null ? "" : ` (case
 
 /** raw ids the model may use only when the turn saw them, as core's resolvers check */
 export function requireSeenId(ctx: ToolContext, id: string): void {
-  if (ctx.seenIds && !ctx.seenIds.has(id)) throw new ToolRefusal("not_found", "I haven't seen that id in this conversation; look them up by name first.");
+  if (ctx.seenIds && !ctx.seenIds.has(id)) throw new ToolRefusal("not_found", "I haven't seen that id in a lookup result yet. Look it up first (member_info, channel_info or role_info), then call this again.");
 }
 
 // ───────────────────────────────────────────────────────────── channels ZARU logs to
@@ -86,6 +88,21 @@ export function refuseLogChannel(ctx: ToolContext, channel: GuildBasedChannel): 
   if (!hit) return;
   const what = hit === channel.id ? `<#${hit}> is a channel ZARU logs to` : `that would change <#${hit}>, a channel ZARU logs to`;
   throw new ToolRefusal("protected", `${what[0]!.toUpperCase()}${what.slice(1)}, so the AI leaves it alone. Point that log somewhere else first.`);
+}
+
+/** an open ticket is closed with its own command, which writes the transcript and tells the opener */
+export async function refuseOpenTicket(ctx: ToolContext, channel: GuildBasedChannel): Promise<void> {
+  const where = and(eq(tickets.guildId, ctx.guild.id), eq(tickets.channelId, channel.id), eq(tickets.open, true));
+  const [open] = await ctx.client.db
+    .select({ id: tickets.id })
+    .from(tickets)
+    .where(where)
+    .limit(1)
+    .catch((err: unknown) => {
+      ctx.log.warn({ err, channelId: channel.id }, "could not look up a ticket");
+      throw new ToolRefusal("protected", `I couldn't check whether <#${channel.id}> is an open ticket; try again in a moment.`);
+    });
+  if (open) throw new ToolRefusal("protected", `<#${channel.id}> is an open ticket; close it with /ticket close first.`);
 }
 
 export type AreaChannel = NonThreadGuildBasedChannel;

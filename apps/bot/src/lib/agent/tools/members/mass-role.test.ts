@@ -1,6 +1,7 @@
 import type { GuildMember } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { modCases } from "@knox/db";
+import { modCases, tempRoles } from "@knox/db";
+import { runTempRoles } from "../../../../modules/moderation/lib/temp-roles.js";
 import { markQuarantined } from "../../../role-guard.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { discordError } from "../../testing/fakes.js";
@@ -45,6 +46,16 @@ describe("mass_role", () => {
     expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
     expect(holders()).toEqual([]);
   }, 20_000);
+
+  it("a role given for good isn't taken away by the timer of an earlier temporary one", async () => {
+    const [given, other] = [joined("n1", 1), joined("old", 100)];
+    for (const { id } of [given, other]) w.tables.add(tempRoles, { guildId: w.guild.id, userId: id, roleId: newbie, expiresAt: new Date(Date.now() - 1_000), grantedBy: w.members.mod.id });
+    expect((await w.run("mass_role", mass({ joined_within_hours: 24, no_roles: true }), w.members.admin)).ok).toBe(true);
+    // only of those it gave the role to
+    expect(w.tables.rows(tempRoles).map((row) => row.userId)).toEqual([other.id]);
+    await runTempRoles(w.client);
+    expect(holders()).toEqual([given.id]);
+  });
 
   it("the Undo leaves out whoever something newer reached or who is quarantined, and says how many", async () => {
     const [again, cased, caged, plain] = ["a", "b", "c", "d"].map((name, i) => joined(name, i + 1)) as [GuildMember, GuildMember, GuildMember, GuildMember];

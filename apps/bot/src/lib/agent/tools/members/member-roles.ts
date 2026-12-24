@@ -69,7 +69,8 @@ const tempRole: AgentTool<z.infer<typeof tempInput>, { member: string; role: str
     const problem = roleGrantProblem(role);
     if (problem) throw new ToolRefusal("protected", `<@&${role.id}> can't be given for a while: ${problem}.`);
     refuseQuarantine(ctx, role, member, true);
-    const running = await runningTemp(ctx, member.id, role.id);
+    // a timer left from a time they had it before is none for the role they get now
+    const running = member.roles.cache.has(role.id) ? await runningTemp(ctx, member.id, role.id) : null;
     // the timer would take away a role they were meant to keep
     if (member.roles.cache.has(role.id) && !running) throw new ToolRefusal("invalid", `<@${member.id}> already has <@&${role.id}> for good.`);
     const reason = cleanReason(input.reason);
@@ -148,7 +149,10 @@ const tempRole: AgentTool<z.infer<typeof tempInput>, { member: string; role: str
 const ROLE_ACTIONS = ["add", "remove"] as const;
 type RoleAction = (typeof ROLE_ACTIONS)[number];
 const roleInput = z.object({ member: z.string(), role: z.string(), action: lowerEnum(ROLE_ACTIONS), reason: z.string() }).strict();
-const roleUndo = z.object({ member: z.string(), role: z.string(), action: z.enum(ROLE_ACTIONS) }).strict();
+/** `timer`: the temporary role a removal ended, so its Undo gives it back until the same time */
+const roleUndo = z
+  .object({ member: z.string(), role: z.string(), action: z.enum(ROLE_ACTIONS), timer: z.object({ expiresAt: z.string(), grantedBy: z.string(), reason: z.string().nullable() }).strict().optional() })
+  .strict();
 
 /** who may get or lose this role from this person; the self-role panels' own roles are the only ones to give yourself */
 function requireRoleChange(ctx: ToolContext, member: GuildMember, role: Role, action: RoleAction): void {
@@ -196,7 +200,11 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     requireRoleChange(ctx, member, role, input.action);
     const has = member.roles.cache.has(role.id);
     if (!has && input.action === "remove" && isQuarantined(ctx.guild.id, member.id)) throw new ToolRefusal("protected", `<@${member.id}> is quarantined: ZARU keeps their roles and gives them back at the release. Release them first, then take <@&${role.id}>.`);
-    if (has === (input.action === "add")) throw new ToolRefusal("invalid", has ? `<@${member.id}> already has <@&${role.id}>.` : `<@${member.id}> doesn't have <@&${role.id}>.`);
+    if (has && input.action === "add") {
+      const running = await runningTemp(ctx, member.id, role.id);
+      throw new ToolRefusal("invalid", `<@${member.id}> already has <@&${role.id}>${running ? `, as a temporary role until ${stamp(running.expiresAt)}` : ""}.`);
+    }
+    if (!has && input.action === "remove") throw new ToolRefusal("invalid", `<@${member.id}> doesn't have <@&${role.id}>.`);
     const adding = input.action === "add";
     const diff = await memberRolesDiff(ctx, member, adding ? { add: role.id } : { remove: role.id });
     return {
@@ -213,20 +221,23 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     if (role === null) throw new ToolRefusal("not_found", "That role doesn't exist yet.");
     const { line } = await legacy(ctx, { type: action === "add" ? "give_role" : "remove_role", args: { member, role } }, reason);
     await untilSeen(() => ctx.guild.members.cache.get(member)?.roles.cache.has(role) !== (action === "remove"));
-    // the timer of an earlier temporary role would take away this same role if they get it for good later
-    if (action === "remove") {
-      await ctx.client.db
-        .delete(tempRoles)
-        .where(tempRow(ctx, member, role))
-        .catch((err: unknown) => ctx.log.warn({ err }, "the timer of a temporary role could not be cleared"));
-    }
+    // the timer of an earlier temporary role would take away this same role, which they have for good now or may get later
+    const [ended] = await ctx.client.db
+      .delete(tempRoles)
+      .where(tempRow(ctx, member, role))
+      .returning()
+      .catch((err: unknown) => {
+        ctx.log.warn({ err }, "the timer of a temporary role could not be cleared");
+        return [];
+      });
+    const timer = action === "remove" && ended ? { expiresAt: ended.expiresAt.toISOString(), grantedBy: ended.grantedBy, reason: ended.reason } : null;
     return {
       ok: true,
       summary: action === "add" ? `<@${member}> now has <@&${role}>` : `<@${member}> no longer has <@&${role}>`,
       cardLine: line,
       undo: {
         tool: "member_role",
-        data: { member, role, action },
+        data: { member, role, action, ...(timer ? { timer } : {}) },
         summary: action === "add" ? `take <@&${role}> from <@${member}> again` : `give <@&${role}> back to <@${member}>`,
         fidelity: "full",
       },
@@ -245,13 +256,15 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
       refuseQuarantine(ctx, role, member, false);
     }
     if (member.roles.cache.has(role.id) === giving) throw new ToolRefusal("drift", giving ? `<@${member.id}> has <@&${role.id}> again already.` : `<@${member.id}> doesn't have <@&${role.id}> any more.`);
+    const until = plan.timer ? Date.parse(plan.timer.expiresAt) : null;
+    if (until !== null && until <= Date.now()) throw new ToolRefusal("drift", `<@${member.id}> had <@&${role.id}> only until ${stamp(until)}, and that has passed.`);
     await requireNoNewerAction(ctx, row, [member.id]);
     const diff = await memberRolesDiff(ctx, member, giving ? { add: role.id } : { remove: role.id });
     // only a dangerous permission coming back is a grant: the state before already gave the rest
     const danger = giving && roleCarriesDanger(role);
     return {
       input: plan as JsonValue,
-      summary: giving ? `give <@&${role.id}> back to <@${member.id}>` : `take <@&${role.id}> from <@${member.id}> again`,
+      summary: giving ? `give <@&${role.id}> back to <@${member.id}>${until === null ? "" : ` until ${stamp(until)}`}` : `take <@&${role.id}> from <@${member.id}> again`,
       risk: "low",
       targets: [targetOf(member), targetOf(role)],
       effect: stepEffect({ restores: true, grants: danger, access: diff.lines, gains: diff.gains }),
@@ -259,10 +272,21 @@ const memberRole: AgentTool<z.infer<typeof roleInput>, { member: string; role: s
     };
   },
   async undo(prepared, ctx) {
-    const { member, role, action } = undoData(roleUndo, prepared.input);
+    const { member, role, action, timer } = undoData(roleUndo, prepared.input);
     const giving = action === "remove";
-    const { line } = await legacy(ctx, { type: giving ? "give_role" : "remove_role", args: { member, role } }, "undo");
-    return { ok: true, summary: giving ? `gave <@&${role}> back to <@${member}>` : `took <@&${role}> from <@${member}> again`, cardLine: line };
+    if (timer) {
+      // the row first, as when it was given
+      const row = { expiresAt: new Date(timer.expiresAt), grantedBy: timer.grantedBy, reason: timer.reason };
+      await ctx.client.db
+        .insert(tempRoles)
+        .values({ guildId: ctx.guild.id, userId: member, roleId: role, ...row })
+        .onConflictDoUpdate({ target: [tempRoles.guildId, tempRoles.userId, tempRoles.roleId], set: row });
+    }
+    const { line } = await legacy(ctx, { type: giving ? "give_role" : "remove_role", args: { member, role } }, "undo").catch(async (err: unknown) => {
+      if (timer) await ctx.client.db.delete(tempRoles).where(tempRow(ctx, member, role)).catch(() => undefined);
+      throw err;
+    });
+    return { ok: true, summary: giving ? `gave <@&${role}> back to <@${member}>${timer ? ` until ${stamp(Date.parse(timer.expiresAt))}` : ""}` : `took <@&${role}> from <@${member}> again`, cardLine: line };
   },
 };
 

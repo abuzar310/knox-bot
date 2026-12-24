@@ -91,6 +91,44 @@ describe("quarantine_member", () => {
   });
 });
 
+describe("a quarantine someone gave while the card waited", () => {
+  it("isn't ended sooner by a shorter one, but one without an end still replaces it", async () => {
+    const step = await w.prepare("quarantine_member", q(w.members.member, 1), w.members.mod);
+    await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    const ran = await w.approve(step);
+    expect(ran).toMatchObject({ ok: false, line: expect.stringContaining("quarantined until someone releases them by now (case #1), and this would end it sooner") });
+    expect(w.tables.rows(quarantines)).toMatchObject([{ until: null, caseNumber: 1 }]);
+
+    const timed = await w.prepare("quarantine_member", q(w.members.vip, 1), w.members.mod);
+    const forever = await w.prepare("quarantine_member", q(w.members.vip), w.members.mod);
+    await w.run("quarantine_member", q(w.members.vip, 48), w.members.admin);
+    expect((await w.approve(timed)).ok).toBe(false);
+    expect((await w.approve(forever)).ok).toBe(true);
+    expect(w.tables.rows(quarantines).find((row) => row.userId === w.members.vip.id)).toMatchObject({ until: null });
+  });
+
+  it("a card that already named the running one may shorten it", async () => {
+    await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    expect((await w.approve(await w.prepare("quarantine_member", q(w.members.member, 1), w.members.mod))).ok).toBe(true);
+    expect(w.tables.rows(quarantines)[0]!.until).toBeInstanceOf(Date);
+  });
+});
+
+describe("dangerous roles that come back", () => {
+  it("count as one grant, for a release and for the Undo of a quarantine", async () => {
+    const helpers = ["Helper", "Keeper"].map((name) => w.home.addRole({ name, position: 3, perms: ["ManageMessages"] }).id);
+    w.home.setRoles(w.members.member.id, helpers);
+    const ran = await w.run("quarantine_member", q(w.members.member), w.members.admin);
+    const one = [{ kind: "grant", established: 1, fresh: 0 }];
+    expect((await w.prepareUndo(ran, w.members.admin)).prepared).toMatchObject({ effect: { grants: true }, velocity: one });
+    const release = { member: at(w.members.member), reason: "" };
+    expect((await w.prepare("release_member", release, w.members.admin)).prepared).toMatchObject({ effect: { grants: true }, velocity: one });
+    // ordinary roles count for nothing
+    for (const id of helpers) w.home.setPerms(id, []);
+    expect((await w.prepare("release_member", release, w.members.admin)).prepared.velocity).toBeUndefined();
+  });
+});
+
 describe("someone in quarantine", () => {
   it("keeps the rank of the roles that come back, for whoever acts on them", async () => {
     const { owner, admin, mod, member } = w.members;

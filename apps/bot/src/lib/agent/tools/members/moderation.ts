@@ -1,5 +1,6 @@
 // Warn, timeout, kick and nickname tools (design.md §2.3). Every write runs through today's executors, so cases, DMs
 // and the mod log stay the same; what is new is who may be a target, the card, and an exact Undo.
+import type { GuildMember } from "discord.js";
 import { and, eq, gt, gte } from "drizzle-orm";
 import { z } from "zod";
 import { modCases } from "@knox/db";
@@ -33,6 +34,8 @@ const PUNISHED: Record<Punishment, (minutes: number) => string> = {
   kick: () => "kick them",
   mute: (minutes) => `time them out for ${formatDuration(minutes * 60_000)}`,
 };
+const HARSHNESS: Record<Punishment, number> = { mute: 0, kick: 1, ban: 2 };
+const AUTOMATIC: Record<Punishment, string> = { ban: "ban", kick: "kick", mute: "timeout" };
 
 /** what the server's warn escalation does once this warn is in: the counting of applyWarnEscalation, one warn ahead */
 async function escalationAhead(ctx: ToolContext, member: { id: string; bannable: boolean; kickable: boolean; moderatable: boolean }): Promise<{ count: number; action: Punishment | null }> {
@@ -52,7 +55,25 @@ async function escalationAhead(ctx: ToolContext, member: { id: string; bannable:
 
 const warnUndo = z.object({ member: z.string(), case: z.number() }).strict();
 
-const warnMember: AgentTool<z.infer<typeof memberAndReason>, { member: string; reason: string; escalates: Punishment | null }> = {
+type WarnStep = { member: string; reason: string; escalates: Punishment | null };
+
+async function warnStep(ctx: ToolContext, member: GuildMember, reason: string): Promise<Prepared<WarnStep>> {
+  requireMemberTarget(ctx, member, { rule: "punish", protectedApplies: true });
+  const mod = ctx.settings.moderation;
+  const { count, action } = await escalationAhead(ctx, member);
+  const will = action ? PUNISHED[action](mod.warnMuteMinutes) : null;
+  return {
+    input: { member: member.id, reason, escalates: action },
+    summary: withReason(`warn <@${member.id}>${will ? `; ZARU will then ${will} automatically (${plural(count, "warn")} in ${mod.warnWindowDays} days)` : ""}`, reason),
+    risk: action ? "confirm" : "low",
+    targets: [targetOf(member)],
+    // below a threshold a warn is a logged note its Undo voids, so it runs at once; it still counts as a punishment
+    effect: stepEffect({ punishes: action !== null }),
+    velocity: [charge(action === "ban" ? "ban" : action === "kick" ? "kick" : "punish", member)],
+  };
+}
+
+const warnMember: AgentTool<z.infer<typeof memberAndReason>, WarnStep> = {
   name: "warn_member",
   group: "moderation",
   description:
@@ -68,21 +89,15 @@ const warnMember: AgentTool<z.infer<typeof memberAndReason>, { member: string; r
   commands: commandFamily("warn"),
   targetRule: "punish",
   async prepare(input, ctx) {
-    const member = await resolveMember(ctx, input.member, { exact: true });
-    requireMemberTarget(ctx, member, { rule: "punish", protectedApplies: true });
-    const reason = cleanReason(input.reason);
-    const mod = ctx.settings.moderation;
-    const { count, action } = await escalationAhead(ctx, member);
-    const will = action ? PUNISHED[action](mod.warnMuteMinutes) : null;
-    return {
-      input: { member: member.id, reason, escalates: action },
-      summary: withReason(`warn <@${member.id}>${will ? `; ZARU will then ${will} automatically (${plural(count, "warn")} in ${mod.warnWindowDays} days)` : ""}`, reason),
-      risk: action ? "confirm" : "low",
-      targets: [targetOf(member)],
-      // below a threshold a warn is a logged note its Undo voids, so it runs at once; it still counts as a punishment
-      effect: stepEffect({ punishes: action !== null }),
-      velocity: [charge(action === "ban" ? "ban" : action === "kick" ? "kick" : "punish", member)],
-    };
+    return warnStep(ctx, await resolveMember(ctx, input.member, { exact: true }), cleanReason(input.reason));
+  },
+  async recheck(prepared, ctx) {
+    const { member, reason, escalates } = prepared.input;
+    const fresh = await warnStep(ctx, ctx.guild.members.cache.get(member) ?? (await memberStillHere(ctx, member)), reason);
+    const now = fresh.input.escalates;
+    // other warns came in meanwhile. From none to one the risk itself rises, and a new card asks
+    if (escalates && now && HARSHNESS[now] > HARSHNESS[escalates]) throw new ToolRefusal("drift", `this warn would now ${PUNISHED[now](0)} automatically, not ${PUNISHED[escalates](ctx.settings.moderation.warnMuteMinutes)}.`);
+    return fresh;
   },
   async execute({ input }, ctx) {
     const { line } = await legacy(ctx, { type: "warn", args: { member: input.member, reason: caseReason(ctx, input.reason) } });
@@ -90,13 +105,16 @@ const warnMember: AgentTool<z.infer<typeof memberAndReason>, { member: string; r
     // code-built: "· auto-muted for 10 min (3 warns)" or why it couldn't
     const after = (line.split(/case #\d+/)[1] ?? "").replace(/^[\s·]+/, "");
     const acted = after.startsWith("auto-");
+    // the escalation says nothing when Discord refused it, and also when it worked but its case couldn't be written
+    const unsure = input.escalates !== null && !after;
+    const follows = unsure ? `I couldn't confirm the automatic ${AUTOMATIC[input.escalates!]}, so check them` : after;
     return {
       ok: true,
-      summary: `warned <@${input.member}>${caseNote(caseNumber)}${after ? `; ${after}` : ""}`,
+      summary: `warned <@${input.member}>${caseNote(caseNumber)}${follows ? `; ${follows}` : ""}`,
       data: { case: caseNumber, escalated: acted },
       cardLine: line,
       // once an automatic punishment followed, taking back the warn alone would only hide why it happened
-      ...(caseNumber !== null && !acted
+      ...(caseNumber !== null && !acted && !unsure
         ? { undo: { tool: "warn_member", data: { member: input.member, case: caseNumber }, summary: `void the warn of <@${input.member}> (case #${caseNumber}); the DM stays sent`, fidelity: "partial" as const } }
         : {}),
     };
@@ -147,6 +165,8 @@ function timeoutEnd(member: { communicationDisabledUntilTimestamp: number | null
   return end !== null && end > Date.now() ? end : null;
 }
 
+const sameEnd = (a: string, b: string | null): boolean => b !== null && Math.abs(Date.parse(a) - Date.parse(b)) <= SAME_END_MS;
+
 const timeoutInput = z.object({ member: z.string(), minutes: z.number().int().min(1).max(MINUTES_MAX), reason: z.string() }).strict();
 const timeoutUndo = z.object({ member: z.string(), until: z.string(), before: z.string().nullable(), case: z.number().nullable() }).strict();
 
@@ -154,7 +174,7 @@ const timeoutMember: AgentTool<z.infer<typeof timeoutInput>, { member: string; m
   name: "timeout_member",
   group: "moderation",
   description:
-    "Time out (mute) one member so they can't send messages, react or join voice for some minutes. Use it when staff ask to mute, timeout, shut up or silence someone. Always goes on the approval card. Use remove_timeout to end one early; use voice_action to mute someone only in voice.",
+    "Time out (mute) one member so they can't send messages, react or join voice for some minutes. Use it when staff ask to mute, timeout, shut up or silence someone. 28 days is Discord's limit: when they ask for longer, say so and ask whether they want 28 days or a quarantine (hours 0, until released); never shorten it silently. Always goes on the approval card. Use remove_timeout to end one early; use voice_action to mute someone only in voice.",
   inputSchema: toolSchema({ member: p.str(MEMBER_REF), minutes: p.int("1 to 40320 (28 days). 10 if the asker gave no length"), reason: p.str(CASE_REASON_REF) }),
   input: timeoutInput,
   strict: true,
@@ -179,6 +199,15 @@ const timeoutMember: AgentTool<z.infer<typeof timeoutInput>, { member: string; m
       effect: stepEffect({ punishes: true }),
       velocity: [charge("punish", member)],
     };
+  },
+  async recheck(prepared, ctx) {
+    const { member, minutes, reason, before } = prepared.input;
+    const fresh = await timeoutMember.prepare({ member: `<@${member}>`, minutes, reason }, ctx);
+    const now = fresh.input.before;
+    if (now !== null && !sameEnd(now, before) && Date.parse(now) > Date.now() + minutes * 60_000 + SAME_END_MS) {
+      throw new ToolRefusal("drift", `<@${member}> is timed out until ${stamp(Date.parse(now))} by now, and this would end it sooner.`);
+    }
+    return fresh;
   },
   async execute({ input }, ctx) {
     const started = Date.now();
@@ -276,6 +305,12 @@ const removeTimeout: AgentTool<z.infer<typeof memberAndReason>, { member: string
       ...(open ? { warnings: [caseLine(open.caseNumber, open.reason)] } : {}),
       effect: stepEffect({ lowers: true }),
     };
+  },
+  async recheck(prepared, ctx) {
+    const { member, reason, until } = prepared.input;
+    const fresh = await removeTimeout.prepare({ member: `<@${member}>`, reason }, ctx);
+    if (!sameEnd(fresh.input.until, until)) throw new ToolRefusal("drift", `<@${member}>'s timeout runs until ${stamp(Date.parse(fresh.input.until))} now, not ${stamp(Date.parse(until))}.`);
+    return fresh;
   },
   async execute({ input }, ctx) {
     const { line } = await legacy(ctx, { type: "untimeout", args: { member: input.member, reason: caseReason(ctx, input.reason) } }, input.reason);
