@@ -91,6 +91,22 @@ describe("quarantine_member", () => {
   });
 });
 
+describe("someone in quarantine", () => {
+  it("keeps the rank of the roles that come back, for whoever acts on them", async () => {
+    const { owner, admin, mod, member } = w.members;
+    expect((await w.run("quarantine_member", q(admin), owner)).ok).toBe(true);
+    for (const [tool, input] of [
+      ["warn_member", { member: at(admin), reason: "x" }],
+      ["timeout_member", { member: at(admin), minutes: 10, reason: "" }],
+      ["kick_member", { member: at(admin), reason: "" }],
+    ] as const) expect(await w.refusal(tool, input, mod), tool).toContain(`gets <@&${w.roles.admin.id}> back after it`);
+    expect((await w.prepare("kick_member", { member: at(admin), reason: "" }, owner)).prepared.risk).toBe("confirm");
+    // roles below the mod's own change nothing
+    expect((await w.run("quarantine_member", q(member), mod)).ok).toBe(true);
+    expect((await w.run("kick_member", { member: at(member), reason: "" }, mod)).ok).toBe(true);
+  });
+});
+
 describe("release_member", () => {
   it("lifts it on a card that names the roles coming back; the Undo quarantines again on a card", async () => {
     await w.run("quarantine_member", q(w.members.member), w.members.mod);

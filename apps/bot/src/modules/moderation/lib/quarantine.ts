@@ -7,7 +7,7 @@ import { postAppealForm } from "./appeals.js";
 import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
-import { asQuarantine, markQuarantined, setQuarantineRole } from "../../../lib/role-guard.js";
+import { asQuarantine, isQuarantined, markQuarantined, setQuarantineRole } from "../../../lib/role-guard.js";
 import { createCase } from "./cases.js";
 import { canModerate, logLine, protectedBlock, sendModLog } from "./modlog.js";
 import {
@@ -50,9 +50,9 @@ async function getRecord(client: KnoxClient, guildId: string, userId: string) {
 /** every server's quarantine role and everyone quarantined, into the role gate: run once at start-up */
 export async function loadQuarantineState(client: KnoxClient) {
   const servers = await client.db.select().from(quarantineConfig);
-  const members = await client.db.select({ guildId: quarantines.guildId, userId: quarantines.userId }).from(quarantines);
+  const members = await client.db.select({ guildId: quarantines.guildId, userId: quarantines.userId, roleIds: quarantines.roleIds }).from(quarantines);
   for (const row of servers) setQuarantineRole(row.guildId, row.roleId);
-  for (const row of members) markQuarantined(row.guildId, row.userId, true);
+  for (const row of members) markQuarantined(row.guildId, row.userId, true, row.roleIds);
   return { servers: servers.length, members: members.length };
 }
 
@@ -193,13 +193,14 @@ export async function quarantineMember(
     .insert(quarantines)
     .values({ guildId: guild.id, userId: member.id, roleIds, until })
     .onConflictDoUpdate({ target: [quarantines.guildId, quarantines.userId], set: { roleIds, until } });
-  markQuarantined(guild.id, member.id, true);
+  markQuarantined(guild.id, member.id, true, roleIds);
   try {
     await asQuarantine(() => member.roles.set(stays, input.auditReason ?? `Quarantined by ${input.moderator.tag}: ${input.reason}`.slice(0, 500)));
   } catch (error) {
     // nothing changed on Discord: put the record back as it was
     if (before) {
       await client.db.update(quarantines).set({ roleIds: before.roleIds, until: before.until }).where(eq(quarantines.id, before.id));
+      markQuarantined(guild.id, member.id, true, before.roleIds);
     } else {
       await client.db.delete(quarantines).where(and(eq(quarantines.guildId, guild.id), eq(quarantines.userId, member.id)));
       markQuarantined(guild.id, member.id, false);
@@ -330,7 +331,9 @@ export async function releaseMember(
 export async function dropKeptRole(client: KnoxClient, guildId: string, userId: string, roleId: string) {
   const record = await getRecord(client, guildId, userId);
   if (!record?.roleIds.includes(roleId)) return false;
-  await client.db.update(quarantines).set({ roleIds: record.roleIds.filter((id) => id !== roleId) }).where(eq(quarantines.id, record.id));
+  const roleIds = record.roleIds.filter((id) => id !== roleId);
+  await client.db.update(quarantines).set({ roleIds }).where(eq(quarantines.id, record.id));
+  markQuarantined(guildId, userId, true, roleIds);
   return true;
 }
 
@@ -404,6 +407,8 @@ export async function quarantineRoleByHand(client: KnoxClient, entry: GuildAudit
     }
     return true;
   }
+  // already quarantined: giving the role again changes nothing, and refusing it would take the role off them
+  if (isQuarantined(guild.id, entry.targetId)) return true;
   const [target, moderator] = await Promise.all([guild.members.fetch(entry.targetId).catch(() => null), guild.members.fetch(entry.executorId).catch(() => null)]);
   if (!target) return true;
   const refusal = moderator ? quarantineRefusal(moderator, target, settings) : "The person who gave the role is no longer in the server.";

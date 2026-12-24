@@ -23,6 +23,7 @@ import type { CommandOverrideRow, PermissionRoleRow } from "../../types.js";
 import type { KnoxClient } from "../../client.js";
 import { SETTINGS_LOADING_REASON, isConfigUnknown, overrideDecision, resolveKnoxRank } from "../../permissions/resolve.js";
 import { checkReply } from "../ai-reply-guard.js";
+import { keptRoleAbove } from "../role-guard.js";
 import { roleGrantProblem } from "../roles.js";
 import { findPhishingHost } from "../safety/phish-list.js";
 import { ToolRefusal } from "./errors.js";
@@ -386,6 +387,8 @@ export function requireMemberTarget(
     if (ctx.member.id !== ctx.guild.ownerId && ctx.member.roles.highest.comparePositionTo(target.roles.highest) <= 0) {
       throw new ToolRefusal("hierarchy", `<@${target.id}>'s top role is at or above yours, so you can't do that to them.`);
     }
+    const kept = ctx.member.id === ctx.guild.ownerId ? null : keptRoleAbove(target, ctx.member.roles.highest);
+    if (kept) throw new ToolRefusal("hierarchy", `<@${target.id}> is quarantined and gets <@&${kept.id}> back after it, at or above your own top role, so you can't do that to them.`);
     if (opts.protectedApplies) {
       const hit = ctx.settings.features.protectedRoleIds.find((id) => target.roles.cache.has(id));
       if (hit) throw new ToolRefusal("protected", `<@${target.id}> has a protected role (<@&${hit}>), so ZARU won't do that to them.`);
