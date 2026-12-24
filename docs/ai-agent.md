@@ -1,0 +1,171 @@
+# ZARU's AI
+
+Anyone in a server can ask ZARU anything, and staff can have it run the server in plain words, in any language. Both are one Claude tool-use loop with two sets of tools:
+
+| | Who | What it can do |
+| --- | --- | --- |
+| **Answers** | everyone | answers questions, searches the web, looks at images, looks up what that person may see in the server, keeps their own reminders and notes |
+| **Staff work** | the owner, admins and mods, in ZARU's home server | all of that, plus nearly everything in the server that their own rank and Discord permissions allow |
+
+It needs `ANTHROPIC_API_KEY`. With another AI provider, or with `AI_AGENT=off`, ZARU keeps the instruction planner and chat it had before.
+
+## Talking to it
+
+| You write | What happens |
+| --- | --- |
+| `zaru, …` or `@ZARU …` | the usual way, for a question or an instruction |
+| a reply to one of ZARU's answers | the talk goes on, without its name in front: a day for the person who asked, ten minutes for others when they name ZARU or ask it something. "thanks" gets a 👍 |
+| `… @ZARU …` in the middle of a sentence | the same as a question. Anything that changes the server waits for a tap |
+| `/ask question: … [image:] [private:True]` | for everyone. Only you see the answer with `private:True`, and in read-only, announcement and rules channels |
+| `/zaru do: …` | staff. Only you see the answer where members can read along |
+| any message in the AI channel | answers only. Staff write `zaru, …` there to change something |
+
+In the music request channel every message is a song to play, replies and @mentions in the middle of a sentence too. Start with `zaru` or `@ZARU` there to ask something.
+
+A command with its values stays a command: `zaru unlock #announcements` or `zaru kick @someone` do exactly what the slash command does. Anything said as a sentence ("zaru pls unlock #announcements") goes to the AI.
+
+"stop" while ZARU is still working on your request stops it.
+
+When a slash command gets no answer (a limit, a lockdown, a `/safety` deny), only the person who used it sees why.
+
+After a restart ZARU looks at the last 20 messages of each channel (not threads) and answers those from the last 15 minutes that start with the prefix, `?` or its name. A command (`?lock`, `zaru lock #general`) runs as that command. A sentence goes to the AI, and changes asked for that way wait for a tap, because they are late. @mentions and replies from that time stay unanswered; ask again.
+
+An answer that a restart cut off says so. The steps that had already run are listed under it with their Undo button; ask again for the rest.
+
+## What runs at once, and what asks first
+
+ZARU's code decides this from what a step would do to the server, never from what the AI thinks of it:
+
+- **At once, with an Undo button:** making things stricter (a lock, a lockdown, raid mode, slowmode), and ordinary single changes (a rename, a topic, a post, a new channel, a normal role for one member).
+- **On a card, until the person who asked taps Approve:** giving power or access, lowering a protection, deleting, punishing anyone, and changing many things at once. The card shows exactly what will happen. Words never approve anything, and nobody can approve someone else's card.
+- **Also on a card:** everything ZARU does after it has read what other people wrote (messages, web pages, files) in the same request.
+- **Never:** changing the anti-nuke's settings, touching the channels ZARU logs to, or acting on someone at or above the person who asks.
+
+Every step is checked against the asker's own rank, Discord permissions, role position and `/safety` denies when it is asked for, and again when it runs. Every step is written to the log channel with the asker's name, and there are hourly limits per person on bans, deletions and other heavy changes. Cards wait 10 minutes. Undo is offered for 24 hours; deleted channels, roles and emojis can't be brought back yet, and the card says so first.
+
+ZARU works best with anti-nuke on: it then counts what staff do through the AI in the same way as what they do by hand. See `/antiraid`.
+
+**Servers that require 2FA for moderation:** Discord doesn't tell ZARU who has 2FA switched on, so there only the server's owner moderates through the AI. List the roles you trust in `AI_MFA_TRUSTED_ROLE_IDS` to let them do it too.
+
+## Switches for a server's admins
+
+| To … | Do this |
+| --- | --- |
+| give the AI to staff only | `/safety`: deny `ask` for @everyone. Staff still use `zaru, …` |
+| let someone ask but not act | `/safety`: deny `zaru` for them |
+| turn the AI off in the server | switch the Admin module off (the AI channel follows the Community module) |
+| tell ZARU about the server | "zaru, remember for members: the tournament is on Sunday". Facts are for members or for staff only |
+
+Members who joined under 10 minutes ago, accounts younger than 7 days, and everyone but staff during raid mode or a lockdown get no answers.
+
+To have a link checked without posting it live, members can use `/ask private:True` or write it as `example[.]com`.
+
+## Settings on the host
+
+All are optional lines in `.env` (or the settings file ZARU is started with); without them the defaults below apply. Restart ZARU after a change.
+
+**The switch**
+
+| `AI_AGENT` | Everyone's questions | Staff instructions |
+| --- | --- | --- |
+| `on` (default) | new AI | new AI |
+| `members` | new AI | the planner from before |
+| `staff` | the chat from before | new AI |
+| `off` | the chat from before | the planner from before |
+
+With `off` there is no `/ask`, and none of the AI's requests, tools or buttons are loaded. Two small helpers (for the log channel and for cleaning up names) are shared with the code from before, and what the AI had stored is still deleted on time (see Privacy). A value ZARU can't read counts as `off`, with one warning in the log.
+
+With `members`, `/ask` answers staff too. Staff work that still waits on a card from before the change can't be approved any more; Undo keeps working, because it only takes changes back. With `staff`, people who aren't staff, staff who are denied `zaru` and staff outside the home server keep what they had before.
+
+> Some coding tools set a variable called `AI_AGENT` in the terminals they open, and it can win over the line in `.env`. If the log says that `AI_AGENT` has a value ZARU doesn't know, start ZARU from an ordinary terminal, or set `AI_AGENT=on` in that one first.
+
+**Models**
+
+| Variable | Default | |
+| --- | --- | --- |
+| `CLAUDE_AGENT_MODEL`, `CLAUDE_AGENT_EFFORT` | `CLAUDE_PLAN_*`, then `CLAUDE_MODEL`, then Claude Opus 5.5 / `medium` | staff work |
+| `CLAUDE_ANSWER_MODEL`, `CLAUDE_ANSWER_EFFORT` | `CLAUDE_CHAT_*`, then `CLAUDE_MODEL`, then Claude Opus 5.5 / `medium` | answers |
+| `AI_WEB` | `on` | web search and reading web pages |
+| `AI_SEARCH_COUNTRY`, `AI_SEARCH_TIMEZONE` | `IN`, `Asia/Kolkata` | where searches are made from |
+| `AI_STRICT_TOOLS` | `on` | Claude's strict tool schemas |
+| `AI_PROGRESS_NOTES` | `off` | short notes on what ZARU is doing (beta, Opus and Sonnet) |
+| `AI_CACHE_TTL` | `5m` | `1h` when staff requests are usually far apart |
+
+**Servers**
+
+| Variable | Default | |
+| --- | --- | --- |
+| `AI_HOME_GUILDS` | the server with the Owner role | ids of the servers that get everything. If there is none, every server counts as home |
+| `AI_AGENT_GUILDS` | none | ids of other servers whose staff may work with it too |
+| `AI_GUILD_DAILY_USD` | `0.25` | dollars a day for each server that isn't home |
+
+**Money and limits** (days are UTC days)
+
+| Variable | Default | |
+| --- | --- | --- |
+| `AI_DAILY_BUDGET_USD` | `5` | everything ZARU spends on Claude in a day |
+| `AI_STAFF_RESERVE` | `0.2` | the part of it that answers leave for staff |
+| `AI_MODERATION_RESERVE` | `0.15` | the part that answers and staff work leave for AI moderation |
+| `AI_TURN_USD_AGENT`, `AI_TURN_USD_ANSWER` | `0.30`, `0.04` | the most one request may cost |
+| `AI_MEMBER_DAILY_ANSWERS` | `40` | answers for one member a day |
+| `AI_MEMBER_DAILY_SEARCH_ANSWERS` | `8` | of those, answers with a web search |
+| `AI_GUILD_DAILY_SEARCHES` | `100` | web searches in one server a day |
+| `AI_STAFF_DAILY_TURNS` | `150` | requests of one staff member a day |
+| `AI_ANSWERS_PER_GUILD`, `AI_ANSWERS_PER_HOST` | `3`, `8` | answers at the same time, in one server and in all |
+| `AI_AGENT_TURNS_PER_GUILD` | `2` | staff requests at the same time in one server |
+| `AI_CHANNEL_ANSWERS_PER_MIN` | `6` | answers in one channel a minute; more get a ⏳ |
+| `AI_NEW_MEMBER_MINUTES`, `AI_NEW_ACCOUNT_DAYS` | `10`, `7` | how long new members and new accounts wait |
+
+**Actions**
+
+| Variable | Default | |
+| --- | --- | --- |
+| `AI_CONFIRM_TTL_MIN` | `10` | minutes a card waits |
+| `AI_UNDO_HOURS` | `24` | hours Undo is offered |
+| `AI_MFA_TRUSTED_ROLE_IDS` | none | roles that may moderate through the AI in a server that requires 2FA |
+| `AI_LINK_ALLOWLIST` | none | domains ZARU may link to without having opened the page |
+| `AI_LOG_EXPIRED` | `off` | also write expired cards to the log channel |
+
+## Updating and going back
+
+```bash
+git pull
+pnpm install --frozen-lockfile
+pnpm -r --filter "@knox/bot..." run build
+```
+
+Then restart ZARU. It adds the new database tables by itself and registers `/ask` on its first start. The last command builds the shared packages first and then the bot; building the bot alone is not enough.
+
+If the new AI can't start (the tables are missing, a package wasn't rebuilt), ZARU writes one error to the log, starts with "ZARU's AI could not start", says what to do, and keeps working with the planner and chat from before. When only the database doesn't answer yet, for example because the PC has just been switched on, the AI starts by itself as soon as it does.
+
+To go back, put `AI_AGENT=off` in `.env` and restart. Cards and Undo buttons that are still in the channels then say that the AI is off. Nothing else changes, and nothing is lost: set it back to `on` to continue.
+
+## Privacy
+
+**What ZARU's AI reads** when someone asks it something: their message with its images and files, the message it replies to, for an answer the last 10 messages of the channel at most, and what it looks up to answer. It looks up only what the person asking may see themselves. It doesn't read along otherwise; AI moderation is a separate switch (`/antiraid ai`).
+
+**Where that goes:** to Anthropic's API, under the account of the person who hosts ZARU, to write the answer. A web search sends the search words. When ZARU runs on another provider (the chat and planner from before), the text goes to that one instead.
+
+**What ZARU stores**, in its own database:
+
+| What | How long |
+| --- | --- |
+| each request: who, where, the first 300 characters of the question and 500 of the answer, what it cost | 30 days |
+| which messages are ZARU's answers | 7 days |
+| approval cards | 30 days |
+| changes made for staff, with what is needed to undo them | 90 days |
+| counters for the hourly limits | 2 days |
+| pauses after too many heavy changes, once they are lifted | 90 days |
+| notes a member asked it to keep, and facts admins saved about the server | until someone removes them |
+
+**Removing it:** members ask "zaru, what do you remember about me?" and have it forget any of their notes; admins can remove facts about the server the same way. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
+
+## For developers
+
+- The code is in `apps/bot/src/lib/agent`: `entry.ts` (the only file the rest of the bot calls), `turn.ts` (one request from start to end), `loop.ts` (the tool-use loop), `step.ts` and `gate.ts` (checks and execution), `tools/` (the tools), `ui/` (cards and buttons), `init.ts` (start-up). The design is in [`ai-brain/design.md`](./ai-brain/design.md).
+- The rest of the bot imports only `entry.ts`, `flags.ts` and `runtime.ts` of that folder statically, and two helpers that need nothing else of it, `audit.ts` and `sanitize.ts`. So `AI_AGENT=off` loads no turn, tool or button; only `retention.ts`, with `store-db.ts`, is loaded once a day to delete old records. `init.test.ts` checks this.
+- `lib/agent/rollback/` holds tests of how the bot behaves with `AI_AGENT=off`. Change them only when that behaviour is meant to change, and say so above.
+- `lib/agent/invariants.test.ts` checks rules that hold for the whole set of tools. A new tool belongs in one of the arrays that `tools/index.ts` joins.
+- The tests of the database code need a Postgres: `TEST_DATABASE_URL=postgres://… pnpm --filter @knox/bot test`. Without it they are skipped.
+- `pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --yes` asks the real Claude a set of requests on a made-up server and grades what it did. It costs money. `--tokens --yes` counts the tokens of each tool set, `--set` and `--only` pick cases, and `--check` is free.
+- ZARU's fixed lines (refusals, cards, buttons) are in English; what Claude writes follows the asker's language.
