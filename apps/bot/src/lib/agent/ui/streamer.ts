@@ -11,9 +11,10 @@ import { discordCode } from "../resolve.js";
 import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
 import type { AgentMode, PlanRecord, TurnResult, TurnUi } from "../types.js";
-import { NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, rowsOf, showButton, stopButton, ticketButton } from "./cards.js";
+import { NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, isPersonal, ownTexts, rowsOf, showButton, stopButton, ticketButton } from "./cards.js";
 import { HELD_NOTICE, SENT_PRIVATELY, holdAnswer } from "./leak-guard.js";
 import { dropLiveEdit, openStream, scheduleEdit } from "./scheduler.js";
+import { rememberDone } from "./undo-runner.js";
 
 export type StreamTarget =
   | { kind: "reply"; message: Message }
@@ -36,6 +37,7 @@ const OWN_WORDS = "-# ZARU's own words. It had read what others wrote, so go by 
 const OWN_WORDS_HINT = "-# I read what others wrote for this, so my own words wait behind [Show me].";
 const NO_CARD = "I couldn't post the approval card in that channel, so nothing was queued.";
 const CARD_LOST = "I couldn't save the approval card, so nothing was queued. Ask me again in a minute.";
+const TEXT_NOT_SHOWN = "I couldn't show the asker the text on this card in private, so nothing was queued. Ask me again.";
 const NO_ANSWER = "I couldn't come up with an answer. Ask me another way.";
 const NOTHING_QUEUED = "-# Nothing was queued: this ended before I was done.";
 const ON_THE_CARD = "The steps are on the card below.";
@@ -45,6 +47,15 @@ const TYPING_MAX = 40;
 /** a bad word or link at the very end of a live text may still be half of a good one: this long without more, it counts */
 const SUSPECT_MS = 800;
 const LINK_FOOTER_LINE = /\n(-# AI answer · [^\n]*)$/;
+/** these end with a line written by code: nothing in it is for some people only */
+const CODE_WRITTEN: ReadonlySet<TurnResult["status"]> = new Set<TurnResult["status"]>(["failed", "refused", "limited", "budget"]);
+/** what stands under an answer: its sources, small print, and that nothing was queued */
+const UNDER = /^(?:Sources: <https?:|-# |Nothing was queued )/;
+const UNDER_LINES = 5;
+/** beside the last words of an answer: an address can be very long */
+const UNDER_MAX = 600;
+/** the last page of an answer that is cut, with what stands under it: just short of what postable() lets through */
+const LAST_PAGE_MAX = 1_890;
 
 // ───────────────────────────────────────────────────────────── pages
 
@@ -96,6 +107,29 @@ export function splitAnswer(text: string, pages: number, max = PAGE_MAX): { page
     out.push(page);
   }
   return { pages: out, rest: left };
+}
+
+/** these lines in at most `room` characters: the last addresses go first, then a line that is still too long */
+function fitUnder(lines: readonly string[], room: number): string[] {
+  const kept: string[] = [];
+  for (let line of [...lines].reverse()) {
+    while (line.length >= room && line.includes(" · <")) line = line.slice(0, line.lastIndexOf(" · <"));
+    if (line.length >= room) continue;
+    room -= line.length + 1;
+    kept.unshift(line);
+  }
+  return kept;
+}
+
+/** a too long answer in at most `max` messages. When words had to go it says so (`note`), and what stood under it stays */
+function cutAnswer(answer: string, max: number, note: string): string[] {
+  const lines = answer.split("\n");
+  const last: string[] = [];
+  while (lines.length > 1 && last.length < UNDER_LINES && UNDER.test(lines.at(-1)!)) last.unshift(lines.pop()!);
+  const head = splitAnswer(lines.join("\n"), max - 1);
+  const under = fitUnder(last, head.rest ? UNDER_MAX : LAST_PAGE_MAX);
+  const tail = splitAnswer(head.rest, 1, LAST_PAGE_MAX - ["", note, ...under].join("\n").length);
+  return [...head.pages, [...tail.pages, ...(tail.rest ? [note] : []), ...under].join("\n")];
 }
 
 /** a live snapshot without the link or mention still being typed: it is only shown once it is whole */
@@ -310,8 +344,9 @@ export function createStreamer(
   }
 
   /** every page checked again; one that may not be posted holds back the whole answer */
-  function checkedPages(answer: string, max: number, last: string | null): { pages: string[]; file: string | null } {
-    const { pages, rest } = splitAnswer(answer, max);
+  function checkedPages(answer: string, max: number, cutNote: string | null): { pages: string[]; file: string | null } {
+    let { pages, rest } = splitAnswer(answer, max);
+    if (rest && cutNote) [pages, rest] = [cutAnswer(answer, max, cutNote), ""];
     const safe: string[] = [];
     for (const page of pages) {
       const verdict = check(page);
@@ -319,7 +354,6 @@ export function createStreamer(
       if (!verdict.held) safe.push(verdict.text);
     }
     if (!rest) return { pages: safe, file: null };
-    if (last) return { pages: [...safe.slice(0, -1), `${safe.at(-1) ?? ""}\n${last}`], file: null };
     // the rest is checked in pieces too (one check looks at a message's length), and goes in whole when nothing changed
     const pieces = splitAnswer(rest, Number.MAX_SAFE_INTEGER).pages;
     const parts = pieces.map((piece) => check(piece));
@@ -349,10 +383,10 @@ export function createStreamer(
     return false;
   }
 
-  async function dropPlan(plan: PlanRecord): Promise<void> {
-    await agentRuntime()
-      ?.store.plans.cancel(plan.id, plan.guildId, plan.requesterId)
-      .catch((err: unknown) => logger.warn({ err, planId: plan.id }, "could not cancel a plan whose card wasn't posted"));
+  /** false when it can't be cancelled any more, or the database didn't answer */
+  async function dropPlan(plan: PlanRecord): Promise<boolean> {
+    const cancelled = agentRuntime()?.store.plans.cancel(plan.id, plan.guildId, plan.requesterId);
+    return (await cancelled?.catch((err: unknown) => logger.warn({ err, planId: plan.id }, "could not cancel a plan whose card can't be used"))) === true;
   }
 
   /** the messages of an answer after the first one, in order */
@@ -420,16 +454,22 @@ export function createStreamer(
     return { messageIds: [message.id, ...more], cardChannelId: message.channelId, cardMessageId: message.id };
   }
 
-  /** /zaru and /ask: the answer in the reply; the card, and what a private turn did, in the channel for all to see */
+  /**
+   * /zaru and /ask: the answer in the reply; the card, and what a private turn did, in the channel for all to see. The
+   * asker's own notes and reminders are nobody else's business: what a private turn did with them stays in the reply
+   */
   async function finishSlash(result: TurnResult, x: Ending): Promise<Finished> {
     const { sensitive, extras, color } = x;
     const { plan } = result;
     let { answer, done } = x;
     let card: Message | null = null;
     let lost = false;
-    if (plan || (done && isPrivate)) {
+    const numbered = result.executed.length > 1;
+    const doneOf = (steps: TurnResult["executed"]) => doneBlock(steps, { turnId: opts.turnId, color, numbered });
+    const forAll = isPrivate ? result.executed.filter((step) => !isPersonal(step.tool)) : [];
+    const visible = doneOf(forAll);
+    if (plan || visible) {
       const own = plan ? approvalCard(plan, { color }) : null;
-      const visible = isPrivate ? done : null;
       // a public answer that read others' text doesn't sit above its card either
       const behind = plan !== null && !isPrivate && !sensitive && (plan.tainted || result.tainted) && answer !== "";
       if (behind) hold(`${OWN_WORDS}\n${answer}`);
@@ -438,18 +478,23 @@ export function createStreamer(
         embeds: [...(own ? [own.embed] : []), ...(visible ? [visible.embed] : [])],
         buttons: [...(own?.buttons ?? []), ...(behind ? [showButton(opts.turnId)] : []), ...(visible?.buttons ?? [])],
       });
-      if (card && visible) done = null;
+      if (card && visible) {
+        done = doneOf(result.executed.filter((step) => isPersonal(step.tool)));
+        // the [Undo] in the reply undoes these too
+        if (done) rememberDone(card, forAll.flatMap((step) => step.actionId ?? []));
+      }
       if (plan && !card) await dropPlan(plan);
       if (plan && card && !(await keepCard(plan, card))) {
         lost = true;
-        await editMessage(card, () => bodyOf({ content: CARD_LOST, embeds: visible ? [visible.embed] : [], buttons: visible?.buttons ?? [] }));
+        await takeBack(card, CARD_LOST, visible);
       }
       if (plan && (!card || lost)) answer = [lost ? CARD_LOST : NO_CARD, answer].filter(Boolean).join("\n\n");
       else if (behind) answer = ON_THE_CARD;
     }
-    const onCard = plan !== null && card !== null && !lost;
-    const finished = (ids: string[]): Finished => ({ messageIds: [...ids, ...(card ? [card.id] : [])], cardChannelId: onCard ? card!.channelId : null, cardMessageId: onCard ? card!.id : null });
-    const end = { embeds: done ? [done.embed] : [], buttons: [...(done?.buttons ?? []), ...extras] };
+    const waiting = (): PlanRecord | null => (card && !lost ? plan : null);
+    const finished = (ids: string[]): Finished => ({ messageIds: [...ids, ...(card ? [card.id] : [])], cardChannelId: waiting() ? card!.channelId : null, cardMessageId: waiting() ? card!.id : null });
+    const texts = waiting() ? ownTexts(plan!, color) : null;
+    const end = { embeds: [...(texts ? [texts] : []), ...(done ? [done.embed] : [])], buttons: [...(done?.buttons ?? []), ...extras] };
 
     if (sensitive && answer) {
       // a public "thinking…" can't be made private, so the answer follows on its own
@@ -466,7 +511,19 @@ export function createStreamer(
       return finished(head ? [head.id] : []);
     }
     const { pages, file } = answerPages(answer);
-    return finished(await putPages(pages.length || done ? pages : [plan ? ON_THE_CARD : NO_ANSWER], { ...end, file }));
+    const said = pages.length || done ? pages : [plan ? ON_THE_CARD : NO_ANSWER];
+    const ids = await putPages(said, { ...end, file });
+    // nobody approves a text they were not shown
+    if (texts && ids.length < Math.max(1, said.length) && (await dropPlan(plan!))) {
+      lost = true;
+      await takeBack(card!, TEXT_NOT_SHOWN, visible);
+    }
+    return finished(ids);
+  }
+
+  /** a card nobody can approve becomes one line; what the turn did stays under it */
+  async function takeBack(card: Message, line: string, done: Ending["done"]): Promise<void> {
+    await editMessage(card, () => bodyOf({ content: line, embeds: done ? [done.embed] : [], buttons: done?.buttons ?? [] }));
   }
 
   async function followUpPrivately(payload: Payload): Promise<boolean> {
@@ -522,7 +579,7 @@ export function createStreamer(
       const ending: Ending = {
         answer: finalText(result),
         // others can read the reply, and the answer holds what not all of them may know
-        sensitive: result.sensitive && !isPrivate,
+        sensitive: result.sensitive && !isPrivate && !CODE_WRITTEN.has(result.status),
         done: doneBlock(result.executed, { turnId: opts.turnId, color }),
         extras: staffButton ? [ticketButton()] : [],
         color,

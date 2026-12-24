@@ -1,9 +1,11 @@
 import { ButtonStyle, Embed, type EmbedBuilder, type Message } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stepEffect } from "../policy.js";
-import { createWorld, type World } from "../testing/fakes.js";
+import { createRegistry } from "../registry.js";
+import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
+import { createWorld, fakeTool, type World } from "../testing/fakes.js";
 import type { ExecutedStep, PlannedStep, PlanRecord, Prepared } from "../types.js";
-import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, progressCard, resultCard, rowsOf, safeLine, showButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
+import { CARD_TITLE, approvalCard, approveButtons, closedCard, cutLine, doneBlock, markUndone, ownTexts, progressCard, resultCard, rowsOf, safeLine, showButton, undoButton, withNote, withPlanCard, withUndone, withoutButtons } from "./cards.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
 const ASKER = "500000000000000001";
@@ -121,6 +123,27 @@ describe("the approval card", () => {
     expect(body).toContain(`> ${"x".repeat(300 - 37)}\n`);
     expect(body).not.toContain("x".repeat(300));
     expect(approvalCard(plan([step(1, { text: "Hello" })]), {}).embed.data.description).toContain("posts this text (5 characters):\n> Hello");
+  });
+
+  describe("the asker's own notes and reminders", () => {
+    beforeEach(() => setAgentRuntime({ registry: createRegistry([fakeTool(), fakeTool({ name: "fake_note", targetRule: "self_only" })], { env: {} }), store: createWorld().store }));
+    afterEach(() => clearAgentRuntimeForTests());
+    const steps = [step(1, { text: "Welcome all" }), step(2, { text: "Call the dentist" }, { tool: "fake_note" })];
+
+    it("asked for in private: the card leaves their text to the private reply", () => {
+      const own = plan(steps, { replyVisibility: "private" });
+      const text = approvalCard(own, {}).embed.data.description!;
+      expect(text).toContain("posts this text (11 characters):\n> Welcome all");
+      expect(text).toContain("2. ⛔ do thing 2\n   ↳ (their own text, 16 characters: only they see it)");
+      expect(text).not.toContain("dentist");
+      expect(ownTexts(own)!.data.description).toBe("2. ⛔ do thing 2\n   ↳ with this text (16 characters):\n> Call the dentist");
+    });
+
+    it("asked for in the open: the card shows it, and doesn't say it is posted", () => {
+      expect(approvalCard(plan(steps), {}).embed.data.description).toContain("   ↳ with this text (16 characters):\n> Call the dentist");
+      expect(ownTexts(plan(steps))).toBeNull();
+      expect(ownTexts(plan([steps[0]!], { replyVisibility: "private" }))).toBeNull();
+    });
   });
 
   it("shows who gains and loses access, how many it touches, and the warnings", () => {

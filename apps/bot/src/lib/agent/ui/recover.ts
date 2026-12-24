@@ -10,6 +10,12 @@ import { canUndoNow } from "./undo-runner.js";
 
 const INTERRUPTED = "interrupted by a restart";
 
+/** how far a mass step had got: it saves which ones it has done as it goes */
+function progressOf(row: ActionRow | undefined, count: number | undefined): string {
+  const n = row?.progressIds.length ?? 0;
+  return n ? `: at least ${n}${count ? ` of ${count}` : ""} done before the restart` : "";
+}
+
 /** what the ledger knows about an interrupted plan: the steps that ended, the step it broke off in, what never ran */
 export function interruptedCard(plan: PlanRecord, rows: readonly ActionRow[]): { note: string; results: StepView[]; undoable: boolean } {
   const byStep = new Map<number, ActionRow>();
@@ -24,7 +30,7 @@ export function interruptedCard(plan: PlanRecord, rows: readonly ActionRow[]): {
       const ok = row.status === "done" || row.status === "undo";
       results.push({ step: step.step, ok, line: ok ? `✅ ${step.prepared.summary}` : `❌ ${step.prepared.summary}: ${row.error ?? "it failed"}`, actionId: row.id });
     } else if (step === broken) {
-      results.push({ step: step.step, ok: false, line: `❔ ${step.prepared.summary}`, actionId: row?.id ?? null });
+      results.push({ step: step.step, ok: false, line: `❔ ${step.prepared.summary}${progressOf(row, step.prepared.count)}`, actionId: row?.id ?? null });
     } else {
       results.push({ step: step.step, ok: false, line: `⏭ ${step.prepared.summary}`, actionId: null, skipped: true });
     }

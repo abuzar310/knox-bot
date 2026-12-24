@@ -118,7 +118,7 @@ describe("a busy Discord", () => {
     expect(aiDiscordPausedUntil()).not.toBeNull();
     trouble = () => null;
     const { status, roles } = await approve(1);
-    expect({ status, roles }).toEqual({ status: "failed", roles: 0 });
+    expect({ status, roles }).toEqual({ status: "pending", roles: 0 });
     await vi.advanceTimersByTimeAsync(10 * 60_000 + 1_000);
     expect(await approve(1)).toEqual({ status: "done", ok: 1, roles: 1 });
   }, LIMIT);

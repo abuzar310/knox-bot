@@ -5,7 +5,7 @@ import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, type World } from "../testing/fakes.js";
 import type { PlanRecord } from "../types.js";
 import { approvalCard, rowsOf } from "./cards.js";
-import { recoverAfterRestart } from "./recover.js";
+import { interruptedCard, recoverAfterRestart } from "./recover.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
 let w: World;
@@ -23,8 +23,8 @@ afterEach(() => {
   clearAgentRuntimeForTests();
 });
 
-/** a plan of three steps that Approve had started */
-async function running(): Promise<PlanRecord> {
+/** a plan of three steps that Approve had started; `count`: how many each one touches */
+async function running(count?: number): Promise<PlanRecord> {
   const plan = await w.store.plans.create({
     id: "k3f9a2m1qz",
     guildId: w.guild.id,
@@ -32,7 +32,7 @@ async function running(): Promise<PlanRecord> {
     requesterId: w.members.mod.id,
     turnId: "turn1",
     instruction: "x",
-    steps: [1, 2, 3].map((step) => ({ step, tool: "t", rawInput: {}, prepared: { input: {}, summary: `poke ${step}`, risk: "confirm" as const, targets: [] }, why: "risk" as const })),
+    steps: [1, 2, 3].map((step) => ({ step, tool: "t", rawInput: {}, prepared: { input: {}, summary: `poke ${step}`, risk: "confirm" as const, targets: [], ...(count ? { count } : {}) }, why: "risk" as const })),
     tainted: false,
     taintSources: [],
     askedAt: 0,
@@ -69,6 +69,16 @@ describe("after a restart", () => {
     // what was done can still be undone
     expect(card().components[0].components.map((c: any) => c.custom_id)).toEqual([`knox:ai:undo:p:${plan.id}`]);
     expect(await w.store.plans.get(w.guild.id, plan.id)).toMatchObject({ status: "failed" });
+  });
+
+  it("says how far a mass step had got", async () => {
+    await running(30);
+    const id = await ledger(1, "running");
+    await w.store.actions.progress(id, w.guild.id, Array.from({ length: 17 }, (_, i) => `member${i}`));
+    await recoverAfterRestart(w.client, later());
+    expect(card().embeds[0].description).toContain("1. ❔ poke 1: at least 17 of 30 done before the restart\n2. ⏭ poke 2");
+    const uncounted = await w.store.plans.create({ ...(await w.store.plans.get(w.guild.id, "k3f9a2m1qz"))!, id: "uncounted", steps: [{ step: 1, tool: "t", rawInput: {}, prepared: { input: {}, summary: "poke 1", risk: "confirm", targets: [] }, why: "risk" }], ttlMinutes: 10 });
+    expect(interruptedCard(uncounted, [(await w.store.actions.get(w.guild.id, id))!]).results[0]!.line).toBe("❔ poke 1: at least 17 done before the restart");
   });
 
   it("names the next step when it broke off between two, and the first when none began", async () => {

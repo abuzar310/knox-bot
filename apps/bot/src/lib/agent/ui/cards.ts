@@ -118,11 +118,13 @@ function unitOf(step: PlannedStep): string {
   return "things";
 }
 
-/** the exact text a step posts, quoted: its first 300 characters and how long it is */
-function postedText(text: string, max: number): string[] {
+const characters = (n: number): string => `${number(n)} character${n === 1 ? "" : "s"}`;
+
+/** the exact text a step posts or keeps, quoted: its first 300 characters and how long it is */
+function quotedText(what: string, text: string, max: number): string[] {
   const all = [...text];
   const shown = all.slice(0, max).join("");
-  const head = all.length > max ? `posts this text (the first ${number(max)} of ${number(all.length)} characters):` : `posts this text (${number(all.length)} character${all.length === 1 ? "" : "s"}):`;
+  const head = `${what} (${all.length > max ? `the first ${number(max)} of ` : ""}${characters(all.length)}):`;
   const quoted = shown
     .replace(/\r\n?/g, "\n")
     .split("\n")
@@ -145,19 +147,32 @@ function sampleLine(step: PlannedStep, max: number): string[] {
   return [`${SUB}${cutLine(shown.join(", "), max)}${rest > 0 ? ` and ${number(rest)} more` : ""}`];
 }
 
-/** one step as the person approving it reads it: what it does, the text it posts, who gains or loses what, warnings */
-function stepBlock(step: PlannedStep, d: Detail): string {
+/** one step as the person approving it reads it: what it does, its text (or that they have it in private), who gains or loses what, warnings */
+function stepBlock(step: PlannedStep, d: Detail, textIsPrivate = false): string {
   const { prepared } = step;
   const badge = step.why === "risk" || prepared.risk === "confirm" ? "⛔" : "🔶";
   const undoes = step.undoOf === undefined ? "" : ` · undoes action #${step.undoOf}`;
   const count = (prepared.count ?? 0) > 1 ? ` · affects about ${number(prepared.count!)} ${unitOf(step)}` : "";
   const forever = prepared.irreversible ? ` · can't be fully undone (${cutLine(safeLine(prepared.irreversible), 160)})` : "";
   const lines = [`${step.step}. ${badge} ${cutLine(safeLine(prepared.summary), d.summary)}${d.names ? namesOf(step) : ""}${count}${undoes}${forever}`];
-  if (prepared.text) lines.push(...postedText(prepared.text, d.text));
+  if (prepared.text && textIsPrivate) lines.push(`${SUB}(their own text, ${characters([...prepared.text].length)}: only they see it)`);
+  else if (prepared.text) lines.push(...quotedText(isPersonal(step.tool) ? "with this text" : "posts this text", prepared.text, d.text));
   lines.push(...subLines(prepared.effect?.access ?? [], d.access, d.line, "access changes"));
   if (d.names) lines.push(...sampleLine(step, d.line));
   lines.push(...subLines((prepared.warnings ?? []).map((w) => (/^\p{Extended_Pictographic}/u.test(w.trim()) ? w : `⚠️ ${w}`)), d.warnings, d.line, "warnings"));
   return lines.join("\n");
+}
+
+/** the text of a note or reminder asked for in private: the card is in the channel, so it goes to the asker alone (ownTexts) */
+const isPrivateText = (plan: PlanRecord, step: PlannedStep): boolean => plan.replyVisibility === "private" && !!step.prepared.text && isPersonal(step.tool);
+
+/** those steps with their texts, for the asker's private reply; null when the card shows everything */
+export function ownTexts(plan: PlanRecord, color?: string): EmbedBuilder | null {
+  const steps = plan.steps.filter((step) => isPrivateText(plan, step));
+  if (!steps.length) return null;
+  return knoxEmbed(color)
+    .setTitle("On your card, for your eyes only")
+    .setDescription(fit((level) => steps.map((step) => stepBlock(step, DETAILS[level]!)), DETAILS.length, DESCRIPTION_MAX));
 }
 
 /** "⚠️ Can't be undone: step 2 (delete <#…>), step 3 (kick <@…>)", or null */
@@ -231,7 +246,7 @@ export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: s
   const foot = `Only ${mention(plan.requesterId)} can approve · expires <t:${unixTime(plan.expiresAt)}:R>`;
   // everything but the steps, with the line they go on
   const fixed = [...head, "", "", "", why, "", foot].join("\n").length;
-  const steps = fit((level) => plan.steps.map((step) => stepBlock(step, DETAILS[level]!)), DETAILS.length, DESCRIPTION_MAX - fixed);
+  const steps = fit((level) => plan.steps.map((step) => stepBlock(step, DETAILS[level]!, isPrivateText(plan, step))), DETAILS.length, DESCRIPTION_MAX - fixed);
 
   // a link in an embed could hide where it leads
   const prose = plan.tainted ? "" : (opts.prose ?? "").trim().replace(/\]\(/g, "]\u200b(");
@@ -302,10 +317,13 @@ export function closedCard(planId: string, text: string, color?: string): { embe
 
 // ───────────────────────────────────────────────────────────── steps that ran at once
 
-/** the "Done" block under an answer: ✅ and ❌ lines, with [Undo] when any step can be undone */
-export function doneBlock(executed: readonly ExecutedStep[], opts: { turnId: string; color?: string }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } | null {
+/**
+ * The "Done" block under an answer: ✅ and ❌ lines, with [Undo] when any step can be undone. A block that shows only some
+ * of a turn's steps is `numbered` even with one line, so that undoing another step never marks this one.
+ */
+export function doneBlock(executed: readonly ExecutedStep[], opts: { turnId: string; color?: string; numbered?: boolean }): { embed: EmbedBuilder; buttons: ButtonBuilder[] } | null {
   if (!executed.length) return null;
-  const numbered = executed.length > 1;
+  const numbered = opts.numbered ?? executed.length > 1;
   const worked = executed.filter((step) => step.ok).length;
   const title = worked === executed.length ? DONE_TITLES[0] : worked ? DONE_TITLES[1] : DONE_TITLES[2];
   const lines = (level: number): string[] =>

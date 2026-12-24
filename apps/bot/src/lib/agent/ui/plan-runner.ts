@@ -7,6 +7,7 @@ import { logger } from "../../../logger.js";
 import { postAuditLog } from "../audit.js";
 import { withGuildJob } from "../batch.js";
 import { ToolRefusal } from "../errors.js";
+import { aiDiscordPausedUntil, pausedLine } from "../rest-guard.js";
 import { agentRuntime } from "../runtime.js";
 import { contextBaseFor, createdRegistry, makeToolContext, recheckAndExecute } from "../step.js";
 import type { ActionRow, AgentRuntime, PlanRecord, StepResult, ToolContextBase, ToolRegistry } from "../types.js";
@@ -53,6 +54,9 @@ export async function approvePlan(interaction: ButtonInteraction<"cached">, clie
   if (!runtime) return tell(interaction, AI_OFF);
   const { guild, message, user } = interaction;
   await interaction.deferUpdate();
+  // no step could run now, and a claimed card is used up: it keeps waiting
+  const paused = aiDiscordPausedUntil();
+  if (paused) return tell(interaction, pausedLine(paused));
 
   const claimed = await runtime.store.plans.claim({ id: planId, guildId: guild.id, userId: user.id, cardMessageId: message.id });
   if (!claimed) {
@@ -96,9 +100,12 @@ async function channelOf(guild: Guild, plan: PlanRecord, message: Message): Prom
   return (asked?.isTextBased() ? asked : message.channel) as GuildTextBasedChannel;
 }
 
-/** mass steps run one job at a time per server; a plan without one never waits behind them */
+/**
+ * Mass steps, the ones that bind a list of ids, run one job at a time per server. A plan without one never waits behind
+ * them, however many things it touches: a lockdown of every channel has to start now
+ */
 function isMass(plan: PlanRecord, registry: ToolRegistry): boolean {
-  return plan.steps.some((step) => (step.prepared.count ?? 0) > 1 || registry.get(step.tool)?.bindsIds === true);
+  return plan.steps.some((step) => registry.get(step.tool)?.bindsIds === true);
 }
 
 /** a claimed plan, from the whole-plan limit check to the result card. Never throws */
@@ -200,8 +207,11 @@ export async function runPlan(input: { client: KnoxClient; guild: Guild; runtime
     }
 
     const failed = results.find((r) => !r.ok);
-    if (results.length < plan.steps.length) {
-      const stoppedBy = stoppedByOf(stop.signal);
+    const stoppedBy = stoppedByOf(stop.signal);
+    if (results.length === plan.steps.length) {
+      // a mass step ends early and still counts as done
+      if (stoppedBy) note = `<@${stoppedBy}> pressed Stop. What was done stays done.`;
+    } else {
       if (stoppedBy) note = `Stopped by <@${stoppedBy}>. What was done stays done; the rest didn't run.`;
       else if (signal.aborted) note = "This took too long, so I stopped. What was done stays done; the rest didn't run.";
       else if (failed) note = `Step ${failed.step} didn't work, so the steps after it didn't run.`;

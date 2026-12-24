@@ -13,7 +13,7 @@ import { requireNoNewerAction } from "../undo-kit.js";
 import { doneBlock, resultCard, rowsOf } from "./cards.js";
 import { approvePlan } from "./plan-runner.js";
 import { resetSchedulerForTests } from "./scheduler.js";
-import { pressUndo, runUndo, type UndoScope } from "./undo-runner.js";
+import { pressUndo, rememberDone, runUndo, type UndoScope } from "./undo-runner.js";
 import { UNDO_TOOLS } from "./undo-tools.js";
 
 let w: World;
@@ -269,6 +269,64 @@ describe("the Undo button", () => {
     expect(undone).toEqual(["a"]);
     expect(await w.store.actions.get(w.guild.id, row.id)).toMatchObject({ undoState: "done", undoneBy: w.members.admin.id });
     await vi.waitFor(() => expect(edits().some((e) => e.embeds?.[0]?.description?.includes(`✅ set a · ↩️ undone by <@${w.members.admin.id}>`))).toBe(true));
+  });
+
+  it("marks the Done block too when an immediate step's undo needed that tap", async () => {
+    risks = { b: "confirm" };
+    const rows = [await did("a"), await did("b", { step: 2 })];
+    const message = await doneMessage(rows);
+    await press(w.members.mod, message, TURN);
+    expect(edits()).toEqual([]);
+    await approve(w.members.mod, cardsIn()[0]);
+    expect(undone).toEqual(["b", "a"]);
+    const by = `↩️ undone by <@${w.members.mod.id}>`;
+    const block = () => w.rest.calls.filter((c) => c.method === "PATCH" && c.route.endsWith(message.id)).map((c) => c.body);
+    await vi.waitFor(() => expect(block()).toHaveLength(1));
+    expect(block()[0].embeds[0].description).toBe(`1. ✅ set a · ${by}\n2. ✅ set b · ${by}`);
+    expect(buttonIds(block()[0])).toEqual([]);
+  });
+
+  it("pressed in a private reply, it marks what the turn did in the channel", async () => {
+    const rows = [await did("a"), await did("b", { step: 2 })];
+    // the private reply has step 1, the channel step 2: both buttons are the turn's
+    const block = doneBlock([{ step: 2, tool: "fake_set", summary: "set b", ok: true, line: "✅ set b", actionId: rows[1]!.id, undoable: true }], { turnId: "turn1", numbered: true })!;
+    const inChannel = await w.channels.general.send({ embeds: [block.embed], components: rowsOf(block.buttons) });
+    rememberDone(inChannel, [rows[1]!.id]);
+    const reply = await doneMessage([rows[0]!]);
+    state.set("a", 99);
+    await press(w.members.mod, reply, TURN);
+    expect(undone).toEqual(["b"]);
+    const marked = () => w.rest.calls.filter((c) => c.method === "PATCH" && c.route.endsWith(inChannel.id)).map((c) => c.body);
+    await vi.waitFor(() => expect(marked()).toHaveLength(1));
+    expect(marked()[0].embeds[0].description).toBe(`2. ✅ set b · ↩️ undone by <@${w.members.mod.id}>`);
+  });
+
+  it("doesn't mark a line of the channel's block when another step of the turn was undone", async () => {
+    const rows = [await did("a"), await did("b", { step: 2 })];
+    const block = doneBlock([{ step: 2, tool: "fake_set", summary: "set b", ok: true, line: "✅ set b", actionId: rows[1]!.id, undoable: true }], { turnId: "turn1", numbered: true })!;
+    const inChannel = await w.channels.general.send({ embeds: [block.embed], components: rowsOf(block.buttons) });
+    w.rest.clear();
+    state.set("b", 99);
+    await press(w.members.mod, inChannel, TURN);
+    expect(undone).toEqual(["a"]);
+    await vi.waitFor(() => expect(edits()).toHaveLength(1));
+    expect(edits()[0].embeds[0].description).toBe("2. ✅ set b");
+  });
+
+  it("names what ran and can't be undone, but not to someone who may not undo the rest", async () => {
+    const rows = [await did("kick", { undo: false }), await did("a", { step: 2 }), await did("old", { step: 3, ttlHours: -1 })];
+    const message = await doneMessage(rows);
+    expect(await press(w.members.mod2, message, TURN)).toBe(`Only <@${w.members.mod.id}>, or someone of higher rank, can undo that.`);
+    const said = await press(w.members.mod, message, TURN);
+    expect(said).toBe(`↩️ Undone: set a back to 0.\nSkipped: set old (action #${rows[2]!.id}): its Undo has expired; set kick (action #${rows[0]!.id}): it can't be undone.`);
+  });
+
+  it("ends each sentence once", async () => {
+    vi.spyOn(setTool, "undo").mockImplementation(async (prepared) => ({ ok: true, summary: `Reminder ${(prepared.input as { id: string }).id} is cancelled.` }));
+    const rows = [await did("one"), await did("two", { step: 2 })];
+    const said = await press(w.members.mod, await doneMessage(rows), TURN);
+    vi.mocked(setTool.undo!).mockRestore();
+    expect(said).toBe("↩️ Undone: Reminder two is cancelled; Reminder one is cancelled.");
   });
 
   it("keeps the order when a risky one is in between", async () => {
