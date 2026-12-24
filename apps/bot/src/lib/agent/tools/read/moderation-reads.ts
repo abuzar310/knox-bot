@@ -10,7 +10,6 @@ import { commandFamily } from "../../gate.js";
 import { permissionKeysOf, permissionWord } from "../../perm-words.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import { resolveMember, resolveRole } from "../../resolve.js";
-import { withoutTyped } from "../../sanitize.js";
 import type { ActionRow, AnyAgentTool, JsonObject, ToolContext } from "../../types.js";
 import {
   Places,
@@ -34,6 +33,7 @@ import {
   warnState,
   timeOf,
 } from "./common.js";
+import { rowPlaces, undoWord, viewOf, type Viewer } from "./ledger-view.js";
 
 const P = PermissionFlagsBits;
 
@@ -413,7 +413,6 @@ const MAX_ACTIONS = 25;
 /** how many of the newest rows are looked at, and how far back a scan goes when most of them don't belong in the answer */
 const ACTION_SCAN = 100;
 const ACTION_SCAN_MAX = 1_600;
-const CHANNEL_IDS = /<#(\d{17,20})>/g;
 
 /** the newest actions that belong in the answer. Rows that don't (see `keep`) never push the ones that do out of it */
 async function newestActions(ctx: ToolContext, filter: { requesterId?: string; channelId?: string; sinceHours: number }, keep: (row: ActionRow) => boolean): Promise<{ rows: ActionRow[]; mayBeMore: boolean }> {
@@ -425,15 +424,11 @@ async function newestActions(ctx: ToolContext, filter: { requesterId?: string; c
   }
 }
 
-function undoWord(row: ActionRow): JsonObject {
-  if (row.undoState === "available" && row.undoExpiresAt && row.undoExpiresAt.getTime() > Date.now()) {
-    // an Undo that didn't work is offered again, and only its note says that someone tried
-    return { undo: "possible", undoUntil: timeOf(row.undoExpiresAt)!, ...(row.undoNote ? { lastUndoTry: "failed" } : {}) };
-  }
-  if (row.undoState === "done") return { undo: "already undone" };
-  if (row.undoState === "running") return { undo: "being undone" };
-  if (row.undoState === "available" || row.undoState === "expired") return { undo: "too late" };
-  return { undo: row.undoState === "failed" ? "tried and failed" : "not possible" };
+/** the undo state of a row in a tool's data */
+function undoFields(row: ActionRow): JsonObject {
+  const undo = undoWord(row);
+  // an Undo that didn't work is offered again, and only its note says that someone tried
+  return { undo, ...(undo === "possible" ? { undoUntil: timeOf(row.undoExpiresAt)!, ...(row.undoNote ? { lastUndoTry: "failed" } : {}) } : {}) };
 }
 
 /**
@@ -488,51 +483,38 @@ const recentActions = readTool<{ scope: Scope; hours: number; requester: string 
 
     const places = new Places(ctx);
     const find = placeFinder(ctx, MAX_LOOKUPS);
-    const everything = seesEverything(ctx);
-    const channels = ctx.guild.channels.cache;
+    const viewer: Viewer = { guild: ctx.guild, userId: ctx.member.id, everything: seesEverything(ctx), find };
     const mayQuote = ownWords(ctx);
     const shown: JsonObject[] = [];
     let total = 0;
     let notShown = 0;
     for (const row of rows) {
-      const own = row.requesterId === ctx.member.id;
-      const mentioned = [...(own ? row.summary : withoutTyped(row.summary)).matchAll(CHANNEL_IDS)].map((match) => match[1]!);
-      // a place that isn't cached is gone or an archived thread: someone else's action on it isn't shown unless it proves open
-      const ids = new Set([...mentioned.filter((id) => channels.has(id) || !own), ...[...row.targetIds, ...row.progressIds, ...row.createdIds].filter((id) => channels.has(id))]);
-      const open: GuildBasedChannel[] = [];
-      for (const id of ids) {
-        const channel = await find(id);
-        if (channel) open.push(channel);
-      }
-      if (!everything && open.length < ids.size) {
+      const open = await rowPlaces(viewer, row);
+      if (!open) {
         notShown++;
         continue;
       }
       total++;
       if (shown.length >= MAX_ACTIONS) continue;
-      const whole = await mayQuote(row);
-      const summary = whole ? row.summary : withoutTyped(row.summary);
-      // what it made, as mentions: the typed names of someone else's channels and roles are left out above
-      const made = row.createdIds.slice(0, 5).flatMap((id) => (open.some((channel) => channel.id === id) ? [`<#${id}>`] : ctx.guild.roles.cache.has(id) ? [`<@&${id}>`] : []));
-      for (const channel of open) if (summary.includes(channel.id) || made.includes(`<#${channel.id}>`)) places.add(channel);
-      const askedIn = await find(row.channelId);
-      if (askedIn) places.add(askedIn);
+      const view = await viewOf(viewer, row, open, { full: await mayQuote(row), details: row.requesterId === ctx.member.id });
+      for (const channel of view.named) places.add(channel);
+      if (view.askedIn) places.add(view.askedIn);
       shown.push(
         lean({
           id: row.id,
           at: timeOf(row.createdAt),
           tool: row.tool,
-          did: flat(summary, 300),
-          made: made.length ? made : undefined,
+          did: flat(view.text, 300),
+          made: view.made.length ? view.made : undefined,
           status: row.status === "undo" ? "an undo" : row.status,
           by: `<@${row.requesterId}>`,
           approvedBy: row.approverId ? `<@${row.approverId}>` : undefined,
-          in: askedIn ? `<#${askedIn.id}>` : undefined,
+          in: view.askedIn ? `<#${view.askedIn.id}>` : undefined,
           undoes: row.undoesActionId ?? undefined,
-          error: own && row.error ? flat(whole ? row.error : withoutTyped(row.error), 200) : undefined,
+          error: view.error ? flat(view.error, 200) : undefined,
           // a step that stopped part-way did some of it, and may have kept an Undo for that
           doneBeforeItStopped: (row.status === "failed" && row.progressIds.length) || undefined,
-          ...(row.status === "done" || (row.status === "failed" && row.undoState !== "none") ? undoWord(row) : {}),
+          ...(row.status === "done" || (row.status === "failed" && row.undoState !== "none") ? undoFields(row) : {}),
         }),
       );
     }

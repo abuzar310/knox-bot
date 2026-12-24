@@ -358,4 +358,76 @@ describe("recent_actions", () => {
     expect((await callAs(world, members.mod, "recent_actions", all)).data).toMatchObject({ total: 0, notShown: 1 });
     expect((await callAs(world, members.owner, "recent_actions", all)).data).toMatchObject({ total: 1 });
   });
+
+  it("says every kind of row the same way as before it shared its words with the dashboard", async () => {
+    const { store, guild, channels, places, members, roles } = world;
+    const { mod, mod2, member, owner } = members;
+    const clean = await turnOf(mod.id, false);
+    const undo = { tool: "x", data: null, summary: "back", fidelity: "full" as const };
+    const made = world.home.addChannel({ name: "fresh" });
+    const finish = (id: number, over: object = {}) => store.actions.finish(id, guild.id, { status: "done", error: null, resultSummary: null, undo, createdIds: [], snapshot: null, ...over });
+    await record({ requesterId: mod.id, turnId: clean, approverId: mod.id, summary: `rename <#${channels.general.id}> to "loud place"`, targetIds: [channels.general.id] });
+    await record({ summary: `rename <#${channels.general.id}> to "loud place", reason: a private thought`, targetIds: [channels.general.id], undo: null });
+    await record({ tool: "create_role", summary: 'create the role "Hosts"', createdIds: [roles.vip.id, made.id, "433333333333333333"] });
+    await record({ requesterId: mod.id, turnId: clean, status: "refused", undo: null, error: 'There is already a channel called "loud place".' });
+    await record({ status: "refused", undo: null, error: "nobody else hears this" });
+    const half = await record({ tool: "mass_role", summary: "give a role to 3 members", status: "running", undo: null });
+    await store.actions.progress(half, guild.id, [member.id]);
+    await finish(half, { status: "failed", error: "Discord stopped answering" });
+    const tried = await record({ status: "running" });
+    await finish(tried);
+    await store.actions.claimUndo(guild.id, tried, mod2.id);
+    await store.actions.finishUndo(guild.id, tried, false, "changed since");
+    const undone = await record({ status: "running" });
+    await finish(undone);
+    await store.actions.claimUndo(guild.id, undone, mod2.id);
+    await store.actions.finishUndo(guild.id, undone, true, "put back");
+    await record({ status: "undo", undoesActionId: undone, undo: null, summary: "remove the warning" });
+    await record({ channelId: places.lair.id });
+    await record({ summary: `lock <#${places.lair.id}>`, targetIds: [places.lair.id] });
+    await record({ requesterId: mod.id, turnId: clean, summary: "archive <#433333333333333333>", targetIds: [] });
+    await record({ tool: "my_reminders", requesterId: member.id, summary: "a reminder" });
+
+    const names = new Map([[mod.id, "mod"], [mod2.id, "mod2"], [member.id, "member"], [owner.id, "owner"], [channels.general.id, "general"], [places.lair.id, "lair"], [made.id, "fresh"], [roles.vip.id, "vip"]]);
+    const shown = async (who: typeof mod) => {
+      const { data, summary, sourceChannelIds } = await callAs(world, who, "recent_actions", all);
+      const plain = JSON.stringify([summary, ...actions(data).map((row) => JSON.stringify(row)), JSON.stringify(sourceChannelIds)]).replace(/<t:\d+:f> = [\dTZ:-]+/g, "TIME").replace(/\d{17,20}/g, (id) => names.get(id) ?? id);
+      return JSON.parse(plain) as string[];
+    };
+    expect(await shown(mod)).toMatchInlineSnapshot(`
+      [
+        "11 actions by ZARU's AI in the last 24 hours, newest first. 1 more are about channels the asker can't open, or that are gone so I can't tell.",
+        "{"id":12,"at":"TIME","tool":"warn_member","did":"archive <#433333333333333333>","status":"done","by":"<@mod>","in":"<#general>","undo":"possible","undoUntil":"TIME"}",
+        "{"id":10,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"done","by":"<@mod2>","undo":"possible","undoUntil":"TIME"}",
+        "{"id":9,"at":"TIME","tool":"warn_member","did":"remove the warning","status":"an undo","by":"<@mod2>","in":"<#general>","undoes":8}",
+        "{"id":8,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"done","by":"<@mod2>","in":"<#general>","undo":"already undone"}",
+        "{"id":7,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"done","by":"<@mod2>","in":"<#general>","undo":"possible","undoUntil":"TIME","lastUndoTry":"failed"}",
+        "{"id":6,"at":"TIME","tool":"mass_role","did":"give a role to 3 members","status":"failed","by":"<@mod2>","in":"<#general>","doneBeforeItStopped":1,"undo":"possible","undoUntil":"TIME"}",
+        "{"id":5,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"refused","by":"<@mod2>","in":"<#general>"}",
+        "{"id":4,"at":"TIME","tool":"warn_member","did":"warn <@member>, reason: a private thought","status":"refused","by":"<@mod>","in":"<#general>","error":"There is already a channel called \\"loud place\\"."}",
+        "{"id":3,"at":"TIME","tool":"create_role","did":"create the role \\"...\\"","made":["<@&vip>","<#fresh>"],"status":"done","by":"<@mod2>","in":"<#general>","undo":"possible","undoUntil":"TIME"}",
+        "{"id":2,"at":"TIME","tool":"warn_member","did":"rename <#general> to \\"...\\"","status":"done","by":"<@mod2>","in":"<#general>","undo":"not possible"}",
+        "{"id":1,"at":"TIME","tool":"warn_member","did":"rename <#general> to \\"loud place\\"","status":"done","by":"<@mod>","approvedBy":"<@mod>","in":"<#general>","undo":"possible","undoUntil":"TIME"}",
+        "["general","fresh"]",
+      ]
+    `);
+    expect(await shown(owner)).toMatchInlineSnapshot(`
+      [
+        "12 actions by ZARU's AI in the last 24 hours, newest first.",
+        "{"id":12,"at":"TIME","tool":"warn_member","did":"archive <#433333333333333333>","status":"done","by":"<@mod>","in":"<#general>","undo":"possible","undoUntil":"TIME"}",
+        "{"id":11,"at":"TIME","tool":"warn_member","did":"lock <#lair>","status":"done","by":"<@mod2>","in":"<#general>","undo":"possible","undoUntil":"TIME"}",
+        "{"id":10,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"done","by":"<@mod2>","in":"<#lair>","undo":"possible","undoUntil":"TIME"}",
+        "{"id":9,"at":"TIME","tool":"warn_member","did":"remove the warning","status":"an undo","by":"<@mod2>","in":"<#general>","undoes":8}",
+        "{"id":8,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"done","by":"<@mod2>","in":"<#general>","undo":"already undone"}",
+        "{"id":7,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"done","by":"<@mod2>","in":"<#general>","undo":"possible","undoUntil":"TIME","lastUndoTry":"failed"}",
+        "{"id":6,"at":"TIME","tool":"mass_role","did":"give a role to 3 members","status":"failed","by":"<@mod2>","in":"<#general>","doneBeforeItStopped":1,"undo":"possible","undoUntil":"TIME"}",
+        "{"id":5,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"refused","by":"<@mod2>","in":"<#general>"}",
+        "{"id":4,"at":"TIME","tool":"warn_member","did":"warn <@member>","status":"refused","by":"<@mod>","in":"<#general>"}",
+        "{"id":3,"at":"TIME","tool":"create_role","did":"create the role \\"...\\"","made":["<@&vip>","<#fresh>"],"status":"done","by":"<@mod2>","in":"<#general>","undo":"possible","undoUntil":"TIME"}",
+        "{"id":2,"at":"TIME","tool":"warn_member","did":"rename <#general> to \\"...\\"","status":"done","by":"<@mod2>","in":"<#general>","undo":"not possible"}",
+        "{"id":1,"at":"TIME","tool":"warn_member","did":"rename <#general> to \\"...\\"","status":"done","by":"<@mod>","approvedBy":"<@mod>","in":"<#general>","undo":"possible","undoUntil":"TIME"}",
+        "["general","lair","fresh"]",
+      ]
+    `);
+  });
 });
