@@ -263,6 +263,11 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     return { id, type: ChannelType.DM, recipients: [user], last_message_id: null };
   });
   def("GET", /^\/guilds\/(\d+)\/members\/(\d+|@me)$/, (_c, m) => memberOf(serverOf(m[1]!), m[2]!));
+  def("GET", /^\/guilds\/(\d+)\/members$/, (c, m) => {
+    const after = BigInt(c.query?.get("after") ?? 0);
+    const rows = [...serverOf(m[1]!).raw.members.values()].filter((r) => BigInt(r.user.id) > after).sort((a, b) => (BigInt(a.user.id) < BigInt(b.user.id) ? -1 : 1));
+    return rows.slice(0, Number(c.query?.get("limit") ?? 1));
+  });
   def("GET", /^\/guilds\/(\d+)\/members\/search$/, (c, m) => {
     const query = (c.query?.get("query") ?? "").toLowerCase();
     return [...serverOf(m[1]!).raw.members.values()].filter((r) => [r.user.username, r.user.global_name, r.nick].some((n) => n?.toLowerCase().startsWith(query))).slice(0, Number(c.query?.get("limit") ?? 1));
