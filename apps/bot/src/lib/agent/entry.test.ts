@@ -355,6 +355,9 @@ describe("members and staff", () => {
     const id = nextId();
     w.client.guilds.cache.set(id, { id, available: false, roles: { cache: new Map() } } as never);
     expect(guildAiPolicy(w.away.guild)).toMatchObject({ home: false, agent: false, dailyUsd: 0.25 });
+    // one that has its roles is loaded, whatever its flag says
+    w.client.guilds.cache.set(id, { id, available: false, roles: { cache: new Map([[id, { name: "@everyone" }]]) } } as never);
+    expect(guildAiPolicy(w.away.guild)).toMatchObject({ home: true, agent: true });
   });
 
   it("gives staff of another server answers only", async () => {

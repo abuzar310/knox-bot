@@ -68,9 +68,9 @@ async function upsertGuild(
 
 const env = loadEnv();
 const client = new KnoxClient();
-/** keeps the dashboard's row of one server fresh; one in an outage has no name or owner yet, and one failure must not stop the rest */
+/** keeps the dashboard's row of one server fresh; one Discord hasn't sent (an outage) has no name or owner yet, and one failure must not stop the rest */
 const refreshGuild = async (guild: Guild) => {
-  if (!guild.available) return;
+  if (!guild.name) return;
   await upsertGuild(client, { id: guild.id, name: guild.name, icon: guild.icon, ownerId: guild.ownerId }).catch((error) =>
     logger.warn({ err: error, guildId: guild.id }, "could not refresh the server's row"),
   );
@@ -367,7 +367,9 @@ client.on(Events.ShardReady, () => {
 });
 
 // a server that was in an outage when ZARU started
-client.on(Events.GuildAvailable, (guild) => void refreshGuild(guild));
+client.on(Events.GuildAvailable, (guild) => {
+  if (client.isReady()) void refreshGuild(guild);
+});
 
 client.on(Events.GuildCreate, async (guild) => {
   await refreshGuild(guild);

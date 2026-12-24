@@ -138,8 +138,8 @@ export function guildAiPolicy(guild: Guild, env: Env = process.env): GuildAiPoli
     home = true;
   } else {
     const guilds = guild.client?.guilds?.cache;
-    // a server Discord hasn't sent yet may be the home one
-    home = ![...(guilds?.values() ?? [])].some((g) => isHomeGuild(g) || g.available === false);
+    // a server Discord hasn't sent yet (it has no roles, not even @everyone) may be the home one
+    home = ![...(guilds?.values() ?? [])].some((g) => isHomeGuild(g) || (g.available === false && !g.roles.cache.size));
     if (home && !warnedNoHome) {
       warnedNoHome = true;
       logger.warn("no server ZARU is in holds the Owner role and AI_HOME_GUILDS is unset: every server counts as ZARU's home for the AI");
