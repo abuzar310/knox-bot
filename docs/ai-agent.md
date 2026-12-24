@@ -77,7 +77,7 @@ With `off` there is no `/ask`, and none of the AI's requests, tools or buttons a
 
 With `members`, `/ask` answers staff too. Staff work that still waits on a card from before the change can't be approved any more; Undo keeps working, because it only takes changes back. With `staff`, people who aren't staff, staff who are denied `zaru` and staff outside the home server keep what they had before.
 
-> Some coding tools set a variable called `AI_AGENT` in the terminals they open, and it can win over the line in `.env`. If the log says that `AI_AGENT` has a value ZARU doesn't know, start ZARU from an ordinary terminal, or set `AI_AGENT=on` in that one first.
+> Some coding tools set a variable called `AI_AGENT` in the terminals they open, and it can win over the line in `.env`. ZARU ignores the name of such a tool that it knows and uses the line in `.env`. If the log says that `AI_AGENT` has a value ZARU doesn't know, start ZARU from an ordinary terminal, or set `AI_AGENT=on` in that one first.
 
 **Models**
 
@@ -158,7 +158,7 @@ To go back, put `AI_AGENT=off` in `.env` and restart. Cards and Undo buttons tha
 | pauses after too many heavy changes, once they are lifted | 90 days |
 | notes a member asked it to keep, and facts admins saved about the server | until someone removes them |
 
-**Removing it:** members ask "zaru, what do you remember about me?" and have it forget any of their notes; admins can remove facts about the server the same way. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
+**Removing it:** members ask "zaru, what do you remember about me?" and have it forget any of their notes, or all of them at once; admins can remove facts about the server the same way. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
 
 ## For developers
 

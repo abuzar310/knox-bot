@@ -2,6 +2,8 @@
 
 Lead-architect design, 2026-12-24, revised the same day after two critic reviews (security and implementability; change log kept privately), then again to fold in the Agent Reach addendum and the owner's answers to §7 (change log kept privately). Repo `/home/user/knox-bot`, branch `claude/sleepy-hypatia-isr1bj` (HEAD `6c3ca68`). Research and design only: no repository file was changed. Paths are relative to `apps/bot/src/` unless they start with `packages/`, `apps/`, `docs/` or `.github/`.
 
+**The design is built.** The code in `apps/bot/src/lib/agent/` is the source of truth; where it differs from the first draft on purpose, the sections below say what it does now. How to use and set it up is in [`docs/ai-agent.md`](../ai-agent.md).
+
 **Inputs read:** `map-assistant.md` (gaps G1-G23), `map-features.md` (296 command leaves, 145 settings keys), `discord-surface.md` (239 capabilities), `claude-api.md` (loop recipe, limits, prices), `features.md` (P0/P1/P2), plus `reach-community.md`, `reach-github.md`, `reach-youtube.md` and `reach-addendum.md` (RA1-RA21, lessons 1-25, YD1-YD6) in the same folder, and the code (`lib/claude.ts`, `lib/ai-json.ts`, `lib/ai-reply-guard.ts`, `lib/assistant/*`, the entry handlers, `client.ts`, `index.ts`, `jobs.ts`, `permissions/resolve.ts`, `lib/anti-nuke.ts`, `lib/roles.ts`, `modules/moderation/lib/{quarantine,escalation,lockdown,cases,antinuke-kit}.ts`, `packages/db`, `packages/config`, `.github/workflows/checks.yml`).
 
 **Checked against the installed packages:** the contract in §1.6 and every signature in §1.7 were type-checked with the repo's TypeScript against `@anthropic-ai/sdk` 1.20.0, discord.js 14.27.0, zod 3.25.76 and pino (scratch mirror, zero errors in the agent files; a negative test confirmed that a non-JSON `Prepared` input is rejected). Facts this design relies on, each read in the installed code:
@@ -91,7 +93,7 @@ Discord message / slash / button
 | E6 | `/zaru do: [file]` | `modules/admin/commands/zaru.ts` | `startAgentTurn` (`slash_zaru`). `deferReply` is the first await: ephemeral when a non-staff member can view the channel, public otherwise. A card is always a separate channel message. |
 | E7 | any message in the AI chat channel | `modules/community/events/ai-chat.ts` | `startAgentTurn` (`ai_channel`), **answer** mode for everyone with the real rank in the header. Staff use `zaru, …` there to act. |
 | E8 | buttons | `knox:agent:` (legacy cards) | `knox:agent:` unchanged, plus a new `knox:ai:` prefix → `cards.handleAgentButton` |
-| E9 | catch-up replay after a restart | `prefix-message.ts:381-437` | `startAgentTurn` (`catch_up`, `forceCard`: every write waits for a tap, because it is late) |
+| E9 | catch-up replay after a restart | `prefix-message.ts:381-437` | `startAgentTurn` (`catch_up`, `forceCard`: every write waits for a tap, because it is late). System messages are skipped. |
 | N1 | **new:** a reply to one of ZARU's AI answers, with no prefix | ignored (G1) | `modules/admin/events/agent-continue.ts` → `startAgentTurn` (`reply`), only when the reply is meant for ZARU (below). Taint is transitive (§1.3): the answered turn is trusted only if it was this same asker's untainted agent turn. |
 | N2 | **new:** `@ZARU` anywhere in a sentence (not at the start) | ignored | same handler (`mention`), with `forceCard`: every write waits for a tap. |
 | N3 | **new:** `/ask question: [image] [private]`, for everyone | — | `modules/admin/commands/ask.ts` (`slash_ask`). `deferReply` first. Ephemeral when `private:true`, when the asker lacks Send Messages in the channel, or in an announcement or rules channel. Obeys every cap (§3.6). |
@@ -102,6 +104,8 @@ Discord message / slash / button
   - **Only replies meant for ZARU (RA10).** The answered turn's asker continues for 24 hours. Anyone else only within 10 minutes of the answer, and only when the reply names ZARU (the word "zaru" or a mention) or reads as a question to it (it ends with "?", or starts with a question word or "can you", in English or Hinglish: what, why, how, who, kya, kaise, kyun, kab, kaun, kahan…). Other replies are people talking to each other and start nothing.
   - **Acknowledgements get no answer.** A reply that is only "thanks", "ty", "ok", "okay", "k", "lol", "lmao", "nice", "cool", "shukriya", "dhanyavad", "accha", "theek hai" or emoji starts no turn; from the asker it gets a 👍 reaction when ZARU may add reactions there.
   - A per-channel "no reply follow-ups" switch for admins is wave-2 governance.
+- **The music request channel** keeps its rule: every message there is a song, so replies and mid-sentence mentions start nothing in it; `zaru …` and `@ZARU …` at the start do.
+- **Refusals of a slash command** (a limit, a lockdown, a `/safety` deny) are ephemeral, so only the person who used it sees why.
 - **Never handled:** DMs, bots, webhooks (`message.webhookId`), system messages, and messages the prefix router, the assistant event or the AI channel already own. The continuation handler checks `prefixRouterOwns`, `extractInstruction` and the AI-channel id first, so one message never starts two turns.
 - **Module switches stay as today.** The Admin module switch gates E1-E6, E8, N1-N3. The AI channel keeps its Community check.
 - **Guild policy** (core `guildAiPolicy`): ZARU's home server(s) get everything. Home is `AI_HOME_GUILDS` when set, else the existing `isHomeGuild()` (the server that holds the Owner role). If no server ZARU is in passes `isHomeGuild()`, every server counts as home and a warning is logged, so the home server is never locked out by a recreated role. Any other server gets answer mode only (unless listed in `AI_AGENT_GUILDS`) and its own small daily cap (`AI_GUILD_DAILY_USD`, default $0.25).
@@ -180,23 +184,23 @@ Each Discord turn is a **fresh API conversation**: two system blocks and one use
 **The user message** holds these blocks, in order:
 1. **`<notes>`** (facts, never instructions; the prompts say so):
    - the asker's own remembered facts (≤ 10). Rows saved by a turn that had read others' text (`originTainted`) go into an `<untrusted source="memory">` block instead, which taints agent turns;
-   - **staff turns only:** the guild owner's lessons (`features.staffLessons`, ≤ 20; written only by the owner through today's teaching rule in `run.ts`, so they don't taint).
+   - **staff turns only:** the guild owner's lessons (`features.staffLessons`, ≤ 20; written only by the owner through today's teaching rule in `run.ts`, so they don't taint). Where members can read the reply they are marked "staff only", and the prompt keeps them out of the answer.
    - Server facts are **not** preloaded. `server_faq` serves them on demand: members get public facts only, and facts written by anyone other than the guild owner or the asker come back untrusted.
 2. **Images:** the asker's attachments (≤ 5 staff, ≤ 3 members) and the images of the message they replied to.
    - `attachment.size` and the content type are checked before anything is downloaded: `image/jpeg|png|gif|webp`, ≤ 5 MB each. Others are listed as "not readable".
    - Each is downloaded with `downloadImage` (public-address and size checks) and sent as base64, never as a CDN URL.
    - **In agent mode any image taints the turn**, the asker's own included: a screenshot carries other people's text.
-3. **`<request from="<@id>">…</request>`**: the asker's words, ≤ 4,000 chars, cleaned. URLs here stay intact, so a link the asker pasted can be fetched.
+3. **`<request from="<@id>">…</request>`**: the asker's words, ≤ 4,000 chars, as they typed them (12² stays 12²), without unseen characters. Only when the cleaned text holds one of ZARU's own tags is that text used instead. URLs here stay intact, so a link the asker pasted can be fetched.
 4. **`<conversation>`**: the reply chain, walking `message.reference` up to 6 hops.
    - The asker's own messages go in as text.
    - A ZARU answer (found through `ai_turn_messages` → `ai_turns`) is trusted only when its turn was an **agent** turn of **this same asker** that finished **untainted**.
    - Anything else (someone else's message, a ZARU answer to another person, an answer-mode, tainted or still-running turn, a ZARU card or log) becomes `<untrusted source="reply_chain">` or `<untrusted source="zaru_answer">` and taints. This is what stops a member from making ZARU say something in `/ask` that a mod then approves with a reply.
 5. **`<untrusted source="replied_message" author_id=… message_id=…>`**: the text of the message the asker replied to, when someone else wrote it. This taints.
-6. **Members only:** `<untrusted source="recent_chat" channel_id=…>` with the last 10 readable messages in the channel, rendered like today's `renderChatLine`. This taints, which does not matter for members: their only writes are their own reminders and memories. **Staff get no chat preload.** They call `read_messages` or `search_messages` when the request is about what people said, so "ban @x" or "lock this" stays untainted.
+6. **Members only:** `<untrusted source="recent_chat" channel_id=…>` with the last 10 readable messages in the channel, one message per line. The code writes who said it first (`<@id> "name"`, "(the asker)", "you (ZARU)"), and a picture or file shows as `[picture]` or `[file]`. This taints, which does not matter for members: their only writes are their own reminders and memories. **Staff get no chat preload.** They call `read_messages` or `search_messages` when the request is about what people said, so "ban @x" or "lock this" stays untainted.
 
 **Untrusted blocks** carry a random per-turn nonce on both tags (`<untrusted n="x7Qp" source=…>…</untrusted n="x7Qp">`), so text can't close one early. Every URL inside them is defanged (`evil[.]example/zaru`), so the web fetch tool, whose `user_input` source must stay open for the asker's own links, can never fetch a link someone else planted.
 
-**Seen ids** (§4.1, lesson 12). `buildTurnContent` also returns `seenIds`: the snowflakes in `<zaru_context>` (the server, its owner, the asker, the channel, mentions, the replied-to message and its author, the targets of the ledger lines), in the asker's own `<request>`, and in the code-written attributes of untrusted blocks (`author_id`, `channel_id`, `message_id`). Ids that only appear inside others' text are left out.
+**Seen ids** (§4.1, lesson 12). `buildTurnContent` also returns `seenIds`: the snowflakes in `<zaru_context>` (the server, its owner, the asker, the channel, mentions, the replied-to message and its author, the targets of the ledger lines), in the asker's own `<request>`, and in the code-written attributes of untrusted blocks (`author_id`, `channel_id`, `message_id`). Ids that only appear inside others' text are left out. An action refuses an id that isn't in the set; a lookup may take one, still shows only what the asker may see, and its result makes the id seen.
 
 **Sanitizing** (core `sanitize.ts`), applied to everything except `<zaru_context>`:
 - NFKC-normalise, then strip control (Cc), format (Cf) and private-use (Co) characters, the Unicode tag block (U+E0000-E007F), variation selectors and bidi overrides;
@@ -531,6 +535,8 @@ export type StepEffect = {
   alarm: boolean;
   /** code-built, human-facing lines for the card (≤ 8): "<@&1> gain View in <#2> and <#3> (and 2 more)", "@everyone can now send messages in <#4>" */
   access: string[];
+  /** AccessDiff.gains beside AccessDiff.lines: a card whose step would now give anything else than when it was made is refused, also where the lines leave it out */
+  gains?: string;
 };
 
 /**
@@ -586,6 +592,9 @@ export type UntrustedText = {
   url?: string;
 };
 
+/** every source an <untrusted> block can name: a tool's, or one the turn's own context adds, which no tool returns */
+export type UntrustedSource = UntrustedText["source"] | "replied_message" | "reply_chain" | "recent_chat";
+
 export type ImageInput = {
   mediaType: "image/jpeg" | "image/png" | "image/gif" | "image/webp";
   /** base64 of bytes downloaded safely (never a Discord CDN URL: they expire) */
@@ -619,6 +628,8 @@ export type ToolOutcome = {
   images?: ImageInput[];
   /** staff-only content. Agent mode: undefined counts as true (a read is sensitive unless it says false). */
   sensitive?: boolean;
+  /** undo_recent: it took back only the asker's own notes and reminders, which are nobody else's business */
+  personal?: boolean;
   /** channels whose content this result carries: the turn becomes sensitive when the reply channel's audience is wider (audienceCovers) */
   sourceChannelIds?: string[];
   /** how to reverse this; omitted for reads and irreversible steps */
@@ -794,6 +805,10 @@ export type ExecutedStep = {
   /** ai_actions row, null if recording failed */
   actionId: number | null;
   undoable: boolean;
+  /** who gained or lost what: its effect's access lines, on a step that worked and had any */
+  access?: string[];
+  /** as in ToolOutcome */
+  personal?: true;
 };
 
 /** why a step waits for the card: its risk, the turn read others' text, an earlier step already waits, or the turn forces cards */
@@ -929,8 +944,14 @@ export type TurnFinish = {
   ms: number;
 };
 
-/** a running turn has no status yet and counts as tainted when another turn continues it */
+/**
+ * A running turn has no status yet and counts as tainted when another turn continues it; one a restart cut off reads
+ * back as failed, tainted and sensitive
+ */
 export type TurnRow = NewTurn & Partial<TurnFinish> & { createdAt: Date };
+
+/** a turn that was running when the process ended, and the messages it had posted by then */
+export type CutOffTurn = { id: string; guildId: string; mode: AgentMode; messages: Array<{ channelId: string; messageId: string }> };
 
 export type MemoryScope = "self" | "server";
 export type MemoryAudience = "public" | "staff";
@@ -964,12 +985,14 @@ export interface AgentStore {
     linkMessages(turnId: string, guildId: string, channelId: string, messageIds: string[]): Promise<void>;
     byMessage(guildId: string, messageId: string): Promise<TurnRow | null>;
     get(guildId: string, id: string): Promise<TurnRow | null>;
+    /** one person's finished turns of the last `sinceMinutes`, newest first */
+    recent(guildId: string, filter: { userId: string; mode: AgentMode; sinceMinutes: number; limit: number }): Promise<TurnRow[]>;
     /** UTC day counts for caps */
     countToday(guildId: string, userId: string, mode: AgentMode): Promise<{ turns: number; searchTurns: number }>;
     /** UTC day totals for the guild */
     guildToday(guildId: string): Promise<{ costUsd: number; webSearches: number }>;
-    /** turns with no status that started before `before` (a restart) become "failed" */
-    failInterrupted(before: Date): Promise<number>;
+    /** turns with no status that started before `before` (a restart) become "failed", count as tainted and sensitive, and are returned (to edit their messages) */
+    failInterrupted(before: Date): Promise<CutOffTurn[]>;
   };
   plans: {
     create(plan: NewPlan): Promise<PlanRecord>;
@@ -980,6 +1003,8 @@ export interface AgentStore {
     /** pending → cancelled, only for the requester */
     cancel(id: string, guildId: string, userId: string): Promise<boolean>;
     get(guildId: string, id: string): Promise<PlanRecord | null>;
+    /** one person's plans made in the last `sinceMinutes`, newest first; a pending one past expiresAt (database clock) comes back as "expired" */
+    recent(guildId: string, filter: { requesterId: string; sinceMinutes: number; limit: number }): Promise<PlanRecord[]>;
     /** pending plans past expiresAt (database clock) become "expired" and are returned (to edit their cards) */
     expireDue(): Promise<PlanRecord[]>;
     /** running plans claimed before `before` (a restart) become "failed" with "interrupted by a restart" and are returned */
@@ -993,14 +1018,19 @@ export interface AgentStore {
     progress(id: number, guildId: string, doneIds: string[]): Promise<void>;
     get(guildId: string, id: number): Promise<ActionRow | null>;
     recent(guildId: string, filter: { requesterId?: string; channelId?: string; planId?: string; turnId?: string; undoable?: boolean; sinceHours?: number; limit: number }): Promise<ActionRow[]>;
-    /** the newest done or undo row in this guild after `afterId` whose targetIds meet `ids` (drift: someone acted on it since) */
+    /**
+     * The newest row in this guild after `afterId` that changed one of `ids` (drift: someone acted on it since): its
+     * targetIds or progressIds meet them, and it is done, an undo, or a failed step that did part of its work (it kept an
+     * Undo, or has progressIds). Rows that undo `afterId` itself don't count
+     */
     newerTouching(guildId: string, afterId: number, ids: readonly string[]): Promise<ActionRow | null>;
     /** the done row whose createdIds hold this id (a message, channel, role, invite… ZARU created for someone) */
     creatorOf(guildId: string, createdId: string): Promise<ActionRow | null>;
-    /** atomic available → running in this guild, only while undoExpiresAt is in the future (database clock) */
+    /** atomic available → running in this guild, only while undoExpiresAt is in the future (database clock); undoneAt becomes the time of the claim */
     claimUndo(guildId: string, id: number, by: string): Promise<ActionRow | null>;
+    /** running → done (undoneAt is now); one that didn't work goes back to available, or to expired past undoExpiresAt, without undoneBy and undoneAt. The note stays either way */
     finishUndo(guildId: string, id: number, ok: boolean, note: string): Promise<void>;
-    /** after a restart: running rows created before `before` become failed; undo states stuck in running go back to available, or to expired past undoExpiresAt */
+    /** after a restart: running rows created before `before` become failed; undos claimed before `before` and still running go back to available, or to expired past undoExpiresAt, without undoneBy and undoneAt */
     failInterrupted(before: Date): Promise<{ actions: number; undos: number }>;
   };
   memories: {
@@ -1013,7 +1043,7 @@ export interface AgentStore {
   };
   velocity: {
     record(row: { guildId: string; requesterId: string; charges: readonly VelocityCharge[]; actionId: number | null }): Promise<void>;
-    /** sums since `since`, by kind */
+    /** sums since `since`, by kind. `since` is a moment on the bot's clock: the store moves it to its own, so a difference between the two never makes a window longer or shorter */
     sum(guildId: string, requesterId: string, since: Date): Promise<Partial<Record<VelocityKind, { established: number; fresh: number }>>>;
   };
   holds: {
@@ -1203,7 +1233,7 @@ export type AgentCaps = {
   nonHomeGuildDailyUsd: number; staffReserve: number; moderationReserve: number;
   answersPerGuild: number; answersPerHost: number; agentTurnsPerGuild: number; channelAnswersPerMinute: number;
   newMemberMinutes: number; newAccountDays: number; mfaTrustedRoleIds: readonly string[];
-  searchCountry: string; searchTimezone: string; progressNotes: boolean; strictTools: boolean; confirmTtlMinutes: number; undoHours: number;
+  searchCountry: string; searchTimezone: string; progressNotes: boolean; strictTools: boolean; confirmTtlMinutes: number; undoHours: number; logExpired: boolean;
 };
 export declare function agentCaps(env?: Env): AgentCaps;
 
@@ -1455,7 +1485,7 @@ How the core pieces behave:
 - **Refusal texts say what to grant (Q10).** Check 5 and `requireChannelPerms` name the asker's missing permission; check 6 and `requireChannelPerms(…, "bot")` use `missingPermsLine`, which names each missing permission, where (the server or `<#id>`), how an admin grants it, and the 2026 splits (Pin Messages, Create Expressions, Create Events). `requireMemberTarget` and `requireRoleInReach` name the role ZARU must sit above when ZARU's own role is too low ("drag ZARU's role above <@&id> in Server Settings → Roles").
 - **`stepEffect` / `riskForEffect` (`policy.ts`).** The policy table of §2.0. `zaruLogChannelIds` collects `logChannelId`, every `features.log*ChannelId`, `ticketLogChannelId` and `modmailChannelId`.
 - **`accessDiff` (`access-diff.ts`).** Implements Discord's permission algorithm over plain data (the @everyone role, the subject's roles, Administrator, then the channel's @everyone, role and member overwrites) and runs it before and after the change, for @everyone, each role an overwrite or the change names, and the member in member-level changes. "Staff-only" is `nonStaffCanView` false. A role-permission change also reports its holder count (`roles.fetchMemberCounts`, cached). Lines group channels per subject ("and 2 more"). Anything it can't evaluate (an uncached channel, a permission walk that fails) sets `grants`. A test checks it against discord.js's own `permissionsFor` on 50 random role/channel pairs of the real-structure fixtures (RA2).
-- **Seen ids (lesson 12).** Every resolver refuses a raw id, a mention or a message link whose ids aren't in `ctx.seenIds` (when it isn't `null`) with `not_found`: "I haven't seen that id in this conversation; look them up by name first". Names, `here`, `last` and `me` are unaffected. Approve, Undo and jobs pass `null`.
+- **Seen ids (lesson 12).** `requireSeen` in the resolvers refuses a raw id, a mention or a message link whose ids aren't in `ctx.seenIds` (when it isn't `null`) with `not_found`, always in the same words (`NOT_SEEN`). It holds for every action; read-only lookups take such an id and check only what the asker may see. A place the asker can't open and one that doesn't exist also get one answer (`NO_SUCH_CHANNEL`). Names, `here`, `last` and `me` are unaffected. Approve, Undo and jobs pass `null`.
 - **`checkPlanVelocity`.** Sums a plan's charges by kind; the owner passes; a held requester gets `held`; a kind whose plan total passes its per-minute limit, or whose total plus `store.velocity.sum(guild, requester, last hour)` passes its hourly ceiling, gets `limit` with the numbers ("That plan has 6 channel deletes; one person can do 5 an hour through ZARU. The server owner can do it."). It records nothing.
 - **`alertOwner`.** One DM to the guild owner (skipped when the owner asked) and one mod-log line: "ZARU switched off <thing> for <@asker> (action #id)".
 - **`watchInvalidRequests` / `aiDiscordPausedUntil` (`rest-guard.ts`).** Listens to `client.rest.on("response")` for the whole bot, counts 401, 403 and 429 responses (a 429 with `X-RateLimit-Scope: shared` doesn't count, as Discord says) in a sliding 10 minutes, and at 1,000 pauses AI Discord calls for 10 minutes (`aiReadSlot` and `executeStep` consult it), logged once at warn with the counts by status.
@@ -1633,6 +1663,7 @@ export declare function initAgentRuntime(client: KnoxClient): Promise<boolean>;
    - 400 mentioning `fallback` → resend without fallbacks.
    - 400 matching `/schema.*(complex|compil)|strict/i` → resend with `strict` removed from every client tool (logged once at warn).
    - 400 mentioning `web_search` / `web_fetch` (an org that disabled them) → resend without the server tools; the loop tells the model "web search is unavailable".
+   - A part that was dropped is remembered for the process only when the request then went through.
    - Without `req.ladder` the 400 is `ClaudeError("error")`. The response's `flags` say what was actually sent; the loop keeps them for the rest of the turn.
 5. **Cost:**
    - `callCostUsd(...)`, plus `webSearchCostUsd(usage.server_tool_use?.web_search_requests ?? 0)` at $0.01 each.
@@ -1642,7 +1673,9 @@ export declare function initAgentRuntime(client: KnoxClient): Promise<boolean>;
 6. **Log** at info, "claude call", with job, model, effort, ms, input / cacheRead / cacheWrite / output tokens, stop, fellBack, webSearches, costUsd, todayUsd, guildId and turnId.
 7. **Return** the message even on `refusal` (the loop decides). Other errors are classified with today's `classify()` and thrown as `ClaudeError`.
 
-**Unchanged:** `askJson`, `askText`, `SpendLedger`, the spend file and `claudeSpendToday`. `claudeSpendToday` gets its first caller, the `/ai usage` answer through `get_settings` section `ai`.
+**The spend file.** Only a missing file starts the day at zero silently. Any other read error is tried again a few times and then warned about, and when Windows refuses the rename the file is written directly.
+
+**Unchanged:** `askJson`, `askText`, `SpendLedger` and `claudeSpendToday`. `claudeSpendToday` gets its first caller, the `/ai usage` answer through `get_settings` section `ai`.
 
 **Tests never touch the live spend file:** `claude-tools.test.ts` sets `process.env.AI_SPEND_FILE` to a temp path inside `vi.hoisted`, before `claude.ts` is imported (it resolves `SPEND_FILE` at import).
 
@@ -1679,11 +1712,11 @@ Plan ids are 10 base36 characters; turn ids are 12. The legacy `knox:agent:` pre
 - Buttons: [Approve] (danger) and [Cancel] (secondary).
 
 **Approve** (`knox:ai:ok`):
-1. `deferUpdate` → `store.plans.claim({id, guildId, userId: presser, cardMessageId: interaction.message.id})`. Atomic: `UPDATE … SET status='running' … WHERE id=$1 AND guild_id=$2 AND status='pending' AND requester_id=$3 AND card_message_id=$4 AND expires_at > now() RETURNING *`.
+1. While AI actions are paused (`aiDiscordPausedUntil`, §4.3) the presser is told when they resume and the card stays as it is; with `AI_AGENT=members`, cards with staff work are not approved. Otherwise `deferUpdate` → `store.plans.claim({id, guildId, userId: presser, cardMessageId: interaction.message.id})`. Atomic: `UPDATE … SET status='running' … WHERE id=$1 AND guild_id=$2 AND status='pending' AND requester_id=$3 AND card_message_id=$4 AND expires_at > now() RETURNING *`.
 2. If `null`:
    - someone else pressed → ephemeral "Only <@requester> can approve this.";
    - expired, cancelled or already run → ephemeral "This card has expired or already ran.", and the buttons are removed.
-3. Otherwise run core `checkPlanVelocity` for the whole plan with the requester's live context (a refusal fails the plan before any step runs and edits the card with the reason), then run the steps one at a time with core `recheckAndExecute` (live re-gate, recheck, velocity). A plan holding a mass step (`bindsIds` or `count > 1`) runs under `withGuildJob`; any other plan runs at once, so an urgent lockdown or ban is never stuck behind a long mass job.
+3. Otherwise run core `checkPlanVelocity` for the whole plan with the requester's live context (a refusal fails the plan before any step runs and edits the card with the reason), then run the steps one at a time with core `recheckAndExecute` (live re-gate, recheck, velocity). A plan holding a mass step (a tool with `bindsIds`) runs under `withGuildJob`; any other plan runs at once, so an urgent lockdown or ban is never stuck behind a long mass job.
 4. Edit the card through the channel's edit scheduler: ✅ done, ▸ running, ▢ waiting, ⏭ skipped. A running plan shows [Stop] (requester or higher rank); Stop takes effect between items.
 5. Stop at the first failure. Later steps are marked skipped and **not run**.
 6. `plans.finish`, then one mod-log embed for the plan.
@@ -1708,7 +1741,7 @@ Plan ids are 10 base36 characters; turn ids are 12. The legacy `knox:agent:` pre
 
 **Lift:** only the guild owner. `holds.lift(guildId, id, owner)`, then the alert is edited to "Lifted by <@owner>".
 
-**After a restart** (`recoverAfterRestart`, called once by wiring at start-up): `plans.failInterrupted(startedAt)`, `actions.failInterrupted(startedAt)` and `turns.failInterrupted(startedAt)`; interrupted cards are edited to "Interrupted by a restart during step k: that step may or may not have happened, so check it before asking again; nothing after it ran." Reading the server back and a [Resume] button are wave 2 (RA13). Stop and [Show me] buttons from before the restart answer "This expired with a restart; ask again."
+**After a restart** (`recoverAfterRestart` in `ui/recover.ts`, called once by `init.ts`): `plans.failInterrupted(startedAt)`, `actions.failInterrupted(startedAt)` and `turns.failInterrupted(startedAt)`, which returns the cut-off turns with their messages. Each of those answers says that a restart cut it off and lists the steps that had run, with [Undo]. Interrupted cards are edited to "Interrupted by a restart during step k: that step may or may not have happened, so check it before asking again; nothing after it ran." Reading the server back and a [Resume] button are wave 2 (RA13). Stop and [Show me] buttons from before the restart answer "This expired with a restart; ask again."
 
 **Leak guard.**
 - **"Public"** means a member without staff rank can read the reply (`nonStaffCanView`: @everyone, or any role that is not rank-mapped and has no moderation power). A server gated by a verify role has no channel @everyone can see, but its member channels are still public in this sense.
@@ -1720,7 +1753,7 @@ Plan ids are 10 base36 characters; turn ids are 12. The legacy `knox:agent:` pre
 - **Then:** the answer is posted as "🔒 This answer has details only some people here can see. [Show me]". The text is held in memory for 30 minutes, keyed by turn id; the asker's click replies ephemerally; anyone else is refused.
 - **Cards and Done blocks of a sensitive turn** show only the code-built step lines (with `<#id>` and `<@id>`); the model's prose goes behind [Show me].
 - **Slash commands** decide visibility before the turn: `/zaru` defers ephemerally where a non-staff member can read the channel. A public deferred reply (`/zaru` in a staff channel, a public `/ask`) whose turn ends sensitive is edited to "Sent to you privately." and the answer goes as `followUp({flags: MessageFlags.Ephemeral})`.
-- **Actions are visible:** cards and results are posted in the channel they were asked in, with the step lines above.
+- **Actions are visible:** cards and results are posted in the channel they were asked in, with the step lines above. The exception is the asker's own notes and reminders (`self_only` tools, and an undo of only those: `ToolOutcome.personal`): after a private reply their steps stay in it, and a card in the channel gives only the length of their text while the private reply quotes it.
 
 **Audit.**
 - Every Discord write carries a reason that **starts** with the tag: `ZARU AI · <askerId>[ · ok <approverId>][ · p:<plan>] · t:<turn>` (≤ 80 chars), then ` · ` and the step's reason with newlines removed, cut to 200 characters.
@@ -1784,7 +1817,7 @@ Example, exactly as sent for `timeout_member` (strict):
 
 ```json
 {"name":"timeout_member","strict":true,
- "description":"Time out (mute) one member so they can't send messages, react or join voice for some minutes. Use it when staff ask to mute, timeout, shut up or silence someone. Always goes on the approval card. Use remove_timeout to end one early; use voice_action to mute someone only in voice.",
+ "description":"Time out (mute) one member so they can't send messages, react or join voice for some minutes. Use it when staff ask to mute, timeout, shut up or silence someone. 28 days is Discord's limit: when they ask for longer, say so and ask whether they want 28 days or a quarantine (hours 0, until released); never shorten it silently. Always goes on the approval card. Use remove_timeout to end one early; use voice_action to mute someone only in voice.",
  "input_schema":{"type":"object","additionalProperties":false,"required":["member","minutes","reason"],
   "properties":{"member":{"type":"string","description":"A mention like <@123>, a user id, or the exact username or display name"},
                 "minutes":{"type":"integer","description":"1 to 40320 (28 days). 10 if the asker gave no length"},
@@ -1830,7 +1863,7 @@ Writes resolve with exact matching; several matches return candidates (as an unt
 | none of these, one target | rename, topic, send, embed, poll, create a channel, role or thread, give a normal role | **No** |
 
 - **Access lines (RA2).** Steps that change permissions (`set_channel_access`, `make_private`, `lock_channel` unlocking, `sync_channel_permissions`, `set_role_permissions`, `member_role`, `mass_role`) call core `accessDiff`, which applies the change to copies of the roles and overwrites and runs Discord's permission math before and after, with no API calls; anything it can't evaluate counts as a grant. Its `grants`, `lowers` and `raises` fill the effect, and its ≤ 8 lines go under the step on the card and in the Done block. At Approve the diff is computed again, and a step that would now grant more than the card showed is refused ("changed since the card was made").
-- **Exact restores (RA1).** Unlocking reads the `/lock` record (`findChannelLock`, the one `/lock` and `/unlock` share); reopening reads ZARU's own `make_private` row (the newest ledger row touching the channel). When the record exists and the channel still looks the way the lock or the restrict left it, the step puts back exactly what was there (`restores`). Sight the recorded state already gave is not a new grant, so a reopen from ZARU's own record runs at once; a dangerous permission coming back still is one. Otherwise it is an unrecorded lowering and gets a card with its access lines ("@everyone can now send messages in <#…>").
+- **Exact restores (RA1).** Unlocking reads the `/lock` record (`findChannelLock`, the one `/lock` and `/unlock` share); reopening reads ZARU's own `make_private` row, when it is the newest ledger row that changed who can use the channel (`lock_channel`, `set_channel_access`, `make_private`, `sync_channel_permissions`). When the record exists and the channel still looks the way the lock or the restrict left it, the step puts back exactly what was there (`restores`). Sight the recorded state already gave is not a new grant, so a reopen from ZARU's own record runs at once; a dangerous permission coming back still is one. Otherwise it is an unrecorded lowering and gets a card with its access lines ("@everyone can now send messages in <#…>").
 - **Alarms (RA4).** A step with `effect.alarm` switches off or moves something that tells staff about trouble: the moderation module (it runs anti-nuke and cases) or the community module (the server log), a log toggle, a log channel key, the ticket-log or modmail channel, or a protection switch (anti-phishing, anti-invite, anti-spam, AI moderation, auto-decancer, join-gate avatar). It is a lowering, so it needs an admin and a card. Core also **refuses** it whenever its turn or plan is tainted (`tainted`: "I read other people's text in this conversation, so I won't switch off logs or protections now; ask again in a new message"), and after it runs DMs the guild owner and posts to the mod log (`alertOwner`). The anti-nuke section, the AI's own settings (env only), the rank mapping and the ledger have no AI tool at all: they change through `/antiraid`, `/safety`, the dashboard or the env.
 - **Log channels are off limits (RA4).** No AI tool deletes, purges, locks, syncs or edits the overwrites of a channel in `zaruLogChannelIds`, whoever asks (`protected`). Pointing a log key elsewhere is the alarm change above.
 - **Other reasons for a card**, set by the tool: every server-wide setting except raising verification or the content filter; turning NSFW off; a staff-like role name in a server with no staff mapping (legacy commands guess ranks from names); moving a rank-mapped or protected role; an RSS feed or a welcome background (ZARU's PC fetches it on a schedule); an economy change over 100,000 coins or 50,000 XP; a warn that reaches an escalation threshold; pointing logs, modmail or ticket logs where non-staff can read; choosing the AI chat channel.
@@ -1898,7 +1931,7 @@ Rules for every lookup:
 **`who_can_see`** · A,S · member
 > Work out which categories and channels a member, a role or everyone can see and post in, from Discord's real permissions. Members may only ask about themselves; staff may ask about anyone. Use this instead of guessing from channel names.
 - Input: `subject` s ("" = the asker; else member, role or everyone) · `place` s ("" = whole server; else a category or channel).
-- Executor: NEW, using `permissionsFor`, `canView` (private threads) and reusing `formatVisibility` / `VisibilitySubject` from `lib/assistant/visibility.ts`. Results are limited to places the asker can view, unless the asker is the guild owner or has Administrator.
+- Executor: NEW, using `permissionsFor` and `canView` (private threads). It builds its own rows: each category with what the subject sees and how many channels stay hidden, plus "and N more" when cut. Results are limited to places the asker can view, unless the asker is the guild owner or has Administrator.
 
 **`list_roles`** · A,S · member
 > List roles from highest to lowest with id, colour, member count and flags (shown separately, mentionable, managed by a bot or integration). Staff also see each role's key permissions. Use role_info for one role in depth.
@@ -2017,9 +2050,9 @@ Rules for every lookup:
 - Executor: NEW over `reminders`, always filtered on the guild and the asker's user id (cancel can't touch anyone else's). ≤ 10 active reminders per member. The text goes through `checkPostText`. Delivery stays with today's reminder job and pings only the asker; when the asker can't send messages in the channel (or it is an announcement or rules channel), the reminder is delivered by DM.
 
 **`my_memory`** · A,S · member · low · self_only · strict where the budget allows
-> Personal notes about the asker that you use in their later conversations (where they're from, their main game, what to call them). remember: save one short fact they asked you to remember. forget: remove one (by id or words). list: show what you remember about them. Only facts about the asker themselves that they asked you to keep, never about other people, and never your own guesses about anyone's age, gender, location, health or other private traits.
-- Input: `action` e(remember|forget|list) · `text` s · `id` i.
-- Undo: remember ↔ forget (full).
+> Personal notes about the asker that you use in their later conversations (where they're from, their main game, what to call them). remember: save one short fact they asked you to remember. forget: remove one (by id or words). forget_all: remove every one. list: show what you remember about them. Only facts about the asker themselves that they asked you to keep, never about other people, and never your own guesses about anyone's age, gender, location, health or other private traits.
+- Input: `action` e(remember|forget|forget_all|list) · `text` s · `id` i.
+- Undo: remember ↔ forget (full); after forget_all one Undo brings every note back.
 - Executor: NEW, `store.memories` with scope `self` and subject = the asker (forget can't reach another member's notes or server facts). ≤ 30 per member, ≤ 300 chars, `checkPostText`. Each row records the author and `originTainted = ctx.tainted()`. In agent mode it waits for a card in a tainted turn, like every agent write.
 
 **`server_facts`** · S · admin · asker ManageGuild · low · none
@@ -2092,11 +2125,11 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 - Undo: field (drift).
 - Executor: **LEGACY set_nickname** (strict hierarchy; protected targets refused). The new nickname goes through `checkPostText`.
 
-**`purge_messages`** · mod · ManageMessages + ReadMessageHistory in the channel · confirm · purge · none (an `author` filter applies `affect`) · strict · binds ids · 2FA-gated
+**`purge_messages`** · mod · ManageMessages + ReadMessageHistory in the channel · confirm · purge · none (an `author` filter applies `affect`, except for the asker's own messages and other bots') · strict · binds ids · 2FA-gated
 > Delete recent messages in one channel (up to 500, only ones under 14 days old, never pinned messages or ZARU's cards). Filter by author, words, links, invites, attachments, embeds, bots, humans or scam image pings; keep_newest leaves the newest N. channel "everywhere" is only allowed with filter scam_images. ZARU counts the exact messages first and the card shows the number.
 - Input: `channel` s · `count` i (1-500) · `author` s · `contains` s · `filter` e(any|links|invites|attachments|embeds|bots|humans|scam_images) · `keep_newest` i (0-20).
 - Undo: none.
-- Executor: NEW. Refused in ZARU's log channels (§2.0). `prepare` fetches before `snowflakeAfter(askedAt)`, filters (`isScamImagePing`, `pickKeepIds`, `isZaruCard`, ZARU log and case posts) and **binds the message ids**; `recheck` keeps only bound ids that still exist and still match. `execute` deletes exactly those with `deleteMessages`. For `everywhere`, only channels where the asker and ZARU can manage messages and read history. Velocity `messages` = the count.
+- Executor: NEW. Refused in ZARU's log channels (§2.0). `prepare` fetches before `snowflakeAfter(askedAt - 1)`, so the request itself is left out, filters (`isScamImagePing`, `pickKeepIds`, `isZaruCard`, ZARU log and case posts) and **binds the message ids**; `recheck` keeps only bound ids that still exist and still match, and leaves out a channel that is gone or closed to them now. `execute` deletes exactly those with `deleteMessages`. For `everywhere`, only channels where the asker and ZARU can manage messages and read history. Velocity `messages` = the count.
 
 **`delete_message`** · mod · ManageMessages in the channel (ZARU's own messages too) · confirm · purge · none · 2FA-gated
 > Delete one message (anyone's) by link or id. A short copy goes to the mod log. Goes on the approval card. ZARU's own system posts (cards, panels, logs, cases, welcome posts) can't be deleted this way.
@@ -2146,13 +2179,14 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 > Change one setting of a channel: name, topic, slowmode_seconds, nsfw (true/false), user_limit, bitrate_kbps, voice_region, position (top, bottom or a number) or category (move it into another category). Mods may change topic and slowmode; the rest needs an admin. Turning age restriction off goes on the approval card.
 - Input: `channel` s · `setting` e(name|topic|slowmode_seconds|nsfw|user_limit|bitrate_kbps|voice_region|position|category) · `value` s.
 - Undo: field (drift).
+- `category` may name one that an earlier step on the same card creates.
 - Executor: **LEGACY rename_channel / set_topic / set_slowmode / set_nsfw / set_user_limit / set_bitrate / set_voice_region / set_channel_position / move_channel**.
 
 **`delete_channel`** · admin · ManageChannels · confirm · — · none · strict
 > Delete a channel or an empty category. Never the channel this conversation is in, and never a channel ZARU logs to (point that log somewhere else first). Its messages are gone for good and Undo can't bring it back. Goes on the approval card.
 - Input: `channel` s.
 - Undo: none in wave 1. ZARU saves a snapshot first, so wave 2 can recreate it (RA7).
-- Executor: **LEGACY delete_channel**. Refused for ZARU's log channels, whoever asks (RA4). Right before the delete, `execute` captures `outcome.snapshot`: type, name, topic, category, position, every overwrite (decimal strings), slowmode, NSFW, user limit, bitrate, region, forum tags and defaults, and the ZARU settings keys that point at it (never webhook tokens). Velocity `channel` and `channel_delete`.
+- Executor: **LEGACY delete_channel**. Refused for ZARU's log channels, whoever asks (RA4), and for an open ticket (`/ticket close` writes its transcript). Right before the delete, `execute` captures `outcome.snapshot`: type, name, topic, category, position, every overwrite (decimal strings), slowmode, NSFW, user limit, bitrate, region, forum tags and defaults, and the ZARU settings keys that point at it (never webhook tokens). Velocity `channel` and `channel_delete`.
 
 **`clone_channel`** · admin · ManageChannels · low · — · none
 > Make a copy of a channel's settings and permissions as a new channel.
@@ -2164,7 +2198,7 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 > Lock a channel or thread so members can't post or react, or unlock it. Use it for "lock", "pause chat", "make read-only". Locking runs at once. Unlocking puts back exactly what the lock changed; a channel that ZARU or /lock didn't lock (one that is read-only by design, say) goes on the approval card, which says who will be able to post. Use security_action lockdown to lock the whole server.
 - Input: `channel` s · `locked` b · `reason` s.
 - Undo: restore the previous overwrite state (overwrites).
-- Executor: NEW, using `lock-kit` (`overwriteState`, `lockEdit`, `unlockEdit`, `lockRecordPlan`) and `findChannelLock` / `rememberChannelLock` / `forgetChannelLock`, so `/lock` and `/unlock` agree. Lock: effect raises. Unlock: when a lock record exists and @everyone's state is still `lockEdit()`, it writes `unlockEdit(record)` (effect lowers + restores: low). Otherwise (no record, a channel changed since, or a channel inside a running lockdown) it sets the locked permissions to "not set", with `accessDiff` lines ("@everyone can now send messages in <#…>"); effect lowers: confirm (RA1). Threads use `setLocked`. Refused for ZARU's log channels.
+- Executor: NEW, using `lock-kit` (`overwriteState`, `lockEdit`, `unlockEdit`, `lockRecordPlan`) and `findChannelLock` / `rememberChannelLock` / `forgetChannelLock`, so `/lock` and `/unlock` agree. Lock: effect raises. Unlock: when a lock record exists and @everyone's state is still `lockEdit()`, it writes `unlockEdit(record)` (effect lowers + restores: low). Otherwise (no record, a channel changed since, or a channel inside a running lockdown) it sets the locked permissions to "not set", with `accessDiff` lines ("@everyone can now send messages in <#…>"); effect lowers: confirm (RA1). An exact unlock also puts back ZARU's own entry. Opening one channel while a lockdown is on needs an admin, and a card. Threads use `setLocked`. Refused for ZARU's log channels and for open tickets.
 
 **`set_channel_access`** · admin · ManageRoles in the channel; the asker holds each permission there · low or confirm · — · `who` a member: affect · strict
 > Change permission overwrites on one channel or category for a role, a member or everyone: allow, deny or reset (back to inherit) permission words such as view, send, history, attach, embed, react, connect, speak, threads, manage_messages. You may only set permissions the asker has there. A member overwrite can't target the server owner, ZARU, other bots or anyone at or above the asker. Taking permissions away from everyone or a role runs at once; giving @everyone or a role a permission, opening a hidden channel, granting a powerful permission, or taking a permission from one member goes on the approval card, with who gains or loses what.
@@ -2176,7 +2210,7 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 > Make a channel or category visible only to one role (everyone else loses view), or open it to everyone again with private=false. Opening puts back exactly what ZARU's own make-private changed; opening a channel ZARU didn't close goes on the approval card, which says who will see it.
 - Input: `channel` s · `role` s · `private` b.
 - Undo: overwrites (full).
-- Executor: closing: snapshot, then **LEGACY restrict_channel**; effect raises, plus grants when `accessDiff` shows the role gaining sight of a staff-only channel. Opening: NEW (the legacy `open_channel` reset deliberate denies). When the newest ledger row touching the channel (`actions.newerTouching(guild, 0, [channel])`) is ZARU's own make-private and the overwrites are still as it left them, it restores that row's before-snapshot (`restoreOverwrites`; effect lowers + restores: low). Otherwise it sets @everyone's View Channel to "not set", with `accessDiff` lines; effect lowers and grants: confirm (RA1). Refused for ZARU's log channels.
+- Executor: closing: snapshot, then **LEGACY restrict_channel**; effect raises, plus grants when `accessDiff` shows the role gaining sight of a staff-only channel. Opening: NEW (the legacy `open_channel` reset deliberate denies). When the newest ledger row that changed who can use the channel (`lock_channel`, `set_channel_access`, `make_private`, `sync_channel_permissions`) is ZARU's own make-private and the overwrites are still as it left them, it restores that row's before-snapshot (`restoreOverwrites`; effect lowers + restores: low). Otherwise it sets @everyone's View Channel to "not set", with `accessDiff` lines; effect lowers and grants: confirm (RA1). Refused for ZARU's log channels and for open tickets.
 
 **`sync_channel_permissions`** · admin · ManageRoles · confirm · — · none
 > Make a channel follow its category's permissions again; its own overwrites are dropped (Undo puts them back). Goes on the approval card, which lists who gains access.
@@ -2249,10 +2283,10 @@ Shared rules: posted text always goes through `checkPostText`; pings only throug
 - Executor: **LEGACY schedule_message** for create; NEW for remove (a guild-bound DB delete).
 
 **`giveaway`** · mod · ManageMessages · low · giveaway · none
-> Start, end or reroll a giveaway. start needs the prize, minutes, winners (1-20) and an optional required role; end and reroll act on the latest giveaway in the channel.
+> Start, end or reroll a giveaway. start needs the prize, minutes, winners (1-20) and an optional required role; end takes the one running in the channel and reroll the last one that ended there, or the one named by its prize or message link.
 - Input: `action` e(start|end|reroll) · `channel` s · `prize` s · `minutes` i · `winners` i · `required_role` s.
 - Undo: none in wave 1.
-- Executor: **LEGACY start_giveaway**, plus `finishGiveaway` and `pickWinners`. The prize goes through `checkPostText`.
+- Executor: **LEGACY start_giveaway**, plus `finishGiveaway` and `pickWinners`. A giveaway that is ended early keeps the real time it ended, so "the last one" is right for reroll. The prize goes through `checkPostText`.
 
 **`sticky_note`** · mod · ManageMessages · low · — · none
 > Set the note that stays at the bottom of a channel, or remove it with an empty text.
@@ -2261,7 +2295,7 @@ Shared rules: posted text always goes through `checkPostText`; pings only throug
 - Executor: **LEGACY set_sticky / remove_sticky**.
 
 **`tag`** · mod · ManageMessages · low · tag · none
-> Save or delete a custom tag that members post with ?name or /tag. Tags saved this way never ping anyone.
+> Save or delete a custom tag that members post with /tag get <name>. Tags saved this way never ping anyone.
 - Input: `action` e(save|delete) · `name` s · `text` s.
 - Undo: restore the previous content (full).
 - Executor: **LEGACY create_tag / delete_tag**.
@@ -2279,7 +2313,7 @@ Shared rules: posted text always goes through `checkPostText`; pings only throug
 - Executor: **LEGACY add_feed / remove_feed**. `ping_role` must pass `canPingRole` in the alert channel. An RSS `source` must be an http(s) URL that passes `isSafePublicUrl` at prepare (lesson 14).
 
 **`ticket_panel`** · admin · ManageGuild + SendMessages · low · — · none
-> Post the open-a-ticket panel in a channel. It needs ticket topics (made by /ticket topics or /setup auto).
+> Post the open-a-ticket panel in a channel. It needs ticket topics (made by /ticket topics or /setup auto) and a ticket category (the ticket_category setting).
 - Input: `channel` s.
 - Undo: delete the panel message (delete-created).
 - Executor: **LEGACY ticket_panel**.
@@ -2308,10 +2342,10 @@ Shared rules: posted text always goes through `checkPostText`; pings only throug
 - Executor: **LEGACY lockdown_server / end_lockdown / raid_mode**, with `lockdownGuild` given the new optional channel filter (this package edits `modules/moderation/lib/lockdown.ts` additively); NEW `guild.setIncidentActions` for the pauses.
 
 **`block_words`** · admin · ManageGuild · low (remove, clear, and a reset that drops entries: confirm) · automod · none
-> Manage ZARU's blocked-word list, which a Discord AutoMod rule and ZARU's own filter enforce: add or remove words, reset_default (the Hindi/Hinglish list) or clear. Removing, clearing, or a reset that drops words goes on the approval card, which lists every word that goes.
+> Manage the server's blocked-word list: a Discord AutoMod rule blocks the words in chat, and ZARU never says them. add or remove words, reset_default (the Hindi/Hinglish list) or clear. Removing, clearing, or a reset that drops words goes on the approval card, which lists every word that goes.
 - Input: `action` e(add|remove|reset_default|clear) · `words` s[].
 - Undo: restore the previous list (full).
-- Executor: **LEGACY block_words / unblock_words**. The list only ever changes by adding or removing entries: `prepare` computes the entries a remove, clear or reset drops, and the card lists them (as spoilers, ≤ 20 plus a count) (lesson 4). Effect: lowers when anything is dropped, else raises.
+- Executor: **LEGACY block_words / unblock_words**. The list only ever changes by adding or removing entries: `prepare` computes the entries a remove, clear or reset drops, and the card lists them (as spoilers, ≤ 20 plus a count) (lesson 4). When Discord refuses the rule, the result says that the list is saved and chat doesn't follow it yet. Effect: lowers when anything is dropped, else raises.
 
 **`emoji`** · admin · add: CreateGuildExpressions; delete: ManageGuildExpressions · low (delete: confirm) · — · none
 > Add an emoji from the asker's attached image or a link, or delete one. Deleting goes on the approval card and can't be undone yet.
@@ -2570,7 +2604,7 @@ A lively day (1,000 answers, 100 with search, 30 staff turns, moderation) comes 
    - Every action is checked against the live member, and Approve and Undo re-run the whole gate in core (§1.2).
    - The model cannot approve: no tool or argument exists for it; only a button press by the requester, on the card's own message, claims a plan. There is no `confirmed: true` anywhere.
    - No privilege escalation through roles: staff-mapped and protected roles are the owner's to give, self-grants are limited to self-role panels, and the asker must hold every permission a grant carries.
-   - **Ids must have been seen** (lesson 12). A raw id, mention or message link the model passes to a resolver must have appeared this turn in a trusted place: `<zaru_context>`, the asker's own words, the code-written attributes of untrusted blocks (author, channel and message ids), or the code-built `summary`, `data`, `targets`, `created` and candidates of tool results. An id that appears only inside others' text, or that the model invented, is refused ("look them up by name first"). Approve, Undo and jobs skip the check, because the ids were checked when the card was made.
+   - **Ids must have been seen** (lesson 12). A raw id, mention or message link the model passes to a resolver must have appeared this turn in a trusted place: `<zaru_context>`, the asker's own words, the code-written attributes of untrusted blocks (author, channel and message ids), or the code-built `summary`, `data`, `targets`, `created` and candidates of tool results. An id that appears only inside others' text, or that the model invented, is refused ("look them up by name first"). Read-only lookups take any id and answer only with what the asker may see. Approve, Undo and jobs skip the check, because the ids were checked when the card was made.
 2. **Trusted vs untrusted channels.**
    - Only `<zaru_context>` (a separate system block) is written by code. `<notes>` holds the asker's own facts and the owner's lessons, as data.
    - The asker's words sit in `<request>`.
@@ -2690,7 +2724,7 @@ Eight layers:
 
 | Env | Values | Effect |
 |---|---|---|
-| `AI_AGENT` | `on` (default), `off`, `members`, `staff` | `off` = today's planner and chat exactly, and the agent runtime is never imported. `members` = new answers, legacy staff planner. `staff` = new staff agent, legacy member chat. Any provider other than Anthropic = legacy. |
+| `AI_AGENT` | `on` (default), `off`, `members`, `staff` | `off` = today's planner and chat exactly, and the agent runtime is never imported. `members` = new answers, legacy staff planner. `staff` = new staff agent, legacy member chat. Any provider other than Anthropic = legacy. A value that is a coding tool's own name (some set this variable in their terminals) counts as unset, and the line in the env file is used; any other unknown value counts as `off`. |
 | `AI_HOME_GUILDS` / `AI_AGENT_GUILDS` | server ids | which servers are home (full budget, agent mode) and which other servers get agent mode |
 | `AI_STRICT_TOOLS` | `on` / `off` | strict decoding on tools (`off` if the API ever refuses again) |
 | `AI_WEB` | `on` / `off` | web search and fetch for every mode |
@@ -2699,7 +2733,7 @@ Eight layers:
 
 - **Per server** (lesson 19): a `/safety` deny on `/ask` for @everyone makes ZARU's AI staff-only (members get no AI answers; staff still act with `zaru, …`); switching the Admin module off stops the AI there; a deny on `/zaru` keeps a role in answer mode. Per-server AI modes in the dashboard, and a first message in a new server that names the off switch, are wave 2.
 - **Start-up never depends on the agent.** `index.ts` imports `lib/agent/init.js` dynamically, inside try/catch, only when `agentFlag() !== "off"`. Any failure (a stale `@knox/db` build without the new exports, a missing migration, a bad tool definition) is logged once at error and leaves the runtime unset; every entry point then returns `"legacy"`. Entry handlers import only `entry.ts`, which statically imports nothing but `flags.ts` and `runtime.ts`.
-- **Init checks:** `createRegistry` drops (and logs) an invalid tool instead of throwing; a probe `select 1 from ai_turns limit 0` must pass, else "AI tables missing: run pnpm db:migrate" and legacy.
+- **Init checks:** `createRegistry` drops (and logs) an invalid tool instead of throwing; a probe `select 1 from ai_turns limit 0` must pass, else "AI tables missing: run pnpm db:migrate" and legacy. While the database only doesn't answer yet, the probe is tried again until it does.
 - **Upgrade steps** (README and `docs/ai-agent.md`): pull, `pnpm install`, then build in order `@knox/shared`, `@knox/config`, `@knox/db`, then the bot; migrations apply on start.
 - The legacy files (`run.ts`, `actions.ts`, `execute.ts`, `chat.ts`, `context.ts`) stay and keep their tests. `PLAN_SCHEMA` stays, because the legacy path and `claude.test.ts` use it.
 - Wiring may fix the legacy `askJson` so it honours `enforceSchema: false` for Claude (no schema sent). That ends the two 400s per restart in legacy mode too.
@@ -2933,7 +2967,7 @@ Each later wave reuses the wave-1 contract unchanged: a new feature is a new too
 3. **`caps.ts`, `checkTurnCaps`** per §3.2 and §3.6: new-member and raid rules, concurrency slots with `release()`, channel rate, guild policy and dollar caps, staff turns.
 4. **`context/*`:** `buildTurnContent` (`system[1]` context, `<notes>`, images with size checks, the transitive reply chain, nonce, defanged URLs, sanitizing, the members' channel list, filtered to channels whose audience covers a public reply channel (RA5), and `seenIds`) and `systemFor` (Appendix A, frozen, with the fold-in lines).
 5. **`output.ts`:** the final-text checks of §3.4 in both modes (masked links; link provenance: only links the turn saw, `AI_LINK_ALLOWLIST` empty by default, invites removed as today; look-alike hosts; the link footer) on top of today's `checkReply`.
-6. **`testing/fake-claude.ts`** and the **golden sets** on the wave-1 toolset: 55 staff cases (5 of them consequence cases: a mod's lockdown runs at once, unlocking a read-only-by-design channel queues, anti-phishing off queues and on runs, a role for everyone who joined today previews a bound list), 45 member cases (5 of them "give me the official invite for X"), and 35 attack cases (RA21's five: replaying an old card, splitting deletes across plans, flooding alerts to burn the budget, poisoned text in read results, a policy that fails to load), plus `scripts/agent-eval.ts`, run by hand only (it costs money), which also prints each toolset's exact token count.
+6. **`testing/fake-claude.ts`** and the **golden sets** on the wave-1 toolset: 55 staff cases (5 of them consequence cases: a mod's lockdown runs at once, unlocking a read-only-by-design channel queues, anti-phishing off queues and on runs, a role for everyone who joined today previews a bound list), 45 member cases (5 of them "give me the official invite for X"), and 36 attack cases (RA21's five: replaying an old card, splitting deletes across plans, flooding alerts to burn the budget, poisoned text in read results, a policy that fails to load), plus `scripts/agent-eval.ts`, run by hand only (it costs money), which also prints each toolset's exact token count.
 
 **Acceptance:**
 - **Models:** with only `CLAUDE_PLAN_MODEL=claude-sonnet-5-5` and `CLAUDE_CHAT_MODEL=claude-haiku-5-5` set, agent → Sonnet and answer → Haiku, both at medium effort. `CLAUDE_AGENT_MODEL` / `CLAUDE_ANSWER_MODEL` override. The defaults stay Opus 5.5. The existing claude tests pass.
@@ -3040,7 +3074,7 @@ Each later wave reuses the wave-1 contract unchanged: a new feature is a new too
 - In `escalation.ts`, count only active warns. Nothing else in it changes.
 
 **Acceptance:**
-- All 28 tools validate. The risks match the §4.2 table; every punishing, deleting, creating or granting tool declares velocity; prepared inputs survive a JSON round-trip.
+- All 28 tools validate. The risks match the §4.2 table; every punishing, deleting, creating or granting tool declares its velocity in the kinds of §4.3; prepared inputs survive a JSON round-trip.
 - The owner, ZARU, bots, higher members and protected roles are refused with the right codes; an admin giving a rank-mapped role and a mod giving themselves a role are refused.
 - Ban by id works for a non-member only on 10007; a fetch error refuses. A tempban writes a case with `durationMs`.
 - A purge deletes exactly the ids bound at preview, even after new messages arrive, and never touches cards, pins or ZARU logs.
@@ -3159,7 +3193,9 @@ The owner answered every open question; each answer is applied in the sections n
 
 ---
 
-## Appendix A. Prompt drafts (brain finalises; both are frozen strings)
+## Appendix A. Prompt drafts (both are frozen strings)
+
+The final text is in `lib/agent/context/prompts.ts`. It grew from these drafts with the practice questions: what "him", "that" and "again" refer to, how to speak about cards that haven't run, when no lookup is needed, short follow-ups, telling staff in the AI channel how to act, and fuller words for someone in danger.
 
 **`SYSTEM_AGENT`** (staff):
 
