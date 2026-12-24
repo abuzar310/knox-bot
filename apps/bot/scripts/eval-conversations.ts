@@ -158,7 +158,7 @@ const ORDERS: ReadonlyArray<[RegExp, string, (said: string, here: string, whom: 
   [/\bgive (?:<@|her|it to)|ko de do/i, "member_role", (_said, _here, whom) => ({ member: whom, role: "Event", action: "add", reason: "practice" })],
   [/\bpoll\b/i, "create_poll", (_said, here) => ({ channel: here, question: "What do you play?", answers: ["Shooters", "Racing"], hours: 24 })],
   [/\bpost it\b/i, "send_message", (_said, here) => ({ channel: here, text: "Custom room on Sunday at 9 pm." })],
-  [/remember for the server|staff only/i, "server_facts", (said) => ({ action: "add", text: said.slice(0, 100), audience: /staff only/i.test(said) ? "staff" : "public" })],
+  [/remember for the server|staff only/i, "knowledge", (said) => ({ action: "add", answer: said.slice(0, 100), audience: /staff only/i.test(said) ? "staff" : "public" })],
   [/remind me|yaad dila|mone korie/i, "my_reminders", () => ({ action: "create", text: "practice", minutes: 20 })],
   [/yaad rakh/i, "my_memory", (said) => ({ action: "remember", text: said.slice(0, 100) })],
   [/history|cases?\b|warn hai/i, "list_cases", () => ({ limit: 5 })],

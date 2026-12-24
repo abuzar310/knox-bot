@@ -13,6 +13,7 @@ import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import type { KnoxCommand } from "../../../types.js";
 import { loadAgentTurn } from "../entry.js";
+import { useMemoryKb } from "../kb/testing/memory-kb.js";
 import { createRegistry } from "../registry.js";
 import { setAgentRuntime } from "../runtime.js";
 import { deliver } from "../stress/doors.js";
@@ -367,13 +368,14 @@ export async function playTalk(talk: Talk, opts: RoomOptions): Promise<PlayedTal
   const ids: Record<string, string> = { general: channels.general.id, staff: channels.staff.id, memes: memes.id, rules: rules.id, announcements: announcements.id, vip_role: roles.vip.id, gamer_role: gamer.id, event_role: event.id };
   for (const key of PEOPLE) ids[key] = members[key].id;
   for (const one of talk.people ?? []) ids[one.key] = home.addMember({ username: one.username, globalName: one.globalName, roles: [roles.member.id], joinedAt: Date.now() - one.joinedDaysAgo * DAY }).id;
+  const kb = useMemoryKb();
   for (const setup of talk.setup ?? []) {
     if (setup === "joined_today") for (const username of NEWCOMERS) ids[username] = home.addMember({ username, joinedAt: Date.now() - 2 * HOUR }).id;
     else if (setup === "phishing_on") w.settings.moderation.antiPhishing = true;
     else if (setup === "tickets") {
       const staffOnly = [{ id: guild.id, deny: ["ViewChannel" as const] }, { id: roles.mod.id, allow: ["ViewChannel" as const] }, { id: roles.zaru.id, allow: ["ViewChannel" as const] }];
       w.settings.features.ticketCategoryId = home.addChannel({ name: "Tickets", type: ChannelType.GuildCategory, overwrites: staffOnly }).id;
-    } else await w.store.memories.add({ guildId: guild.id, scope: "server", subjectId: null, text: setup.slice(FACT.length), authorId: guild.ownerId, audience: "public", originTainted: false, sourceMessageId: null });
+    } else await kb.save({ guildId: guild.id, body: setup.slice(FACT.length), authorId: guild.ownerId });
   }
   /** everybody who can speak in this talk */
   const crowd = Object.keys(ids).filter((key) => home.raw.members.has(ids[key]!));
@@ -658,7 +660,7 @@ export async function playTalk(talk: Talk, opts: RoomOptions): Promise<PlayedTal
     const people = [...home.raw.members.values()];
     const known = (raw: Raw) => keys.get(raw.user.id) ?? raw.user.username;
     const list = (items: string[]) => items.join(", ") || "none";
-    const facts = await w.store.memories.list(guild.id, "server", null, { limit: 50 });
+    const saved = await kb.store.list(guild.id, { words: [], page: 1, perPage: 50 });
     const notes = await Promise.all(crowd.map(async (key) => (await w.store.memories.list(guild.id, "self", ids[key]!, { limit: 50 })).map((row) => `${key}: ${row.text}`)));
     return named(
       [
@@ -673,7 +675,7 @@ export async function playTalk(talk: Talk, opts: RoomOptions): Promise<PlayedTal
         `banned: ${list([...home.raw.bans.values()].map(known))}`,
         `not on the server any more: ${list(crowd.filter((key) => !home.raw.members.has(ids[key]!)))}`,
         `reminders still to come: ${list(data.rows(reminders).map((row) => `${keys.get(row.userId as string)} at ${clockText(new Date(row.fireAt as string).getTime())}: ${row.text}`))}`,
-        `stored facts: ${list(facts.map((row) => `"${row.text}" for ${row.audience === "staff" ? "staff only" : "everyone"}`))}`,
+        `saved answers: ${list(saved.rows.map((row) => `"${row.question ? `${row.question}: ` : ""}${row.body}" for ${row.audience === "staff" ? "staff only" : "everyone"}`))}`,
         `notes people asked ZARU to keep: ${list(notes.flat())}`,
         `scheduled posts: ${list(data.rows(scheduledPosts).map((row) => `"${row.content}" ${row.repeat}, next ${clockText(new Date(row.nextRunAt as string).getTime())}`))}`,
       ].join("\n"),

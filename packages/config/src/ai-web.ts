@@ -88,6 +88,7 @@ export const LEDGER_TOOL_WORDS: Readonly<Record<string, string>> = {
   giveaway: "Giveaways",
   invite: "Invites",
   kick_member: "Kick",
+  knowledge: "Saved answers",
   lock_channel: "Lock or unlock a channel",
   make_private: "Make a channel private",
   mass_role: "Give or take a role, many people",
@@ -104,6 +105,7 @@ export const LEDGER_TOOL_WORDS: Readonly<Record<string, string>> = {
   security_action: "Raid mode and lockdown",
   send_embed: "Post an embed",
   send_message: "Post a message",
+  // rows of the tool that "knowledge" took over from
   server_facts: "Facts about the server",
   server_setting: "Server settings",
   set_channel_access: "Channel access",
@@ -127,7 +129,7 @@ export const LEDGER_TOOL_WORDS: Readonly<Record<string, string>> = {
 
 /** the tools that only look something up, or change nothing but the turn itself */
 const LOOKUPS = [
-  "audit_log", "change_card", "channel_info", "check_link", "find_command", "get_settings", "list_cases", "list_channels", "list_events",
+  "audit_log", "change_card", "channel_info", "check_link", "find_command", "contact_staff", "get_settings", "knowledge_list", "list_cases", "list_channels", "list_events",
   "list_managed", "list_members", "list_roles", "list_server_items", "member_info", "my_status", "permissions_view", "read_messages",
   "recent_actions", "role_info", "search_messages", "server_faq", "server_overview", "server_stats", "staff_list", "voice_overview",
   "web_fetch", "web_search", "who_can_see",

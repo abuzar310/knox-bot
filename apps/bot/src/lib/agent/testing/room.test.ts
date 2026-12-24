@@ -163,7 +163,7 @@ describe("a talk in the room", () => {
     const played = await play(talk(lines, { who: "members", rank: "member", setup: ["public_fact:Movie night is on Friday."] }));
     expect(played.transcript.split("(12 minutes pass)")[1]).toContain("ZARU posts in #general:\n     @member reminder: scrim");
     expect(played.transcript.split("(12 minutes pass)")[0]).not.toContain("reminder: scrim");
-    expect(played.transcript).toContain('stored facts: "Movie night is on Friday." for everyone');
+    expect(played.transcript).toContain('saved answers: "Movie night is on Friday." for everyone');
     const early = await play(talk(lines.slice(0, 2).concat({ chat: "vip", text: "gg" }), { who: "members", rank: "member" }));
     expect(early.transcript).toMatch(/reminders still to come: member at Thu \d\d:\d\d: scrim/);
   });
