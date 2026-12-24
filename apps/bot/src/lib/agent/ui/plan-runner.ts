@@ -13,7 +13,7 @@ import { contextBaseFor, createdRegistry, makeToolContext, recheckAndExecute } f
 import type { ActionRow, AgentRuntime, PlanRecord, StepResult, ToolContextBase, ToolRegistry } from "../types.js";
 import { checkPlanVelocity } from "../velocity.js";
 import { cardColor, closedCard, editMessage, isPersonal, progressCard, resultCard, safeLine, tell, withPlanCard, type StepView } from "./cards.js";
-import { registerRunningPlan } from "./running.js";
+import { registerRunningPlan, runningPlansOf } from "./running.js";
 import { markUndone } from "./undo-runner.js";
 
 /** a mass job of a few hundred members takes minutes; nothing an approved plan does takes this long */
@@ -24,6 +24,7 @@ export const AI_OFF = "ZARU's AI is off right now, so this button does nothing. 
 const NOT_ITS_CARD = "This isn't that plan's own card, so it can't be approved from here.";
 const NOT_READY = "I'm still setting this card up. Press it again in a moment.";
 const ALREADY_RUNNING = "It's already running.";
+const RESTARTING = "I'm restarting. Press it again in a minute.";
 const WAITING_FOR_JOB = "Waiting for another big job in this server to finish…";
 
 const editCard = (message: Message, planId: string, card: Parameters<typeof withPlanCard>[2], final = true): Promise<boolean> => editMessage(message, (now) => withPlanCard(now, planId, card), final);
@@ -48,10 +49,29 @@ async function whyNot(interaction: ButtonInteraction<"cached">, runtime: AgentRu
   return CARD_GONE;
 }
 
+/** plans under way, to the last edit of their card */
+const runs = new Set<Promise<void>>();
+/** why a plan stopped when the bot goes down; from then on none starts */
+const GOING_DOWN = "the bot is going down";
+let closing = false;
+
+/** the bot is going down: every plan ends after the item it is on, and says so on its card */
+export async function stopAllPlans(): Promise<void> {
+  closing = true;
+  for (const plan of runningPlansOf()) plan.controller.abort(GOING_DOWN);
+  await Promise.all(runs);
+}
+
+export function resetPlansForTests(): void {
+  runs.clear();
+  closing = false;
+}
+
 /** Approve: claims the plan and runs it */
 export async function approvePlan(interaction: ButtonInteraction<"cached">, client: KnoxClient, planId: string): Promise<void> {
   const runtime = agentRuntime();
   if (!runtime) return tell(interaction, AI_OFF);
+  if (closing) return tell(interaction, RESTARTING);
   const { guild, message, user } = interaction;
   await interaction.deferUpdate();
   // no step could run now, and a claimed card is used up: it keeps waiting
@@ -64,7 +84,9 @@ export async function approvePlan(interaction: ButtonInteraction<"cached">, clie
     const why = await whyNot(interaction, runtime, plan, planId, "approve");
     return tell(interaction, why ?? NOT_READY);
   }
-  await runPlan({ client, guild, runtime, plan: claimed, message, approverId: user.id });
+  const run = runPlan({ client, guild, runtime, plan: claimed, message, approverId: user.id });
+  runs.add(run);
+  await run.finally(() => runs.delete(run));
 }
 
 /** Cancel: the person who asked, on the card's own message */
@@ -115,6 +137,8 @@ export async function runPlan(input: { client: KnoxClient; guild: Guild; runtime
   const stop = new AbortController();
   const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(PLAN_DEADLINE_MS)]);
   const done = registerRunningPlan(plan.id, { guildId: guild.id, requesterId: plan.requesterId, controller: stop });
+  // claimed just before the bot began to go down
+  if (closing) stop.abort(GOING_DOWN);
   const results: StepView[] = [];
   const logLines: string[] = [];
   let undoable = false;
@@ -213,6 +237,7 @@ export async function runPlan(input: { client: KnoxClient; guild: Guild; runtime
       if (stoppedBy) note = `<@${stoppedBy}> pressed Stop. What was done stays done.`;
     } else {
       if (stoppedBy) note = `Stopped by <@${stoppedBy}>. What was done stays done; the rest didn't run.`;
+      else if (stop.signal.reason === GOING_DOWN) note = "A restart stopped this. What was done stays done; the rest didn't run.";
       else if (signal.aborted) note = "This took too long, so I stopped. What was done stays done; the rest didn't run.";
       else if (failed) note = `Step ${failed.step} didn't work, so the steps after it didn't run.`;
     }
@@ -224,7 +249,7 @@ export async function runPlan(input: { client: KnoxClient; guild: Guild; runtime
   } finally {
     done();
     const stopped = signal.aborted && results.some((r) => r.skipped);
-    await close({ ...input, results, logLines, undoable, note, stopped, color }).catch((err: unknown) => logger.error({ err, planId: plan.id }, "could not close an approved plan"));
+    await close({ ...input, results, logLines, undoable, note, stopped, down: stop.signal.reason === GOING_DOWN, color }).catch((err: unknown) => logger.error({ err, planId: plan.id }, "could not close an approved plan"));
   }
 }
 
@@ -257,6 +282,7 @@ async function close(input: {
   undoable: boolean;
   note: string | null;
   stopped: boolean;
+  down: boolean;
   color?: string;
 }): Promise<void> {
   const { guild, client, runtime, plan, message, approverId, results, note, color } = input;
@@ -280,9 +306,11 @@ async function close(input: {
       )
       .catch((err: unknown) => logger.debug({ err, planId: plan.id }, "could not log an approved plan"));
 
+  // the card first: when its edit doesn't get through any more, the plan stays "running" and the next start closes the card
+  if (input.down && !(await editCard(message, plan.id, card))) return;
   await runtime.store.plans.finish(plan.id, guild.id, ok ? "done" : "failed", stored).catch((err: unknown) => logger.error({ err, planId: plan.id }, "could not store how an approved plan ended"));
   await Promise.all([
-    editCard(message, plan.id, card),
+    input.down ? undefined : editCard(message, plan.id, card),
     markReversed(guild, runtime, plan, results, approverId).catch((err: unknown) => logger.debug({ err, planId: plan.id }, "could not mark undone steps")),
     ...(plan.steps.every((step) => isPersonal(step.tool)) ? [] : [log()]),
   ]);

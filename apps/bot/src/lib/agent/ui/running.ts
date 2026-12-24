@@ -48,6 +48,11 @@ export function runningPlan(guildId: string, planId: string): RunningPlan | null
   return entry?.guildId === guildId ? entry : null;
 }
 
+/** the plans this person asked for that run in this guild; without a person: every plan of this process */
+export function runningPlansOf(guildId?: string, requesterId?: string): RunningPlan[] {
+  return [...plans.values()].filter((plan) => guildId === undefined || (plan.guildId === guildId && plan.requesterId === requesterId));
+}
+
 export function endedRecently(kind: "t" | "p", id: string): boolean {
   return ended.has(`${kind}:${id}`);
 }
