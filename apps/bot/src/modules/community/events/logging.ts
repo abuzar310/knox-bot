@@ -4,19 +4,7 @@ import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { streamChannelId } from "../../../lib/log-target.js";
 import { logger } from "../../../logger.js";
-import { isAdminTicket, onlyAdminsRead } from "../lib/ticket-open.js";
-
-/** what is edited or deleted in an admins-only ticket goes to no log that others can open */
-async function mayCopy(client: KnoxClient, from: Message["channel"] | PartialMessage["channel"], log: GuildBasedChannel): Promise<boolean> {
-  const { settings, permissionRows } = await client.guildConfig.get(log.guild.id);
-  // a thread in a ticket is as private as the ticket
-  const place = "isThread" in from && from.isThread() && from.parentId ? { id: from.parentId, parentId: from.parent?.parentId ?? null } : { id: from.id, parentId: "parentId" in from ? from.parentId : null };
-  const isTicket = await isAdminTicket(client, place.id).catch((err: unknown) => {
-    logger.warn({ err, channelId: from.id }, "nobody can say whether this is an admins-only ticket: one in the ticket category counts as one");
-    return place.parentId !== null && place.parentId === settings.features.ticketCategoryId;
-  });
-  return !isTicket || onlyAdminsRead(log, permissionRows);
-}
+import { mayCopy } from "../lib/ticket-open.js";
 
 async function logChannel(client: KnoxClient, guildId: string) {
   const cached = await client.guildConfig.get(guildId);

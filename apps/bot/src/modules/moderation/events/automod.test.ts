@@ -6,8 +6,11 @@ vi.mock("../lib/cases.js", () => ({ createCase: vi.fn(async () => ({ caseNumber:
 vi.mock("../lib/modlog.js", () => ({ sendModLog: vi.fn(async () => undefined), logLine: vi.fn(async () => undefined), protectedBlock: vi.fn(() => null) }));
 vi.mock("../../../lib/ai-moderation.js", () => ({ classifyMessage: vi.fn(async () => null) }));
 vi.mock("../../../lib/safety/phish-list.js", () => ({ findPhishingHost: () => null, refreshPhishList: async () => undefined }));
+vi.mock("../../community/lib/ticket-open.js", () => ({ mayCopy: vi.fn(async () => true) }));
 vi.mock("../../../logger.js", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
 
+import { classifyMessage } from "../../../lib/ai-moderation.js";
+import { mayCopy } from "../../community/lib/ticket-open.js";
 import { createCase } from "../lib/cases.js";
 import { logLine, protectedBlock } from "../lib/modlog.js";
 import { automodEditEvent, automodEvent, sweepAutomodState } from "./automod.js";
@@ -243,5 +246,40 @@ describe("the counters", () => {
     sweepAutomodState(Date.now() + 60_000);
     await post(made);
     expect(made.member.timeout).not.toHaveBeenCalled();
+  });
+});
+
+describe("the words of a message", () => {
+  const withLog = (over: Over = {}) => {
+    const made = fake(over);
+    const channels = { fetch: vi.fn(async () => ({ id: "log" })) };
+    Object.assign(made.message.guild, { channels });
+    return made;
+  };
+  const settingsOf = async (made: ReturnType<typeof fake>) => (await made.message.client.guildConfig.get()).settings;
+
+  it("stand in the mod log where they may be copied to it", async () => {
+    const made = withLog();
+    (await settingsOf(made)).logChannelId = "log";
+    await post(made);
+    expect(mayCopy).toHaveBeenCalledWith(made.message.client, made.message.channel, { id: "log" });
+    expect(logLine).toHaveBeenCalledTimes(1);
+  });
+
+  it("stay out of it otherwise, and the link is removed all the same", async () => {
+    vi.mocked(mayCopy).mockResolvedValue(false);
+    const link = withLog();
+    (await settingsOf(link)).logChannelId = "log";
+    await post(link);
+    expect(link.message.delete).toHaveBeenCalledTimes(1);
+    const flagged = withLog({ content: "a sentence to look at", days: 0 });
+    const settings = await settingsOf(flagged);
+    settings.logChannelId = "log";
+    settings.moderation.aiModeration = true;
+    vi.mocked(classifyMessage).mockResolvedValueOnce({ action: "flag", category: "harassment", score: 0.6 } as never);
+    await post(flagged);
+    expect(classifyMessage).toHaveBeenCalledTimes(1);
+    expect(logLine).not.toHaveBeenCalled();
+    vi.mocked(mayCopy).mockResolvedValue(true);
   });
 });

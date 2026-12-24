@@ -2,6 +2,7 @@ import { Events, PermissionFlagsBits, type Message, type PartialMessage } from "
 import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import type { KnoxBoundEvent, KnoxEvent } from "../../../types.js";
+import { mayCopy } from "../../community/lib/ticket-open.js";
 import { createCase } from "../lib/cases.js";
 import { sendModLog } from "../lib/modlog.js";
 import { logger } from "../../../logger.js";
@@ -9,6 +10,7 @@ import { findPhishingHost, refreshPhishList } from "../../../lib/safety/phish-li
 import { classifyMessage } from "../../../lib/ai-moderation.js";
 import { logLine } from "../lib/modlog.js";
 import { protectedBlock } from "../lib/modlog.js";
+import { streamChannelId } from "../../../lib/log-target.js";
 import { ruleHits, type AutomodRule, type MessageFacts } from "../../../lib/automod-rules.js";
 import { NOTICE_GAP_MS, NOTICE_SHOWN_MS, isRealEdit, makeOncePer, newAccountLink, newAccountNotice } from "../lib/automod-kit.js";
 
@@ -195,6 +197,13 @@ async function countSpam(client: KnoxClient, message: Message) {
 
 const linkNoticeDue = makeOncePer(NOTICE_GAP_MS);
 
+/** the words of a message may stand in the mod log: not those of an admins-only ticket, when others read the log */
+async function mayQuote(message: Message<true>, settings: GuildSettings): Promise<boolean> {
+  const id = streamChannelId(settings, "mod");
+  const log = id ? await message.guild.channels.fetch(id).catch(() => null) : null;
+  return !log || mayCopy(message.client as KnoxClient, message.channel, log);
+}
+
 /** deletes a link from an account too young to post one, and tells the member why: once, and briefly */
 async function removeNewAccountLink(message: Message, settings: GuildSettings, days: number, edited: boolean) {
   if (!message.guild) return;
@@ -214,6 +223,7 @@ async function removeNewAccountLink(message: Message, settings: GuildSettings, d
       .catch(() => null);
     if (note) setTimeout(() => void note.delete().catch(() => undefined), NOTICE_SHOWN_MS).unref();
   }
+  if (!(await mayQuote(message as Message<true>, settings))) return;
   const made = Math.floor(message.author.createdTimestamp / 1000);
   const said = message.content.slice(0, 300).replace(/`/g, "'");
   await logLine(
@@ -292,7 +302,7 @@ async function inspect(message: Message, edited: boolean): Promise<void> {
       await punish(client, message, `Automod: AI flagged ${verdict.category} (${Math.round(verdict.score * 100)}%)`);
       return;
     }
-    if (verdict?.action === "flag") {
+    if (verdict?.action === "flag" && (await mayQuote(message as Message<true>, settings))) {
       const key = `${message.guild.id}:${message.author.id}`;
       if (Date.now() - (aiFlagNoted.get(key) ?? 0) > AI_FLAG_GAP_MS) {
         aiFlagNoted.set(key, Date.now());
