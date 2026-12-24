@@ -271,7 +271,7 @@ describe("recent chat", () => {
   });
 
   it("is left out when the asker can't read back", async () => {
-    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["ReadMessageHistory"] }]);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["ReadMessageHistory"] }, { id: w.roles.zaru.id, allow: ["ReadMessageHistory"] }]);
     expect((await build("when?", { member: w.members.member })).all).not.toContain("the final is at 9");
   });
 });

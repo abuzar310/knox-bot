@@ -76,6 +76,7 @@ describe("overwrites as Discord has them", () => {
   it("puts back a permission this discord.js has no name for", async () => {
     const channel = w.channels.general;
     const { vip } = w.roles;
+    w.home.setPerms(w.roles.zaru.id, ["Administrator"]);
     const before = [{ id: vip.id, type: "role" as const, allow: (1n << 60n).toString(), deny: bits("AddReactions") }];
     await restoreOverwrites(channel, before, snapshotOverwrites(channel, [vip.id]), "why");
     expect(w.rest.find("PUT", /\/permissions\//)!.body).toMatchObject({ allow: (1n << 60n).toString(), deny: bits("AddReactions") });

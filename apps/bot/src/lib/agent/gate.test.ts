@@ -371,7 +371,7 @@ describe("requireGrantable", () => {
     expect(() => requireGrantable(owner, helper, w.members.member)).not.toThrow();
     // a channel the asker can't see is not named
     w.home.setOverwrites(w.channels.general.id, []);
-    w.home.setOverwrites(w.channels.vault.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: helper.id, allow: ["ManageMessages"] }, { id: w.roles.mod.id, deny: ["ManageMessages"] }]);
+    w.home.setOverwrites(w.channels.vault.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: helper.id, allow: ["ManageMessages"] }, { id: w.roles.mod.id, deny: ["ManageMessages"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
     const hidden = refusal(() => requireGrantable(mod, helper, w.members.member));
     expectCode(hidden, "asker_permission", /in a channel you can't see/);
     expect(hidden.reason).not.toContain(w.channels.vault.id);
@@ -426,7 +426,7 @@ describe("audiences", () => {
     expect(nonStaffCanView(w.channels.general, rows)).toBe(true);
     expect(nonStaffCanView(w.channels.staff, rows)).toBe(false);
     expect(nonStaffCanView(w.threads.secret, rows)).toBe(true);
-    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.members.member.id, type: "member", allow: ["ViewChannel"] }]);
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.members.member.id, type: "member", allow: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }]);
     expect(nonStaffCanView(w.channels.staff, rows)).toBe(true);
   });
 
