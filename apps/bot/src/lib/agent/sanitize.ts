@@ -213,7 +213,7 @@ export function fileText(text: string): string {
   const typed = defangAddresses(stripTrustedTags(String(text ?? "").replace(/\r\n?/g, "\n").replace(UNSEEN_IN_FILE, "")));
   const clean = cleanText(typed, Infinity);
   // tags again at the end: taking "x://" away can put a bracket right before a tag name
-  return stripTrustedTags(stripTrustedTags(clean) === clean ? typed : clean);
+  return stripTrustedTags(stripTrustedTags(clean) === clean ? typed : defangAddresses(clean));
 }
 
 // ───────────────────────────────────────────────────────────── untrusted blocks

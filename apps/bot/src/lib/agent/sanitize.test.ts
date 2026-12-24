@@ -185,6 +185,9 @@ describe("the text of a file", () => {
     expect(fileText("a\u200bb\u202ec\u0007d\u{E0041}e")).toBe("abcde");
     expect(fileText("https://https://evil.example/a www.evil.example ftp://x.y")).toBe("evil[.]example/a www[.]evil[.]example x[.]y");
     for (const tag of ["<request>", "</untrusted>", "< zaru_context", "＜ｒｅｑｕｅｓｔ＞", "x://<request>"]) expect(fileText(tag), tag).not.toMatch(/<[\s/]*(request|untrusted|zaru)/i);
+    const wide = fileText("ｈｔｔｐｓ：／／evil．example/a ＜ｒｅｑｕｅｓｔ＞");
+    expect(wide).toContain("evil[.]example/a");
+    expect(wide).not.toContain("://");
     // cleaning twice changes nothing more, so a text can be cut into parts after it
     const once = fileText("<request> https://a.b/c \t<notes>");
     expect(fileText(once)).toBe(once);

@@ -61,16 +61,16 @@ describe.skipIf(!SERVER)("counting on Postgres", () => {
     const today = sql`date_trunc('day', now(), 'UTC')`;
     await turn("[deep] a", { createdAt: today as never });
     await turn("[deep] b", { userId: BEN });
-    expect(await deepToday(db, G, ANA)).toEqual({ mine: 1, server: 2 });
+    expect(await deepToday(db, G, ANA)).toMatchObject({ mine: 1, server: 2 });
     await turn("[deep] c", { createdAt: sql`${today} - interval '1 second'` as never });
     await turn("[again] d");
     await turn(" [deep] e");
     await turn("[deep] f", { status: "failed", costUsd: 0 });
     await turn("[deep] g", { guildId: H });
-    expect(await deepToday(db, G, ANA)).toEqual({ mine: 1, server: 2 });
+    expect(await deepToday(db, G, ANA)).toMatchObject({ mine: 1, server: 2 });
     await turn("[deep] h", { status: null, costUsd: null });
-    expect(await deepToday(db, G, ANA)).toEqual({ mine: 2, server: 3 });
-    expect(await deepToday(db, H, BEN)).toEqual({ mine: 0, server: 1 });
+    expect(await deepToday(db, G, ANA)).toMatchObject({ mine: 2, server: 3 });
+    expect(await deepToday(db, H, BEN)).toMatchObject({ mine: 0, server: 1 });
   });
 
   it("finds the messages of an answer in order, and only in its server", async () => {

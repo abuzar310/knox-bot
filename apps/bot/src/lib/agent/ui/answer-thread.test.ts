@@ -191,7 +191,15 @@ describe("no thread is opened", () => {
       return w.home.raw.channels.get(thread.id);
     });
     await usual(await finish(pages(5), { target: { kind: "reply", message: await ask(other) } }), other.id);
-    expect(w.rest.calls.filter((c) => c.method === "DELETE" && /^\/channels\/\d+$/.test(c.route))).toHaveLength(1);
+    const deleted = (route: RegExp) => w.rest.calls.filter((c) => c.method === "DELETE" && route.test(c.route)).length;
+    expect(deleted(/^\/channels\/\d+$/)).toBe(1);
+
+    // it may not delete threads: its own words in there go one by one
+    const third = w.home.addChannel({ name: "third" }) as TextChannel;
+    w.rest.fail("DELETE", /^\/channels\/\d+$/, 50013);
+    w.rest.on("DELETE", /\/messages\/900000000000000001$/, () => undefined);
+    await usual(await finish(pages(5), { target: { kind: "reply", message: await ask(third) } }), third.id);
+    expect(deleted(/\/messages\/900000000000000001$/)).toBe(1);
   });
 
   it("after six in an hour in one channel, and after twenty in a day in a server", async () => {

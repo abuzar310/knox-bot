@@ -26,6 +26,8 @@ const KEEP_MS = 60_000;
 const KEPT_MAX = 2_000;
 
 const kept = new Map<string, { prefs: AiPrefs; until: number }>();
+/** deleted in a transaction that may still be open: until then a read brings the old row, so for a while none is kept */
+const deleted = new Map<string, number>();
 /** counts the changes: a read that began before one may bring the old row, so it isn't kept */
 let changes = 0;
 
@@ -39,6 +41,8 @@ function prefsFrom(row: Partial<typeof aiMemberPrefs.$inferSelect> | undefined):
 }
 
 function keep(key: string, prefs: AiPrefs): void {
+  for (const [one, at] of deleted) if (Math.abs(Date.now() - at) >= KEEP_MS) deleted.delete(one);
+  if (deleted.has(key)) return;
   kept.delete(key);
   kept.set(key, { prefs, until: Date.now() + KEEP_MS });
   for (const oldest of kept.keys()) {
@@ -92,9 +96,11 @@ export async function forgetStyle(db: Db, guildId: string, userId: string): Prom
   } finally {
     changes++;
     kept.delete(keyOf(guildId, userId));
+    deleted.set(keyOf(guildId, userId), Date.now());
   }
 }
 
 export function resetPrefsForTests(): void {
   kept.clear();
+  deleted.clear();
 }

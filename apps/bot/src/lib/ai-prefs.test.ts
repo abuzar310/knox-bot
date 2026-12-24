@@ -74,6 +74,15 @@ describe("reading a setting", () => {
   });
 });
 
+it("a row that was just deleted is read again each time, because the deletion may not count yet", async () => {
+  const db = fakeDb();
+  const select = vi.spyOn(db.db, "select");
+  await forgetStyle(db.db, G, ANA);
+  await prefsOf(db.db, G, ANA);
+  await prefsOf(db.db, G, ANA);
+  expect(select).toHaveBeenCalledTimes(2);
+});
+
 describe.skipIf(!SERVER)("the row on Postgres", () => {
   const name = `knox_prefs_${process.pid}`;
   let admin: { db: KnoxDb; pool: KnoxPool };
