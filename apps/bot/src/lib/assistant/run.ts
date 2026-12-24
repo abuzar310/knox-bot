@@ -412,6 +412,8 @@ export async function handleInstruction(client: KnoxClient, member: GuildMember,
 
 /** the Confirm / Cancel buttons under a pending plan */
 export async function runPending(client: KnoxClient, id: string, member: GuildMember, channel: GuildTextBasedChannel): Promise<{ embeds: ReturnType<typeof resultEmbed>[] } | { error: string }> {
+  const closed = await whyClosed(member.guild, "staffActions", null);
+  if (closed) return { error: closed };
   const pending = client.assistantPending.get(id);
   if (!pending || pending.expires < Date.now()) return { error: "That request has expired; ask again." };
   if (pending.userId !== member.id) return { error: "Only the person who asked can confirm this." };

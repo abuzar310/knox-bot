@@ -8,7 +8,7 @@ import { knoxEmbed } from "../../interactions/embed.js";
 import { logger } from "../../logger.js";
 import { prefsOf, type AiPrefs } from "../ai-prefs.js";
 import { aiProvider, type AiProvider } from "../ai-moderation.js";
-import { agentEnabledFor, agentFlag } from "../agent/flags.js";
+import { agentEnabledFor, agentFlag, guildAiPolicy } from "../agent/flags.js";
 import { oneLine } from "../agent/sanitize.js";
 import { onlyLabel } from "../agent/store-db.js";
 import { BOXES, CATALOG, KEPT_LINES, STAYS, type BoxId } from "./catalog.js";
@@ -45,13 +45,16 @@ async function readLines(client: KnoxClient, guildId: string): Promise<string[]>
   const lines: string[] = [];
   // with AI_AGENT=off nobody reads the server's AI settings, and they mean nothing
   const { peekGovernance, loadGovernance } = agentFlag() === "off" ? { peekGovernance: null, loadGovernance: null } : await import("../agent/governance/policy-cache.js");
-  const mode = loadGovernance ? (peekGovernance(client, guildId) ?? (await loadGovernance(client, guildId)))?.policy.mode : undefined;
+  const policy = loadGovernance ? (peekGovernance(client, guildId) ?? (await loadGovernance(client, guildId)))?.policy : undefined;
+  const mode = policy?.mode;
   if (mode === "off") lines.push("This server keeps ZARU's AI off, so nobody can ask it anything here.");
   else {
+    if (mode === "staff") lines.push("This server keeps ZARU's AI for its staff.");
     lines.push(`When you ask it something: your message with its pictures and files, the message you reply to and the ones before it, and up to 10 recent messages of that channel. This goes to ${COMPANIES[provider]}, the AI company, to write the answer.`);
     const { aiChatChannelId } = settings.features;
-    if (aiChatChannelId && settings.moduleFlags.community) lines.push(`In <#${aiChatChannelId}> ZARU answers every message, so each one is read this way.`);
-    if (agentEnabledFor("agent") && mode !== "answers") lines.push("When staff ask it to look something up: messages those staff can read.");
+    const { onList } = await import("../agent/governance/policy-cache.js");
+    if (aiChatChannelId && settings.moduleFlags.community && mode !== "staff" && !onList(policy?.aiFreeChannelIds ?? [], guild, aiChatChannelId)) lines.push(`In <#${aiChatChannelId}> ZARU answers every message, so each one is read this way.`);
+    if (agentEnabledFor("agent") && guildAiPolicy(guild).agent && mode !== "answers") lines.push("When staff ask it to look something up: messages those staff can read.");
   }
   if (settings.moderation.aiModeration && settings.moduleFlags.moderation) lines.push(`New messages are also checked automatically by ${COMPANIES[provider]}, to find abuse.`);
   return lines;
@@ -127,10 +130,10 @@ export async function panel(client: KnoxClient, input: { guildId: string; userId
 
 const PAGE = 25;
 
-/** every server ZARU has something about this person in: all tables of the catalogue with a person's id of their own */
+/** every server ZARU has something about this person in, whatever they are in it. Not whoever only entered a giveaway: those are lists inside a row */
 async function serversOf(db: KnoxDb, userId: string): Promise<string[]> {
-  const tables = Object.entries(CATALOG).filter(([name, { people }]) => name !== "guilds" && name !== "ai_policies" && people[0] !== "entries");
-  const parts = tables.map(([name, { people }]) => sql`select guild_id from ${sql.identifier(name)} where ${sql.identifier(people[0]!)} = ${userId}`);
+  const tables = Object.entries(CATALOG).filter(([name, { people }]) => name !== "guilds" && people.length > 0);
+  const parts = tables.map(([name, { people }]) => sql`select guild_id from ${sql.identifier(name)} where ${sql.join(people.filter((column) => column !== "entries").map((column) => sql`${sql.identifier(column)} = ${userId}`), sql` or `)}`);
   const rows = await db.execute<{ guild_id: string | null }>(sql.join(parts, sql` union `));
   return [...rows].flatMap((row) => row.guild_id ?? []);
 }
@@ -163,7 +166,7 @@ export async function notesView(client: KnoxClient, guildId: string, userId: str
     .orderBy(desc(aiMemories.id));
   const shown = rows.slice(0, NOTES_SHOWN);
   const lines = rows.length
-    ? [`${plural(rows.length, "note")}. ZARU uses them when it answers you, and shows them to nobody else.`, "", ...shown.map((row) => `**#${row.id}** ${oneLine(row.text, 100)}`), ...(rows.length > shown.length ? [`-# and ${rows.length - shown.length} older`] : [])]
+    ? [`${plural(rows.length, "note")}. ZARU uses them only when it answers you. An answer in a channel can be read by everyone there.`, "", ...shown.map((row) => `**#${row.id}** ${oneLine(row.text, 100)}`), ...(rows.length > shown.length ? [`-# and ${rows.length - shown.length} older`] : [])]
     : ["ZARU remembers nothing about you here. It keeps a note only when you ask it to."];
   return view(`What ZARU remembers about you in ${serverName(client, guildId)}`, [...(note ? [note, ""] : []), ...lines], [
     shown.length ? [new StringSelectMenuBuilder().setCustomId(privacyId("one", guildId)).setPlaceholder("Forget one…").setOptions(shown.map((row) => ({ label: `#${row.id} ${oneLine(row.text, 80)}`.slice(0, 100), value: String(row.id) })))] : [],
@@ -205,7 +208,7 @@ export function resultView(client: KnoxClient, guildId: string, results: readonl
   const asked = results.some((one) => one.ok && one.box === "questions");
   return view(`Your data in ${serverName(client, guildId)}`, [
     ...done,
-    ...(asked ? ["-# An answer that is being written right now isn't included, and your limits for today stay as they are."] : []),
+    ...(asked ? ["-# An answer that is being written right now isn't included, and your limits for today stay as they are. A card that still waits for an OK keeps its words."] : []),
     "",
     "**What stays**",
     ...bullets(Object.values(STAYS).map(({ what, why }) => `${what}: ${why}`)),

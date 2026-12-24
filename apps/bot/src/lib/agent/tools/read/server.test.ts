@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { channelDailyMessages, quarantineConfig } from "@knox/db";
+import { aiPolicies, channelDailyMessages, quarantineConfig } from "@knox/db";
 import { audienceCovers } from "../../gate.js";
+import { resetReachForTests, setReach } from "../../reach.js";
 import { HOOK_TOKEN, SAID, callAs, createReadWorld, everything, refusalAs, today, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
@@ -58,6 +59,17 @@ describe("list_events", () => {
     expect(untrustedText(outcome)).toContain(SAID.vipEvent);
     expect(trustedText(outcome)).not.toContain(SAID.vipEvent);
     expect(outcome.summary).not.toContain("server_faq");
+  });
+
+  it("names no event, giveaway or post that stands in an AI-free channel, only that it is there", async () => {
+    setReach({ aiAllowed: async () => true, aiStaysOut: async () => true, hiddenAuthors: async () => new Set<string>() });
+    const member = await callAs(world, world.members.vip, "list_events", { include_past: false });
+    const staff = await callAs(world, world.members.mod, "list_events", { include_past: false });
+    resetReachForTests();
+    expect((member.data as Events).events.map((event) => event.id)).toEqual([world.events.open, world.events.vip]);
+    expect(everything(member)).not.toContain(SAID.vipEvent);
+    expect((staff.data as Events).scheduledPosts).toMatchObject([{ text: expect.stringContaining("stays out of") }]);
+    for (const text of [SAID.post, SAID.prize]) expect(everything(staff)).not.toContain(text);
   });
 
   it("points to the server's own knowledge when Discord has no event", async () => {
@@ -205,6 +217,12 @@ describe("staff_list", () => {
     expect(outcome.sensitive).toBe(false);
     expect(everything(outcome)).not.toContain(world.channels.staff.id);
     expect((await callAs(world, world.members.mod, "staff_list", {})).data).toMatchObject({ humanRoute: { modmailChannelId: world.channels.staff.id } });
+  });
+
+  it("shows a co-owner of the AI with the rank people know them by", async () => {
+    world.db.rows.set(aiPolicies, [{ guildId: world.guild.id, policy: { coOwnerIds: [world.members.mod.id] }, version: 1, ownerId: world.guild.ownerId, ownerTold: null, updatedBy: "1", updatedAt: new Date() }]);
+    const { staff } = (await callAs(world, world.members.member, "staff_list", {})).data as Staff;
+    expect(staff.filter((group) => group.people.some((row) => row.who === `<@${world.members.mod.id}>`)).map((group) => group.rank)).toEqual(["mod"]);
   });
 
   it("falls back on Discord's powers when no role is mapped, and says when nothing is set up", async () => {

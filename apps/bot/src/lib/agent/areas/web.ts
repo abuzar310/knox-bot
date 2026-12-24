@@ -34,9 +34,12 @@ export const web: AgentArea = {
       return count ? [`AI page on the dashboard: opened ${count === 1 ? "once" : `${count} times`} in the last day`] : [];
     },
     async forget(tx, guildId, userId) {
-      const [{ aiWebRequests }, { and, eq }] = await Promise.all([import("@knox/db"), import("drizzle-orm")]);
-      const rows = await tx.delete(aiWebRequests).where(and(eq(aiWebRequests.guildId, guildId), eq(aiWebRequests.userId, userId))).returning({ id: aiWebRequests.id });
-      return { ai_web_requests: rows.length };
+      const [{ aiWebRequests }, { and, eq, isNotNull, lt, sql }] = await Promise.all([import("@knox/db"), import("drizzle-orm")]);
+      const theirs = and(eq(aiWebRequests.guildId, guildId), eq(aiWebRequests.userId, userId));
+      const rows = await tx.delete(aiWebRequests).where(and(theirs, lt(aiWebRequests.createdAt, sql`now() - interval '5 minutes'`))).returning({ id: aiWebRequests.id });
+      // the last minutes count toward the limits (addWebRequest), so those rows only lose what is in them
+      const emptied = await tx.update(aiWebRequests).set({ payload: {}, result: null }).where(and(theirs, isNotNull(aiWebRequests.finishedAt))).returning({ id: aiWebRequests.id });
+      return { ai_web_requests: rows.length + emptied.length };
     },
   },
 };

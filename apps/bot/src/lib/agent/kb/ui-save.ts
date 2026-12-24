@@ -103,7 +103,7 @@ async function fill(press: Opener, from: FormOf): Promise<Filled | null> {
 /** the form is the first answer to a press or a command; when the database is slow it opens empty, and everything is checked when it comes back */
 export async function openSave(press: Opener, client: KnoxClient, from: FormOf): Promise<void> {
   const refuse = (content: string) => press.reply({ content, flags: MessageFlags.Ephemeral });
-  if (!mayManage(client, press.member)) return void (await refuse(ADMINS_ONLY));
+  if (!(await mayManage(client, press.member))) return void (await refuse(ADMINS_ONLY));
   if (!kbRuntime()) return void (await refuse(KB_OFF));
   const filled = await soon(fill(press, from), FILL_MS).catch((err: unknown) => {
     logger.warn({ err, guildId: press.guildId }, "a save form opens empty: what it should hold could not be read in time");
@@ -149,7 +149,7 @@ export async function sendSave(press: ModalSubmitInteraction<"cached">, client: 
   const sent = sentIn(press);
   const typed = [sent.question, sent.answer].filter(Boolean).join("\n\n");
   const refuse = (line: string): Promise<void> => withTyped(press, line, typed);
-  if (!mayManage(client, press.member)) return refuse(ADMINS_ONLY);
+  if (!(await mayManage(client, press.member))) return refuse(ADMINS_ONLY);
   const kb = kbRuntime();
   if (!kb) return refuse(KB_OFF);
   const end = sent.until ? endOf(sent.until) : null;

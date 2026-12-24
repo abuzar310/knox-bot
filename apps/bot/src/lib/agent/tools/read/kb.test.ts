@@ -312,5 +312,10 @@ describe("knowledge_list", () => {
     expect(trustedText(outcome)).not.toMatch(/giveaway|accounts/);
     expect(outcome.sensitive).toBe(true);
     expect((await list({ what: "unanswered", search: "accounts" })).summary).toMatch(/^1 question of/);
+    // one that is AI-free by now
+    setReach({ aiAllowed: async () => true, aiStaysOut: async (channel) => channel.id === world.channels.general.id, hiddenAuthors: async () => new Set<string>() });
+    const free = await list({ what: "unanswered" });
+    expect(free.summary).toBe("No open questions. 1 more is from channels you can't open. 3 more are from channels ZARU's AI stays out of.");
+    expect(everything(free)).not.toMatch(/giveaway|accounts/);
   });
 });

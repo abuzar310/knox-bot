@@ -20,11 +20,15 @@ import { describeRule, type ScheduleRule } from "../../../schedule.js";
 import { dayKeyAgo, statsSummary } from "../../../stats.js";
 import { fetchAllMembers } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
-import { agentRankOf, contextConfig, missingPermsLine, requireNotTimedOut } from "../../gate.js";
+import { contextConfig, missingPermsLine, requireNotTimedOut } from "../../gate.js";
+import { resolveKnoxRank } from "../../../../permissions/resolve.js";
+import type { PermissionRoleRow } from "../../../../types.js";
+import { aiStaysOut } from "../../reach.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import type { AnyAgentTool, JsonObject, PermissionKey, ToolContext, ToolOutcome, UntrustedText } from "../../types.js";
 import {
   BOTH_MODES,
+  NOT_READ_THERE,
   NameLines,
   Places,
   blocksOf,
@@ -226,11 +230,13 @@ const listEvents = readTool<{ include_past: boolean }>({
       if (event.channelId && !channel) continue;
       if (channel) places.add(channel);
       if (event.creatorId) people.add(event.creatorId);
-      texts.push(`event ${event.id}: ${flat(event.name, 100)}${event.description ? ` - ${flat(event.description, 300)}` : ""}${event.entityMetadata?.location ? ` (place: ${flat(event.entityMetadata.location, 100)})` : ""}`);
+      const free = !!channel && (await aiStaysOut(channel));
+      if (!free) texts.push(`event ${event.id}: ${flat(event.name, 100)}${event.description ? ` - ${flat(event.description, 300)}` : ""}${event.entityMetadata?.location ? ` (place: ${flat(event.entityMetadata.location, 100)})` : ""}`);
       events.push(
         lean({
           id: event.id,
           status: EVENT_STATUS[event.status],
+          text: free ? NOT_READ_THERE : undefined,
           starts: event.scheduledStartTimestamp ? stamp(event.scheduledStartTimestamp) : undefined,
           startsIso: iso(event.scheduledStartTimestamp),
           ends: event.scheduledEndTimestamp ? stamp(event.scheduledEndTimestamp) : undefined,
@@ -252,11 +258,13 @@ const listEvents = readTool<{ include_past: boolean }>({
       const channel = await find(row.channelId);
       if (!channel) continue;
       places.add(channel);
-      texts.push(`giveaway ${row.id} prize: ${flat(row.prize, 200)}`);
+      const free = await aiStaysOut(channel);
+      if (!free) texts.push(`giveaway ${row.id} prize: ${flat(row.prize, 200)}`);
       people.add(row.hostId);
       gifted.push(
         lean({
           id: row.id,
+          text: free ? NOT_READ_THERE : undefined,
           over: row.ended || undefined,
           ends: stamp(row.endsAt),
           channel: { id: channel.id, ...nameField(lines, channel) },
@@ -281,8 +289,9 @@ const listEvents = readTool<{ include_past: boolean }>({
       const channel = await find(row.channelId);
       if (!channel) continue;
       places.add(channel);
-      texts.push(`scheduled post ${row.id}: ${flat(row.content, 300)}`);
-      planned.push(lean({ id: row.id, channel: { id: channel.id, ...nameField(lines, channel) }, repeats: describeRule(row as unknown as ScheduleRule), next: stamp(row.nextRunAt), by: `<@${row.createdBy}>` }));
+      const free = await aiStaysOut(channel);
+      if (!free) texts.push(`scheduled post ${row.id}: ${flat(row.content, 300)}`);
+      planned.push(lean({ id: row.id, text: free ? NOT_READ_THERE : undefined, channel: { id: channel.id, ...nameField(lines, channel) }, repeats: describeRule(row as unknown as ScheduleRule), next: stamp(row.nextRunAt), by: `<@${row.createdBy}>` }));
       people.add(row.createdBy);
     }
 
@@ -565,7 +574,8 @@ const staffList = readTool<Record<string, never>>({
     const byRank = new Map<KnoxRank, GuildMember[]>();
     for (const member of guild.members.cache.values()) {
       if (member.user.bot) continue;
-      const rank = agentRankOf(member, rows);
+      // the rank people know them by: a co-owner of the AI is no owner to a member who looks for help
+      const rank = resolveKnoxRank(member, rows as PermissionRoleRow[], { guessFromNames: false });
       if (!hasMinRank(rank, "mod")) continue;
       byRank.set(rank, [...(byRank.get(rank) ?? []), member]);
     }

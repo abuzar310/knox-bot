@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { aiPolicies, autoResponses, customTags, tickets } from "@knox/db";
+import { resetReachForTests, setReach } from "../../reach.js";
 import { SAID, callAs, createReadWorld, everything, refusalAs, trustedText, untrustedText, type ReadWorld } from "./testing/fixture.js";
 
 let world: ReadWorld;
 beforeEach(() => {
   world = createReadWorld();
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  resetReachForTests();
+  vi.unstubAllEnvs();
+});
 
 const settings = async (section: string, over: Parameters<typeof callAs>[4] = {}) => callAs(world, world.members.admin, "get_settings", { section }, over);
 
@@ -75,6 +79,14 @@ describe("get_settings", () => {
     expect(other.data).toMatchObject({ spendToday: null, thisServerToday: { usd: 0 } });
   });
 
+  it("section ai has dollar amounts for people with Manage Server only, as /ai usage does", async () => {
+    vi.stubEnv("AI_HOME_GUILDS", world.guild.id);
+    world.home.setPerms(world.roles.admin.id, ["ManageMessages"]);
+    const outcome = await settings("ai", { replyVisibility: "private" });
+    expect(outcome.data).toMatchObject({ cost: expect.stringContaining("Manage Server") });
+    expect(everything(outcome)).not.toMatch(/\$|usd/i);
+  });
+
   it("section ai has no dollar amount for an answer in a channel, and names /ai usage", async () => {
     vi.stubEnv("AI_HOME_GUILDS", world.guild.id);
     const outcome = await settings("ai");
@@ -126,6 +138,13 @@ describe("list_managed", () => {
     expect(untrustedText(outcome)).toContain(text);
     expect(trustedText(outcome)).not.toContain(text);
     expect(outcome.sensitive).toBeUndefined();
+  });
+
+  it.each([["scheduled_posts", SAID.post], ["stickies", SAID.sticky], ["open_tickets", SAID.ticketReason], ["giveaways", SAID.prize]])("%s: what stands in an AI-free channel is listed without its text", async (kind, text) => {
+    setReach({ aiAllowed: async () => true, aiStaysOut: async () => true, hiddenAuthors: async () => new Set<string>() });
+    const outcome = await managed(kind);
+    expect(items(outcome.data)).toMatchObject([{ text: expect.stringContaining("stays out of that channel") }]);
+    expect(everything(outcome)).not.toContain(text);
   });
 
   it("gives a mod nothing about an admins-only ticket, also when its channel is gone", async () => {

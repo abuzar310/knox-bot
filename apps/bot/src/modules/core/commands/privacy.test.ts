@@ -1,7 +1,7 @@
 // /privacy as people use it: in a server and in a DM, with the AI on and off, with old and made-up ids. The panels read and
 // delete on a real Postgres when TEST_DATABASE_URL names a server.
 import path from "node:path";
-import { aiMemberPrefs, aiMemories, aiPolicies, aiTurns, applyMigrations, createDb, guilds, reminders, type KnoxDb, type KnoxPool } from "@knox/db";
+import { aiMemberPrefs, aiMemories, aiPolicies, aiTurns, applyMigrations, createDb, guilds, modCases, reminders, type KnoxDb, type KnoxPool } from "@knox/db";
 import { ComponentType, type GuildMember } from "discord.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -161,6 +161,21 @@ describe.skipIf(!SERVER)("the panels, on Postgres", () => {
     expect((await use(w.members.member)).text).toContain("Nothing for an AI: none is set up.");
   });
 
+  it("says who may ask in mode staff, and promises no answers in an AI channel ZARU stays out of", async () => {
+    const chat = w.channels.general.id;
+    w.settings.features.aiChatChannelId = chat;
+    const set = async (policy: object) => {
+      await db.delete(aiPolicies);
+      await db.insert(aiPolicies).values({ guildId: w.guild.id, policy, version: 1, ownerId: w.guild.ownerId, updatedBy: w.guild.ownerId });
+      forgetGovernance(w.client, w.guild.id);
+      return (await use(w.members.member)).text;
+    };
+    expect(await set({})).toContain(`In <#${chat}> ZARU answers every message`);
+    const staff = await set({ mode: "staff" });
+    expect(staff).toContain("for its staff");
+    for (const text of [staff, await set({ aiFreeChannelIds: [chat] })]) expect(text).not.toContain("ZARU answers every message");
+  });
+
   it("names a part that can't be read, and shows the rest", async () => {
     Object.assign(hands, { personal: { lines: async () => Promise.reject(new Error("no")), forget: async () => ({}) } });
     const { text } = await use(w.members.member);
@@ -233,6 +248,9 @@ describe.skipIf(!SERVER)("the panels, on Postgres", () => {
     expect(only.text).toContain(w.guild.name);
     expect(only.text).toContain("1 note");
     expect(only.ids).toEqual([privacyId("notes", w.guild.id), privacyId("delete", w.guild.id)]);
+    // also where they only stand as the one who did something
+    await db.insert(modCases).values({ guildId: w.away.guild.id, caseNumber: 1, type: "warn", targetId: vip.id, moderatorId: w.members.mod.id, reason: "x" } as typeof modCases.$inferInsert);
+    expect((await use(w.members.mod, { dm: true })).text).toContain(w.away.guild.name);
     await db.insert(guilds).values({ id: "323456789012345678", name: "Gone", ownerId: "unknown" });
     await note(member, "likes rain", "323456789012345678");
     const menu = await use(member, { dm: true });

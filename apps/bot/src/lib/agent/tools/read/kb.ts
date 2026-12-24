@@ -511,18 +511,21 @@ async function listGaps({ search, page }: ListInput, ctx: ToolContext): Promise<
   const asked = (await requireKb().store.questions.since(ctx.guild.id, GAP_DAYS)).filter((one) => one.guildId === ctx.guild.id && one.outcome === "unanswered" && one.closedByEntry === null);
   const place = placeFinder(ctx);
   const open: typeof asked = [];
+  let free = 0;
   for (const one of asked) {
     const channel = await place(one.channelId);
-    if (channel && (await mayRead(ctx, channel))) open.push(one);
+    if (!channel || !(await mayRead(ctx, channel))) continue;
+    if (await aiStaysOut(channel)) free++;
+    else open.push(one);
   }
   const groups = groupQuestions(open).filter((group) => !wanted.length || group.some((one) => fold(`${one.gist} ${one.question ?? ""}`).some((word) => wanted.includes(word))));
   const rows = groups.slice((page - 1) * PER_PAGE, page * PER_PAGE);
   const link = (channelId: string, messageId: string | null): string | undefined => (messageId ? linkTo(ctx.guild.id, channelId, messageId) : undefined);
   const untrusted: UntrustedText[] = blocksOf("other", rows.map((group) => `question ${group[0]!.id}: ${flat(group[0]!.question ?? group[0]!.gist, 300)}${group[0]!.gist && group[0]!.question ? ` (${flat(group[0]!.gist, 120)})` : ""}`));
-  const hidden = asked.length - open.length;
+  const hidden = asked.length - open.length - free;
   return {
     ...found({
-      summary: `${groups.length ? `${count(groups.length, "question")} of the last ${GAP_DAYS} days that nothing answered, the most asked first, page ${page} of ${Math.ceil(groups.length / PER_PAGE)}.` : "No open questions."}${hidden ? ` ${hidden} more ${hidden === 1 ? "is" : "are"} from channels you can't open.` : ""}`,
+      summary: `${groups.length ? `${count(groups.length, "question")} of the last ${GAP_DAYS} days that nothing answered, the most asked first, page ${page} of ${Math.ceil(groups.length / PER_PAGE)}.` : "No open questions."}${hidden ? ` ${hidden} more ${hidden === 1 ? "is" : "are"} from channels you can't open.` : ""}${free ? ` ${free} more ${free === 1 ? "is" : "are"} from channels ZARU's AI stays out of.` : ""}`,
       data: {
         questions: rows.map((group) => {
           const [latest] = group;
@@ -532,7 +535,7 @@ async function listGaps({ search, page }: ListInput, ctx: ToolContext): Promise<
       },
       untrusted,
     }),
-    sensitive: rows.length > 0 || hidden > 0,
+    sensitive: rows.length > 0 || hidden > 0 || free > 0,
   };
 }
 

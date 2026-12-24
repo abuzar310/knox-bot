@@ -1,6 +1,6 @@
 // What the AI cost, added up per UTC day, server, job and model (docs/ai-brain/wave2/design-wave2.md §7.6). It only
-// counts: nothing stops because of these numbers but a server's own daily limit, and nobody is named in them.
-import { and, eq, gt, ne, sql } from "drizzle-orm";
+// counts: nothing stops because of these numbers, and nobody is named in them.
+import { and, eq, gt, lte, ne, sql } from "drizzle-orm";
 import type { KnoxDb } from "./client.js";
 import { aiUsage } from "./schema.js";
 
@@ -46,12 +46,12 @@ export type AiUsageSummary = { today: AiUsageDays; days7: AiUsageDays; days30: A
 
 const dayBefore = (day: string, days: number): string => new Date(Date.parse(`${day}T00:00:00Z`) - days * 86_400_000).toISOString().slice(0, 10);
 
-/** one server's sums; `today` is the bot's day, as the rows have it */
+/** one server's sums; `today` is the bot's day, as the rows have it. A row of a later day was written with a wrong clock */
 export async function aiUsageSummary(db: KnoxDb, guildId: string, today: string): Promise<AiUsageSummary> {
   const rows = await db
     .select({ day: aiUsage.day, job: aiUsage.job, usd: sql<number>`sum(${aiUsage.costUsd})::float8`, calls: sql<number>`sum(${aiUsage.calls})::int`, webSearches: sql<number>`sum(${aiUsage.webSearches})::int` })
     .from(aiUsage)
-    .where(and(eq(aiUsage.guildId, guildId), gt(aiUsage.day, dayBefore(today, 30))))
+    .where(and(eq(aiUsage.guildId, guildId), gt(aiUsage.day, dayBefore(today, 30)), lte(aiUsage.day, today)))
     .groupBy(aiUsage.day, aiUsage.job);
   const since = (days: number): AiUsageDays => {
     const from = dayBefore(today, days);

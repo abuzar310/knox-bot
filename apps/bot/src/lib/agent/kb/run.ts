@@ -9,6 +9,7 @@ import { knoxEmbed } from "../../../interactions/embed.js";
 import { isConfigUnknown, overrideDecision } from "../../../permissions/resolve.js";
 import { runToolFor, type FormResult } from "../form-run.js";
 import { agentRankOf } from "../gate.js";
+import { loadGovernance } from "../governance/policy-cache.js";
 import { AI_BUTTON_PREFIX } from "../resolve.js";
 import { cut } from "../sanitize.js";
 import type { JsonValue } from "../types.js";
@@ -22,7 +23,9 @@ export const ADMINS_ONLY = "Only admins with **Manage Server** can do this.";
 export const GONE = "This is gone.";
 
 /** may change the knowledge base, as things are now. Only for what is shown: the tool checks everything again when it runs */
-export function mayManage(client: KnoxClient, member: GuildMember): boolean {
+export async function mayManage(client: KnoxClient, member: GuildMember): Promise<boolean> {
+  // agentRankOf asks who is a co-owner; a press has to be answered within 3 seconds
+  await loadGovernance(client, member.guild.id, 1_000);
   const config = client.guildConfig.peek(member.guild.id);
   if (!config || isConfigUnknown(config.permissionRows) || isConfigUnknown(config.overrides)) return false;
   if (member.id === member.guild.ownerId) return true;

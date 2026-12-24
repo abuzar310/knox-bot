@@ -295,6 +295,11 @@ export async function runAgentTurn(asked: AgentTurnInput): Promise<"handled" | "
       return "handled";
     }
   }
+  // what it was to stop ended meanwhile: with the settings unread it is no question either
+  if (stops && !governance) {
+    if (owesAWord) await refuse(STOPPED);
+    return "handled";
+  }
   if (who.closed) {
     if (owesAWord) await refuse(who.closed.line);
     else if (NAMED.has(entry)) await sayClosed(message!, who.closed, say);

@@ -28,16 +28,22 @@ export function startAiMoney(): void {
   setClaudeUsage(note);
 }
 
-/** false: the database didn't take them, and they wait for the next time. One that took them and lost its answer counts them twice, which is rare */
+/**
+ * false: the database hasn't taken them (yet). They wait for the next time only when it refused them: a statement that is
+ * just slow still arrives. One that arrived and lost its answer counts twice, which is rare
+ */
 async function write(db: KnoxDb): Promise<boolean> {
   if (!sums.size) return true;
   const mine = sums;
   sums = new Map();
+  const sent = addAiUsage(db, [...mine.values()]).catch((err: unknown) => {
+    for (const sum of mine.values()) add(sum);
+    throw err;
+  });
   try {
-    await soon(addAiUsage(db, [...mine.values()]), WRITE_MS);
+    await soon(sent, WRITE_MS);
     return true;
   } catch (err) {
-    for (const sum of mine.values()) add(sum);
     if (Math.abs(Date.now() - warnedAt) >= WARN_MS) {
       warnedAt = Date.now();
       logger.warn({ err, waiting: sums.size }, "what the AI cost could not be stored: the sums wait in memory");

@@ -109,7 +109,7 @@ const noteFor = (which: "memory" | "readable", on: boolean): string =>
   which === "memory"
     ? on
       ? "Saved: ZARU remembers what you ask it to, and uses it for you."
-      : "Saved: ZARU keeps nothing new about you and uses no old note. The notes themselves stay until you delete them: **What it remembers** → **Forget all**."
+      : "Saved: ZARU keeps nothing new about you and uses no old note unless you ask for the list. The notes themselves stay until you delete them: **What it remembers** → **Forget all**."
     : on
       ? "Saved: other people's answers may use your messages again."
       : "Saved: your messages are left out of what ZARU reads for other people's answers.";

@@ -4,7 +4,7 @@
 import { Events, MessageReferenceType, MessageType, type Message } from "discord.js";
 import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
-import { agentReady, isQuestion, isThanks, knownAnswer, startAgentTurn, thumbsUp, type KnownAnswer } from "../../../lib/agent/entry.js";
+import { agentReady, hasRunningTurn, isQuestion, isStop, isThanks, knownAnswer, startAgentTurn, thumbsUp, type KnownAnswer } from "../../../lib/agent/entry.js";
 import { agentRuntime } from "../../../lib/agent/runtime.js";
 import type { PlanRecord } from "../../../lib/agent/types.js";
 import { DEFAULT_PREFIX } from "../../../lib/prefix.js";
@@ -107,6 +107,10 @@ export const agentContinueEvent: KnoxBoundEvent = {
 
     const onlyTheButton = () => message.reply({ content: ONLY_THE_BUTTON, allowedMentions: { parse: [], repliedUser: false } }).catch(() => undefined);
 
+    // a reply without ZARU's name gets no answer where an admin said so (/ai channels), or while nobody knows
+    // "stop" to a turn that runs is heard everywhere
+    const staysUnanswered = async (): Promise<boolean> => !(isStop(words) && hasRunningTurn(guild.id, message.author.id)) && !!repliedId && !mentioned && !/\bzaru\b/i.test(words) && repliesRest(message as Message<true>, client);
+
     const replied = repliedId ? (channel.messages.cache.get(repliedId) ?? (await channel.messages.fetch(repliedId).catch(() => null))) : null;
     const planId = planOn(replied);
     let card = planId !== null;
@@ -117,13 +121,13 @@ export const agentContinueEvent: KnoxBoundEvent = {
       else if (plan?.requesterId === message.author.id) {
         if (saysYes(words)) return void (await onlyTheButton());
         if (sticker || onlyGif(words)) return void (await thumbsUp(message));
-        const { replyToCard } = await import("../../../lib/agent/ui/plan-edit.js");
+        const { cancelsCard, replyToCard } = await import("../../../lib/agent/ui/plan-edit.js");
+        if (!cancelsCard(words) && (await staysUnanswered())) return;
         if (await replyToCard({ client, store: agentRuntime()!.store, plan, card: replied, message: message as Message<true>, words })) return;
       }
     }
 
-    // a reply without ZARU's name gets no answer where an admin said so (/ai channels), or while nobody knows
-    if (repliedId && !mentioned && !/\bzaru\b/i.test(words) && (await repliesRest(message as Message<true>, client))) return;
+    if (await staysUnanswered()) return;
 
     const answer = repliedId ? await answerIn(guild.id, repliedId).catch((err: unknown) => void logger.warn({ err, guildId: guild.id }, "could not look up which answer a reply belongs to")) : null;
     if (answer) {

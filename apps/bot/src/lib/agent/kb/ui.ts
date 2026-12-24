@@ -42,7 +42,7 @@ async function pressVerdict(press: ButtonInteraction<"cached">, client: KnoxClie
 }
 
 async function pressShow(press: ButtonInteraction<"cached">, client: KnoxClient): Promise<void> {
-  if (!mayManage(client, press.member)) return void (await press.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
+  if (!(await mayManage(client, press.member))) return void (await press.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
   await press.deferReply({ flags: MessageFlags.Ephemeral });
   await press.editReply(kbRuntime() ? await reportFor(press.guild, press.member) : GONE);
 }

@@ -10,7 +10,7 @@ import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { contextFor, createWorld, discordError, fakeTool, type World } from "../testing/fakes.js";
 import { mayActFor } from "../ui/undo-runner.js";
 import { handleAgentPress } from "../ui/buttons.js";
-import { openChannels, openTrust } from "./panel.js";
+import { openChannels, openTrust as openTrustPanel, statusText } from "./panel.js";
 import { forgetGovernance, loadGovernance } from "./policy-cache.js";
 
 let w: World;
@@ -43,13 +43,23 @@ const stored = (policy: object, over: object = {}): void => {
 };
 const now = async () => (await loadGovernance(w.client, w.guild.id))!;
 /** presses it as the router does; what the panel says then */
-async function press(member: GuildMember, id: string, values?: string[]): Promise<string> {
+async function press(member: GuildMember, word: string, values?: string[]): Promise<string> {
+  // the panel of /ai trust that was shown last, when the id names none
+  const id = word.includes(":") ? word : `${word}:${token}`;
   const spec = { member, customId: `knox:ai:pol:${id}`, channel: w.channels.general };
   const pressed = values ? w.discord.pickFromMenu({ ...spec, values }) : w.discord.pressButton(spec);
   await handleAgentPress(pressed.interaction, w.client);
   const edits = w.rest.calls.filter((call) => call.method === "PATCH" && call.route.includes("/webhooks/"));
+  noteToken(edits.at(-1)?.body);
   return String(edits.at(-1)?.body?.content);
 }
+let token = "0";
+const noteToken = (panel: unknown): void => void (token = /knox:ai:pol:save:(\w+)/.exec(JSON.stringify(panel ?? null))?.[1] ?? token);
+const openTrust: typeof openTrustPanel = async (...args) => {
+  const panel = await openTrustPanel(...args);
+  noteToken(panel);
+  return panel;
+};
 const defaults = (panel: Awaited<ReturnType<typeof openChannels>>): string[][] => panel.components.map((row) => ((row.components[0]!.toJSON() as { default_values?: Array<{ id: string }> }).default_values ?? []).map((one) => one.id));
 
 describe("/ai channels", () => {
@@ -161,6 +171,30 @@ describe("/ai trust", () => {
     expect((await now()).version).toBe(7);
   });
 
+  it("the older of two open panels saves nothing of the newer one's picks", async () => {
+    const { owner, mod, admin } = w.members;
+    await openTrust(w.client, w.guild, owner.id);
+    const older = token;
+    await press(owner, "co", [mod.id]);
+    await openTrust(w.client, w.guild, owner.id);
+    await press(owner, "co", [admin.id]);
+    expect(await press(owner, `save:${older}`)).toMatch(/opened this panel again somewhere else/);
+    expect((await now()).version).toBe(0);
+  });
+
+  it("drops nobody because Discord didn't answer, and leaves out who really left", async () => {
+    const { owner, mod } = w.members;
+    stored({ coOwnerIds: [mod.id] });
+    await openTrust(w.client, w.guild, owner.id);
+    w.guild.members.cache.delete(mod.id);
+    w.rest.fail("GET", new RegExp(`/members/${mod.id}$`), 0);
+    expect(await save()).toMatch(/couldn't check that with Discord/);
+    expect(await now()).toMatchObject({ version: 1, policy: { coOwnerIds: [mod.id] } });
+    w.rest.fail("GET", new RegExp(`/members/${mod.id}$`), 10007);
+    expect(await save()).toContain("isn't on this server");
+    expect((await now()).policy.coOwnerIds).toEqual([]);
+  });
+
   it("needs the AI to run, because its buttons do", async () => {
     clearAgentRuntimeForTests();
     expect(await openTrust(w.client, w.guild, w.members.owner.id)).toMatchObject({ content: expect.stringContaining("isn't running"), components: [] });
@@ -209,6 +243,25 @@ describe("what a co-owner is", () => {
     expect(() => requireGrantable(ctx, w.roles.vip, w.members.member)).toThrow(/\/ai trust/);
   });
 
+  it("roles that the host's line trusts are the owner's to give too, while nothing was saved", async () => {
+    vi.stubEnv("AI_MFA_TRUSTED_ROLE_IDS", w.roles.vip.id);
+    const give = async () => requireGrantable(await contextFor(w, w.members.admin), w.roles.vip, w.members.member);
+    await expect(give()).rejects.toThrow(/2FA/);
+    stored({ mfaTrustedRoleIds: [] });
+    await expect(give()).resolves.toBeUndefined();
+  });
+
+  it("an Undo goes by the host's line while nobody can read the settings; anything new is refused", async () => {
+    vi.stubEnv("AI_MFA_TRUSTED_ROLE_IDS", w.roles.mod.id);
+    vi.spyOn(logger, "error").mockImplementation(() => undefined);
+    const tool = fakeTool({ name: "x", risk: "low", minRank: "mod", askerPerms: ["BanMembers"] });
+    const ctx = await contextFor(w, w.members.mod);
+    stored({ mode: "from the future" });
+    const later = await contextFor(w, w.members.mod);
+    expect(() => gateTool(tool, later, [])).toThrow();
+    expect(() => gateTool(tool, { ...later, undoOf: 1 } as typeof ctx, [])).not.toThrow();
+  });
+
   it("may take back what an admin asked for, not once their staff role or the owner is gone", async () => {
     const may = () => mayActFor(w.guild, w.client, w.members.mod.id, w.members.admin.id);
     expect(await may()).toBe(false);
@@ -219,5 +272,48 @@ describe("what a co-owner is", () => {
     stored({ coOwnerIds: [w.members.mod.id] });
     w.home.setRoles(w.members.mod.id, [w.roles.member.id]);
     expect(await may()).toBe(false);
+  });
+});
+
+describe("/ai status", () => {
+  const status = (member: GuildMember, short = false) => statusText(w.client, w.guild, member, short);
+
+  it("typed in a channel it names only channels that everybody can open", async () => {
+    stored({ aiFreeChannelIds: [w.channels.general.id, w.channels.staff.id] });
+    const typed = await status(w.members.admin, true);
+    expect(typed).toContain(w.channels.general.id);
+    expect(typed).not.toContain(w.channels.staff.id);
+  });
+
+  it("names who and what is trusted without effect, and nobody Discord can't look up", async () => {
+    const { mod, member, vip } = w.members;
+    stored({ coOwnerIds: [mod.id, member.id, vip.id], mfaTrustedRoleIds: [w.roles.mod.id, "123456789012345678"] });
+    w.guild.members.cache.delete(vip.id);
+    w.rest.fail("GET", new RegExp(`/members/${vip.id}$`), 0);
+    const said = await status(w.members.admin);
+    expect(said).toContain("⚠️ 1 2FA-trusted role on the list of `/ai trust` is gone.");
+    expect(said).toContain(`Co-owner <@${member.id}> counts for nothing until`);
+    for (const { id } of [mod, vip]) expect(said).not.toContain(`Co-owner <@${id}>`);
+  });
+
+  it("says until when the server's own limit rests it, without an amount, and asks nothing where there is none", async () => {
+    const spent = vi.spyOn(w.store.turns, "guildToday").mockResolvedValue({ costUsd: 0.2, webSearches: 0 });
+    vi.stubEnv("AI_HOME_GUILDS", w.guild.id);
+    expect(await status(w.members.admin)).not.toContain("limit for today");
+    expect(spent).not.toHaveBeenCalled();
+    vi.stubEnv("AI_HOME_GUILDS", w.away.guild.id);
+    vi.stubEnv("AI_AGENT_GUILDS", w.guild.id);
+    vi.stubEnv("AI_GUILD_DAILY_USD", "0.25");
+    // answers rest a little before staff work does
+    let said = await status(w.members.admin);
+    expect(said).toMatch(/Members get no answers until <t:\d+:t>: this server's AI limit for today is used up\./);
+    expect(said).not.toContain("Staff work rests");
+    expect(await status(w.members.member)).toMatch(/^ZARU's AI rests until <t:\d+:t>: this server's AI limit/);
+    spent.mockResolvedValue({ costUsd: 0.3, webSearches: 0 });
+    said = await status(w.members.admin);
+    expect(said).toContain("Staff work rests until");
+    expect(said).not.toMatch(/\$|0\.\d/);
+    spent.mockRejectedValue(new Error("down"));
+    expect(await status(w.members.admin)).not.toContain("limit for today");
   });
 });

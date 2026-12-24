@@ -73,7 +73,7 @@ const settle = (press: ButtonInteraction<"cached">, what: string): Promise<unkno
 
 /** [Keep 30 days] [Keep for good]: an ordinary change by whoever pressed, with Undo */
 export async function pressKeep(press: ButtonInteraction<"cached">, client: KnoxClient, id: number, days: number): Promise<void> {
-  if (!mayManage(client, press.member)) return void (await press.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
+  if (!(await mayManage(client, press.member))) return void (await press.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
   await press.deferReply({ flags: MessageFlags.Ephemeral });
   const entry = await kbRuntime()?.store.get(press.guildId, id);
   if (!entry) return void (await press.editReply(GONE));
@@ -88,7 +88,7 @@ export async function pressKeep(press: ButtonInteraction<"cached">, client: Knox
 }
 
 export async function pressEnd(press: ButtonInteraction<"cached">, client: KnoxClient): Promise<void> {
-  if (!mayManage(client, press.member)) return void (await press.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
+  if (!(await mayManage(client, press.member))) return void (await press.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
   await press.deferUpdate();
   await settle(press, "It ends");
 }
@@ -126,7 +126,7 @@ export async function askToStart(client: KnoxClient): Promise<void> {
 
 /** [Start answering] and [Keep watching]: the same checks as /kb channel */
 export async function pressStart(press: ButtonInteraction<"cached">, client: KnoxClient, channelId: string, start: boolean): Promise<void> {
-  if (!mayManage(client, press.member)) return void (await press.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
+  if (!(await mayManage(client, press.member))) return void (await press.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
   await press.deferReply({ flags: MessageFlags.Ephemeral });
   const say = (content: string) => press.editReply({ content, allowedMentions: NO_PINGS });
   const channel = press.guild.channels.cache.get(channelId);

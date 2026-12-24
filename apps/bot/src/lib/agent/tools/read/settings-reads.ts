@@ -20,13 +20,15 @@ import { hasMinRank } from "@knox/shared";
 import { zaruSummary } from "../../../assistant/settings-map.js";
 import { claudeSpendToday } from "../../../claude.js";
 import { describeRule, type ScheduleRule } from "../../../schedule.js";
-import { agentCaps, agentFlag, guildAiPolicy, showsHostSpend } from "../../flags.js";
+import { agentCaps, agentFlag, guildAiPolicy, ownsPolicy, showsHostSpend } from "../../flags.js";
 import { commandFamily, contextConfig } from "../../gate.js";
 import { policyFor } from "../../governance/policy-cache.js";
+import { aiStaysOut } from "../../reach.js";
 import { lowerEnum, p, readTool, toolSchema } from "../../registry.js";
 import { quoted } from "../../sanitize.js";
 import type { AnyAgentTool, JsonObject, JsonValue, ToolContext, UntrustedText } from "../../types.js";
 import {
+  NOT_READ_THERE,
   NameLines,
   Places,
   SNOWFLAKE,
@@ -191,6 +193,8 @@ const byJobOf = (jobs: object): JsonObject => Object.fromEntries(Object.entries(
 /** what the AI cost here, as in /ai usage. Dollars stand in no channel, so only an answer the asker reads alone has them; the whole bot's bill is only the host's own server's business */
 async function aiCost(ctx: ToolContext): Promise<{ data: JsonObject; line: string }> {
   if (ctx.replyVisibility !== "private") return { data: { cost: "not shown in a channel: /ai usage shows it to an admin alone" }, line: "" };
+  // as /ai usage has it
+  if (!(ctx.member.id === ctx.guild.ownerId || ownsPolicy(ctx.guild, ctx.member.id) || ctx.member.permissions.has("ManageGuild"))) return { data: { cost: "shown to people with Manage Server only" }, line: "" };
   const spend = showsHostSpend(ctx.guild) ? claudeSpendToday() : null;
   const today = await optional(ctx, "today's AI use", ctx.store.turns.guildToday(ctx.guild.id), null);
   const used = await optional(ctx, "the AI use of this month", import("../../../../modules/admin/lib/ai-money-panel.js").then(({ usageOf }) => usageOf(ctx.client, ctx.guild.id)), null);
@@ -440,8 +444,9 @@ const listManaged = readTool<{ kind: Managed }>({
       total++;
       if (rows.length >= MAX_ROWS) continue;
       if (channel) places.add(channel);
-      rows.push({ ...item.row, ...(item.channelId ? { channel: channel ? { id: channel.id, ...nameField(names, channel) } : { gone: true } } : {}) });
-      if (item.text) texts.push(item.text);
+      const free = !!item.text && !!channel && (await aiStaysOut(channel));
+      rows.push({ ...item.row, ...(free ? { text: NOT_READ_THERE } : {}), ...(item.channelId ? { channel: channel ? { id: channel.id, ...nameField(names, channel) } : { gone: true } } : {}) });
+      if (item.text && !free) texts.push(item.text);
       for (const id of item.people ?? []) people.add(id);
     }
     const [one, many] = MANAGED_WORDS[input.kind];

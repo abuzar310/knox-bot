@@ -70,7 +70,7 @@ export function whoAsks(client: KnoxClient, member: GuildMember, channelId: stri
  * Why the server's own settings (/ai) keep the chat and planner from before quiet here; null when they may answer. Those
  * two answer while the AI isn't ready, or for the half that AI_AGENT leaves to them. With AI_AGENT=off nothing is read
  */
-export async function whyClosed(guild: Guild, use: AiUse, channel: GuildBasedChannel): Promise<string | null> {
+export async function whyClosed(guild: Guild, use: AiUse, channel: GuildBasedChannel | null): Promise<string | null> {
   if (await (await import("./reach.js")).aiAllowed(guild, use, channel)) return null;
   return (await (await import("./governance/allowed.js")).whyNot(guild, use, channel)) ?? SETTINGS_LOADING_REASON;
 }

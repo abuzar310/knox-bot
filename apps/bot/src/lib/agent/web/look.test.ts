@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GuildMember } from "discord.js";
 import { PRIVATE_TEXT_TOOLS, lookAnswerSchema, type LookRequest } from "@knox/config";
 import type { LedgerRow, TurnFacts, WebPlan } from "@knox/db";
+import { aiPolicies } from "@knox/db";
 import { callAs, createReadWorld, type ReadWorld } from "../tools/read/testing/fixture.js";
 import type { ActionRow } from "../types.js";
 import { webAccess } from "./access.js";
@@ -196,6 +197,16 @@ describe("cards, pauses and the state of the AI", () => {
     const answer = await see(world.members.admin);
     expect(answer.holds).toEqual([{ userId: world.members.mod.id, reason: "11 bans in a minute", since: "1970-01-01T00:00:00.000Z" }]);
     expect(answer.names[world.members.mod.id]).toMatchObject({ kind: "person" });
+  });
+
+  it.each([
+    ["on", { mode: "on", actions: true }],
+    ["answers", { mode: "answers", actions: false }],
+    ["staff", { mode: "staff", actions: true }],
+    ["off", { mode: "off", actions: false }],
+  ])("goes by the server's own mode: %s", async (mode, ai) => {
+    world.db.rows.set(aiPolicies, [{ guildId: world.guild.id, policy: { mode }, version: 1, ownerId: world.guild.ownerId, ownerTold: null, updatedBy: "1", updatedAt: new Date() }]);
+    expect((await see(world.members.admin)).ai).toEqual(ai);
   });
 
   it.each([

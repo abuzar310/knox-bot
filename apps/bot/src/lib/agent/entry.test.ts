@@ -25,6 +25,7 @@ import { assistantEvent } from "../../modules/admin/events/assistant.js";
 import { aiChatEvent } from "../../modules/community/events/ai-chat.js";
 import { SETTINGS_LOADING_REASON, markConfigUnknown } from "../../permissions/resolve.js";
 import type { KnoxCommand } from "../../types.js";
+import { runPending } from "../assistant/run.js";
 import { NO_MOD_POWER } from "../assistant/discord-perm.js";
 import { catchUpRecentPrefix, handlePrefixMessage } from "../prefix-message.js";
 import { routeZaruSentence, sentenceForAi } from "../prefix-zaru.js";
@@ -357,6 +358,31 @@ describe("the server's own settings", () => {
     });
   }
 
+  it("the AI channel goes by the mode too: staff keep an answer when members get none", async () => {
+    vi.stubEnv("AI_BURST_MS", "0");
+    w.settings.features.aiChatChannelId = w.channels.general.id;
+    w.settings.moduleFlags.community = true;
+    const who = async (member: GuildMember) => {
+      answers(says("Hi."));
+      claude.ask.mockClear();
+      await done(Promise.resolve(aiChatEvent.execute((await write(member, "what changed here this week")) as never)));
+      await vi.advanceTimersByTimeAsync(10_000);
+      return answeredBy();
+    };
+    for (const [flag, mode, member, staff] of [
+      ["on", "on", "answer", "answer"],
+      ["on", "staff", nobody, "answer"],
+      ["on", "off", nobody, nobody],
+      ["staff", "on", "before: chat", "before: chat"],
+      ["staff", "staff", nobody, "before: chat"],
+      ["staff", "off", nobody, nobody],
+    ] as const) {
+      vi.stubEnv("AI_AGENT", flag);
+      await set({ mode });
+      expect([flag, mode, await who(w.members.member), await who(w.members.mod)]).toEqual([flag, mode, member, staff]);
+    }
+  });
+
   it("off: a slash command hears it alone, a channel once an hour, and a reply, the AI channel and what was missed not at all", async () => {
     await set({ mode: "off" });
     const command = slash(w.members.member);
@@ -371,6 +397,19 @@ describe("the server's own settings", () => {
     await start(w.members.member, "four");
     expect(saidHere()).toHaveLength(2);
     expect(answeredBy()).toBe(nobody);
+  });
+
+  it("the older planner's [Yes] does nothing once the server switched its actions off, and the plan stays", async () => {
+    vi.stubEnv("AI_AGENT", "members");
+    const pending = { id: "1", userId: w.members.mod.id, expires: Date.now() + 60_000, actions: [], attachments: [], instruction: "lock it" };
+    w.client.assistantPending.set("1", pending as never);
+    for (const mode of ["answers", "off"]) {
+      await set({ mode });
+      expect(await runPending(w.client, "1", w.members.mod, w.channels.general)).toEqual({ error: expect.stringMatching(/off/) });
+    }
+    expect(w.client.assistantPending.has("1")).toBe(true);
+    await set({});
+    expect(await runPending(w.client, "1", w.members.mod, w.channels.general)).toHaveProperty("embeds");
   });
 
   it("off: real commands go on", async () => {
@@ -400,6 +439,23 @@ describe("the server's own settings", () => {
     expect(answeredBy()).toBe("answer");
     expect(script.requests[0]!.tools.map((tool) => ("name" in tool ? tool.name : ""))).not.toContain("lock_channel");
     expect(JSON.stringify(script.requests[0]!.system)).toContain("switched ZARU's actions off (/ai mode)");
+  });
+
+  it("a 'stop' whose turn ended meanwhile is no question while nobody can read them", async () => {
+    answers(halfOf("Well"));
+    const { over } = await begin(w.members.member, "tell me a long story");
+    await set({});
+    w.db.failing.on = true;
+    claude.request.mockClear();
+    vi.spyOn(w.client.guildConfig, "get").mockImplementationOnce(async (id) => {
+      await start(w.members.member, "stop");
+      await done(over);
+      return w.client.guildConfig.get(id);
+    });
+    const before = saidHere().length;
+    expect(await start(w.members.member, "stop")).toBe("handled");
+    expect(claude.request).not.toHaveBeenCalled();
+    expect(saidHere().slice(before).join()).not.toContain(SETTINGS_LOADING_REASON);
   });
 
   it("nobody can read them: no turn starts and nothing older answers, and 'stop' still works", async () => {

@@ -557,6 +557,16 @@ describe("a hidden picture", () => {
 });
 
 describe("a staff member's earlier requests", () => {
+  afterEach(resetReachForTests);
+  it("from a channel that is AI-free by now stay out", async () => {
+    await earlier({ id: "t1", question: "what did they say in there", channel: w.channels.staff.id });
+    await earlier({ id: "t2", question: "who is online" });
+    setReach({ aiAllowed: async () => true, aiStaysOut: async (channel) => channel.id === w.channels.staff.id, hiddenAuthors: async () => new Set<string>() });
+    const built = await build("and now?", { now: new Date(), source: slash({ member: w.members.mod, ephemeral: true }) });
+    expect(built.all).toContain("who is online");
+    expect(built.all).not.toContain("what did they say in there");
+  });
+
   type Earlier = { id: string; question: string; answer?: string; tainted?: boolean; sensitive?: boolean; channel?: string; user?: string; entry?: TurnEntry };
   const earlier = async ({ id, question, answer = "Done.", tainted = false, sensitive = false, channel = w.channels.general.id, user = w.members.mod.id, entry = "zaru_word" }: Earlier) => {
     await w.store.turns.start({ id, guildId: w.guild.id, channelId: channel, userId: user, mode: "agent", entry, parentTurnId: null, question });

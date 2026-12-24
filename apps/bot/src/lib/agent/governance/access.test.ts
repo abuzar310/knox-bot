@@ -107,6 +107,24 @@ describe.skipIf(!SERVER)("changing them, on Postgres", () => {
     expect(w.discord.dmsTo(w.guild.ownerId).map((dm) => dm.content)).toEqual([expect.stringContaining(`<@${w.members.member.id}> changed ZARU's AI settings. Something changed.`)]);
   });
 
+  it("a co-owner counts as one right after a save too, when nothing is in memory yet", async () => {
+    const { mayManage } = await import("../kb/run.js");
+    const { webAccess } = await import("../web/access.js");
+    w.home.setPerms(w.roles.mod.id, ["ManageGuild", "BanMembers"]);
+    const each = async () => {
+      const seen: boolean[] = [];
+      for (const ask of [async () => (await editorOf(w.client, w.guild, w.members.mod.id))!.admin, () => mayManage(w.client, w.members.mod), async () => (await webAccess(w.client, w.guild.id, w.members.mod.id)).ok]) {
+        forgetGovernance(w.client, w.guild.id);
+        seen.push(await ask());
+      }
+      return seen;
+    };
+    expect(await each()).toEqual([false, false, false]);
+    await change(w.members.owner, { coOwnerIds: [w.members.mod.id] });
+    expect(await each()).toEqual([true, true, true]);
+    expect((await editorOf(w.client, w.guild, w.members.mod.id))!.owner).toBe(false);
+  });
+
   it("a new owner is told once that the last one's lists are paused", async () => {
     await saveAiPolicy(db, { guild: { id: w.guild.id, name: "Home", ownerId: "1" }, readVersion: 0, policy: { coOwnerIds: [w.members.mod.id] }, before: {}, by: "1", crown: snowflake(9) });
     await lookAgain(w.client);

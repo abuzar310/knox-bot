@@ -85,6 +85,15 @@ describe("the switches", () => {
     expect(await memoryOn(db.db, G, ANA)).toBe(false);
   });
 
+  it("don't hold an answer up when the database hangs", async () => {
+    vi.useFakeTimers();
+    const never = { select: () => ({ from: () => ({ where: () => new Promise(() => undefined) }) }) } as unknown as KnoxDb;
+    const asked = memoryOn(never, G, ANA);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await asked).toBe(false);
+    vi.useRealTimers();
+  });
+
   it("name whose messages stay out, also when the database fails later", async () => {
     const db = fakeDb();
     db.failing.on = true;

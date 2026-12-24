@@ -2,13 +2,14 @@
 // the answer holds only what this person may see of them. An id they may not see and one that doesn't exist look the
 // same: both are missing.
 import type { GuildBasedChannel, GuildMember } from "discord.js";
-import { PERSONAL_TOOLS, PRIVATE_TEXT_TOOLS, type LookAnswer, type LookNames, type LookRequest } from "@knox/config";
+import { PERSONAL_TOOLS, PRIVATE_TEXT_TOOLS, modeAllows, type LookAnswer, type LookNames, type LookRequest } from "@knox/config";
 import { ledgerRows, openHolds, plansOf, turnFacts, turnWords, type LedgerRow, type TurnFacts, type WebPlan } from "@knox/db";
 import type { KnoxClient } from "../../../client.js";
 import { isObfuscated } from "../access-diff.js";
 import { aiReadSlot } from "../batch.js";
 import { soon } from "../context/soon.js";
 import { agentEnabledFor, guildAiPolicy } from "../flags.js";
+import { peekPolicy } from "../governance/policy-cache.js";
 import { canView } from "../resolve.js";
 import { oneLine, withoutTyped } from "../sanitize.js";
 import { flat } from "../tools/read/common.js";
@@ -119,8 +120,9 @@ async function namesFor(viewer: Viewer, answer: Omit<LookAnswer, "names">, other
 }
 
 function aiState({ guild, moduleOn }: WebViewer): LookAnswer["ai"] {
-  const actions = moduleOn && agentEnabledFor("agent") && guildAiPolicy(guild).agent;
-  const answers = moduleOn && agentEnabledFor("answer");
+  const mode = peekPolicy(guild)?.mode ?? "on";
+  const actions = moduleOn && agentEnabledFor("agent") && guildAiPolicy(guild).agent && modeAllows(mode, "staffActions");
+  const answers = moduleOn && agentEnabledFor("answer") && modeAllows(mode, "memberAnswers");
   return { mode: actions && answers ? "on" : actions ? "staff" : answers ? "answers" : "off", actions };
 }
 

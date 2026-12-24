@@ -8,6 +8,7 @@ import { standInReason } from "../../../config/settings-origin.js";
 import { logger } from "../../../logger.js";
 import { SETTINGS_LOADING_REASON, isConfigUnknown, overrideDecision } from "../../../permissions/resolve.js";
 import { agentRankOf } from "../gate.js";
+import { loadGovernance } from "../governance/policy-cache.js";
 import { discordCode } from "../resolve.js";
 
 const P = PermissionFlagsBits;
@@ -43,7 +44,8 @@ export async function webAccess(client: KnoxClient, guildId: string, userId: str
   }
   if (member.user.bot) return no("This page is for people.");
 
-  const config = await client.guildConfig.get(guildId);
+  // the server's AI settings too: agentRankOf asks them who is a co-owner
+  const [config] = await Promise.all([client.guildConfig.get(guildId), loadGovernance(client, guildId)]);
   if (config.degraded || standInReason(config.settings) || isConfigUnknown(config.permissionRows) || isConfigUnknown(config.overrides)) return no(SETTINGS_LOADING_REASON);
 
   const serverOwner = member.id === guild.ownerId;

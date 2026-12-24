@@ -1,18 +1,24 @@
 // What /ai shows: whether the AI works in this server and for whom, the answer to a change of its mode, and the panels
 // for its channels and for the people it trusts. Every answer is private, and every press looks up who pressed it.
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelSelectMenuBuilder, ChannelType, GuildMFALevel, PermissionFlagsBits, RoleSelectMenuBuilder, UserSelectMenuBuilder, type Guild, type GuildMember, type MessageActionRowComponentBuilder } from "discord.js";
+import { randomBytes } from "node:crypto";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelSelectMenuBuilder, ChannelType, GuildMFALevel, PermissionFlagsBits, RoleSelectMenuBuilder, UserSelectMenuBuilder, type Guild, type GuildMember, type Role, type MessageActionRowComponentBuilder } from "discord.js";
 import { AI_POLICY_LIMITS, modeAllows, type AiPolicy, type AiServerMode, type GuildSettings } from "@knox/config";
 import { hasMinRank } from "@knox/shared";
 import type { KnoxClient } from "../../../client.js";
+import { logger } from "../../../logger.js";
+import type { PermissionRoleRow } from "../../../types.js";
 import { aiProvider } from "../../ai-moderation.js";
 import { OWNER_MOD_USER_IDS, isHomeGuild } from "../../assistant/owner-mod.js";
 import { blockedFor, claudeOnlyBusy, claudePausedUntil } from "../../claude.js";
 import type { AreaPress } from "../areas/types.js";
+import { guildLimitUntil } from "../caps.js";
 import { agentReady } from "../entry.js";
 import { agentEnabledFor, agentFlag, guildAiPolicy } from "../flags.js";
-import { agentRankOf } from "../gate.js";
+import { agentRankOf, isStaffMember } from "../gate.js";
 import { AI_BUTTON_PREFIX } from "../resolve.js";
-import { ADMINS_ONLY, CHANGED_MEANWHILE, MODE_WORDS, OWNER_ONLY, changePolicy, coOwnersFrom, editorOf, trustable, type Editor } from "./access.js";
+import { agentRuntime } from "../runtime.js";
+import type { AgentMode } from "../types.js";
+import { ADMINS_ONLY, CHANGED_MEANWHILE, MODE_WORDS, OWNER_ONLY, changePolicy, coOwnersFrom, editorOf, hasLeft, trustable, type Editor } from "./access.js";
 import { listsPaused, loadGovernance, onList, policyFor, unknownLine, type Governance } from "./policy-cache.js";
 
 const P = PermissionFlagsBits;
@@ -20,19 +26,26 @@ export const SPAM_CHECK = "The AI spam check is a switch of its own and is still
 
 export const spamCheckOn = ({ moderation, moduleFlags }: GuildSettings): boolean => moderation.aiModeration && moduleFlags.moderation && aiProvider() !== null;
 
-const channelsSeen = (guild: Guild, member: GuildMember, ids: readonly string[]): string[] => ids.filter((id) => guild.channels.cache.get(id)?.permissionsFor(member)?.has(P.ViewChannel));
+const channelsSeen = (guild: Guild, who: GuildMember | Role, ids: readonly string[]): string[] => ids.filter((id) => guild.channels.cache.get(id)?.permissionsFor(who)?.has(P.ViewChannel));
 const mentions = (ids: readonly string[], sign: "#" | "@" | "@&" = "#"): string => ids.map((id) => `<${sign}${id}>`).join(", ");
 
-/** "until 05:30: today's AI budget is used up"; null while Claude may be asked for this */
-function restLine(job: "answer" | "agent"): string | null {
-  const until = blockedFor(job) && !claudeOnlyBusy(job) ? claudePausedUntil(job) : null;
-  return until ? `until <t:${Math.ceil(until / 1000)}:t>: today's AI budget is used up` : null;
+type Rests = Record<AgentMode, string | null>;
+/** "until 05:30: today's AI budget is used up", for each half of the AI; null while Claude may be asked for it */
+async function restLines(guild: Guild): Promise<Rests> {
+  const limit = await guildLimitUntil(agentRuntime()?.store, guild);
+  const line = (job: AgentMode): string | null => {
+    const until = blockedFor(job) && !claudeOnlyBusy(job) ? claudePausedUntil(job) : null;
+    const rest = until ? { until, why: "today's AI budget" } : limit[job] ? { until: limit[job], why: "this server's AI limit for today" } : null;
+    return rest && `until <t:${Math.ceil(rest.until / 1000)}:t>: ${rest.why} is used up`;
+  };
+  return { answer: line("answer"), agent: line("agent") };
 }
 
-function memberStatus(guild: Guild, member: GuildMember, policy: AiPolicy): string {
+/** typed: anybody may read the answer, so it names only channels that everybody can open */
+async function memberStatus(guild: Guild, member: GuildMember, policy: AiPolicy, typed: boolean): Promise<string> {
   if (!modeAllows(policy.mode, "memberAnswers")) return policy.mode === "off" ? "ZARU's AI is off in this server." : "ZARU's AI is for staff only in this server.";
-  const rest = restLine("answer");
-  const free = channelsSeen(guild, member, policy.aiFreeChannelIds);
+  const rest = (await restLines(guild)).answer;
+  const free = channelsSeen(guild, typed ? guild.roles.everyone : member, policy.aiFreeChannelIds);
   return [
     rest ? `ZARU's AI rests ${rest}.` : "ZARU's AI answers questions here: `/ask`, or start a message with `zaru`. It can't change the server for you.",
     ...(free.length ? [`It stays out of ${mentions(free)}.`] : []),
@@ -40,14 +53,25 @@ function memberStatus(guild: Guild, member: GuildMember, policy: AiPolicy): stri
   ].join("\n");
 }
 
+/** who and what on the lists of /ai trust counts for nothing. Someone Discord can't look up right now isn't named */
+async function idleTrust(guild: Guild, { coOwnerIds, mfaTrustedRoleIds }: AiPolicy, rows: readonly PermissionRoleRow[]): Promise<string[]> {
+  const gone = (mfaTrustedRoleIds ?? []).filter((id) => !guild.roles.cache.has(id)).length;
+  const members = await Promise.all(coOwnerIds.map((id) => guild.members.fetch(id).then((member) => (isStaffMember(member, rows) ? null : id), (err: unknown) => (hasLeft(err) ? id : null))));
+  return [
+    ...(gone ? [`${gone} 2FA-trusted role${gone === 1 ? "" : "s"} on the list of \`/ai trust\` ${gone === 1 ? "is" : "are"} gone.`] : []),
+    ...members.flatMap((id) => (id ? [`Co-owner <@${id}> counts for nothing until they have a staff role here.`] : [])),
+  ];
+}
+
 /** what doesn't work as it reads, and why */
-function troubles(guild: Guild, member: GuildMember, settings: GuildSettings, governance: Governance): string[] {
+async function troubles(guild: Guild, settings: GuildSettings, rows: readonly PermissionRoleRow[], governance: Governance): Promise<string[]> {
   const { policy } = governance;
   const flag = agentFlag();
   const { agent } = guildAiPolicy(guild);
   const acts = modeAllows(policy.mode, "staffActions");
   const gone = [...policy.aiFreeChannelIds, ...policy.noFollowUpChannelIds].filter((id) => !guild.channels.cache.has(id)).length;
-  const rests = [...new Set([restLine("answer") && `Members get no answers ${restLine("answer")}.`, restLine("agent") && `Staff work rests ${restLine("agent")}.`])];
+  const [rest, idle] = await Promise.all([restLines(guild), idleTrust(guild, policyFor(guild, governance), rows)]);
+  const rests = [rest.answer && `Members get no answers ${rest.answer}.`, rest.agent && `Staff work rests ${rest.agent}.`];
   return [
     !agentReady() && "ZARU's AI isn't running right now, so its older chat and planner answer.",
     ...rests,
@@ -57,10 +81,11 @@ function troubles(guild: Guild, member: GuildMember, settings: GuildSettings, go
     gone > 0 && `${gone} channel${gone === 1 ? "" : "s"} on the lists of \`/ai channels\` ${gone === 1 ? "is" : "are"} gone.`,
     settings.features.aiChatChannelId && onList(policy.aiFreeChannelIds, guild, settings.features.aiChatChannelId) && `<#${settings.features.aiChatChannelId}> is the AI chat channel and AI-free: ZARU stays quiet there.`,
     listsPaused(guild, governance) && "This server has a new owner. Co-owners and 2FA-trusted roles are paused until they save `/ai trust`.",
+    ...idle,
   ].filter((line): line is string => !!line);
 }
 
-function staffStatus(guild: Guild, member: GuildMember, settings: GuildSettings, governance: Governance): string {
+async function staffStatus(guild: Guild, member: GuildMember, settings: GuildSettings, rows: readonly PermissionRoleRow[], governance: Governance): Promise<string> {
   const { policy, updatedBy, updatedAt } = governance;
   const hidden = (ids: readonly string[]): string => {
     const seen = channelsSeen(guild, member, ids);
@@ -74,17 +99,17 @@ function staffStatus(guild: Guild, member: GuildMember, settings: GuildSettings,
     `**Stays out of:** ${hidden(policy.aiFreeChannelIds)} · **no answers to plain replies in:** ${hidden(policy.noFollowUpChannelIds)}`,
     `**Co-owners:** ${mentions(coOwnerIds, "@") || "nobody"} · **2FA-trusted roles:** ${mentions(mfaTrustedRoleIds ?? [], "@&") || "none"}`,
     `**AI spam check:** ${spamCheckOn(settings) ? "on" : "off"} (\`/antiraid ai\`)`,
-    ...troubles(guild, member, settings, governance).map((line) => `⚠️ ${line}`),
+    ...(await troubles(guild, settings, rows, governance)).map((line) => `⚠️ ${line}`),
     ...(updatedBy && updatedAt ? [`-# Last changed by <@${updatedBy}> <t:${Math.floor(updatedAt.getTime() / 1000)}:R>`] : []),
   ].join("\n");
 }
 
-/** whether the AI works here, for whom, until when it rests and why. short: also for staff what members read */
+/** whether the AI works here, for whom, until when it rests and why. short: typed with a prefix, so staff read what members do */
 export async function statusText(client: KnoxClient, guild: Guild, member: GuildMember, short = false): Promise<string> {
   const [governance, { settings, permissionRows }] = await Promise.all([loadGovernance(client, guild.id), client.guildConfig.get(guild.id)]);
   const staff = !short && hasMinRank(agentRankOf(member, permissionRows), "mod");
   if (!governance) return unknownLine(client, guild.id, staff);
-  return staff ? staffStatus(guild, member, settings, governance) : memberStatus(guild, member, governance.policy);
+  return staff ? staffStatus(guild, member, settings, permissionRows, governance) : memberStatus(guild, member, governance.policy, short);
 }
 
 /** /ai mode */
@@ -95,10 +120,10 @@ export async function setMode(client: KnoxClient, guild: Guild, userId: string, 
   if (!now) return unknownLine(client, guild.id, true);
   const saved = await changePolicy(client, guild, editor, now.version, { mode }, `The AI's mode is **${mode}** now (${MODE_WORDS[mode]}). It was **${now.policy.mode}**.`);
   if (!saved.ok) return saved.line;
-  const { settings } = await client.guildConfig.get(guild.id);
+  const { settings, permissionRows } = await client.guildConfig.get(guild.id);
   const lines = mode === "off" ? ["ZARU's AI is off here. Commands, music and games still work, and so do Undo buttons. Switch it back with `/ai mode set:on`."] : [`ZARU's AI is set to **${mode}** here: ${MODE_WORDS[mode]}.`];
   if (mode === "off" && spamCheckOn(settings)) lines.push(SPAM_CHECK);
-  return [...lines, ...(mode === "off" ? [] : troubles(guild, editor.member, settings, saved.governance).map((line) => `⚠️ ${line}`))].join("\n");
+  return [...lines, ...(mode === "off" ? [] : (await troubles(guild, settings, permissionRows, saved.governance)).map((line) => `⚠️ ${line}`))].join("\n");
 }
 
 /** /ai usage */
@@ -187,15 +212,17 @@ async function pickChannels(client: KnoxClient, guild: Guild, userId: string, li
 
 // ── trust
 
-type Draft = { version: number; coOwnerIds: string[]; mfaTrustedRoleIds: string[] | null; at: number };
+type Draft = { /** in the ids of its panel: another panel of the same person has another one */ token: string; version: number; coOwnerIds: string[]; mfaTrustedRoleIds: string[] | null; at: number };
 /** picked and not saved yet, by server and person */
 const drafts = new Map<string, Draft>();
 const DRAFT_MS = 15 * 60_000;
 const TOO_LATE = "That took too long, so nothing was saved. This is what is set now.";
+const OPENED_AGAIN = "You opened this panel again somewhere else. This is what is set now.";
+const NOT_CHECKED = "I couldn't check that with Discord right now, so nothing changed. Try again in a minute.";
 
 function startDraft(key: string, { version, policy }: Governance): Draft {
   for (const [one, { at }] of drafts) if (Math.abs(Date.now() - at) >= DRAFT_MS) drafts.delete(one);
-  const draft: Draft = { version, coOwnerIds: [...policy.coOwnerIds], mfaTrustedRoleIds: policy.mfaTrustedRoleIds && [...policy.mfaTrustedRoleIds], at: Date.now() };
+  const draft: Draft = { token: randomBytes(4).toString("hex"), version, coOwnerIds: [...policy.coOwnerIds], mfaTrustedRoleIds: policy.mfaTrustedRoleIds && [...policy.mfaTrustedRoleIds], at: Date.now() };
   drafts.set(key, draft);
   return draft;
 }
@@ -204,7 +231,7 @@ function startDraft(key: string, { version, policy }: Governance): Draft {
 const suggested = (guild: Guild, draft: Draft): string[] => (isHomeGuild(guild) ? [...OWNER_MOD_USER_IDS].filter((id) => id !== guild.ownerId && guild.members.cache.has(id) && !draft.coOwnerIds.includes(id)) : []).slice(0, AI_POLICY_LIMITS.coOwners - draft.coOwnerIds.length);
 
 function trustPanel(guild: Guild, governance: Governance, draft: Draft, notes: readonly string[] = []): Panel {
-  const { coOwnerIds, mfaTrustedRoleIds } = draft;
+  const { token, coOwnerIds, mfaTrustedRoleIds } = draft;
   const more = suggested(guild, draft);
   const roles = (mfaTrustedRoleIds ?? []).filter((id) => guild.roles.cache.has(id));
   return panel(
@@ -218,17 +245,17 @@ function trustPanel(guild: Guild, governance: Governance, draft: Draft, notes: r
       ...notes,
     ],
     [
-      new UserSelectMenuBuilder().setCustomId(idOf("co")).setPlaceholder("Co-owners").setMinValues(0).setMaxValues(AI_POLICY_LIMITS.coOwners).setDefaultUsers(coOwnerIds),
-      new RoleSelectMenuBuilder().setCustomId(idOf("mfa")).setPlaceholder("2FA-trusted roles").setMinValues(0).setMaxValues(AI_POLICY_LIMITS.mfaRoles).setDefaultRoles(roles),
-      new ButtonBuilder().setCustomId(idOf("save")).setLabel("Save").setStyle(ButtonStyle.Success),
-      ...(more.length ? [new ButtonBuilder().setCustomId(idOf("add")).setLabel("Add the suggested").setStyle(ButtonStyle.Secondary)] : []),
+      new UserSelectMenuBuilder().setCustomId(idOf("co", token)).setPlaceholder("Co-owners").setMinValues(0).setMaxValues(AI_POLICY_LIMITS.coOwners).setDefaultUsers(coOwnerIds),
+      new RoleSelectMenuBuilder().setCustomId(idOf("mfa", token)).setPlaceholder("2FA-trusted roles").setMinValues(0).setMaxValues(AI_POLICY_LIMITS.mfaRoles).setDefaultRoles(roles),
+      new ButtonBuilder().setCustomId(idOf("save", token)).setLabel("Save").setStyle(ButtonStyle.Success),
+      ...(more.length ? [new ButtonBuilder().setCustomId(idOf("add", token)).setLabel("Add the suggested").setStyle(ButtonStyle.Secondary)] : []),
     ],
   );
 }
 
 export const openTrust = (client: KnoxClient, guild: Guild, userId: string): Promise<Panel> => open(client, guild, userId, true, async (_editor, governance) => trustPanel(guild, governance, startDraft(`${guild.id}:${userId}`, governance)));
 
-async function pressTrust(client: KnoxClient, guild: Guild, userId: string, word: string, picked: readonly string[]): Promise<Panel> {
+async function pressTrust(client: KnoxClient, guild: Guild, userId: string, word: string, token: string, picked: readonly string[]): Promise<Panel> {
   // who owns the server is asked of Discord itself: the last owner may press this a moment after giving it away
   if (word === "save") {
     const owner = await client.guilds.fetch({ guild: guild.id, force: true }).then(
@@ -242,18 +269,24 @@ async function pressTrust(client: KnoxClient, guild: Guild, userId: string, word
     const draft = drafts.get(key);
     const again = (note: string, now = governance): Panel => trustPanel(guild, now, startDraft(key, now), [`\n${note}`]);
     if (!draft || Math.abs(Date.now() - draft.at) >= DRAFT_MS) return again(TOO_LATE);
+    if (draft.token !== token) return again(OPENED_AGAIN);
     if (draft.version !== governance.version) return again(CHANGED_MEANWHILE);
     draft.at = Date.now();
     const notes: string[] = [];
-    if (word === "co" || word === "add" || word === "save") {
-      const checked = await coOwnersFrom(client, guild, word === "co" ? picked : [...draft.coOwnerIds, ...(word === "add" ? suggested(guild, draft) : [])]);
-      draft.coOwnerIds = checked.ids.slice(0, AI_POLICY_LIMITS.coOwners);
-      notes.push(...checked.notes);
-    }
-    if (word === "mfa" || (word === "save" && draft.mfaTrustedRoleIds)) {
-      const checked = await trustable(client, guild, word === "mfa" ? picked : draft.mfaTrustedRoleIds!);
-      draft.mfaTrustedRoleIds = checked.ids.slice(0, AI_POLICY_LIMITS.mfaRoles);
-      notes.push(...checked.notes);
+    try {
+      if (word === "co" || word === "add" || word === "save") {
+        const checked = await coOwnersFrom(client, guild, word === "co" ? picked : [...draft.coOwnerIds, ...(word === "add" ? suggested(guild, draft) : [])]);
+        draft.coOwnerIds = checked.ids.slice(0, AI_POLICY_LIMITS.coOwners);
+        notes.push(...checked.notes);
+      }
+      if (word === "mfa" || (word === "save" && draft.mfaTrustedRoleIds)) {
+        const checked = await trustable(client, guild, word === "mfa" ? picked : draft.mfaTrustedRoleIds!);
+        draft.mfaTrustedRoleIds = checked.ids.slice(0, AI_POLICY_LIMITS.mfaRoles);
+        notes.push(...checked.notes);
+      }
+    } catch (err) {
+      logger.warn({ err, guildId: guild.id }, "who is on a list of /ai trust could not be checked");
+      return trustPanel(guild, governance, draft, [`\n${NOT_CHECKED}`]);
     }
     if (word !== "save") return trustPanel(guild, governance, draft, notes);
     const { coOwnerIds, mfaTrustedRoleIds, version } = draft;
@@ -264,11 +297,11 @@ async function pressTrust(client: KnoxClient, guild: Guild, userId: string, word
 }
 
 /** every menu and button of these panels. They are private, and what the presser may do is looked up again */
-export async function pressPolicy(press: AreaPress, [word = "", version = ""]: string[], client: KnoxClient): Promise<void> {
+export async function pressPolicy(press: AreaPress, [word = "", mark = ""]: string[], client: KnoxClient): Promise<void> {
   if (!press.isMessageComponent()) return;
   await press.deferUpdate();
   const picked = press.isAnySelectMenu() ? press.values : [];
   const { guild, user } = press;
-  const next = word === "free" || word === "quiet" ? await pickChannels(client, guild, user.id, LISTS[word], Number(version), picked) : await pressTrust(client, guild, user.id, word, picked);
+  const next = word === "free" || word === "quiet" ? await pickChannels(client, guild, user.id, LISTS[word], Number(mark), picked) : await pressTrust(client, guild, user.id, word, mark, picked);
   await press.editReply(next);
 }

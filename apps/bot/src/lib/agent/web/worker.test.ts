@@ -364,6 +364,12 @@ describe.skipIf(!SERVER)("the dashboard's letter box on Postgres", () => {
       await asked(person(1));
       await asked(person(2));
       expect(await web.personal!.lines(db, guildId, person(1))).toEqual(["AI page on the dashboard: opened once in the last day"]);
+      // what the limits of the last minutes count stays, without what is in it
+      await db.update(aiWebRequests).set({ status: "done", finishedAt: new Date(), payload: { secret: 1 }, result: { secret: 1 } });
+      expect(await web.personal!.forget(db, guildId, person(1))).toEqual({ ai_web_requests: 1 });
+      const left = await db.select().from(aiWebRequests);
+      expect(left.map((row) => [row.userId, JSON.stringify([row.payload, row.result]).includes("secret")]).sort()).toEqual([[person(1), false], [person(2), true]].sort());
+      await db.update(aiWebRequests).set({ createdAt: new Date(Date.now() - 6 * 60_000) });
       expect(await web.personal!.forget(db, guildId, person(1))).toEqual({ ai_web_requests: 1 });
       expect(await web.personal!.lines(db, guildId, person(1))).toEqual([]);
       expect(await db.$count(aiWebRequests)).toBe(1);

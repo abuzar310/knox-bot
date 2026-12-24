@@ -118,12 +118,17 @@ export async function eraseMember(client: KnoxClient, person: Person, boxes: rea
   return results;
 }
 
-/** one note of theirs; false when it is gone already */
+/** one note of theirs, with what an Undo or a card that is over kept of their notes; false when it is gone already */
 export async function eraseNote(db: KnoxDb, { guildId, userId }: Person, id: number): Promise<boolean> {
   if (!Number.isInteger(id) || id < 1 || id > 2_147_483_647) return false;
-  const gone = await db
-    .delete(aiMemories)
-    .where(and(eq(aiMemories.id, id), eq(aiMemories.guildId, guildId), eq(aiMemories.scope, "self"), eq(aiMemories.subjectId, userId)))
-    .returning({ id: aiMemories.id });
-  return gone.length > 0;
+  return db.transaction(async (tx) => {
+    const gone = await tx
+      .delete(aiMemories)
+      .where(and(eq(aiMemories.id, id), eq(aiMemories.guildId, guildId), eq(aiMemories.scope, "self"), eq(aiMemories.subjectId, userId)))
+      .returning({ id: aiMemories.id });
+    if (!gone.length) return false;
+    await clearPrivateActions(tx, ["my_memory"], { guildId, userId });
+    await clearPrivatePlans(tx, ["my_memory"], { guildId, userId });
+    return true;
+  });
 }

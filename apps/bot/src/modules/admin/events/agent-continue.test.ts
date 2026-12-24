@@ -5,11 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ai = vi.hoisted(() => {
   process.env.LOG_LEVEL = "silent";
-  return { ready: vi.fn(), start: vi.fn() };
+  return { ready: vi.fn(), start: vi.fn(), running: vi.fn(() => false) };
 });
 const music = vi.hoisted(() => vi.fn());
 vi.mock("../../../lib/music-request.js", async (original) => ({ ...(await original<object>()), runMusicAsk: music }));
-vi.mock("../../../lib/agent/entry.js", async (original) => ({ ...(await original<object>()), agentReady: ai.ready, startAgentTurn: ai.start }));
+vi.mock("../../../lib/agent/entry.js", async (original) => ({ ...(await original<object>()), agentReady: ai.ready, startAgentTurn: ai.start, hasRunningTurn: ai.running }));
 
 import { forgetAnswersForTests, rememberAnswer } from "../../../lib/agent/entry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../../../lib/agent/runtime.js";
@@ -418,6 +418,33 @@ describe("a channel where plain replies get no answer", () => {
     set({ noFollowUpChannelIds: [w.channels.staff.id] });
     await say(asker, "and where?", { to: answer });
     expect(started()).toBe("reply: and where?");
+  });
+
+  it("a reply to a waiting card starts nothing either, and cancels it as everywhere", async () => {
+    const { plan, card } = await waitingPlan(w, { requesterId: asker.id });
+    const [body] = w.discord.postsIn(w.channels.general.id).slice(-1);
+    const row = raw(w.discord.botId, "", { id: card.id, components: body.components, embeds: body.embeds });
+    set({ noFollowUpChannelIds: [w.channels.general.id] });
+    await say(asker, "make it 2 hours", { to: row });
+    expect([started(), w.discord.postsIn(w.channels.general.id)]).toEqual([null, []]);
+    await say(asker, "cancel", { to: row });
+    expect((await w.store.plans.get(w.guild.id, plan.id))!.status).toBe("cancelled");
+  });
+
+  it("'stop' to a turn that runs is heard there, also while nobody can read what is set", async () => {
+    vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const answer = zaruSaid("Friday at nine.", { answers: asker });
+    set({ noFollowUpChannelIds: [w.channels.general.id] });
+    await say(asker, "stop", { to: answer });
+    expect(started()).toBeNull();
+    ai.running.mockReturnValue(true);
+    await say(asker, "stop", { to: answer });
+    expect(started()).toBe("reply: stop");
+    w.db.failing.on = true;
+    forgetGovernance(w.client, w.guild.id);
+    await say(asker, "stop", { to: answer });
+    expect(started()).toBe("reply: stop");
+    ai.running.mockReturnValue(false);
   });
 
   it("stays quiet too while nobody can read what is set", async () => {

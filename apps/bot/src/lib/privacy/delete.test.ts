@@ -95,7 +95,7 @@ describe.skipIf(!SERVER)("deleting one's own data, on Postgres", () => {
     await db.insert(aiMemories).values({ guildId, scope: "self", subjectId: userId, authorId: userId, text: SECRET });
     await turn(guildId, userId);
     await turn(guildId, userId, { createdAt: ago(3) });
-    await db.insert(aiWebRequests).values({ id: `web${++n}`, guildId, userId, kind: "look", payload: {}, expiresAt: ago(0) });
+    await db.insert(aiWebRequests).values({ id: `web${++n}`, guildId, userId, kind: "look", payload: {}, createdAt: ago(0.1), expiresAt: ago(0) });
     await db.insert(kbQuestions).values({ guildId, channelId: "1", messageId: `q${n}`, userId, question: "can I", outcome: "unanswered", posted: true });
     await setPref(db, guildId, userId, { language: "hi", readable: false });
     await db.insert(reminders).values({ guildId, userId, channelId: "1", text: "call home", fireAt: ago(-1) });
@@ -191,7 +191,10 @@ describe.skipIf(!SERVER)("deleting one's own data, on Postgres", () => {
     const [mine, bens] = await db.insert(aiMemories).values([ANA, BEN].map((userId) => ({ guildId: HERE, scope: "self", subjectId: userId, authorId: userId, text: SECRET }))).returning({ id: aiMemories.id });
     const person = { guildId: HERE, userId: ANA };
     expect([await eraseNote(db, person, bens!.id), await eraseNote(db, { ...person, guildId: THERE }, mine!.id), await eraseNote(db, person, 1e12), await eraseNote(db, person, NaN)]).toEqual([false, false, false, false]);
+    // with the copy an Undo would bring back
+    const undo = await action(ANA);
     expect([await eraseNote(db, person, mine!.id), await eraseNote(db, person, mine!.id)]).toEqual([true, false]);
+    expect((await db.select().from(aiActions).where(eq(aiActions.id, undo)))[0]).toMatchObject({ undo: null, undoState: "expired" });
     expect(await db.$count(aiMemories)).toBe(1);
   });
 });

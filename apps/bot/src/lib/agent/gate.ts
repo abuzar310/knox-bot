@@ -335,7 +335,8 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
   // 7. server 2FA: ZARU can't see who uses it, so the owner decides who is trusted (Q12)
   if (ctx.guild.mfaLevel === GuildMFALevel.Elevated && isMfaTool(tool) && !isOwner) {
     const governance = contextConfig(ctx)?.governance;
-    const trusted = governance ? (policyFor(ctx.guild, governance).mfaTrustedRoleIds ?? agentCaps().mfaTrustedRoleIds) : [];
+    // an Undo doesn't wait for settings nobody can read: then the host's own line counts
+    const trusted = governance ? (policyFor(ctx.guild, governance).mfaTrustedRoleIds ?? agentCaps().mfaTrustedRoleIds) : ctx.undoOf !== null ? agentCaps().mfaTrustedRoleIds : [];
     if (!trusted.some((id) => ctx.member.roles.cache.has(id))) {
       throw new ToolRefusal(
         "mfa",
@@ -562,7 +563,7 @@ export function requireGrantable(ctx: ToolContext, role: Role, to: GuildMember |
     const who = inBulk ? "ZARU won't hand it out automatically" : "only the server owner can give it";
     if (mapped) throw new ToolRefusal("protected", `<@&${role.id}> is mapped to ZARU rank **${mapped.rank}**, so ${who}.`);
     if (ctx.settings.features.protectedRoleIds.includes(role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is a protected role, so ${who}.`);
-    if (config.governance?.policy.mfaTrustedRoleIds?.includes(role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is trusted to moderate without a 2FA check (\`/ai trust\`), so ${who}.`);
+    if ((config.governance?.policy.mfaTrustedRoleIds ?? agentCaps().mfaTrustedRoleIds).includes(role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is trusted to moderate without a 2FA check (\`/ai trust\`), so ${who}.`);
   }
   if (!isOwner && !inBulk && to.id === ctx.member.id && !selfRolePanelRoleIds(ctx).has(role.id)) {
     throw new ToolRefusal("asker_permission", "You can only give yourself roles the server's self-role panels offer.");

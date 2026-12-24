@@ -194,7 +194,14 @@ async function earlierTurns(input: ContentInput, channel: GuildTextBasedChannel,
   const now = (input.now ?? new Date()).getTime();
   try {
     const rows = await soon(store.turns.recent(asker.guildId, { userId: asker.userId, mode: "agent", sinceMinutes: EARLIER_MINUTES, limit: EARLIER_TURNS }));
+    // what was asked where the AI may no longer read stays there
+    const free = new Set<string>();
+    for (const id of new Set(rows.map((row) => row.channelId))) {
+      const place = channel.guild.channels.cache.get(id);
+      if (place && (await aiStaysOut(place))) free.add(id);
+    }
     return rows.reverse().flatMap((row) => {
+      if (free.has(row.channelId)) return [];
       const place = channel.guild.channels.cache.get(row.channelId);
       if (row.channelId !== channel.id && !(place && (!publicReply || audienceCovers(place, channel)))) return [];
       const asked = ownWords(withoutLabel(row.question), 300);

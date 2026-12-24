@@ -6,6 +6,7 @@ import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../client.js";
 import { AI_LIMITS, makeAiBudget } from "../ai-reply-guard.js";
 import { blockedFor, claudeOnlyBusy, claudePausedUntil, currentApiFlags } from "../claude.js";
+import { soon } from "./context/soon.js";
 import { agentCaps, guildAiPolicy, webEnabled, type AgentCaps } from "./flags.js";
 import type { AgentMode, AgentStore, Asker } from "./types.js";
 
@@ -49,6 +50,8 @@ const DAY = 24 * HOUR;
 const REFUSALS_PER_HOUR = 5;
 /** answers and web search stop at this part of a server's own daily dollars */
 const GUILD_USD_SOFT = 0.8;
+/** /ai status goes without the line when the database is slow */
+const LOOK_MS = 1_500;
 
 // ───────────────────────────────────────────────────────────── what this process remembers
 
@@ -95,6 +98,27 @@ export function noteRefusedAnswer(guildId: string, userId: string, now: number =
   refusals.delete(key);
   pausedUntil.set(key, now + HOUR);
   return true;
+}
+
+// ───────────────────────────────────────────────────────────── a server's own daily dollars
+
+/** what rests at this cost of a day: answers a little before the rest */
+function usedUpBy(guild: Guild, costUsd: number): Record<AgentMode, boolean> {
+  const { dailyUsd } = guildAiPolicy(guild);
+  return { answer: dailyUsd !== null && costUsd >= dailyUsd * GUILD_USD_SOFT, agent: dailyUsd !== null && costUsd >= dailyUsd };
+}
+
+/** until when this server's own limit holds each half back, for /ai status; null: it doesn't, or nobody can say */
+export async function guildLimitUntil(store: AgentStore | undefined, guild: Guild, at = Date.now()): Promise<Record<AgentMode, number | null>> {
+  const none = { answer: null, agent: null };
+  if (!store || guildAiPolicy(guild).dailyUsd === null) return none;
+  try {
+    const usedUp = usedUpBy(guild, (await soon(store.turns.guildToday(guild.id), LOOK_MS)).costUsd);
+    const midnight = nextUtcMidnight(at);
+    return { answer: usedUp.answer ? midnight : null, agent: usedUp.agent ? midnight : null };
+  } catch {
+    return none;
+  }
 }
 
 // ───────────────────────────────────────────────────────────── slots
@@ -240,9 +264,9 @@ export async function checkTurnCaps(input: { store: AgentStore; guild: Guild; me
     const midnight = nextUtcMidnight(at);
     if (mode === "agent" ? mine.turns >= caps.staffDailyTurns : mine.turns >= caps.memberDailyAnswers) return refuse(mode === "agent" ? "staff_daily" : "member_daily", midnight);
 
-    const { dailyUsd } = guildAiPolicy(guild);
-    const soft = dailyUsd !== null && server.costUsd >= dailyUsd * GUILD_USD_SOFT;
-    if (dailyUsd !== null && (mode === "answer" ? soft : server.costUsd >= dailyUsd)) return refuse("guild_usd", midnight);
+    const usedUp = usedUpBy(guild, server.costUsd);
+    const soft = usedUp.answer;
+    if (usedUp[mode]) return refuse("guild_usd", midnight);
 
     if (mode === "answer" && input.countAnswer === false) {
       const full = channelIsFull(channelId, at);

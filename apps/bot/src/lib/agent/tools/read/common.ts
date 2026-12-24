@@ -14,6 +14,8 @@ import type { AgentMode, JsonObject, JsonValue, ToolContext, ToolOutcome, Untrus
 
 const P = PermissionFlagsBits;
 
+/** in the row of something that stands in an AI-free channel, where its text would be */
+export const NOT_READ_THERE = "not shown: ZARU's AI stays out of that channel";
 export const BOTH_MODES: readonly AgentMode[] = ["agent", "answer"];
 export const STAFF_ONLY: readonly AgentMode[] = ["agent"];
 

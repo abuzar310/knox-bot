@@ -3,6 +3,7 @@
 // table is imported here, so this file is loaded only with the AI or when somebody uses it.
 import { and, eq, isNotNull, or } from "drizzle-orm";
 import { aiMemberPrefs, type KnoxDb } from "@knox/db";
+import { soon } from "./agent/context/soon.js";
 import { languageOf } from "./ai-languages.js";
 
 export type AnswerLength = "short" | "detailed";
@@ -69,9 +70,12 @@ export async function prefsOf(db: Db, guildId: string, userId: string, opts: { f
 const inTime = (until: number): boolean => until > Date.now() && until <= Date.now() + KEEP_MS;
 const NO_TABLE = "42P01";
 
+/** an answer waits for this, so a database that hangs may not hold it up */
+const MEMORY_MS = 2_000;
+
 /** ZARU may keep notes about them and use what it kept. No when nobody can say */
 export const memoryOn = (db: Db, guildId: string, userId: string): Promise<boolean> =>
-  prefsOf(db, guildId, userId).then(
+  soon(prefsOf(db, guildId, userId), MEMORY_MS).then(
     (prefs) => prefs.memory,
     () => false,
   );

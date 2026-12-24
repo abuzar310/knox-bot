@@ -12,6 +12,7 @@ import { logLine } from "../../../modules/moderation/lib/modlog.js";
 import { isConfigUnknown, overrideDecision } from "../../../permissions/resolve.js";
 import { ownsPolicy } from "../flags.js";
 import { agentRankOf, isStaffMember, isStaffRole } from "../gate.js";
+import { discordCode } from "../resolve.js";
 import { forgetGovernance, listsPaused, loadGovernance, refreshGovernance, unknownLine, type Governance } from "./policy-cache.js";
 
 const P = PermissionFlagsBits;
@@ -32,7 +33,8 @@ const NOT_SAVED = "I couldn't save that. Try again in a minute.";
 
 /** what this person may change right now, asked of Discord afresh; null while ZARU doesn't know the server's staff */
 export async function editorOf(client: KnoxClient, guild: Guild, userId: string): Promise<Editor | null> {
-  const [member, config] = await Promise.all([guild.members.fetch({ user: userId, force: true }), client.guildConfig.get(guild.id)]);
+  // the settings are read for agentRankOf, which asks who is a co-owner
+  const [member, config] = await Promise.all([guild.members.fetch({ user: userId, force: true }), client.guildConfig.get(guild.id), loadGovernance(client, guild.id)]);
   if (config.degraded || isConfigUnknown(config.permissionRows) || isConfigUnknown(config.overrides)) return null;
   if (member.id === guild.ownerId) return { member, staff: true, admin: true, owner: true };
   const rank = agentRankOf(member, config.permissionRows);
@@ -148,13 +150,16 @@ export async function trustable(client: KnoxClient, guild: Guild, roleIds: reado
   return { ids, notes };
 }
 
-/** the same for co-owners. Someone who isn't staff may stand there, and it does nothing until they are */
+/** Discord says that nobody with this id is here; anything else says nothing */
+export const hasLeft = (err: unknown): boolean => [10007, 10013].includes(Number(discordCode(err)));
+
+/** the same for co-owners. It throws when Discord doesn't answer: nobody is left out because of that. Someone who isn't staff may stand there, and it does nothing until they are */
 export async function coOwnersFrom(client: KnoxClient, guild: Guild, userIds: readonly string[]): Promise<{ ids: string[]; notes: string[] }> {
   const { permissionRows } = await client.guildConfig.get(guild.id);
   const ids: string[] = [];
   const notes: string[] = [];
   for (const id of new Set(userIds)) {
-    const member = id === guild.ownerId ? null : await guild.members.fetch(id).catch(() => undefined);
+    const member = id === guild.ownerId ? null : await guild.members.fetch(id).catch((err: unknown) => (hasLeft(err) ? undefined : Promise.reject(err)));
     if (member === null) notes.push(`<@${id}> owns the server, and needs no place here.`);
     else if (!member || member.user.bot) notes.push(`<@${id}> ${member ? "is a bot" : "isn't on this server"}, so I left them out.`);
     else {

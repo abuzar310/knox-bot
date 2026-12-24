@@ -73,7 +73,7 @@ async function run(interaction: ChatInputCommandInteraction<"cached">, client: K
   if (!kbRuntime()) return void (await interaction.reply({ content: "The knowledge base isn't ready yet. Try again in a minute.", flags: MessageFlags.Ephemeral }));
   const { openSave } = await import("../../../lib/agent/kb/ui-save.js");
   const { ADMINS_ONLY, mayManage, runKnowledge } = await import("../../../lib/agent/kb/run.js");
-  if (!mayManage(client, interaction.member)) return void (await interaction.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
+  if (!(await mayManage(client, interaction.member))) return void (await interaction.reply({ content: ADMINS_ONLY, flags: MessageFlags.Ephemeral }));
   const { options } = interaction;
   switch (options.getSubcommand()) {
     case "add":

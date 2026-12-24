@@ -9,7 +9,8 @@ import { extractInstruction } from "../../admin/events/assistant.js";
 import { prefixRouterTakes } from "../../../lib/prefix-message.js";
 import { DEFAULT_PREFIX } from "../../../lib/prefix.js";
 import { agentReady, startAgentTurn } from "../../../lib/agent/entry.js";
-import { agentEnabledFor, answerSettings } from "../../../lib/agent/flags.js";
+import { agentEnabledFor, agentFlag, answerSettings } from "../../../lib/agent/flags.js";
+import { resolveKnoxRank } from "../../../permissions/resolve.js";
 import { logger } from "../../../logger.js";
 
 const cooldown = new Map<string, number>();
@@ -69,6 +70,8 @@ export const aiChatEvent: KnoxBoundEvent = {
         channel,
         speaker: message.member?.displayName ?? message.author.username,
         speakerId: message.author.id,
+        // the server's own settings ask for it (/ai mode); with AI_AGENT=off there are none
+        rank: message.member && agentFlag() !== "off" ? resolveKnoxRank(message.member, cached.permissionRows) : undefined,
         text: message.content,
         prefix,
         excludeId: message.id,

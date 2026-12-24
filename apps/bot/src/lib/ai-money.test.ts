@@ -103,6 +103,22 @@ describe.skipIf(!SERVER)("on Postgres", () => {
     expect((await total()).calls).toBe(2);
   });
 
+  it("a write that is only slow is counted once", async () => {
+    startAiMoney();
+    call();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let arrive!: () => void;
+    const held = new Promise<void>((resolve) => (arrive = resolve));
+    const slow = { insert: () => ({ values: (values: never) => ({ onConflictDoUpdate: (set: never) => held.then(() => db.insert(aiUsage).values(values).onConflictDoUpdate(set)) }) }) } as unknown as KnoxDb;
+    const first = flushAiMoney(slow);
+    await vi.advanceTimersByTimeAsync(15_000);
+    vi.useRealTimers();
+    expect(await first).toBe(false);
+    expect(await flushAiMoney(db)).toBe(true);
+    arrive();
+    await vi.waitFor(async () => expect((await total()).calls).toBe(1));
+  });
+
   it("a call that comes in during a write goes with the next one, and two writes at once add up", async () => {
     startAiMoney();
     call();
@@ -123,19 +139,18 @@ describe.skipIf(!SERVER)("on Postgres", () => {
 
   it("sums today, a week and a month of one server", async () => {
     const at = (day: string, costUsd: number, over: object = {}) => ({ ...use({ day, costUsd }), guildId: "g1", ...over });
-    await addAiUsage(db, [at("2026-12-24", 1), at("2026-12-24", 2, { job: "agent" }), at("2026-12-18", 4), at("2026-12-17", 8), at("2026-11-25", 16), at("2026-11-24", 32), at("2026-12-24", 64, { guildId: "g2" })]);
+    await addAiUsage(db, [at("2026-12-24", 1), at("2026-12-24", 2, { job: "agent" }), at("2026-12-18", 4), at("2026-12-17", 8), at("2026-11-25", 16), at("2026-11-24", 32), at("2026-12-24", 64, { guildId: "g2" }), at("2027-03-01", 128)]);
     const sums = await aiUsageSummary(db, "g1", "2026-12-24");
     expect([sums.today.usd, sums.days7.usd, sums.days30.usd, sums.today.calls]).toEqual([3, 7, 31, 2]);
     expect(sums.byJob).toEqual({ answer: 29, agent: 2 });
   });
 
-  it("a server's own daily limit sees every call of it, also those no stored turn has", async () => {
+  it("these counts use up no server's daily limit: only its turns do", async () => {
     await db.insert(guilds).values({ id: "g1", name: "Test", ownerId: "1" }).onConflictDoNothing();
     const store = createDbStore(db);
     const [{ today }] = (await db.execute<{ today: string }>(sql`select to_char(now() at time zone 'UTC', 'YYYY-MM-DD') as today`)) as unknown as [{ today: string }];
     await addAiUsage(db, [{ ...use({ day: today, costUsd: 0.2, job: "moderation" }), guildId: "g1" }, { ...use({ day: "2020-01-01", costUsd: 9 }), guildId: "g1" }]);
-    expect((await store.turns.guildToday("g1")).costUsd).toBeCloseTo(0.2);
-    // the counts come a little later than the turns: the higher one holds
+    expect((await store.turns.guildToday("g1")).costUsd).toBe(0);
     await store.turns.start({ id: "t1", guildId: "g1", channelId: "1", userId: "2", mode: "answer", entry: "mention", parentTurnId: null, question: "x" });
     await store.turns.finish("t1", "g1", { status: "answered", answer: "", model: null, requests: 1, tools: [], webSearches: 2, costUsd: 0.3, tainted: false, sensitive: false, planId: null, ms: 1 });
     expect(await store.turns.guildToday("g1")).toEqual({ costUsd: expect.closeTo(0.3), webSearches: 2 });
