@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { modCases, quarantineConfig } from "@knox/db";
+import { modCases, quarantineConfig, quarantines } from "@knox/db";
 import { createWorld, type World } from "../../../lib/agent/testing/fakes.js";
 import { tableDb, type TableDb } from "../../../lib/agent/tools/members/testing/table-db.js";
 import { markQuarantined, setQuarantineRole } from "../../../lib/role-guard.js";
-import { quarantineMember, releaseMember } from "./quarantine.js";
+import { QuarantineError, ReleaseRefused, quarantineMember, releaseMember } from "./quarantine.js";
 
 let w: World;
 let tables: TableDb;
@@ -43,5 +43,33 @@ describe("what a quarantine says in Discord's audit log", () => {
 
   it("is the reason it is given instead", async () => {
     expect(await inAndOut("tag · why")).toEqual(["tag · why", "tag · why", "tag · why"]);
+  });
+});
+
+describe("who may end a quarantine", () => {
+  const release = (who: { user: any }) => releaseMember(w.client, w.guild, w.members.member.id, { moderator: who.user, reason: "x", settings: w.settings });
+  const unanswered = (code: number) => {
+    w.guild.members.cache.delete(w.members.member.id);
+    w.rest.fail("GET", new RegExp(`/members/${w.members.member.id}$`), code);
+  };
+  beforeEach(async () => {
+    const senior = w.home.addRole({ name: "Senior", position: 6 });
+    w.home.setRoles(w.members.member.id, [senior.id]);
+    await quarantineMember(w.client, w.guild, w.members.member, { moderator: w.members.owner.user, reason: "raid", ms: null, settings: w.settings });
+  });
+
+  it("takes someone above the kept roles, also after the member left", async () => {
+    await expect(release(w.members.mod)).rejects.toThrow(ReleaseRefused);
+    unanswered(10007);
+    await expect(release(w.members.mod)).rejects.toThrow(ReleaseRefused);
+    expect(tables.rows(quarantines)).toHaveLength(1);
+    expect(await release(w.members.owner)).toMatchObject({ ok: true, left: true });
+    expect(tables.rows(quarantines)).toEqual([]);
+  });
+
+  it("keeps the record when Discord doesn't say whether they are still here", async () => {
+    unanswered(0);
+    await expect(release(w.members.owner)).rejects.toThrow(QuarantineError);
+    expect(tables.rows(quarantines)).toHaveLength(1);
   });
 });

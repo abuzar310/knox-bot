@@ -7,6 +7,7 @@ import { knoxEmbed } from "../../../interactions/embed.js";
 import { roleIdGrantProblem } from "../../../lib/roles.js";
 import { MAX_YEAR_MS, formatDuration, parseDuration } from "../lib/duration.js";
 import { logLine } from "../lib/modlog.js";
+import { dropKeptRole } from "../lib/quarantine.js";
 
 const MIN_MS = 60_000;
 const MAX_MS = MAX_YEAR_MS;
@@ -94,6 +95,8 @@ export const temproleCommand: KnoxCommand = {
         await interaction.reply({ content: `I couldn't take <@&${role.id}> off ${user.username} (it may be above my role). It still ends on time.`, ephemeral: true, allowedMentions: { parse: [] } });
         return;
       }
+      // quarantined now, the role would come back with the release and never end
+      await dropKeptRole(client, guild.id, user.id, role.id);
       await client.db.delete(tempRoles).where(match);
       await interaction.reply({ content: `Took <@&${role.id}> back from ${user.username}.`, ephemeral: true, allowedMentions: { parse: [] } });
       return;

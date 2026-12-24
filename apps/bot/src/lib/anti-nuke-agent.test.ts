@@ -9,6 +9,7 @@ import { executeStep, prepareCall, prepareUndoStep } from "./agent/step.js";
 import { baseFor, contextFor, createWorld, fakeTool, nextId, type World } from "./agent/testing/fakes.js";
 import type { Prepared } from "./agent/types.js";
 import { guardAgainstNuke } from "./anti-nuke.js";
+import { installRoleGuard, setQuarantineRole } from "./role-guard.js";
 
 let w: World;
 
@@ -51,6 +52,18 @@ describe("anti-nuke and ZARU's AI", () => {
     await agentDoes(mod.id, 1);
     expect(w.guild.members.cache.get(mod.id)!.roles.cache.has(w.roles.mod.id)).toBe(false);
     expect(w.discord.dmsTo(w.guild.ownerId)[0]!.content).toContain("Anti-nuke");
+  });
+
+  it("still takes the powers of someone who also holds the Quarantined role", async () => {
+    const { mod } = w.members;
+    const cage = w.home.addRole({ name: "Quarantined", position: 3 });
+    setQuarantineRole(w.guild.id, cage.id);
+    installRoleGuard();
+    w.home.setRoles(mod.id, [w.roles.mod.id, cage.id]);
+    await see(3, null, { executorId: mod.id });
+    setQuarantineRole(w.guild.id, null);
+    const roles = w.guild.members.cache.get(mod.id)!.roles.cache;
+    expect([roles.has(w.roles.mod.id), roles.has(cage.id)]).toEqual([false, true]);
   });
 
   it("counts a real step's own entries, during the write and just after, and nothing later", async () => {

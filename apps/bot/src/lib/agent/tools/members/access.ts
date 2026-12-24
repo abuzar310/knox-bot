@@ -39,6 +39,7 @@ import {
   permissionsAfter,
   plural,
   refuseLogChannel,
+  refuseOpeningQuarantine,
   requireSeenId,
   requireUnchanged,
   rowsOf,
@@ -404,6 +405,8 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
     for (const key of reset) edit[key] = null;
     const entry = settled(editedEntry(channel, who.id, isRole ? "role" : "member", edit));
     if (sameEntry(entry, snapshotOverwrites(channel, [who.id])[0]!)) throw new ToolRefusal("invalid", "Those permissions are already set that way.");
+    const more = given(channel, entry);
+    if (isRole && (more.allowed | more.lifted) !== 0n) refuseOpeningQuarantine(ctx, who.id);
     const entries = [entry, ...keepZaruIn(ctx, channel, [entry])];
     inSafeOrder(ctx, channel, entries);
     const diff = await overwritesDiff(ctx, channel, [entry]);
@@ -504,6 +507,7 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
     const followers = followersWarning(channel);
     if (input.private) {
       const role = resolveRole(ctx, input.role, { exact: true });
+      refuseOpeningQuarantine(ctx, role.id);
       const higher = keptForHigher(ctx, role);
       requireHoldsPerms(ctx, useOf(channel), channel);
       const entries = closingEntries(ctx, channel, role.id);

@@ -6,6 +6,7 @@ import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../client.js";
 import { logger } from "../logger.js";
 import { agentWriteOf } from "./agent/audit.js";
+import { quarantineRoleOf } from "./role-guard.js";
 import { logLine } from "../modules/moderation/lib/modlog.js";
 
 type Kind = "channel" | "role" | "ban" | "kick" | "webhook";
@@ -99,7 +100,8 @@ async function punish(client: KnoxClient, guild: Guild, executorId: string, kind
       outcome = done;
     } else {
       // "strip" (the default), or a ban/kick we can't do: take away every role ZARU can remove
-      const removable = member.roles.cache.filter((r) => r.id !== guild.id && !r.managed && me !== null && r.comparePositionTo(me.roles.highest) < 0);
+      // the Quarantined role stays: it takes powers away, and the role gate would refuse the whole list with it in
+      const removable = member.roles.cache.filter((r) => r.id !== guild.id && r.id !== quarantineRoleOf(guild.id) && !r.managed && me !== null && r.comparePositionTo(me.roles.highest) < 0);
       const stripped = removable.size ? await member.roles.remove(removable, reason).then(() => true, () => false) : false;
       const roles = `${removable.size} role${removable.size === 1 ? "" : "s"}`;
       const fellBack = action === "strip" ? "" : `I couldn't ${action} them, so I `;

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { auditLogs } from "@knox/db";
 import { lockEdit } from "../../../../modules/moderation/lib/lock-kit.js";
 import { findChannelLock, rememberChannelLock } from "../../../../modules/moderation/lib/lockdown.js";
+import { setQuarantineRole } from "../../../role-guard.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { bits, type OverwriteSpec } from "../../testing/fakes.js";
 import type { PermissionKey } from "../../types.js";
@@ -268,6 +269,19 @@ describe("set_channel_access", () => {
     expect(await w.refusalCode("set_channel_access", access("everyone", { deny: ["manage_roles"] }, room), w.members.admin)).toBe("bot_permission");
     w.home.addRole({ name: "vipuser", position: 1 });
     expect(await w.refusalCode("set_channel_access", access("vipuser", { deny: ["send"] }), w.members.admin)).toBe("ambiguous");
+  });
+
+  it("opens nothing for the Quarantined role, but may take from it", async () => {
+    const cage = w.home.addRole({ name: "Quarantined", position: 3 });
+    setQuarantineRole(w.guild.id, cage.id);
+    try {
+      expect(await w.refusal("set_channel_access", access(role(cage), { allow: ["view"] }), w.members.owner)).toContain("Quarantined role");
+      expect(await w.refusal("make_private", { channel: ch(w.channels.general), role: role(cage), private: true }, w.members.owner)).toContain("Quarantined role");
+      expect((await w.run("set_channel_access", access(role(cage), { deny: ["view"] }), w.members.owner)).ok).toBe(true);
+      expect(await w.refusal("set_channel_access", access(role(cage), { reset: ["view"] }), w.members.owner)).toContain("Quarantined role");
+    } finally {
+      setQuarantineRole(w.guild.id, null);
+    }
   });
 
   it("closing Connect in a voice channel lets ZARU in first: without Connect it couldn't change anything more there", async () => {

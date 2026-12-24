@@ -16,7 +16,7 @@ import { driftFields, fieldUndo, requireNoNewerAction, type FieldUndoData } from
 import type { AgentTool, JsonObject, JsonValue, PermissionKey, TargetRef, ToolContext } from "../../types.js";
 import { permissionList, permissionWords, requireNoOverlap } from "./access.js";
 import { roleSnapshot, settingsKeysFor } from "./snapshots.js";
-import { MODES, ROLE_REF, charge, hasStaffMapping, isProtectedRole, isServerOwner, legacy, mappedRank, plural, roleStillHere, rowsOf, undoData, undoneRow, untilSeen } from "./shared.js";
+import { MODES, ROLE_REF, charge, hasStaffMapping, isProtectedRole, isServerOwner, legacy, mappedRank, plural, refuseOpeningQuarantine, roleStillHere, rowsOf, undoData, undoneRow, untilSeen } from "./shared.js";
 
 const NAME_MAX = 100;
 const ROLES_MAX = 250;
@@ -357,6 +357,7 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
     if (after === before) throw new ToolRefusal("invalid", `Nothing to change: ${roleRef(ctx, role.id)} already has it that way.`);
     const added = permissionKeysOf(after & ~before);
     const removed = permissionKeysOf(before & ~after);
+    if (added.length) refuseOpeningQuarantine(ctx, role.id);
     requireHoldsPerms(ctx, added);
     requireZaruCan(ctx, role, added, after);
     const diff = await permissionsDiff(ctx, role, after);

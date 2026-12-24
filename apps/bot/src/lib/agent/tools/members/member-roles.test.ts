@@ -96,6 +96,8 @@ describe("member_role", () => {
     expect(await w.refusalCode("member_role", change(w.members.member, cage), w.members.admin)).toBe("protected");
     markQuarantined(w.guild.id, w.members.member.id, true);
     expect(await w.refusalCode("member_role", change(w.members.member, w.roles.vip), w.members.admin)).toBe("protected");
+    // their own roles are kept for them: "doesn't have it" would be wrong, as it comes back
+    expect(await w.refusal("member_role", change(w.members.member, w.roles.vip, "remove"), w.members.admin)).toContain("Release them first");
   });
 
   it("the Undo is refused when someone changed it since", async () => {

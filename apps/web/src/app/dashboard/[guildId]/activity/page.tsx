@@ -50,6 +50,7 @@ export default async function ActivityPage({ params }: { params: Promise<{ guild
       {rows.length === 0 ? (
         <p className="muted">Nothing counted yet. The table fills as people talk, join, and sit in voice.</p>
       ) : (
+      <div className="table-scroll">
       <table>
         <thead>
           <tr>
@@ -64,7 +65,7 @@ export default async function ActivityPage({ params }: { params: Promise<{ guild
         <tbody>
           {rows.map((row) => (
             <tr key={row.day}>
-              <td>{row.day}</td>
+              <td style={{ whiteSpace: "nowrap" }}>{row.day}</td>
               <td>{row.messages}</td>
               <td>
                 <span style={{ display: "inline-block", height: 8, width: `${Math.round((row.messages / peak) * 120)}px`, background: "currentColor" }} />
@@ -76,6 +77,7 @@ export default async function ActivityPage({ params }: { params: Promise<{ guild
           ))}
         </tbody>
       </table>
+      </div>
       )}
       <h2>Most active members, 14 days</h2>
       <ul>

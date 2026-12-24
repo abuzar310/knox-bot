@@ -7,6 +7,7 @@ import { hasMinRank } from "@knox/shared";
 import type { PermissionRoleRow } from "../../../../types.js";
 import type { Action } from "../../../assistant/actions.js";
 import { runLegacyAction } from "../../../assistant/execute.js";
+import { quarantineRoleOf } from "../../../role-guard.js";
 import { accessDataOf, memberPermissionsIn, rolesPermissionsIn, type AccessData, type AccessEdit } from "../../access-diff.js";
 import { ToolRefusal } from "../../errors.js";
 import { DANGEROUS_PERMS, contextConfig, grantsDanger } from "../../gate.js";
@@ -132,6 +133,11 @@ export function stillAs(channel: AreaChannel, entries: readonly OverwriteSnapsho
 /** waits (briefly) until the gateway has brought ZARU's own change back into the cache, so the next step on the same thing starts from it */
 export async function untilSeen(seen: () => boolean, ms = 2_000): Promise<void> {
   for (const end = Date.now() + ms; !seen() && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+/** the Quarantined role opens nothing, or a quarantine stops working */
+export function refuseOpeningQuarantine(ctx: ToolContext, roleId: string): void {
+  if (quarantineRoleOf(ctx.guild.id) === roleId) throw new ToolRefusal("protected", "That's the Quarantined role: it gives nothing, or quarantine stops working.");
 }
 
 /** what an entry gives compared with the live one: the permissions it newly allows, and the denies it lifts */
