@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { accessDiff } from "./access-diff.js";
-import { resetBatchStateForTests } from "./batch.js";
+import { resetBatchStateForTests, withRequesterLock, withTargetLock } from "./batch.js";
 import { ToolRefusal } from "./errors.js";
 import { contextConfig, requireMemberTarget } from "./gate.js";
 import { riskForEffect, stepEffect } from "./policy.js";
@@ -132,6 +132,13 @@ describe("prepareCall", () => {
     expect((await prepared(tool({ effect: undefined }))).risk).toBe("low");
     // a mass step that only gives a count
     expect((await prepared(tool({ effect: undefined, targets: [], count: 500 }))).risk).toBe("confirm");
+  });
+
+  it("takes a step's own count into account, whatever its effect says", async () => {
+    expect((await prepared(tool({ count: 40 }))).risk).toBe("confirm");
+    expect((await prepared(tool({ count: 1 }))).risk).toBe("low");
+    // more of a tightening is still a tightening
+    expect((await prepared(tool({ count: 40, effect: stepEffect({ raises: true }) }))).risk).toBe("low");
   });
 
   it("leaves a read a read", async () => {
@@ -292,6 +299,25 @@ describe("executeStep", () => {
     expect(w.discord.postsIn(w.channels.log.id)).toHaveLength(1);
   });
 
+  it("tells the owner about an alarm change that went wrong half-way, and not about one the tool declined", async () => {
+    const alarm = (execute: AnyAgentTool["execute"]) => runNow(tool({ summary: "anti-phishing off", effect: stepEffect({ alarm: true, lowers: true }) }, { execute }), ctx, "confirm");
+    await alarm(async () => Promise.reject(new ToolRefusal("drift", "someone changed it")));
+    expect(w.discord.dmsTo(w.guild.ownerId)).toHaveLength(0);
+    expect((await alarm(async () => Promise.reject(new Error("socket hang up")))).executed.ok).toBe(false);
+    expect(w.discord.dmsTo(w.guild.ownerId)).toMatchObject([{ content: expect.stringMatching(/anti-phishing off \(it reported an error, so it may or may not have happened\)/) }]);
+    await alarm(async () => ({ ok: false, summary: "saved, but the panel wasn't updated" }));
+    expect(w.discord.dmsTo(w.guild.ownerId)).toHaveLength(2);
+  });
+
+  it("tries a finished step's row again before it gives up its Undo", async () => {
+    const undo = fieldUndo("fake_poke", { kind: "zaru_row", id: "a", label: "a" }, { x: 1 }, { x: 2 }, "put x back");
+    const finish = vi.spyOn(w.store.actions, "finish").mockRejectedValueOnce(new Error("connection lost"));
+    const { executed } = await runNow(tool({}, { execute: async () => ({ ok: true, summary: "poked", undo }) }));
+    expect(finish).toHaveBeenCalledTimes(2);
+    expect(executed).toMatchObject({ ok: true, undoable: true });
+    expect((await rows())[0]).toMatchObject({ status: "done", undoState: "available" });
+  });
+
   it("refuses everything while Discord calls are paused, after Stop, and for someone else's context", async () => {
     const p = await prepared(fakeTool());
     const go = (c: ToolContext, requesterId = c.member.id) => executeStep({ tool: fakeTool(), rawInput: p.rawInput, prepared: p.prepared, ctx: c, requesterId });
@@ -322,13 +348,145 @@ describe("executeStep", () => {
   });
 });
 
+/** a lock someone else holds; free() lets the next one go */
+function held(lock: (job: () => Promise<void>) => Promise<void>): { free: () => Promise<void> } {
+  let open = (): void => undefined;
+  const done = lock(() => new Promise<void>((resolve) => (open = resolve)));
+  return {
+    free: async () => {
+      open();
+      await done;
+    },
+  };
+}
+const holdTarget = (id: string) => held((job) => withTargetLock([`${w.guild.id}:${id}`], job));
+const moment = (ms = 20): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("a step that waited its turn", () => {
+  const plain = () => {
+    const role = w.home.addRole({ name: "Plain mod", position: 4 });
+    w.home.mapRank(role.id, "mod");
+    return role.id;
+  };
+
+  it.each<[string, () => unknown, RegExp]>([
+    ["are blocked from the command", () => w.home.override("ban", "deny", { roleId: w.roles.mod.id }), /blocked from \/ban/],
+    ["are blocked from ZARU's agent", () => w.home.override("zaru", "deny", { userId: w.members.mod.id }), /./],
+    ["lose the permission", () => w.home.setRoles(w.members.mod.id, [plain()]), /Ban Members/],
+    ["lose their rank", () => w.home.setRoles(w.members.mod.id, []), /./],
+    ["leave", () => w.home.removeMember(w.members.mod.id), /isn't on this server any more/],
+    ["are timed out", () => {
+      w.home.raw.members.get(w.members.mod.id)!.communication_disabled_until = new Date(Date.now() + 60_000).toISOString();
+      Object.assign(w.members.mod, { communicationDisabledUntilTimestamp: Date.now() + 60_000 });
+    }, /timed out/],
+    ["can't be read", () => vi.spyOn(w.client.guildConfig, "get").mockRejectedValue(new Error("down")), /settings/],
+  ])("doesn't run when they %s meanwhile", async (_name, change, line) => {
+    const t = banTool();
+    const p = await prepared(t, ctx, { id: w.members.member.id });
+    const { free } = holdTarget(w.members.member.id);
+    const step = executeStep({ tool: t, rawInput: p.rawInput, prepared: p.prepared, ctx, requesterId: ctx.member.id, queuedRisk: "confirm" });
+    await moment();
+    await change();
+    await free();
+    const { executed } = await step;
+    expect(executed.ok).toBe(false);
+    expect(executed.line).toMatch(line);
+    expect(w.rest.writes(/\/bans\//)).toEqual([]);
+    expect((await rows())[0]).toMatchObject({ status: "refused", requesterId: ctx.member.id });
+  });
+
+  it("sees what the step before it changed in the settings", async () => {
+    // the real cache answers with a new object after every save
+    let live = { on: false };
+    vi.spyOn(w.client.guildConfig, "get").mockImplementation(async (id) => ({ ...w.client.guildConfig.peek(id)!, settings: { ...w.settings, test: live } }) as never);
+    ctx = await contextFor(w, w.members.mod);
+    const nowOn = (c: ToolContext) => (c.settings as unknown as { test: { on: boolean } }).test.on;
+    const set = (on: boolean): AnyAgentTool =>
+      fakeTool({
+        prepare: async (_input, c) => ({ input: null, summary: `switch ${on ? "on" : "off"}`, risk: "low", targets: [{ kind: "setting", id: "test", label: "test" }], effect: stepEffect(on || !nowOn(c) ? {} : { lowers: true }) }),
+        execute: async () => ((live = { on }), { ok: true, summary: "ok" }),
+      });
+    const off = await prepared(set(false));
+    // off is what it is already, so nothing gets weaker; then someone's step switches it on first
+    const on = await prepared(set(true));
+    const [first, second] = await Promise.all([on, off].map((p, i) => executeStep({ tool: set(i === 0), rawInput: p.rawInput, prepared: p.prepared, ctx, requesterId: ctx.member.id })));
+    expect(first!.executed.ok).toBe(true);
+    expect(second!).toMatchObject({ riskRose: true, executed: { ok: false } });
+    expect(live).toEqual({ on: true });
+  });
+
+  it("stops at once when it is told to while it waits", async () => {
+    const stop = new AbortController();
+    const c = await contextFor(w, w.members.mod, { signal: stop.signal });
+    const execute = vi.fn();
+    const t = tool({}, { execute });
+    const p = await prepared(t, c);
+    const { free } = holdTarget("a");
+    const step = executeStep({ tool: t, rawInput: p.rawInput, prepared: p.prepared, ctx: c, requesterId: c.member.id });
+    await moment();
+    stop.abort();
+    expect((await step).executed).toMatchObject({ ok: false, line: expect.stringContaining("Stopped") });
+    await free();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("doesn't run after Stop or a pause that came during its fresh check", async () => {
+    const execute = vi.fn();
+    const run = async (during: () => void, signal?: AbortSignal) => {
+      const c = await contextFor(w, w.members.mod, { signal });
+      const p = await prepared(tool({}), c);
+      const t = tool({}, { execute, prepare: async () => (during(), p.prepared) });
+      return (await executeStep({ tool: t, rawInput: p.rawInput, prepared: p.prepared, ctx: c, requesterId: c.member.id })).executed.line;
+    };
+    const stop = new AbortController();
+    expect(await run(() => stop.abort(), stop.signal)).toContain("Stopped");
+    const { free } = held((job) => withRequesterLock(w.guild.id, ctx.member.id, job));
+    const waiting = run(() => undefined);
+    await moment();
+    for (let i = 0; i < INVALID_TRIP; i++) noteRestResponse(403);
+    await free();
+    expect(await waiting).toContain("Discord is refusing a lot of requests");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("isn't kept waiting for one person by a step on many people", async () => {
+    const log: string[] = [];
+    const on = (name: string, targets: Prepared["targets"]) => tool({ targets, risk: "confirm" }, { execute: async () => (log.push(`${name}+`), await moment(30), log.push(`${name}-`), { ok: true, summary: "ok" }) });
+    const { vip, member } = w.members;
+    const role = targetOf(w.roles.vip);
+    await Promise.all([
+      runNow(on("mass", [role, targetOf(vip), targetOf(member)]), ctx, "confirm"),
+      runNow(on("one", [targetOf(vip)]), ctx, "confirm"),
+      runNow(on("role", [role]), ctx, "confirm"),
+    ]);
+    expect(log.indexOf("one+")).toBeLessThan(log.indexOf("mass-"));
+    // what the mass step shares with the others is still its own
+    const spans = ["mass", "role"].map((name) => [log.indexOf(`${name}+`), log.indexOf(`${name}-`)] as const).sort((a, b) => a[0] - b[0]);
+    expect(spans[1]![0]).toBeGreaterThan(spans[0]![1]);
+  });
+
+  it("locks what an earlier step created by its real id", async () => {
+    const role = w.home.addRole({ name: "Helper", position: 1 });
+    const execute = vi.fn(async () => ({ ok: true, summary: "ok" }));
+    const t = tool({ targets: [pendingTarget("role", "Helper")] }, { execute });
+    const p = await prepared(t);
+    ctx.created.set("role", "Helper", role.id);
+    const { free } = holdTarget(role.id);
+    const step = executeStep({ tool: t, rawInput: p.rawInput, prepared: p.prepared, ctx, requesterId: ctx.member.id });
+    await moment();
+    expect(execute).not.toHaveBeenCalled();
+    await free();
+    expect((await step).executed.ok).toBe(true);
+  });
+});
+
 describe("defaultRecheck", () => {
   const giveRole = (change: () => { id: string; perms: bigint }): AnyAgentTool =>
     fakeTool({
       prepare: async () => {
         const { id, perms } = change();
         const d = accessDiff(w.guild, { kind: "role_permissions", roleId: id, permissions: perms.toString() }, contextConfig(ctx)!.rows);
-        return { input: null, summary: "edit role", risk: "low", targets: [{ kind: "role", id, label: "r" }], effect: stepEffect({ grants: d.grants, lowers: d.lowers, access: d.lines }) };
+        return { input: null, summary: "edit role", risk: "low", targets: [{ kind: "role", id, label: "r" }], effect: stepEffect({ grants: d.grants, lowers: d.lowers, access: d.lines, gains: d.gains }) };
       },
     });
 
@@ -369,6 +527,14 @@ describe("defaultRecheck", () => {
     await defaultRecheck(t, { id: "a" }, p, ctx);
     perms = BigInt(bits("BanMembers", "KickMembers"));
     await expect(defaultRecheck(t, { id: "a" }, p, ctx)).rejects.toMatchObject({ code: "drift", reason: expect.stringContaining("more access") });
+  });
+
+  it("refuses other access behind the same lines, and lets less of it through", async () => {
+    const step = (gains?: string) => tool({ risk: "confirm", effect: stepEffect({ lowers: true, access: ["@everyone and 40 more changes"], gains }) });
+    const { prepared: p } = await prepared(step("one"));
+    await defaultRecheck(step("one"), { id: "a" }, p, ctx);
+    await defaultRecheck(step(""), { id: "a" }, p, ctx);
+    await expect(defaultRecheck(step("two"), { id: "a" }, p, ctx)).rejects.toMatchObject({ code: "drift", reason: "the access it gives isn't what the card showed." });
   });
 
   it("matches a target an earlier step created meanwhile", async () => {
@@ -415,6 +581,8 @@ describe("recheckAndExecute", () => {
     expect(executed.line).toMatch(line);
     expect(outcome).toBeNull();
     expect(w.rest.writes(/\/bans\//)).toHaveLength(0);
+    // on the record, whoever is left to read it
+    expect((await rows())[0]).toMatchObject({ id: executed.actionId, status: "refused", planId: "p1", step: 1, tool: "fake_ban", requesterId: w.members.mod.id, approverId: w.members.mod.id, targetIds: [w.members.member.id] });
   });
 
   it("says plainly that limits stopped it, not that something changed", async () => {
@@ -556,6 +724,76 @@ describe("Undo", () => {
     expect((await w.store.actions.get(w.guild.id, action.id))?.undoState).toBe("done");
     expect((await go()).executed.line).toMatch(/already undone/);
     expect(w.rest.writes(/\/bans\//).filter((c) => c.method === "DELETE")).toHaveLength(1);
+  });
+});
+
+describe("an Undo on a card", () => {
+  /** a ban, and Approve on the card that undoes it */
+  async function setUp(over: Partial<AnyAgentTool> = {}) {
+    const t = banTool(over);
+    setAgentRuntime({ registry: createRegistry([t], { env: {} }), store: w.store });
+    const { executed } = await runNow(t, ctx, "confirm", { id: w.members.member.id });
+    const id = executed.actionId!;
+    const p = { ...(await t.prepareUndo!({ id: w.members.member.id }, ctx)), risk: "confirm" as const };
+    const approve = async (presser = w.members.mod) =>
+      (await recheckAndExecute({ tool: t, step: { step: 1, tool: t.name, rawInput: null, prepared: p, why: "risk", undoOf: id }, base: await baseFor(w, presser), requesterId: presser.id, approverId: presser.id, planId: "p9", created: createdRegistry(), signal: new AbortController().signal, progress: () => undefined, store: w.store })).executed;
+    return { t, id, approve, state: async () => (await w.store.actions.get(w.guild.id, id))! };
+  }
+  const unbans = () => w.rest.writes(/\/bans\//).filter((c) => c.method === "DELETE");
+
+  it("takes the Undo only once everything else says yes", async () => {
+    const { t, approve, state } = await setUp();
+    const claim = vi.spyOn(w.store.actions, "claimUndo");
+    const real = t.prepareUndo!;
+    t.prepareUndo = async () => Promise.reject(new ToolRefusal("drift", "someone changed it since."));
+    expect(await approve()).toMatchObject({ ok: false, line: expect.stringContaining("someone changed it since") });
+    t.prepareUndo = async (data, c) => ({ ...(await real(data, c)), velocity: [{ kind: "ban", established: 99, fresh: 0 }] });
+    expect((await approve()).ok).toBe(false);
+    expect(claim).not.toHaveBeenCalled();
+    expect((await state()).undoState).toBe("available");
+    t.prepareUndo = real;
+    expect((await approve()).ok).toBe(true);
+    expect(await state()).toMatchObject({ undoState: "done", undoneBy: w.members.mod.id, undoNote: expect.stringContaining("unbanned") });
+  });
+
+  it("gives the Undo back when it fails, or can't be written down", async () => {
+    const { t, approve, state } = await setUp();
+    const real = t.undo!;
+    t.undo = async () => Promise.reject(new Error("socket hang up"));
+    expect((await approve()).ok).toBe(false);
+    expect(await state()).toMatchObject({ undoState: "available", undoneBy: null, undoNote: expect.stringContaining("socket hang up") });
+    t.undo = real;
+    const counted = t.prepareUndo!;
+    t.prepareUndo = async (data, c) => ({ ...(await counted(data, c)), velocity: [{ kind: "ban", established: 1, fresh: 0 }] });
+    const record = vi.spyOn(w.store.actions, "record").mockRejectedValue(new Error("down"));
+    expect((await approve()).ok).toBe(false);
+    record.mockRestore();
+    expect((await state()).undoState).toBe("available");
+    expect(unbans()).toHaveLength(0);
+    expect((await approve()).ok).toBe(true);
+  });
+
+  it("undoes it once when two people approve at the same moment", async () => {
+    const { approve } = await setUp();
+    const both = await Promise.all([approve(), approve(w.members.admin)]);
+    expect(both.filter((e) => e.ok)).toHaveLength(1);
+    expect(both.find((e) => !e.ok)!.line).toMatch(/already undone/);
+    expect(unbans()).toHaveLength(1);
+  });
+
+  it("checks again who may undo it once it has the locks", async () => {
+    const { t, id, state } = await setUp();
+    const presser = w.members.admin;
+    const step = await prepareUndoStep({ action: await state(), base: await baseFor(w, presser), presserId: presser.id, signal: new AbortController().signal, store: w.store });
+    if (!step.ok) throw new Error(step.error);
+    const claimed = (await w.store.actions.claimUndo(w.guild.id, id, presser.id))!;
+    const { free } = holdTarget(w.members.member.id);
+    const run = executeStep({ tool: t, rawInput: null, prepared: step.prepared, ctx: step.ctx, requesterId: presser.id, undo: { actionId: id, data: claimed.undo!.data } });
+    await moment();
+    w.home.setRoles(presser.id, [w.roles.mod.id]);
+    await free();
+    expect((await run).executed).toMatchObject({ ok: false, line: expect.stringContaining("higher rank") });
+    expect(unbans()).toHaveLength(0);
   });
 });
 

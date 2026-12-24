@@ -43,6 +43,10 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
     return row?.guildId === guildId ? row : undefined;
   };
   const live = (at: Date | null) => at !== null && at.getTime() > now();
+  /** it did something, wholly or in part */
+  const acted = (a: ActionRow) => a.status === "done" || a.status === "undo" || (a.status === "failed" && (a.undoState !== "none" || a.progressIds.length > 0));
+  /** an undo that didn't happen can be tried again until it expires */
+  const offerAgain = (row: ActionRow) => Object.assign(row, { undoState: live(row.undoExpiresAt) ? "available" : "expired", undoneBy: null, undoneAt: null });
 
   return {
     turns: {
@@ -190,7 +194,7 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async newerTouching(guildId, afterId, wanted) {
         const set = new Set(wanted);
-        const rows = [...actions.values()].filter((a) => a.guildId === guildId && a.id > afterId && (a.status === "done" || a.status === "undo") && a.targetIds.some((id) => set.has(id)));
+        const rows = [...actions.values()].filter((a) => a.guildId === guildId && a.id > afterId && a.undoesActionId !== afterId && acted(a) && [...a.targetIds, ...a.progressIds].some((id) => set.has(id)));
         return copy(rows.sort((a, b) => b.id - a.id)[0] ?? null);
       },
       async creatorOf(guildId, createdId) {
@@ -200,18 +204,21 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       async claimUndo(guildId, id, by) {
         const row = actionOf(guildId, id);
         if (!row || row.undoState !== "available" || !live(row.undoExpiresAt)) return null;
-        Object.assign(row, { undoState: "running", undoneBy: by });
+        Object.assign(row, { undoState: "running", undoneBy: by, undoneAt: new Date(now()) });
         return copy(row);
       },
       async finishUndo(guildId, id, ok, note) {
         const row = actionOf(guildId, id);
-        if (row?.undoState === "running") Object.assign(row, { undoState: ok ? "done" : "failed", undoneAt: new Date(now()), undoNote: note });
+        if (row?.undoState !== "running") return;
+        if (ok) Object.assign(row, { undoState: "done", undoneAt: new Date(now()) });
+        else offerAgain(row);
+        row.undoNote = note;
       },
       async failInterrupted(before) {
         const running = [...actions.values()].filter((a) => a.status === "running" && a.createdAt < before);
         for (const row of running) Object.assign(row, { status: "failed", error: INTERRUPTED });
-        const undos = [...actions.values()].filter((a) => a.undoState === "running");
-        for (const row of undos) Object.assign(row, { undoState: live(row.undoExpiresAt) ? "available" : "expired", undoneBy: null });
+        const undos = [...actions.values()].filter((a) => a.undoState === "running" && (a.undoneAt === null || a.undoneAt < before));
+        for (const row of undos) offerAgain(row);
         return { actions: running.length, undos: undos.length };
       },
     },
@@ -249,8 +256,10 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async sum(guildId, requesterId, since) {
         const sums: Partial<Record<VelocityKind, { established: number; fresh: number }>> = {};
+        // `since` is on the caller's clock: the same distance back on this one
+        const from = now() - (Date.now() - since.getTime());
         for (const row of velocity) {
-          if (row.guildId !== guildId || row.requesterId !== requesterId || row.at < since.getTime()) continue;
+          if (row.guildId !== guildId || row.requesterId !== requesterId || row.at < from) continue;
           for (const charge of row.charges) {
             const entry = (sums[charge.kind] ??= { established: 0, fresh: 0 });
             entry.established += charge.established;

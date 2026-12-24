@@ -1,6 +1,7 @@
 // Consequence decides, not the model (design.md §2.0 "Consequences and risk"). A write's prepare() says what the step
 // does to the live server; this file turns that into the lowest risk the step may have. A tool can raise it, never
 // lower it. It also names the channels ZARU logs to, which no AI tool may delete, purge, lock or re-permission.
+import type { GuildBasedChannel } from "discord.js";
 import type { GuildSettings } from "@knox/config";
 import type { RiskClass, StepEffect } from "./types.js";
 
@@ -50,4 +51,21 @@ export function zaruLogChannelIds(settings: GuildSettings): ReadonlySet<string> 
     f.modmailChannelId,
   ];
   return new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0));
+}
+
+/**
+ * The channel ZARU logs to that a change to this one would reach, or null: the channel itself, the one its thread is in,
+ * one of its threads, or, for a category, a channel in it that follows its permissions
+ */
+export function logChannelReached(channel: GuildBasedChannel, settings: GuildSettings): string | null {
+  const logs = zaruLogChannelIds(settings);
+  if (logs.has(channel.id)) return channel.id;
+  if (channel.isThread()) return channel.parentId && logs.has(channel.parentId) ? channel.parentId : null;
+  for (const id of logs) {
+    const log = channel.guild.channels.cache.get(id);
+    const place = log?.isThread() ? log.parent : log;
+    if (!place || place.isThread()) continue;
+    if (place.id === channel.id || (place.parentId === channel.id && place.permissionsLocked === true)) return id;
+  }
+  return null;
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseGuildSettings } from "@knox/config";
-import { riskForEffect, stepEffect, zaruLogChannelIds } from "./policy.js";
+import { logChannelReached, riskForEffect, stepEffect, zaruLogChannelIds } from "./policy.js";
+import { createWorld } from "./testing/fakes.js";
 import type { RiskClass, StepEffect } from "./types.js";
 
 describe("riskForEffect follows the consequence table", () => {
@@ -46,5 +47,25 @@ describe("zaruLogChannelIds", () => {
       modmailChannelId: "9",
     });
     expect([...zaruLogChannelIds(settings)].sort()).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+  });
+});
+
+describe("logChannelReached", () => {
+  it("names the log channel a change to a channel, a thread or a category would reach", () => {
+    const w = createWorld();
+    const { log, category, general } = w.channels;
+    const reached = (id: string) => logChannelReached(w.guild.channels.cache.get(id)!, w.settings);
+    expect(reached(log.id)).toBe(log.id);
+    expect(reached(general.id)).toBeNull();
+    expect(reached(w.home.addThread({ name: "in the log", parentId: log.id }).id)).toBe(log.id);
+    expect(reached(w.threads.open.id)).toBeNull();
+    const follows = w.home.addChannel({ name: "follows", parentId: category.id });
+    const apart = w.home.addChannel({ name: "apart", parentId: category.id, overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }] });
+    w.settings.logChannelId = apart.id;
+    expect(reached(category.id)).toBeNull();
+    w.settings.features.modmailChannelId = follows.id;
+    expect(reached(category.id)).toBe(follows.id);
+    w.settings.features.modmailChannelId = w.threads.open.id;
+    expect(reached(general.id)).toBe(w.threads.open.id);
   });
 });

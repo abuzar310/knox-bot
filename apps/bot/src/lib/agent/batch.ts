@@ -107,13 +107,19 @@ const MEMBER_REQUEST_GAP_MS = 30_000;
 const MEMBER_CACHE_MS = 60_000;
 const memberFetches = new Map<string, { at: number; pending: Promise<Collection<string, GuildMember>> | null; members: Collection<string, GuildMember> | null }>();
 
-/** at most one gateway member request per guild per 30 s (Discord's limit since Oct 2025); the result is cached 60 s */
+/**
+ * At most one gateway member request per guild per 30 s (Discord's limit since Oct 2025); the result is cached 60 s. Never
+ * a part of the list: right after a request that failed it refuses, unless ZARU knows every member anyway
+ */
 export async function fetchAllMembers(guild: Guild): Promise<Collection<string, GuildMember>> {
   const now = Date.now();
   const entry = memberFetches.get(guild.id);
   if (entry?.pending) return entry.pending;
   if (entry?.members && now - entry.at < MEMBER_CACHE_MS) return entry.members;
-  if (entry && now - entry.at < MEMBER_REQUEST_GAP_MS) return guild.members.cache;
+  if (entry && now - entry.at < MEMBER_REQUEST_GAP_MS) {
+    if (guild.members.cache.size >= guild.memberCount) return guild.members.cache;
+    throw new ToolRefusal("limit", `I can't read the whole member list right now; try again in ${Math.ceil((entry.at + MEMBER_REQUEST_GAP_MS - now) / 1000)} seconds.`);
+  }
   const pending = guild.members.fetch();
   memberFetches.set(guild.id, { at: now, pending, members: null });
   try {
@@ -131,8 +137,28 @@ export async function fetchAllMembers(guild: Guild): Promise<Collection<string, 
 
 const chains = new Map<string, Promise<void>>();
 
-/** runs fn after every earlier holder of any of these keys; registers for all keys at once, so it can't deadlock */
-async function withKeys<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T> {
+/** what a step says that was stopped before it ran */
+export const STOPPED = "Stopped before this step ran.";
+
+/** waits for `ready`, or for Stop, whichever comes first; true when it was Stop */
+function stoppedWhileWaiting(ready: Promise<unknown>, signal: AbortSignal | undefined): Promise<boolean> {
+  if (!signal) return ready.then(() => false);
+  if (signal.aborted) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => resolve(true);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void ready.then(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(signal.aborted);
+    });
+  });
+}
+
+/**
+ * Runs fn after every earlier holder of any of these keys; registers for all keys at once, so it can't deadlock. Stop
+ * ends the wait with a "limit" refusal and fn never runs
+ */
+async function withKeys<T>(keys: readonly string[], fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const unique = [...new Set(keys)].sort();
   let release!: () => void;
   const mine = new Promise<void>((resolve) => {
@@ -140,12 +166,20 @@ async function withKeys<T>(keys: readonly string[], fn: () => Promise<T>): Promi
   });
   const earlier = unique.map((key) => chains.get(key) ?? Promise.resolve());
   for (const key of unique) chains.set(key, mine);
-  try {
-    await Promise.all(earlier);
-    return await fn();
-  } finally {
+  const free = () => {
     release();
     for (const key of unique) if (chains.get(key) === mine) chains.delete(key);
+  };
+  const ready = Promise.all(earlier);
+  if (await stoppedWhileWaiting(ready, signal)) {
+    // whoever waits behind this one still waits for the holders before it
+    void ready.then(free);
+    throw new ToolRefusal("limit", STOPPED);
+  }
+  try {
+    return await fn();
+  } finally {
+    free();
   }
 }
 
@@ -154,17 +188,18 @@ export function withGuildJob<T>(guildId: string, fn: () => Promise<T>): Promise<
   return withKeys([`job:${guildId}`], fn);
 }
 
-/** one step at a time per target id (members, channels, roles): risk is recomputed inside */
-export function withTargetLock<T>(ids: readonly string[], fn: () => Promise<T>): Promise<T> {
+/** one step at a time per target id (members, channels, roles): risk is recomputed inside. Stop ends the wait */
+export function withTargetLock<T>(ids: readonly string[], fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   return withKeys(
     ids.filter((id) => typeof id === "string" && id.length > 0).map((id) => `target:${id}`),
     fn,
+    signal,
   );
 }
 
-/** one step at a time per requester in a guild: holds, velocity and the ledger row are checked and written in order */
-export function withRequesterLock<T>(guildId: string, requesterId: string, fn: () => Promise<T>): Promise<T> {
-  return withKeys([`requester:${guildId}:${requesterId}`], fn);
+/** one step at a time per requester in a guild: holds, velocity and the ledger row are checked and written in order. Stop ends the wait */
+export function withRequesterLock<T>(guildId: string, requesterId: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return withKeys([`requester:${guildId}:${requesterId}`], fn, signal);
 }
 
 // ───────────────────────────────────────────────────────────── the AI read bucket

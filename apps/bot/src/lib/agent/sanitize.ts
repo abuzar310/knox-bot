@@ -41,18 +41,24 @@ export function cut(text: string, max: number): string {
   return `${out}…`;
 }
 
-/** cleanText on one line, spaces collapsed: a name or a title as the model sees it */
-export function oneLine(text: string, max = 100): string {
-  return cut(stripTrustedTags(cleanText(text, max * 4)).replace(/\s+/g, " ").trim(), max);
-}
-
 /** mention, channel, timestamp and custom-emoji syntax in a name: rendered by Discord even inside embeds */
 const MARKUP_OPEN = /<(?=[@#:/]|a:|t:)/g;
+const DOUBLE_QUOTES = /["“”„‟]/g;
 
-/** a human-facing label: cleanText, one line, escapeMarkdown, ≤ max (100) */
+/**
+ * cleanText on one line, spaces collapsed: a name or a title as the model sees it. Lines about people quote names and
+ * separate facts with " · ", so a name holds neither, and no mention of anyone
+ */
+export function oneLine(text: string, max = 100): string {
+  const line = stripTrustedTags(cleanText(text, max * 4)).replace(/\s+/g, " ").trim();
+  return cut(line.replace(MARKUP_OPEN, "‹").replace(DOUBLE_QUOTES, "'").replace(/·/g, "-"), max);
+}
+
+/** a human-facing label: cleanText, one line, escapeMarkdown, no links, ≤ max (100) */
 export function label(name: string, max = 100): string {
-  const plain = cleanText(name, max * 4).replace(/\s+/g, " ").trim().replace(MARKUP_OPEN, "‹");
-  let escaped = escapeMarkdown(cut(plain, max));
+  // fraction slashes look the same and Discord doesn't turn them into a link
+  const plain = cleanText(name, max * 4).replace(/\s+/g, " ").trim().replace(MARKUP_OPEN, "‹").replace(/:\/\//g, ":⁄⁄");
+  let escaped = escapeMarkdown(cut(plain, max)).replace(/[[\]]/g, "\\$&");
   if (escaped.length > max) {
     escaped = cut(escaped, max);
     // a cut right after an escaping backslash would escape the "…"
@@ -63,35 +69,43 @@ export function label(name: string, max = 100): string {
 
 // ───────────────────────────────────────────────────────────── look-alike tags
 
-/** Cyrillic and Greek letters that look like the Latin letters of ZARU's tag names; one UTF-16 unit each way */
+/** letters of other alphabets, and small capitals, that look like Latin letters; one UTF-16 unit each way */
 const CONFUSABLE: Record<string, string> = {
   а: "a", А: "A", е: "e", Е: "E", о: "o", О: "O", р: "p", Р: "P", с: "c", С: "C", у: "y", У: "Y", х: "x", Х: "X",
   і: "i", І: "I", ј: "j", Ј: "J", ѕ: "s", Ѕ: "S", ԛ: "q", Ԛ: "Q", ԝ: "w", Ԝ: "W", к: "k", К: "K", н: "h", Н: "H",
   т: "t", Т: "T", м: "m", М: "M", в: "b", В: "B", г: "r", п: "n", ԁ: "d", ӏ: "l", Ӏ: "l", ү: "y",
   α: "a", Α: "A", ε: "e", Ε: "E", ο: "o", Ο: "O", ρ: "p", Ρ: "P", τ: "t", Τ: "T", υ: "u", ν: "v", Ν: "N", κ: "k",
   Κ: "K", ι: "i", Ι: "I", η: "n", Η: "H", χ: "x", Χ: "X", μ: "u", Μ: "M", ζ: "z", Ζ: "Z", β: "b", Β: "B", ѵ: "v",
-  ı: "i", ł: "l", ſ: "s", ℓ: "l",
+  ı: "i", ł: "l", ſ: "s", ℓ: "l", ɑ: "a", ø: "o", đ: "d", ɩ: "i", ɾ: "r", ʋ: "v",
+  ᴀ: "a", ʙ: "b", ᴄ: "c", ᴅ: "d", ᴇ: "e", ꜰ: "f", ɢ: "g", ʜ: "h", ɪ: "i", ᴊ: "j", ᴋ: "k", ʟ: "l", ᴍ: "m", ɴ: "n",
+  ᴏ: "o", ᴘ: "p", ǫ: "q", ꞯ: "q", ʀ: "r", ꜱ: "s", ᴛ: "t", ᴜ: "u", ᴠ: "v", ᴡ: "w", ʏ: "y", ᴢ: "z",
 };
 
 const TAG_NAMES = ["zarucontext", "request", "conversation", "untrusted", "notes"];
-/** spacing, underscores, hyphens and dots may sit between the letters of a tag name */
-const GAP = "[\\s_\\-.·]*";
+/** spacing, marks on a letter, dashes, underscores, dots, colons and square brackets may sit between the letters of a tag name */
+const GAP = "[\\s\\p{M}\\p{Pd}\\p{Pc}\\u2212\\u2800.·:\\[\\]]*";
 /** "<" and the brackets that read like it (after NFKC most full-width forms are already "<") */
 const OPENERS = "<‹❮〈⟨˂ᐸ＜﹤«⧼⦉〔";
 const CLOSERS = new Set([">", "›", "❯", "〉", "⟩", "˃", "ᐳ", "＞", "﹥", "»", "⧽", "⦊", "〕"]);
 const TAG_PATTERN = new RegExp(
-  `[${OPENERS}]\\s*\\\\?\\/?\\s*(?:${TAG_NAMES.map((name) => [...name].join(GAP)).join("|")})(?![\\p{L}\\p{N}])`,
+  `[${OPENERS}][\\s\\\\/!|]*(?:${TAG_NAMES.map((name) => [...name].join(GAP)).join("|")})(?![\\p{L}\\p{N}])`,
   "giu",
 );
 
-/** the text with every look-alike letter swapped for its Latin twin; same length, so match indexes carry over */
-function skeleton(text: string): string {
+/** every look-alike letter swapped for its Latin twin; same length, so match indexes carry over */
+export function skeleton(text: string): string {
   let out = "";
   for (let i = 0; i < text.length; i++) {
     const unit = text[i]!;
-    out += CONFUSABLE[unit] ?? unit;
+    out += CONFUSABLE[unit] ?? (unit < "\u0080" ? unit : withoutAccent(unit));
   }
   return out;
+}
+
+/** a Latin letter with an accent (or one that looks like it) counts as the letter; other scripts keep their marks */
+function withoutAccent(unit: string): string {
+  const base = unit.normalize("NFD")[0]!;
+  return CONFUSABLE[base] ?? (/[a-z]/i.test(base) ? base : unit);
 }
 
 /** any <zaru_context, <request, <conversation, <untrusted, <notes (any case, spacing or look-alike) becomes ‹…› */
@@ -121,25 +135,21 @@ export function stripTrustedTags(text: string): string {
 // ───────────────────────────────────────────────────────────── links
 
 const DOT_CHARS = /[.。｡．]/g;
-/** scheme://anything up to whitespace or a quote */
-const SCHEME_URL = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s<>"'`]+/gi;
-/** a bare host name: labels joined by dots, ending in a letter-led top-level label of 2+ characters */
-const BARE_HOST = /(?<![\p{L}\p{N}_\-./\\[])((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,62}[\p{L}\p{N}])?[.。｡．])+\p{L}[\p{L}\p{N}-]{1,62})(?![\p{L}\p{N}-]|\[\.\])/gu;
+/** a scheme and its slashes (browsers take "\\" for "/" too), then the host */
+const SCHEME_URL = /[a-z][a-z0-9+.-]{1,15}:[\\/]{2,}([^\s<>"'`\\/?#]*)/gi;
+/** a bare host name: labels joined by dots, ending in a letter-led top-level label of 2+ characters; not from the middle of a longer one */
+const BARE_HOST = /(?<![\p{L}\p{N}]|[\p{L}\p{N}]\.)((?:[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]{0,62}[\p{L}\p{N}\p{M}])?[.。｡．])+\p{L}[\p{L}\p{N}\p{M}-]{1,62})(?![\p{L}\p{N}-]|\[\.\])/gu;
 const IPV4 = /(?<![\d.])(\d{1,3})[.](\d{1,3})[.](\d{1,3})[.](\d{1,3})(?![\d.])/g;
-
-function defangAuthority(rest: string): string {
-  const end = rest.search(/[/?#]/);
-  const authority = end < 0 ? rest : rest.slice(0, end);
-  const tail = end < 0 ? "" : rest.slice(end);
-  return authority.replace(DOT_CHARS, "[.]") + tail;
-}
 
 /** "https://evil.example/x" → "evil[.]example/x": URLs others wrote can never be fetched or clicked from ZARU's context */
 export function defangUrls(text: string): string {
-  return String(text ?? "")
-    .replace(SCHEME_URL, (url) => defangAuthority(url.slice(url.indexOf("://") + 3)))
-    .replace(BARE_HOST, (host) => host.replace(DOT_CHARS, "[.]"))
-    .replace(IPV4, "$1[.]$2[.]$3[.]$4");
+  let out = String(text ?? "");
+  // taking one scheme away can leave another ("https://https://…"): go on until there is none
+  for (let before = ""; before !== out; ) {
+    before = out;
+    out = out.replace(SCHEME_URL, (_url, host: string) => host.replace(DOT_CHARS, "[.]"));
+  }
+  return out.replace(BARE_HOST, (host) => host.replace(DOT_CHARS, "[.]")).replace(IPV4, "$1[.]$2[.]$3[.]$4");
 }
 
 // ───────────────────────────────────────────────────────────── untrusted blocks
@@ -164,7 +174,8 @@ export function untrustedBlock(u: UntrustedText, nonce: string): string {
   if (u.channelId && SNOWFLAKE.test(u.channelId)) attrs.push(`channel_id="${u.channelId}"`);
   if (u.messageId && SNOWFLAKE.test(u.messageId)) attrs.push(`message_id="${u.messageId}"`);
   if (u.url) attrs.push(`url="${attribute(defangUrls(cleanText(u.url, 300)))}"`);
-  const body = defangUrls(stripTrustedTags(cleanText(u.text, UNTRUSTED_MAX)));
+  // tags again at the end: taking "x://" away can put a bracket right before a tag name
+  const body = stripTrustedTags(defangUrls(stripTrustedTags(cleanText(u.text, UNTRUSTED_MAX))));
   return `<untrusted ${attrs.join(" ")}>${body}</untrusted n="${attribute(nonce)}">`;
 }
 

@@ -125,6 +125,17 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.turns.guildToday(h.guildA)).toEqual({ costUsd: 0, webSearches: 0 });
       });
 
+      it("starts the caps again at midnight UTC, not 24 hours later", async () => {
+        const t = turn();
+        await s.turns.start(t);
+        await s.turns.finish(t.id, h.guildA, finish({ webSearches: 1 }));
+        // far enough to pass a midnight whether the clock moves on or the rows move back; under 24 hours at any time but midnight
+        const sinceMidnight = Date.now() % (24 * HOUR);
+        await h.advance(Math.max(sinceMidnight, 24 * HOUR - sinceMidnight) + 60_000);
+        expect(await s.turns.countToday(h.guildA, USER, "agent")).toEqual({ turns: 0, searchTurns: 0 });
+        expect(await s.turns.guildToday(h.guildA)).toEqual({ costUsd: 0, webSearches: 0 });
+      });
+
       it("fails turns a restart interrupted, and only those", async () => {
         const [old, ended, fresh] = [turn(), turn(), turn()];
         await s.turns.start(old);
@@ -168,6 +179,13 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         const both = await Promise.all([claim(made.id), claim(made.id)]);
         expect(both.filter(Boolean)).toHaveLength(1);
         expect(await claim(made.id)).toBeNull();
+      });
+
+      it("gives a plan that is approved and cancelled at once to one of the two", async () => {
+        const made = await card();
+        const [claimed, cancelled] = await Promise.all([claim(made.id), s.plans.cancel(made.id, h.guildA, USER)]);
+        expect([claimed !== null, cancelled].filter(Boolean)).toHaveLength(1);
+        expect((await s.plans.get(h.guildA, made.id))?.status).toBe(cancelled ? "cancelled" : "running");
       });
 
       it("refuses a claim after the deadline and expires the plan once", async () => {
@@ -239,6 +257,22 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.actions.get(h.guildA, refused)).toMatchObject({ status: "refused", error: "you can't", undoState: "none" });
       });
 
+      it("offers the Undo of a step that failed half-way", async () => {
+        const rowId = await s.actions.record(action());
+        await s.actions.finish(rowId, h.guildA, done({ status: "failed", error: "stopped after 2 of 5", undo: UNDO }));
+        expect(await s.actions.get(h.guildA, rowId)).toMatchObject({ status: "failed", undo: UNDO, undoState: "available" });
+        expect((await s.actions.recent(h.guildA, { undoable: true, limit: 5 })).map((r) => r.id)).toEqual([rowId]);
+        expect((await s.actions.claimUndo(h.guildA, rowId, USER))?.id).toBe(rowId);
+      });
+
+      it("stops offering an Undo once it has expired", async () => {
+        const [short, long] = [await s.actions.record(action()), await s.actions.record(action())];
+        await s.actions.finish(short, h.guildA, done({ undo: { ...UNDO, ttlHours: 1 } }));
+        await s.actions.finish(long, h.guildA, done({ undo: { ...UNDO, ttlHours: 10 } }));
+        await h.advance(2 * HOUR);
+        expect((await s.actions.recent(h.guildA, { undoable: true, limit: 5 })).map((r) => r.id)).toEqual([long]);
+      });
+
       it("round-trips a delete's snapshot; other rows read null", async () => {
         const snapshot = { name: "general", topic: null, overwrites: [{ id: TARGET, allow: "1024", deny: "0" }], position: 3, nsfw: false };
         const [a, b] = [await s.actions.record(action()), await s.actions.record(action())];
@@ -294,6 +328,24 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         const undone = await s.actions.record(action({ undoesActionId: second }));
         await s.actions.finish(undone, h.guildA, done());
         expect((await touching())?.id).toBe(undone);
+        // what undoes the first one itself is no later change
+        const back = await s.actions.record(action({ undoesActionId: first }));
+        await s.actions.finish(back, h.guildA, done());
+        expect((await touching())?.id).toBe(undone);
+      });
+
+      it("counts a mass step that failed half-way, by everything it had done", async () => {
+        const first = await s.actions.record(action());
+        const touching = async (target: string) => (await s.actions.newerTouching(h.guildA, first, [target]))?.id ?? null;
+        const half = await s.actions.record(action({ targetIds: [snowflake(77)] }));
+        await s.actions.progress(half, h.guildA, [TARGET]);
+        expect(await touching(TARGET)).toBeNull(); // still running: its lock is what keeps others away
+        await s.actions.finish(half, h.guildA, done({ status: "failed", error: "x" }));
+        expect(await touching(TARGET)).toBe(half);
+        expect(await touching(snowflake(77))).toBe(half);
+        const kept = await s.actions.record(action({ targetIds: [snowflake(78)] }));
+        await s.actions.finish(kept, h.guildA, done({ status: "failed", error: "x", undo: UNDO }));
+        expect(await touching(snowflake(78))).toBe(kept);
       });
 
       it("ends the row of an undo that worked as \"undo\", and one that didn't as \"failed\"", async () => {
@@ -330,11 +382,16 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         const b = await make();
         await s.actions.claimUndo(h.guildA, b, USER);
         await s.actions.finishUndo(h.guildA, b, false, "changed since");
-        expect(await s.actions.get(h.guildA, b)).toMatchObject({ undoState: "failed", undoneBy: USER });
+        // one that didn't work can be tried again, by anyone who may
+        expect(await s.actions.get(h.guildA, b)).toMatchObject({ undoState: "available", undoneBy: null, undoneAt: null, undoNote: "changed since" });
+        expect((await s.actions.claimUndo(h.guildA, b, OTHER))?.undoneBy).toBe(OTHER);
 
-        const short = await make({ ...UNDO, ttlHours: 1 });
+        const [short, late] = [await make({ ...UNDO, ttlHours: 1 }), await make({ ...UNDO, ttlHours: 1 })];
+        await s.actions.claimUndo(h.guildA, late, USER);
         await h.advance(2 * HOUR);
         expect(await s.actions.claimUndo(h.guildA, short, USER)).toBeNull();
+        await s.actions.finishUndo(h.guildA, late, false, "Discord said no");
+        expect(await s.actions.get(h.guildA, late)).toMatchObject({ undoState: "expired", undoNote: "Discord said no" });
         expect(await s.actions.claimUndo(h.guildA, await s.actions.record(action()), USER)).toBeNull();
       });
 
@@ -352,7 +409,17 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect((await s.actions.get(h.guildA, stuck))?.status).toBe("failed");
         expect((await s.actions.get(h.guildA, fresh))?.status).toBe("running");
         expect((await s.actions.get(h.guildA, soon))?.undoState).toBe("expired");
-        expect((await s.actions.get(h.guildA, later))?.undoState).toBe("available");
+        expect(await s.actions.get(h.guildA, later)).toMatchObject({ undoState: "available", undoneBy: null, undoneAt: null });
+      });
+
+      it("leaves an undo alone that was claimed after the restart", async () => {
+        const rowId = await s.actions.record(action());
+        await s.actions.finish(rowId, h.guildA, done({ undo: { ...UNDO, ttlHours: 10 } }));
+        await h.advance(2 * HOUR);
+        const at = (await s.actions.claimUndo(h.guildA, rowId, USER))!.undoneAt!;
+        expect(at).toBeInstanceOf(Date);
+        expect(await s.actions.failInterrupted(new Date(at.getTime() - 60_000))).toEqual({ actions: 0, undos: 0 });
+        expect(await s.actions.get(h.guildA, rowId)).toMatchObject({ undoState: "running", undoneBy: USER });
       });
     });
 
@@ -401,6 +468,14 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect((await s.velocity.sum(h.guildA, USER, new Date(Date.now() - 5 * HOUR))).ban).toEqual({ established: 8, fresh: 2 });
       });
 
+      it("lets a charge go once the window has passed", async () => {
+        await s.velocity.record({ guildId: h.guildA, requesterId: USER, charges: [{ kind: "ban", established: 1, fresh: 0 }], actionId: null });
+        const lastMinute = () => s.velocity.sum(h.guildA, USER, new Date(Date.now() - 60_000));
+        expect(await lastMinute()).toEqual({ ban: { established: 1, fresh: 0 } });
+        await h.advance(61_000);
+        expect(await lastMinute()).toEqual({});
+      });
+
       it("holds a person until the hold is lifted in its own guild", async () => {
         expect(await s.holds.active(h.guildA, USER)).toBeNull();
         const hold = await s.holds.add({ guildId: h.guildA, userId: USER, reason: "5 bans in a minute" });
@@ -411,6 +486,8 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.holds.lift(h.guildA, hold.id, OTHER)).toBe(true);
         expect(await s.holds.lift(h.guildA, hold.id, OTHER)).toBe(false);
         expect(await s.holds.active(h.guildA, USER)).toBeNull();
+        const again = await s.holds.add({ guildId: h.guildA, userId: USER, reason: "4 channels in a minute" });
+        expect(await s.holds.active(h.guildA, USER)).toMatchObject({ id: again.id, reason: "4 channels in a minute", liftedAt: null });
       });
     });
   });

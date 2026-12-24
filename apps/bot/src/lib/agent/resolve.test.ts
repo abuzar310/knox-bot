@@ -92,6 +92,26 @@ describe("resolveMember", () => {
     expect((await resolveMember(ctx, "plainuser", { exact: false })).id).toBe(w.members.member.id);
   });
 
+  it("asks which one when a name only looks like another's", async () => {
+    const { member } = w.members;
+    const at = w.home.addMember({ username: "copy1", nick: "@plainuser" });
+    expect((await refused(() => resolveMember(ctx, "plainuser"), "ambiguous", /2 members/)).candidates.map((c) => c.id).sort()).toEqual([member.id, at.id].sort());
+    for (const nick of ["plаinuser", "pláinuser", "plain\u2800user", "plainuse\u0332r", "ᴘʟᴀɪɴᴜꜱᴇʀ", "＠plainuser"]) {
+      w = createWorld();
+      ctx = await contextFor(w, w.members.mod);
+      w.home.addMember({ username: "copy1", nick });
+      await refused(() => resolveMember(ctx, "@plainuser"), "ambiguous", /2 members/);
+    }
+  });
+
+  it("still finds a name that starts with @ or is written in another script", async () => {
+    const odd = w.home.addMember({ username: "odd1", nick: "@onlyone" });
+    const hindi = w.home.addMember({ username: "odd2", nick: "नमस्ते" });
+    w.home.addMember({ username: "odd3", nick: "नमसत" });
+    for (const ref of ["@onlyone", "onlyone", "@@onlyone"]) expect((await resolveMember(ctx, ref)).id, ref).toBe(odd.id);
+    expect((await resolveMember(ctx, "नमस्ते")).id).toBe(hindi.id);
+  });
+
   it("asks Discord nothing when every member is cached", async () => {
     w.rest.clear();
     await resolveMember(ctx, "plainuser");
@@ -151,6 +171,16 @@ describe("resolveRole", () => {
     expect(resolveRole(ctx, "everyone", { allowEveryone: true }).id).toBe(w.guild.id);
     await refused(() => resolveRole(ctx, w.foreign.role.id), "not_found");
   });
+
+  it("asks which one when a role only looks like another, and needs a real name", async () => {
+    w.home.addRole({ name: "VІP", position: 3 });
+    await refused(() => resolveRole(ctx, "VIP"), "ambiguous", /2 roles/);
+    w.home.addRole({ name: "\u2800", position: 2 });
+    for (const ref of ["@", "\u200b", "\u2800"]) {
+      await refused(() => resolveRole(ctx, ref), "invalid", /Say which role/);
+      await refused(() => resolveRole(ctx, ref, { exact: false }), "invalid");
+    }
+  });
 });
 
 describe("resolveChannel", () => {
@@ -167,6 +197,18 @@ describe("resolveChannel", () => {
     const member = await contextFor(w, w.members.member);
     await refused(() => resolveChannel(member, w.threads.secret.id), "not_found");
     await refused(() => resolveChannel(member, "secret-thread"), "not_found");
+  });
+
+  it("says the same for a channel that isn't here, one on another server and one the asker can't see", async () => {
+    const reasons = new Set<string>();
+    for (const id of [w.channels.vault.id, w.foreign.channel.id, snowflake(4242)]) reasons.add((await refused(() => resolveChannel(ctx, id), "not_found")).reason);
+    expect(reasons.size).toBe(1);
+  });
+
+  it("asks which one when a channel only looks like another, and needs a real name", async () => {
+    w.home.addChannel({ name: "stаff" });
+    await refused(() => resolveChannel(ctx, "#staff"), "ambiguous", /2 channels/);
+    for (const ref of ["#", "\u200b"]) await refused(() => resolveChannel(ctx, ref, { exact: false }), "invalid", /Say which channel/);
   });
 
   it("hides a channel ZARU can't see", async () => {
@@ -196,6 +238,28 @@ describe("things made earlier in the plan", () => {
     expect(resolveRole(made, "@helper").id).toBe(w.roles.vip.id);
   });
 
+  it("never quietly takes something else with the same name", async () => {
+    const created = createdRegistry();
+    const made = await contextFor(w, w.members.mod, { created });
+    created.set("channel", "staff", "pending");
+    await refused(() => resolveChannel(made, "staff"), "not_found", /doesn't exist yet/);
+    created.set("role", "VIP", "pending");
+    await refused(() => resolveRole(made, "vip"), "not_found", /doesn't exist yet/);
+    // the one just made and the one that was there: which one?
+    const channel = w.home.addChannel({ name: "staff" });
+    created.set("channel", "staff", channel.id);
+    expect((await refused(() => resolveChannel(made, "staff"), "ambiguous")).candidates.map((c) => c.id).sort()).toEqual([channel.id, w.channels.staff.id].sort());
+    const role = w.home.addRole({ name: "VIP", position: 2 });
+    created.set("role", "VIP", role.id);
+    expect((await refused(() => resolveRole(made, "VIP"), "ambiguous")).candidates).toHaveLength(2);
+    // under a name only the one just made has, there is no question
+    created.set("channel", "Team Room", channel.id);
+    expect((await resolveChannel(made, "team room")).id).toBe(channel.id);
+    // a waiting category isn't in the way of a text channel of the same name
+    created.set("category", "general", "pending");
+    expect((await resolveChannel(made, "general", { kinds: ["text"] })).id).toBe(w.channels.general.id);
+  });
+
   it("a pending target carries its kind and name", () => {
     const target = pendingTarget("role", "New Role");
     expect(parsePendingTargetId(target.id)).toEqual({ kind: "role", name: "new-role" });
@@ -219,6 +283,14 @@ describe("resolveMessage", () => {
     await refused(() => resolveMessage(ctx, link(w.channels.vault.id, id)), "not_found");
     await refused(() => resolveMessage(ctx, snowflake(77)), "not_found");
     await refused(() => resolveMessage(ctx, "that one"), "invalid");
+  });
+
+  it("says the same for a message that isn't there and one in a channel the asker can't read", async () => {
+    const hidden = w.home.addMessage(w.channels.vault.id, { authorId: w.members.owner.id });
+    const attempts = [link(w.channels.vault.id, hidden), link(w.channels.vault.id, snowflake(78)), link(w.channels.general.id, snowflake(77)), link(snowflake(79), snowflake(77))];
+    const reasons = new Set<string>();
+    for (const ref of attempts) reasons.add((await refused(() => resolveMessage(ctx, ref), "not_found")).reason);
+    expect(reasons.size).toBe(1);
   });
 
   it("last is a person's newest message before the request; zaru is ZARU's own", async () => {
@@ -277,6 +349,11 @@ describe("visibility", () => {
     w.home.setOverwrites(w.channels.general.id, [{ id: w.guild.id, deny: ["ReadMessageHistory"] }]);
     expect(await canRead(w.members.member, w.channels.general)).toBe(false);
     expect(await canView(w.members.member, w.channels.general)).toBe(true);
+    // a voice channel's chat opens only with Connect; its name shows without
+    expect(await canRead(w.members.member, w.channels.voice)).toBe(true);
+    w.home.setOverwrites(w.channels.voice.id, [{ id: w.guild.id, deny: ["Connect"] }]);
+    expect(await canRead(w.members.member, w.channels.voice)).toBe(false);
+    expect(await canView(w.members.member, w.channels.voice)).toBe(true);
     const seen = (await visibleChannels(await contextFor(w, w.members.member))).map((c) => c.name);
     expect(seen).toContain("general");
     expect(seen).toContain("open-thread");

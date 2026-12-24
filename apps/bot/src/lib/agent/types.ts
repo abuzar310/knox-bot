@@ -153,6 +153,8 @@ export type StepEffect = {
   alarm: boolean;
   /** code-built, human-facing lines for the card (≤ 8): "<@&1> gain View in <#2> and <#3> (and 2 more)", "@everyone can now send messages in <#4>" */
   access: string[];
+  /** AccessDiff.gains beside AccessDiff.lines: a card whose step would now give anything else than when it was made is refused, also where the lines leave it out */
+  gains?: string;
 };
 
 /**
@@ -615,14 +617,19 @@ export interface AgentStore {
     progress(id: number, guildId: string, doneIds: string[]): Promise<void>;
     get(guildId: string, id: number): Promise<ActionRow | null>;
     recent(guildId: string, filter: { requesterId?: string; channelId?: string; planId?: string; turnId?: string; undoable?: boolean; sinceHours?: number; limit: number }): Promise<ActionRow[]>;
-    /** the newest done or undo row in this guild after `afterId` whose targetIds meet `ids` (drift: someone acted on it since) */
+    /**
+     * The newest row in this guild after `afterId` that changed one of `ids` (drift: someone acted on it since): its
+     * targetIds or progressIds meet them, and it is done, an undo, or a failed step that did part of its work (it kept an
+     * Undo, or has progressIds). Rows that undo `afterId` itself don't count
+     */
     newerTouching(guildId: string, afterId: number, ids: readonly string[]): Promise<ActionRow | null>;
     /** the done row whose createdIds hold this id (a message, channel, role, invite… ZARU created for someone) */
     creatorOf(guildId: string, createdId: string): Promise<ActionRow | null>;
-    /** atomic available → running in this guild, only while undoExpiresAt is in the future (database clock) */
+    /** atomic available → running in this guild, only while undoExpiresAt is in the future (database clock); undoneAt becomes the time of the claim */
     claimUndo(guildId: string, id: number, by: string): Promise<ActionRow | null>;
+    /** running → done (undoneAt is now); one that didn't work goes back to available, or to expired past undoExpiresAt, without undoneBy and undoneAt. The note stays either way */
     finishUndo(guildId: string, id: number, ok: boolean, note: string): Promise<void>;
-    /** after a restart: running rows created before `before` become failed; undo states stuck in running go back to available, or to expired past undoExpiresAt */
+    /** after a restart: running rows created before `before` become failed; undos claimed before `before` and still running go back to available, or to expired past undoExpiresAt, without undoneBy and undoneAt */
     failInterrupted(before: Date): Promise<{ actions: number; undos: number }>;
   };
   memories: {
@@ -635,7 +642,7 @@ export interface AgentStore {
   };
   velocity: {
     record(row: { guildId: string; requesterId: string; charges: readonly VelocityCharge[]; actionId: number | null }): Promise<void>;
-    /** sums since `since`, by kind */
+    /** sums since `since`, by kind. `since` is a moment on the bot's clock: the store moves it to its own, so a difference between the two never makes a window longer or shorter */
     sum(guildId: string, requesterId: string, since: Date): Promise<Partial<Record<VelocityKind, { established: number; fresh: number }>>>;
   };
   holds: {

@@ -16,9 +16,9 @@ import { RANK_ORDER } from "@knox/shared";
 import type { KnoxClient } from "../../client.js";
 import { AGENT_PREFIX } from "../assistant/actions.js";
 import { ToolRefusal, type Candidate } from "./errors.js";
-import { agentRankOf, contextConfig, memberCanView } from "./gate.js";
+import { NO_SUCH_CHANNEL, agentRankOf, contextConfig, memberCanView } from "./gate.js";
 import { zaruLogChannelIds } from "./policy.js";
-import { cleanText, label } from "./sanitize.js";
+import { cleanText, label, skeleton } from "./sanitize.js";
 import type { CreatedKind, TargetKind, TargetRef, ToolContext } from "./types.js";
 
 const P = PermissionFlagsBits;
@@ -46,6 +46,17 @@ function requireSeen(ctx: ToolContext, ...ids: string[]): void {
 /** a name as people type it: cleaned, one line, case ignored */
 function fold(name: string): string {
   return cleanText(name, 200).replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** blanks that aren't spaces, and marks drawn over a Latin letter; the marks of other scripts are part of their words */
+const UNSEEN = /[\u0300-\u036F\u17B4\u17B5\u180B-\u180F\u2800]/g;
+
+/**
+ * The key two names are compared by. Names that read the same get the same key (look-alike letters, accents, blanks, a
+ * leading @ or #), so one that imitates another makes the name ambiguous instead of being taken for it
+ */
+function nameKey(name: string): string {
+  return skeleton(fold(name).replace(UNSEEN, "").trim().replace(/^[@#]+/, "").trim());
 }
 
 /** the Discord error code of a REST failure, if any */
@@ -133,11 +144,11 @@ export async function canView(member: GuildMember, channel: GuildBasedChannel): 
   return theirs && ours;
 }
 
-/** canView plus Read Message History (for both) */
+/** canView plus Read Message History, and Connect in a voice or stage channel (for both) */
 export async function canRead(member: GuildMember, channel: GuildBasedChannel): Promise<boolean> {
   if (!(await canView(member, channel))) return false;
-  const me = channel.guild.members.me!;
-  return !!channel.permissionsFor(member)?.has(P.ReadMessageHistory) && !!channel.permissionsFor(me)?.has(P.ReadMessageHistory);
+  const needs = channel.isVoiceBased() ? P.ReadMessageHistory | P.Connect : P.ReadMessageHistory;
+  return [member, channel.guild.members.me!].every((who) => !!channel.permissionsFor(who)?.has(needs));
 }
 
 /** a quick, synchronous version for name lookups (no thread-member fetch): never lists a place the person can't open */
@@ -164,7 +175,7 @@ export async function visibleChannels(ctx: ToolContext): Promise<GuildBasedChann
 // ───────────────────────────────────────────────────────────── members and users
 
 function memberNames(member: GuildMember): string[] {
-  return [member.user.username, member.displayName, member.user.globalName ?? "", member.nickname ?? ""].map(fold).filter(Boolean);
+  return [member.user.username, member.displayName, member.user.globalName ?? "", member.nickname ?? ""].map(nameKey).filter(Boolean);
 }
 
 function memberCandidates(members: GuildMember[]): Candidate[] {
@@ -188,7 +199,7 @@ export async function resolveMember(ctx: ToolContext, ref: string, opts: { exact
     return member;
   }
   const typed = raw.replace(/^@/, "");
-  const want = fold(typed);
+  const want = nameKey(typed);
   if (!want) throw new ToolRefusal("invalid", "Say which member: a mention, an id or their exact name.");
   const pool = new Map<string, GuildMember>(ctx.guild.members.cache);
   let complete = pool.size >= ctx.guild.memberCount;
@@ -259,23 +270,30 @@ export function resolveRole(ctx: ToolContext, ref: string, opts: { exact?: boole
     if (!role) throw new ToolRefusal("not_found", "That role isn't on this server.");
     return role;
   }
-  const want = fold(raw.replace(/^@/, ""));
+  const want = nameKey(raw);
+  if (!want) throw new ToolRefusal("invalid", "Say which role: a mention, an id or its exact name.");
   const pool = [...ctx.guild.roles.cache.values()].filter((r) => r.id !== ctx.guild.id);
   const candidates = (roles: Role[]) => roles.slice(0, MAX_CANDIDATES).map((r) => ({ id: r.id, label: label(`@${r.name}`, 60), detail: `position ${r.position}` }));
-  const same = pool.filter((r) => fold(r.name) === want);
+  // the one an earlier step made counts too, under the name it was asked for with
+  const made = createdId(ctx, ["role"], raw);
+  const same = pool.filter((r) => r.id === made || nameKey(r.name) === want);
   if (same.length === 1) return same[0]!;
   if (same.length > 1) throw new ToolRefusal("ambiguous", `${same.length} roles are called that; which one did you mean?`, candidates(same));
   if (!exact) {
-    const partial = pool.filter((r) => fold(r.name).includes(want));
+    const partial = pool.filter((r) => nameKey(r.name).includes(want));
     if (partial.length === 1) return partial[0]!;
     if (partial.length > 1) throw new ToolRefusal("ambiguous", `${partial.length} roles have names like that; which one did you mean?`, candidates(partial));
   }
-  const made = ctx.guild.roles.cache.get(createdId(ctx, ["role"], raw) ?? "");
-  if (made) return made;
   throw new ToolRefusal("not_found", "I can't find a role with that name.");
 }
 
 // ───────────────────────────────────────────────────────────── channels
+
+/** the kinds of new channel a name can mean here */
+function createdKindsOf(kinds: readonly ChannelKind[] | undefined): CreatedKind[] {
+  if (!kinds) return ["channel", "category", "thread"];
+  return [...new Set(kinds.map((kind): CreatedKind => (kind === "category" || kind === "thread" ? kind : "channel")))];
+}
 
 /** a channel or thread of this guild the actor and ZARU can view: <#id>, an id, a channel link, the exact name, or "" / "here" */
 export async function resolveChannel(ctx: ToolContext, ref: string, opts: { kinds?: readonly ChannelKind[]; exact?: boolean } = {}): Promise<GuildBasedChannel> {
@@ -300,27 +318,28 @@ export async function resolveChannel(ctx: ToolContext, ref: string, opts: { kind
     if (id) {
       // fetched through this guild only: discord.js refuses a channel of another guild (GuildChannelUnowned)
       channel = ctx.guild.channels.cache.get(id) ?? (await ctx.guild.channels.fetch(id).catch(() => null));
-      if (!channel) throw new ToolRefusal("not_found", "I can't find that channel on this server.");
+      if (!channel) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
     } else {
-      const want = fold(raw.replace(/^#/, ""));
+      const want = nameKey(raw);
+      if (!want) throw new ToolRefusal("invalid", "Say which channel: a mention, an id, its name, or here.");
       const pool = [...ctx.guild.channels.cache.values()].filter(
         (c) => (!opts.kinds || opts.kinds.includes(channelKind(c) as ChannelKind)) && quickView(ctx.member, c) && quickView(ctx.me, c),
       );
       const candidates = (list: GuildBasedChannel[]) => list.slice(0, MAX_CANDIDATES).map((c) => ({ id: c.id, label: label(`#${c.name}`, 60), detail: channelKind(c) }));
-      const same = pool.filter((c) => fold(c.name) === want);
+      // the one an earlier step made counts too, under the name it was asked for with
+      const made = createdId(ctx, createdKindsOf(opts.kinds), raw);
+      const same = pool.filter((c) => c.id === made || nameKey(c.name) === want);
       if (same.length > 1) throw new ToolRefusal("ambiguous", `${same.length} channels are called that; which one did you mean?`, candidates(same));
       channel = same[0] ?? null;
       if (!channel && !exact) {
-        const partial = pool.filter((c) => fold(c.name).includes(want));
+        const partial = pool.filter((c) => nameKey(c.name).includes(want));
         if (partial.length > 1) throw new ToolRefusal("ambiguous", `${partial.length} channels have names like that; which one did you mean?`, candidates(partial));
         channel = partial[0] ?? null;
       }
-      channel ??= ctx.guild.channels.cache.get(createdId(ctx, ["channel", "category", "thread"], raw) ?? "") ?? null;
       if (!channel) throw new ToolRefusal("not_found", "I can't find a channel with that name.");
     }
   }
-  if (channel.guild.id !== ctx.guild.id) throw new ToolRefusal("not_found", "I can't find that channel on this server.");
-  if (!(await canView(ctx.member, channel))) throw new ToolRefusal("not_found", "I can't find that channel (or you can't see it).");
+  if (channel.guild.id !== ctx.guild.id || !(await canView(ctx.member, channel))) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
   if (opts.kinds && !opts.kinds.includes(channelKind(channel) as ChannelKind)) {
     throw new ToolRefusal("invalid", `<#${channel.id}> is a ${channelKind(channel)} channel; this needs ${opts.kinds.join(" or ")}.`);
   }
@@ -328,6 +347,9 @@ export async function resolveChannel(ctx: ToolContext, ref: string, opts: { kind
 }
 
 // ───────────────────────────────────────────────────────────── messages
+
+/** the one answer for a message that doesn't exist or can't be read, so it never says which */
+const NO_SUCH_MESSAGE = "I can't find that message (or you can't read that channel).";
 
 function isPerson(message: Message): boolean {
   return !message.author.bot && !message.webhookId && !message.system;
@@ -347,7 +369,7 @@ export async function resolveMessage(ctx: ToolContext, ref: string, opts: { chan
     if (!link[3]) throw new ToolRefusal("invalid", "That's a channel link, not a message link.");
     requireSeen(ctx, link[2]!, link[3]);
     const found = ctx.guild.channels.cache.get(link[2]!) ?? (await ctx.guild.channels.fetch(link[2]!).catch(() => null));
-    if (!found) throw new ToolRefusal("not_found", "I can't find the channel of that message on this server.");
+    if (!found) throw new ToolRefusal("not_found", NO_SUCH_MESSAGE);
     channel = found;
     messageId = link[3];
   } else if (SNOWFLAKE.test(raw)) {
@@ -356,15 +378,14 @@ export async function resolveMessage(ctx: ToolContext, ref: string, opts: { chan
   } else if (!wantLast) {
     throw new ToolRefusal("invalid", "Give a message link, a message id, or say last.");
   }
-  if (channel.guild.id !== ctx.guild.id || !channel.isTextBased()) throw new ToolRefusal("not_found", "I can't find that message.");
-  if (!(await canRead(ctx.member, channel))) throw new ToolRefusal("not_found", "I can't find that message (or you can't read that channel).");
+  if (channel.guild.id !== ctx.guild.id || !channel.isTextBased() || !(await canRead(ctx.member, channel))) throw new ToolRefusal("not_found", NO_SUCH_MESSAGE);
   const text = channel as GuildTextBasedChannel;
   if (messageId) {
     const message = await text.messages.fetch(messageId).catch((err: unknown) => {
       if (discordCode(err) === 10008) return null;
       throw new ToolRefusal("not_found", "I couldn't fetch that message right now; try again in a moment.");
     });
-    if (!message || message.guildId !== ctx.guild.id) throw new ToolRefusal("not_found", "I can't find that message.");
+    if (!message || message.guildId !== ctx.guild.id) throw new ToolRefusal("not_found", NO_SUCH_MESSAGE);
     return message;
   }
   // the newest before the request itself: never the instruction, never what people wrote while ZARU worked

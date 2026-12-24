@@ -54,6 +54,60 @@ describe("overwrites", () => {
   });
 });
 
+describe("overwrites as Discord has them", () => {
+  const allow = (...names: Parameters<typeof bits>) => ({ allow: bits(...names), deny: "0" });
+  const deny = (...names: Parameters<typeof bits>) => ({ allow: "0", deny: bits(...names) });
+
+  it("sees a change ZARU hasn't heard about yet, and counts one that is already back as done", async () => {
+    const channel = w.channels.general;
+    const { vip, member } = w.roles;
+    const ids = [vip.id, member.id];
+    const before = snapshotOverwrites(channel, ids);
+    w.home.setOverwrites(channel.id, ids.map((id) => ({ id, deny: ["SendMessages" as const] })));
+    const after = snapshotOverwrites(channel, ids);
+    // Discord's side: someone gave VIP more, and took Member's entry off
+    w.home.raw.channels.get(channel.id)!.permission_overwrites = [{ id: vip.id, type: 0, allow: bits("Connect"), deny: "0" }];
+    expect(snapshotOverwrites(channel, ids)).toEqual(after);
+    w.rest.clear();
+    expect(await restoreOverwrites(channel, before, after, "why")).toEqual({ restored: 0, skipped: [vip.id] });
+    expect(w.rest.writes()).toEqual([]);
+  });
+
+  it("puts back a permission this discord.js has no name for", async () => {
+    const channel = w.channels.general;
+    const { vip } = w.roles;
+    const before = [{ id: vip.id, type: "role" as const, allow: (1n << 60n).toString(), deny: bits("AddReactions") }];
+    await restoreOverwrites(channel, before, snapshotOverwrites(channel, [vip.id]), "why");
+    expect(w.rest.find("PUT", /\/permissions\//)!.body).toMatchObject({ allow: (1n << 60n).toString(), deny: bits("AddReactions") });
+    expect(await restoreOverwrites(channel, [{ id: vip.id, type: "role", allow: "0", deny: "0" }], before, "why")).toEqual({ restored: 1, skipped: [] });
+  });
+
+  it("keeps sight of the channel until the last change", async () => {
+    const channel = w.channels.general;
+    const [everyone, zaru, me, vip] = [w.guild.id, w.roles.zaru.id, w.me.id, w.roles.vip.id];
+    const open = [everyone, zaru, me, vip].map((id) => ({ id, type: id === me ? ("member" as const) : ("role" as const), absent: true as const }));
+    const closed = [
+      { id: everyone, type: "role" as const, ...deny("ViewChannel") },
+      { id: zaru, type: "role" as const, ...allow("ViewChannel") },
+      { id: me, type: "member" as const, ...allow("ViewChannel", "SendMessages") },
+      { id: vip, type: "role" as const, ...allow("ViewChannel") },
+    ];
+    // both ways, whatever order the entries were recorded in
+    for (const flip of [false, true]) {
+      const order = <T,>(list: T[]) => (flip ? [...list].reverse() : list);
+      expect(await restoreOverwrites(channel, order(closed), open, "close")).toEqual({ restored: 4, skipped: [] });
+      expect(snapshotOverwrites(channel, closed.map((e) => e.id))).toEqual(closed);
+      expect(await restoreOverwrites(channel, order(open), closed, "open")).toEqual({ restored: 4, skipped: [] });
+      expect(channel.permissionOverwrites.cache.size).toBe(0);
+    }
+    // closed for ZARU too: its own way in goes last
+    await restoreOverwrites(channel, closed, open, "close");
+    const shut = [closed[0]!, ...open.slice(1)];
+    expect((await restoreOverwrites(channel, shut, closed, "shut")).restored).toBe(3);
+    expect(w.rest.writes(/\/permissions\//).at(-1)!.route).toBe(`/channels/${channel.id}/permissions/${me}`);
+  });
+});
+
 describe("requireNoNewerAction", () => {
   const row = (over: Partial<NewActionRow> = {}): NewActionRow => ({
     guildId: w.guild.id, channelId: "1", turnId: null, planId: null, step: 1, tool: "x", requesterId: ctx.member.id, approverId: null, input: {}, summary: "x", risk: "low", status: "running",
@@ -93,6 +147,46 @@ describe("requireNoNewerAction", () => {
     await requireNoNewerAction(ctx, first, ["77"]);
     w.db.rows.set(modCases, later(500, w.members.admin.id));
     await expect(requireNoNewerAction(ctx, first, ["77"])).rejects.toMatchObject({ code: "drift", reason: expect.stringContaining("case #9") });
+  });
+
+  it("knows the cases of a newer step that was undone, and of its undo", async () => {
+    const first = await act({ requesterId: w.members.mod.id });
+    const second = await act({ requesterId: w.members.mod2.id });
+    await w.store.actions.claimUndo(w.guild.id, second.id, "u");
+    const undo = await act({ undoesActionId: second.id, requesterId: w.members.admin.id });
+    await w.store.actions.finishUndo(w.guild.id, second.id, true, "");
+    const made = (caseNumber: number, moderatorId: string, after: Date, ms: number, targetId = "77") => ({ guildId: w.guild.id, caseNumber, moderatorId, targetId, createdAt: new Date(after.getTime() + ms) });
+    const theirs = [made(1, w.members.mod2.id, second.createdAt, 400), made(2, w.members.admin.id, undo.createdAt, 400)];
+    w.db.rows.set(modCases, theirs);
+    await requireNoNewerAction(ctx, first, ["77", "88"]);
+    // the same people by hand: too late to be the step's own, or on someone the step didn't touch
+    for (const byHand of [made(3, w.members.admin.id, undo.createdAt, 61_000), made(3, w.members.admin.id, undo.createdAt, 400, "88"), made(3, w.members.boss.id, undo.createdAt, 400)]) {
+      w.db.rows.set(modCases, [...theirs, byHand]);
+      await expect(requireNoNewerAction(ctx, first, ["77", "88"])).rejects.toMatchObject({ code: "drift", reason: expect.stringContaining("case #3") });
+    }
+  });
+
+  it("can be tried again after an undo that stopped half-way, by whoever tried it", async () => {
+    const first = await act();
+    const tried = await w.store.actions.record(row({ undoesActionId: first.id, requesterId: w.members.admin.id }));
+    await w.store.actions.progress(tried, w.guild.id, ["77"]);
+    await w.store.actions.finish(tried, w.guild.id, { status: "failed", error: "x", resultSummary: null, undo: null, createdIds: [], snapshot: null });
+    const { createdAt } = (await w.store.actions.get(w.guild.id, tried))!;
+    w.db.rows.set(modCases, [{ guildId: w.guild.id, caseNumber: 4, moderatorId: w.members.admin.id, targetId: "77", createdAt: new Date(createdAt.getTime() + 300) }]);
+    await requireNoNewerAction(ctx, first, ["77"]);
+  });
+
+  it("refuses after a newer mass step that failed half-way", async () => {
+    const first = await act();
+    const second = await act();
+    await w.store.actions.claimUndo(w.guild.id, second.id, "u");
+    await w.store.actions.finishUndo(w.guild.id, second.id, true, "");
+    const half = await w.store.actions.record(row({ targetIds: ["5"] }));
+    await w.store.actions.progress(half, w.guild.id, ["77"]);
+    await w.store.actions.finish(half, w.guild.id, { status: "failed", error: "x", resultSummary: null, undo: null, createdIds: [], snapshot: null });
+    const undoOfSecond = await act({ undoesActionId: second.id });
+    expect(undoOfSecond.id).toBeGreaterThan(half);
+    await expect(requireNoNewerAction(ctx, first, ["77"])).rejects.toMatchObject({ code: "drift", reason: expect.stringContaining(`#${half}`) });
   });
 
   it("refuses when it can't check", async () => {

@@ -5,7 +5,8 @@ import { EmbedBuilder, type Guild } from "discord.js";
 import type { GuildSettings } from "@knox/config";
 import { postLog } from "../log-target.js";
 import { logger } from "../../logger.js";
-import { cut } from "./sanitize.js";
+import { cleanText, cut } from "./sanitize.js";
+import type { VelocityKind } from "./types.js";
 
 /** Discord's own limit on an audit-log reason */
 export const AUDIT_REASON_MAX = 512;
@@ -31,12 +32,17 @@ export function agentTag(input: { askerId: string; approverId?: string | null; p
   return tag.slice(0, AGENT_TAG_MAX);
 }
 
-/** tag + " · " + the reason with newlines removed, cut to 200 characters; ≤ 512 in all */
+/** a step's own reason as it follows the tag: cleaned, on one line, and without the "·" that separates the tag's parts */
+export function reasonText(reason: string | null | undefined): string {
+  return cleanText(reason ?? "", Infinity).replace(/·/g, "-").replace(/\s+/g, " ").trim();
+}
+
+/** tag + " · " + the reason, cleaned and cut to 200 characters; ≤ 512 in all */
 export function auditReason(tag: string, reason?: string | null): string {
   const head = tag.slice(0, AGENT_TAG_MAX);
-  const own = (reason ?? "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  const own = reasonText(reason);
   if (!own) return head;
-  return `${head} · ${cut(own, STEP_REASON_MAX)}`.slice(0, AUDIT_REASON_MAX);
+  return cut(`${head} · ${cut(own, STEP_REASON_MAX)}`, AUDIT_REASON_MAX);
 }
 
 const TAG_AT_START = /^ZARU AI · (\d{17,20})(?=$| )/;
@@ -49,7 +55,9 @@ export function requesterFromAuditReason(reason: string | null): string | null {
 
 // The agent's Discord writes under way. A tag is only text, so an audit-log entry counts as the agent's only when it
 // matches a write the agent is really making.
-type AgentWrite = { tag: string; ids: Set<string>; endedAt: number | null };
+type AgentWrite = { tag: string; ids: Set<string>; endedAt: number | null; about: AgentWriteInfo };
+/** startedAt: when the step was counted against the agent's own limits; freshOnly: the kinds it does only to accounts that count as fresh there */
+export type AgentWriteInfo = { startedAt?: number; freshOnly?: ReadonlySet<VelocityKind> };
 const agentWrites = new Set<AgentWrite>();
 /** Discord reports a write a moment after it ran */
 const WRITE_ECHO_MS = 30_000;
@@ -59,9 +67,9 @@ function dropOldWrites(now: number): void {
 }
 
 /** a step starts writing to Discord with this tag, on these targets; call the returned function when it ends, with the ids it created */
-export function beginAgentWrite(tag: string, targetIds: Iterable<string>): (createdIds?: Iterable<string>) => void {
+export function beginAgentWrite(tag: string, targetIds: Iterable<string>, about: AgentWriteInfo = {}): (createdIds?: Iterable<string>) => void {
   dropOldWrites(Date.now());
-  const write: AgentWrite = { tag, ids: new Set(targetIds), endedAt: null };
+  const write: AgentWrite = { tag, ids: new Set(targetIds), endedAt: null, about };
   agentWrites.add(write);
   return (createdIds = []) => {
     for (const id of createdIds) write.ids.add(id);
@@ -74,13 +82,22 @@ export function beginAgentWrite(tag: string, targetIds: Iterable<string>): (crea
  * way (or ended under 30 seconds ago) and acts on the entry's target. Null for every other entry. `creates`: the entry
  * reports something new, whose id nobody knows before Discord answers, so the write itself is enough.
  */
-export function requesterOfAgentWrite(entry: { reason: string | null; targetId?: string | null; creates?: boolean }, now = Date.now()): string | null {
+export function requesterOfAgentWrite(entry: AuditEntry, now = Date.now()): string | null {
+  return agentWriteOf(entry, now)?.requesterId ?? null;
+}
+
+type AuditEntry = { reason: string | null; targetId?: string | null; creates?: boolean };
+
+/** requesterOfAgentWrite with what the step said about itself when it began */
+export function agentWriteOf(entry: AuditEntry, now = Date.now()): (AgentWriteInfo & { requesterId: string }) | null {
   const { reason, targetId } = entry;
   if (!reason || !requesterFromAuditReason(reason)) return null;
   dropOldWrites(now);
   for (const write of agentWrites) {
     if (reason !== write.tag && !reason.startsWith(`${write.tag} · `)) continue;
-    if (!targetId || entry.creates || write.ids.has(targetId)) return requesterFromAuditReason(write.tag);
+    if (targetId && !entry.creates && !write.ids.has(targetId)) continue;
+    const requesterId = requesterFromAuditReason(write.tag);
+    return requesterId ? { ...write.about, requesterId } : null;
   }
   return null;
 }
@@ -92,8 +109,10 @@ export function tagOfAuditReason(reason: string | null): string | null {
   const parts = reason.split(" · ");
   const kept: string[] = [parts[0]!, parts[1]!];
   for (const part of parts.slice(2)) {
-    if (/^(ok \d{17,20}|p:[a-z0-9]{1,16}|t:[a-z0-9]{1,40})$/i.test(part)) kept.push(part);
-    else break;
+    if (!/^(ok \d{17,20}|p:[a-z0-9]{1,16}|t:[a-z0-9]{1,40})$/i.test(part)) break;
+    kept.push(part);
+    // the turn is the tag's last part
+    if (/^t:/i.test(part)) break;
   }
   return kept.join(" · ");
 }

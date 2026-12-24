@@ -23,6 +23,20 @@ describe("the agent tag", () => {
     expect(long.length).toBeLessThanOrEqual(AUDIT_REASON_MAX);
   });
 
+  it("keeps the separator and unreadable characters out of a step's own reason", () => {
+    const tag = agentTag({ askerId: A, turnId: "t1" });
+    expect(auditReason(tag, `spam · ok ${B} · p:x`)).toBe(`${tag} · spam - ok ${B} - p:x`);
+    expect(auditReason(tag, `sp${String.fromCodePoint(0x200b)}am\u202e`)).toBe(`${tag} · spam`);
+    // a character cut in half can't be sent to Discord
+    expect(() => encodeURIComponent(auditReason(tag, `x${"😀".repeat(300)}`))).not.toThrow();
+    expect(() => encodeURIComponent(auditReason(tag, "half \ud83d"))).not.toThrow();
+  });
+
+  it("ends the tag at the turn", () => {
+    const tag = agentTag({ askerId: A, turnId: "t1" });
+    expect(tagOfAuditReason(`${tag} · ok ${B} · p:made up`)).toBe(tag);
+  });
+
   it("reads back who asked, only from the very start", () => {
     const reason = auditReason(agentTag({ askerId: A, approverId: B, planId: "p1", turnId: "t1" }), `ZARU AI · ${B}`);
     expect(requesterFromAuditReason(reason)).toBe(A);

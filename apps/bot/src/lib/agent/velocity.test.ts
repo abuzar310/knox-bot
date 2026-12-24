@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VELOCITY_KINDS, checkPlanVelocity, checkVelocity, velocityLimits } from "./velocity.js";
 import { contextFor, createWorld, type World } from "./testing/fakes.js";
+import { createMemoryStore } from "./testing/memory-store.js";
 import type { ToolContext, VelocityCharge, VelocityKind } from "./types.js";
 
 let w: World;
@@ -87,6 +88,22 @@ describe("checkVelocity", () => {
     expect(coOwner.rank).toBe("owner");
     for (let i = 0; i < 4; i++) await checkVelocity(coOwner, charge("ban"));
     await expect(checkVelocity(coOwner, charge("ban"))).rejects.toMatchObject({ code: "held" });
+  });
+
+  it.each([2, -2])("counts the same when the database's clock is %i hours off", async (hours) => {
+    const store = createMemoryStore({ now: () => Date.now() + hours * 3_600_000 });
+    const apart = { ...mod, store };
+    for (let i = 0; i < 4; i++) await checkVelocity(apart, charge("ban"));
+    wait(61_000);
+    // the first four are more than a minute old
+    for (let i = 0; i < 4; i++) await checkVelocity(apart, charge("ban"));
+    await expect(checkVelocity(apart, charge("ban"))).rejects.toMatchObject({ code: "held" });
+    const plan = Array.from({ length: 4 }, () => charge("channel_delete")[0]!);
+    const other = { ...(await contextFor(w, w.members.mod2)), store };
+    for (let i = 0; i < 2; i++) await checkVelocity(other, charge("channel_delete"));
+    await expect(checkPlanVelocity(other, plan)).rejects.toMatchObject({ code: "limit" });
+    wait(3_601_000);
+    await checkPlanVelocity(other, plan);
   });
 
   it("refuses when it can't check", async () => {

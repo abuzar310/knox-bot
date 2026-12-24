@@ -350,13 +350,20 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     server.raw.channels.delete(raw.id);
     return raw;
   });
+  /** Discord changes no overwrite in a channel the bot can't see */
+  const mustSee = ({ server, raw }: { server: FakeServer; raw: Raw }) => {
+    const channel = server.guild.channels.cache.get(raw.id);
+    if (channel && !channel.permissionsFor(botId)?.has("ViewChannel")) raise(50001, "Missing Access");
+  };
   def("PUT", /^\/channels\/(\d+)\/permissions\/(\d+)$/, (c, m) => {
     const { raw } = channelOf(m[1]!);
+    mustSee(channelOf(m[1]!));
     raw.permission_overwrites = [...raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]), { id: m[2], type: c.body.type, allow: String(c.body.allow), deny: String(c.body.deny) }];
     internals.actions.ChannelUpdate.handle(raw);
   });
   def("DELETE", /^\/channels\/(\d+)\/permissions\/(\d+)$/, (_c, m) => {
     const { raw } = channelOf(m[1]!);
+    mustSee(channelOf(m[1]!));
     raw.permission_overwrites = raw.permission_overwrites.filter((o: Raw) => o.id !== m[2]);
     internals.actions.ChannelUpdate.handle(raw);
   });

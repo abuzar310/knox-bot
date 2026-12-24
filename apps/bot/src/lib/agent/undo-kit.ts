@@ -1,7 +1,7 @@
 // Undo helpers (design.md §2.0 "Undo kinds"). An Undo restores only what is still the way ZARU left it: a field
 // whose live value changed since is skipped and named, an overwrite someone edited since is left alone, and a newer
 // AI action or mod case on the same target refuses the whole undo ("changed since").
-import { OverwriteType, PermissionFlagsBits, type NonThreadGuildBasedChannel } from "discord.js";
+import { OverwriteType, PermissionFlagsBits, type NonThreadGuildBasedChannel, type PermissionOverwriteOptions } from "discord.js";
 import { and, eq, gt, inArray } from "drizzle-orm";
 import { modCases } from "@knox/db";
 import { ToolRefusal } from "./errors.js";
@@ -41,7 +41,10 @@ export function driftFields(current: JsonObject, data: FieldUndoData): { restore
 
 export type OverwriteSnapshot = { id: string; type: "role" | "member"; allow: string; deny: string } | { id: string; type: "role" | "member"; absent: true };
 
-/** the touched overwrite entries of a channel: allow/deny as decimal strings, or absent */
+/**
+ * The touched overwrite entries of a channel, as ZARU's own list has them: allow/deny as decimal strings, or absent.
+ * Right after a write that list may not have the change yet, so fetch the channel again before taking an "after"
+ */
 export function snapshotOverwrites(channel: NonThreadGuildBasedChannel, ids?: readonly string[]): OverwriteSnapshot[] {
   const cache = channel.permissionOverwrites.cache;
   const wanted = ids ? [...new Set(ids)] : [...cache.keys()];
@@ -58,36 +61,53 @@ function sameOverwrite(a: OverwriteSnapshot | undefined, b: OverwriteSnapshot | 
   return a.allow === b.allow && a.deny === b.deny;
 }
 
+const viewIn = (o: OverwriteSnapshot | undefined): number => {
+  if (!o || "absent" in o) return 0;
+  return (BigInt(o.allow) & PermissionFlagsBits.ViewChannel ? 1 : 0) - (BigInt(o.deny) & PermissionFlagsBits.ViewChannel ? 1 : 0);
+};
+
+/**
+ * The order in which ZARU keeps seeing the channel for as long as it can, because Discord takes no change to a channel
+ * ZARU can't see: what lets ZARU see it goes first (its own entry before its roles'), what hides it from ZARU goes last
+ */
+function keepingSight(channel: NonThreadGuildBasedChannel, entries: readonly OverwriteSnapshot[], now: ReadonlyMap<string, OverwriteSnapshot>): OverwriteSnapshot[] {
+  const me = channel.guild.members.me;
+  const place = (entry: OverwriteSnapshot): number => {
+    if (!me || (entry.id !== me.id && !me.roles.cache.has(entry.id))) return 0;
+    return Math.sign(viewIn(entry) - viewIn(now.get(entry.id))) * (entry.id === me.id ? -2 : -1);
+  };
+  return [...entries].sort((a, b) => place(a) - place(b));
+}
+
 /**
  * Puts back `before` for each entry whose live state still equals `after` (what ZARU set); entries someone changed
- * since are skipped and returned. Only the touched entries are written.
+ * since are skipped and returned, unless they are back at `before` already. Only the touched entries are written. The
+ * live state is asked from Discord, not read from ZARU's own list.
  */
 export async function restoreOverwrites(
-  channel: NonThreadGuildBasedChannel,
+  place: NonThreadGuildBasedChannel,
   before: readonly OverwriteSnapshot[],
   after: readonly OverwriteSnapshot[],
   reason: string,
 ): Promise<{ restored: number; skipped: string[] }> {
+  const channel = ((await place.guild.channels.fetch(place.id, { force: true })) ?? place) as NonThreadGuildBasedChannel;
   const now = new Map(snapshotOverwrites(channel, before.map((b) => b.id)).map((s) => [s.id, s]));
   const expected = new Map(after.map((s) => [s.id, s]));
   let restored = 0;
   const skipped: string[] = [];
-  for (const entry of before) {
+  for (const entry of keepingSight(channel, before, now)) {
     const live = now.get(entry.id);
+    if (sameOverwrite(live, entry)) continue;
     if (!sameOverwrite(live, expected.get(entry.id))) {
       skipped.push(entry.id);
       continue;
     }
-    if (sameOverwrite(live, entry)) continue;
     if ("absent" in entry) {
       await channel.permissionOverwrites.delete(entry.id, reason);
     } else {
       const type = entry.type === "member" ? OverwriteType.Member : OverwriteType.Role;
-      const options = Object.fromEntries([
-        ...bitNames(BigInt(entry.allow)).map((name) => [name, true]),
-        ...bitNames(BigInt(entry.deny)).map((name) => [name, false]),
-      ]);
-      // create() replaces the whole entry: exactly the recorded allow and deny, nothing merged
+      // create() replaces the whole entry. The recorded numbers go in as they are, so a permission discord.js has no name for yet comes back too
+      const options = { [entry.allow]: true, [entry.deny]: false } as PermissionOverwriteOptions;
       await channel.permissionOverwrites.create(entry.id, options, { reason, type });
     }
     restored++;
@@ -95,20 +115,22 @@ export async function restoreOverwrites(
   return { restored, skipped };
 }
 
-function bitNames(bits: bigint): string[] {
-  return Object.entries(PermissionFlagsBits)
-    .filter(([name, bit]) => name !== "ManageEmojisAndStickers" && (bits & bit) === bit)
-    .map(([name]) => name);
-}
-
 // ───────────────────────────────────────────────────────────── newer actions
 
-/** cases the action itself made (a timeout's own case) come right after its ledger row; anything later is someone else's */
+/** a case a step itself made (a timeout's own case) comes right after its ledger row, in its requester's name; any other is someone else's */
 const OWN_CASE_WINDOW_MS = 60_000;
 const SCAN_LIMIT = 500;
 
 function touches(row: ActionRow, ids: ReadonlySet<string>): boolean {
-  return row.targetIds.some((id) => ids.has(id));
+  return row.targetIds.some((id) => ids.has(id)) || row.progressIds.some((id) => ids.has(id));
+}
+
+/** it changed something, wholly or in part: done, an undo, or failed with an Undo kept or with progress */
+const acted = (row: ActionRow): boolean => row.status === "done" || row.status === "undo" || (row.status === "failed" && (row.undoState !== "none" || row.progressIds.length > 0));
+
+function madeBy(row: { requesterId: string; createdAt: Date }, c: { moderatorId: string; createdAt: Date }): boolean {
+  const after = c.createdAt.getTime() - row.createdAt.getTime();
+  return c.moderatorId === row.requesterId && after >= 0 && after < OWN_CASE_WINDOW_MS;
 }
 
 /** refuses with "drift" when a newer ai_action or mod case touched any of these ids after the action */
@@ -127,11 +149,11 @@ export async function requireNoNewerAction(ctx: ToolContext, action: { id: numbe
   } catch {
     throw cantCheck();
   }
-  if (newest) {
-    // a newer step that was itself undone (and the undo row that undid it) left things as this action set them,
-    // which is what undoing a plan in reverse order relies on; anything else is a real change since
-    const ignorable = (row: ActionRow) => row.undoState === "done" || (row.undoesActionId != null && row.undoesActionId > action.id);
-    if (!ignorable(newest)) throw new ToolRefusal("drift", `Changed since: a newer ZARU action (#${newest.id}) touched it.`);
+
+  /** the newer rows that touched it but left things as this action set them */
+  let leftAsIs: ActionRow[] | null = null;
+  const readNewer = async (): Promise<ActionRow[]> => {
+    if (leftAsIs) return leftAsIs;
     const hours = Math.ceil((Date.now() - action.createdAt.getTime()) / 3_600_000) + 1;
     let rows: ActionRow[];
     try {
@@ -141,12 +163,18 @@ export async function requireNoNewerAction(ctx: ToolContext, action: { id: numbe
     }
     if (rows.length >= SCAN_LIMIT) throw cantCheck();
     const undone = new Set(rows.filter((r) => r.undoState === "done").map((r) => r.id));
-    for (const row of rows) {
-      if (row.id <= action.id || (row.status !== "done" && row.status !== "undo") || !touches(row, idSet)) continue;
-      if (row.undoState === "done") continue;
-      if (row.undoesActionId != null && row.undoesActionId > action.id && undone.has(row.undoesActionId)) continue;
-      throw new ToolRefusal("drift", `Changed since: a newer ZARU action (#${row.id}) touched it.`);
-    }
+    const newer = rows.filter((r) => r.id > action.id && acted(r) && touches(r, idSet));
+    // a newer step that was itself undone, and the undo row that undid it, which is what undoing a plan in reverse
+    // order relies on; and an earlier go at undoing this very action. Anything else is a real change since
+    const ignorable = (r: ActionRow) => r.undoState === "done" || r.undoesActionId === action.id || (r.undoesActionId != null && undone.has(r.undoesActionId) && r.undoesActionId > action.id);
+    const real = newer.find((r) => !ignorable(r));
+    if (real) throw changedBy(real);
+    return (leftAsIs = newer);
+  };
+  const changedBy = (row: ActionRow) => new ToolRefusal("drift", `Changed since: a newer ZARU action (#${row.id}) touched it.`);
+  if (newest) {
+    if (newest.undoState !== "done" && !(newest.undoesActionId != null && newest.undoesActionId > action.id)) throw changedBy(newest);
+    await readNewer();
   }
 
   let cases: Array<{ caseNumber: number; moderatorId: string; targetId: string; createdAt: Date; guildId: string }>;
@@ -158,11 +186,13 @@ export async function requireNoNewerAction(ctx: ToolContext, action: { id: numbe
   } catch {
     throw cantCheck();
   }
-  const requester = original?.requesterId ?? null;
   for (const c of cases) {
     if (c.guildId !== guildId || !idSet.has(c.targetId) || c.createdAt.getTime() <= action.createdAt.getTime()) continue;
-    const ownCase = requester !== null && c.moderatorId === requester && c.createdAt.getTime() - action.createdAt.getTime() < OWN_CASE_WINDOW_MS;
-    if (ownCase) continue;
+    if (original && madeBy({ requesterId: original.requesterId, createdAt: action.createdAt }, c)) continue;
+    // an undo that ran and a step that was undone wrote cases of their own
+    const target = new Set([c.targetId]);
+    const others = await readNewer().catch(() => []);
+    if (others.some((row) => touches(row, target) && madeBy(row, c))) continue;
     throw new ToolRefusal("drift", `Changed since: case #${c.caseNumber} acted on it after ZARU did.`);
   }
 }

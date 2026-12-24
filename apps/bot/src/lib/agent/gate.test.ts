@@ -1,4 +1,4 @@
-import { ChannelType } from "discord.js";
+import { ChannelType, PermissionFlagsBits, type ThreadChannel } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { markConfigUnknown } from "../../permissions/resolve.js";
 import { ToolRefusal, type RefusalCode } from "./errors.js";
@@ -167,6 +167,28 @@ describe("gateTool", () => {
   });
 });
 
+describe("a timed-out asker", () => {
+  it("gets no write and no staff lookup, but can still ask", () => {
+    w.home.raw.members.get(w.members.mod.id)!.communication_disabled_until = new Date(Date.now() + 600_000).toISOString();
+    w.members.mod.communicationDisabledUntilTimestamp = Date.now() + 600_000;
+    expectCode(refusal(() => gate({}, mod)), "asker_permission", /timed out on this server/);
+    expectCode(refusal(() => gate({ risk: "read", askerPerms: ["ViewAuditLog"] }, mod)), "asker_permission", /timed out/);
+    expect(() => gate({ risk: "read" }, mod)).not.toThrow();
+    // a reminder to themselves needs nobody's power
+    expect(() => gate({ targetRule: "self_only" }, mod)).not.toThrow();
+    w.members.mod.communicationDisabledUntilTimestamp = Date.now() - 1_000;
+    expect(() => gate({}, mod)).not.toThrow();
+  });
+
+  it("is never the owner or an administrator", async () => {
+    w.members.owner.communicationDisabledUntilTimestamp = Date.now() + 600_000;
+    w.members.admin.communicationDisabledUntilTimestamp = Date.now() + 600_000;
+    expect(() => gate({}, owner)).not.toThrow();
+    const admin = await contextFor(w, w.members.admin);
+    expect(() => gate({}, admin)).not.toThrow();
+  });
+});
+
 describe("the Q10 lines", () => {
   it("say what is missing, where and how to grant it", () => {
     const line = missingPermsLine("bot", ["PinMessages"], w.channels.general);
@@ -193,6 +215,23 @@ describe("requireChannelPerms", () => {
   it("reads as not found: a place they can't see, and another server's channel", async () => {
     expectCode(await refusalOf(requireChannelPerms(mod, w.channels.vault, [])), "not_found");
     expectCode(await refusalOf(requireChannelPerms(owner, w.foreign.channel, [])), "not_found");
+  });
+
+  it("asks for Connect in a voice channel for anything but seeing it", async () => {
+    const { voice } = w.channels;
+    w.home.setOverwrites(voice.id, [{ id: w.roles.mod.id, deny: ["Connect"] }]);
+    expect((await refusalOf(requireChannelPerms(mod, voice, ["ManageChannels"]))).reason).toBe(`You need **Connect** in <#${voice.id}> for that.`);
+    expectCode(await refusalOf(requireChannelPerms(mod, voice, ["ManageChannels", "Connect"])), "asker_permission", /^You need \*\*Connect\*\* in/);
+    await requireChannelPerms(mod, voice, ["ViewChannel"]);
+    await requireChannelPerms(mod, voice, []);
+    await requireChannelPerms(await contextFor(w, w.members.admin), voice, ["ManageChannels"], "asker");
+    w.home.setOverwrites(voice.id, [{ id: w.roles.zaru.id, deny: ["Connect"] }]);
+    expectCode(await refusalOf(requireChannelPerms(mod, voice, ["ManageMessages"])), "bot_permission", /ZARU is missing \*\*Connect\*\*/);
+  });
+
+  it("says the same for a channel that isn't here and one the asker can't see", async () => {
+    const reasons = [await refusalOf(requireChannelPerms(mod, w.channels.vault, [])), await refusalOf(requireChannelPerms(mod, w.foreign.channel, []))].map((r) => r.reason);
+    expect(new Set(reasons).size).toBe(1);
   });
 
   it("keeps a private thread to its members and thread managers", async () => {
@@ -293,6 +332,41 @@ describe("requireGrantable", () => {
     expect(() => requireHoldsPerms(owner, ["Administrator"])).not.toThrow();
   });
 
+  it("counts the powers a role has in single channels", async () => {
+    const helper = w.home.addRole({ name: "Helper", position: 3 });
+    w.home.setOverwrites(w.channels.general.id, [{ id: helper.id, allow: ["ManageMessages"] }]);
+    // the mod holds Manage Messages everywhere, so there too
+    expect(() => requireGrantable(mod, helper, w.members.member)).not.toThrow();
+    w.home.setOverwrites(w.channels.general.id, [{ id: helper.id, allow: ["ManageWebhooks"] }]);
+    expectCode(refusal(() => requireGrantable(mod, helper, w.members.member)), "asker_permission", new RegExp(`Manage Webhooks\\*\\* in <#${w.channels.general.id}>`));
+    for (const to of ["automatic", "many"] as const) expectCode(refusal(() => requireGrantable(mod, helper, to)), "protected", /moderator powers in a channel/);
+    expect(() => requireGrantable(owner, helper, w.members.member)).not.toThrow();
+    // a channel the asker can't see is not named
+    w.home.setOverwrites(w.channels.general.id, []);
+    w.home.setOverwrites(w.channels.vault.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: helper.id, allow: ["ManageMessages"] }, { id: w.roles.mod.id, deny: ["ManageMessages"] }]);
+    const hidden = refusal(() => requireGrantable(mod, helper, w.members.member));
+    expectCode(hidden, "asker_permission", /in a channel you can't see/);
+    expect(hidden.reason).not.toContain(w.channels.vault.id);
+  });
+
+  it("leaves Manage Permissions in a channel to administrators, as Discord does", async () => {
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.mod.id, allow: ["ManageRoles"] }]);
+    expectCode(refusal(() => requireHoldsPerms(mod, ["ManageRoles"], w.channels.general)), "asker_permission", /Only an administrator/);
+    expect(() => requireHoldsPerms(mod, ["ManageMessages"], w.channels.general)).not.toThrow();
+    const admin = await contextFor(w, w.members.admin);
+    expect(() => requireHoldsPerms(admin, ["ManageRoles"], w.channels.general)).not.toThrow();
+    expect(() => requireHoldsPerms(owner, ["ManageRoles"], w.channels.general)).not.toThrow();
+  });
+
+  it("leaves a permission ZARU doesn't know to administrators and the owner", async () => {
+    const unknown = 1n << 53n;
+    expectCode(refusal(() => requireHoldsPerms(mod, unknown)), "asker_permission", /doesn't know yet/);
+    expect(() => requireHoldsPerms(mod, PermissionFlagsBits.SendMessages)).not.toThrow();
+    expect(() => requireHoldsPerms(owner, unknown)).not.toThrow();
+    const admin = await contextFor(w, w.members.admin);
+    expect(() => requireHoldsPerms(admin, unknown)).not.toThrow();
+  });
+
   it("never hands out a powerful role automatically", () => {
     const strong = w.home.addRole({ name: "Kicker", position: 3, perms: ["KickMembers"] });
     for (const to of ["automatic", "many"] as const) expectCode(refusal(() => requireGrantable(owner, strong, to)), "protected", /automatically/);
@@ -320,6 +394,35 @@ describe("audiences", () => {
     expect(audienceCovers(w.threads.secret, w.channels.general)).toBe(false);
     expect(audienceCovers(w.channels.general, w.foreign.channel)).toBe(false);
   });
+
+  it("covers what was written in a voice channel only for those who can connect", () => {
+    const { voice, general, staff } = w.channels;
+    expect(audienceCovers(voice, general, "messages")).toBe(true);
+    w.home.setOverwrites(voice.id, [{ id: w.guild.id, deny: ["Connect"] }, { id: w.roles.mod.id, allow: ["Connect"] }]);
+    // its name is still for everyone who sees it
+    expect(audienceCovers(voice, general)).toBe(true);
+    expect(audienceCovers(voice, general, "messages")).toBe(false);
+    w.home.setOverwrites(voice.id, [{ id: w.roles.vip.id, deny: ["Connect"] }]);
+    expect(audienceCovers(voice, general, "messages")).toBe(false);
+    expect(audienceCovers(voice, general)).toBe(true);
+    // a text channel is read without connecting
+    expect(audienceCovers(general, staff, "messages")).toBe(true);
+  });
+
+  it("calls a private thread staff-only only when nobody else can open it", async () => {
+    const rows = contextConfig(mod)!.rows;
+    const thread = w.home.addThread({ name: "staff only", parentId: w.channels.general.id, private: true, memberIds: [w.members.mod.id] }) as ThreadChannel;
+    for (const id of [w.members.mod.id, w.me.id]) await thread.members.fetch({ member: id });
+    expect(nonStaffCanView(thread, rows)).toBe(false);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.roles.vip.id, allow: ["ManageThreads"] }]);
+    expect(nonStaffCanView(thread, rows)).toBe(true);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.members.member.id, type: "member", allow: ["ManageThreads"] }]);
+    expect(nonStaffCanView(thread, rows)).toBe(true);
+    w.home.setOverwrites(w.channels.general.id, [{ id: w.members.mod2.id, type: "member", allow: ["ManageThreads"] }]);
+    expect(nonStaffCanView(thread, rows)).toBe(false);
+    w.home.setOverwrites(w.channels.general.id, [{ id: "999999999999999999", type: "member", allow: ["ManageThreads"] }]);
+    expect(nonStaffCanView(thread, rows)).toBe(true);
+  });
 });
 
 describe("posted text", () => {
@@ -331,6 +434,25 @@ describe("posted text", () => {
     expectCode(refusal(() => checkPostText(mod, `key sk-ant-${"a".repeat(30)}`)), "blocked_text", /secret/);
     expectCode(refusal(() => checkPostText(mod, "[discord.com](https://evil.example/login)")), "blocked_text");
     expect(secretIn("nothing here")).toBeNull();
+  });
+
+  it("reads the text and its links as a reader and a browser would", () => {
+    w.settings.moderation.blockedWords = ["badword"];
+    const fake = ["https://dlscord\u00ad-gift.com/x", "https://dls\u200bcord-gift.com/x", "https://\uff44lscord-gift.com/x", "https://dlscord-gift。com/x", "https://dlscord%2dgift.com/x", "https://discord.com@dlscord-gift.com/x"];
+    for (const link of fake) expectCode(refusal(() => checkPostText(mod, `free stuff ${link}`)), "blocked_text", /scam/);
+    for (const word of ["bad\u200bword", "\uff42adword"]) expectCode(refusal(() => checkPostText(mod, word)), "blocked_text", /blocked words/);
+    expectCode(refusal(() => checkPostText(mod, `https://discord.com/api/v10/webhooks/123456789012345678/${"a".repeat(60)}`)), "blocked_text", /webhook link/);
+  });
+
+  it("refuses link text that names another site, and passes link text that doesn't", () => {
+    const disguised = [
+      '[discord.com](https://evil.example/x "hi")', "[**discord.com**](https://evil.example/x)", "[discord\u200b.com](https://evil.example/x)",
+      "[discord.com/nitro free](https://evil.example/x)", "[https://discord.com](<https://evil.example/x>)", "[[discord.com]](https://evil.example/x)", "[👉 discord。com](https://evil.example/x)",
+    ];
+    for (const text of disguised) expectCode(refusal(() => checkPostText(mod, text)), "blocked_text", /points somewhere else/);
+    for (const text of ["[How to install Node.js](https://nodejs.org)", "[Node.js guide](https://nodejs.org)", "[discord.com/safety](https://www.discord.com/safety)", "[our rules](https://example.com/rules)"]) {
+      expect(checkPostText(mod, text)).toBe(text);
+    }
   });
 
   it("pings only what the asker could ping by hand", async () => {

@@ -16,6 +16,7 @@ import {
   Role,
   ThreadAutoArchiveDuration,
   type Guild,
+  type GuildBan,
   type GuildBasedChannel,
   type GuildMember,
   type GuildTextBasedChannel,
@@ -61,6 +62,8 @@ import { AGENT_PREFIX, PERMISSION_FOR, RANK_FOR, SCAM_EVERYWHERE, channelPermiss
 import { NO_BOT_PERMISSION, botPermissionLine, deniedByRank } from "./discord-perm.js";
 import { MAX_EMOJI_BYTES, safeImage } from "./image.js";
 import { isOwnerMod, isOwnerRole, ownerRolePeerBan } from "./owner-mod.js";
+import { reasonText } from "../agent/audit.js";
+import { cut } from "../agent/sanitize.js";
 import type { CreatedKind } from "../agent/types.js";
 import { resolveCategory, resolveChannel, resolveMember as findMember, resolveRole as findRole, type Created } from "./resolve.js";
 import { SETTINGS, TOGGLES, applySetting, applyText, applyToggle, normalize, settingLabel } from "./settings-map.js";
@@ -174,8 +177,8 @@ const MAX_REASON = 512;
 
 /** the agent tag always comes first, so nothing a person typed can push it past Discord's cut or imitate it */
 function taggedReason(tag: string, reason?: string | null): string {
-  const own = (reason ?? "").replace(/\s+/g, " ").trim();
-  return (own ? `${tag} · ${own}` : tag).slice(0, MAX_REASON);
+  const own = reasonText(reason);
+  return cut(own ? `${tag} · ${own}` : tag, MAX_REASON);
 }
 
 /**
@@ -211,6 +214,11 @@ export async function runLegacyAction(
   });
   return { line, created: agent.created, touchedIds: [...agent.touched] };
 }
+
+/** Discord's answer for someone who isn't banned */
+const UNKNOWN_BAN = 10026;
+/** how many bans Discord lists in one answer */
+const BANS_PER_LIST = 1_000;
 
 const TEXTISH = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const VOICEISH = [ChannelType.GuildVoice, ChannelType.GuildStageVoice];
@@ -560,7 +568,9 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     case "sync_permissions": {
       const ch = reach(guildChannel(guild, target(g.channel, origin), created, exact));
       if (!ch.parent) fail("it isn't inside a category");
-      await ch.lockPermissions();
+      // lockPermissions() takes no reason, and the agent's writes all carry one
+      if (agent) await guild.channels.edit(ch, { permissionOverwrites: ch.parent.permissionOverwrites.cache.map(({ id, type, allow, deny }) => ({ id, type, allow, deny })), reason: why });
+      else await ch.lockPermissions();
       return `<#${ch.id}> now follows **${ch.parent.name}**`;
     }
     case "lock_channel":
@@ -579,9 +589,12 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const role = resolveRole(guild, g.role, created, exact) ?? fail(`I can't find a role called ${g.role ?? "?"}`);
       if (role.id === guild.id) fail("pick a role other than @everyone");
       const voice = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice;
+      const access = voice ? { ViewChannel: true, Connect: true } : { ViewChannel: true, SendMessages: true };
+      // ZARU first and @everyone last: Discord takes no change to a channel ZARU can't see, and a step that fails
+      // half-way must not leave the channel hidden from the role it was for
+      await ch.permissionOverwrites.edit(me, access, { reason: why });
+      await ch.permissionOverwrites.edit(role, access, { reason: why });
       await ch.permissionOverwrites.edit(guild.roles.everyone, { ViewChannel: false }, { reason: why });
-      await ch.permissionOverwrites.edit(role, voice ? { ViewChannel: true, Connect: true } : { ViewChannel: true, SendMessages: true }, { reason: why });
-      await ch.permissionOverwrites.edit(me, voice ? { ViewChannel: true, Connect: true } : { ViewChannel: true, SendMessages: true }, { reason: why }).catch(() => undefined);
       const others = ch.permissionOverwrites.cache
         .filter((o) => o.type === OverwriteType.Role && o.id !== role.id && o.id !== guild.id && o.allow.has(P.ViewChannel))
         .map((o) => `<@&${o.id}>`);
@@ -607,9 +620,11 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       const failed: string[] = [];
       for (const c of tops) {
         if (c.isThread()) continue;
-        const ok = await c.permissionOverwrites
-          .edit(guild.roles.everyone, { ViewChannel: false }, { reason: why })
+        // the same order as restrict_channel; an Administrator sees every channel without an entry of its own
+        const zaru = me.permissions.has(P.Administrator) ? Promise.resolve() : c.permissionOverwrites.edit(me, { ViewChannel: true }, { reason: why });
+        const ok = await zaru
           .then(() => c.permissionOverwrites.edit(role, { ViewChannel: true }, { reason: why }))
+          .then(() => c.permissionOverwrites.edit(guild.roles.everyone, { ViewChannel: false }, { reason: why }))
           .then(() => true, () => false);
         if (ok) done++;
         else failed.push(c.name);
@@ -761,12 +776,22 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
     }
     case "unban": {
       const ref = g.member ?? fail("who should I unban?");
-      const bans = await guild.bans.fetch();
       const want = plainName(ref.replace(/^@/, ""));
       const id = idFrom(ref);
-      // an emoji-only name reads as "", like every user without a global name: it must not unban whoever is first
-      const named = (n: string | null) => want !== "" && plainName(n ?? "") === want;
-      const hit = bans.find((b) => b.user.id === id || named(b.user.username) || named(b.user.tag) || named(b.user.globalName));
+      let hit: GuildBan | undefined;
+      if (id) {
+        // asked by id: the list has only the first 1,000 bans
+        hit = await guild.bans.fetch({ user: id, force: true }).catch((err: { code?: unknown }) => {
+          if (err?.code === UNKNOWN_BAN) return undefined;
+          throw err;
+        });
+      } else {
+        const bans = await guild.bans.fetch();
+        // an emoji-only name reads as "", like every user without a global name: it must not unban whoever is first
+        const named = (n: string | null) => want !== "" && plainName(n ?? "") === want;
+        hit = bans.find((b) => named(b.user.username) || named(b.user.tag) || named(b.user.globalName));
+        if (!hit && bans.size >= BANS_PER_LIST) fail(`nobody on the first ${BANS_PER_LIST.toLocaleString("en-US")} of the ban list matches ${ref}; give me their user id`);
+      }
       if (!hit) fail(`nobody on the ban list matches ${ref}`);
       await guild.bans.remove(touch(hit.user), because(g.reason ?? "unbanned"));
       await deactivateActiveBans(client.db, guild.id, hit.user.id).catch(() => undefined);
@@ -1028,8 +1053,14 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
         embeds: [knoxEmbed(ctx.settings.embedColor).setTitle("Giveaway").setDescription(`**${prize}**\nWinners: **${winnerCount}**\nEnds ${stamp(endsAt, "R")}`).setFooter({ text: "Click Join to enter" })],
         components: [new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setCustomId(GIVEAWAY_JOIN_ID).setLabel("Join").setStyle(ButtonStyle.Success))],
       });
+      try {
+        await client.db.insert(giveaways).values({ guildId: guild.id, channelId: ch.id, messageId: message.id, prize, winnerCount, hostId: invoker.id, endsAt, entries: [] });
+      } catch (err) {
+        // nobody can join, and no winner is ever drawn for, a giveaway that isn't saved
+        await message.delete().catch(() => undefined);
+        throw err;
+      }
       made("message", message.id);
-      await client.db.insert(giveaways).values({ guildId: guild.id, channelId: ch.id, messageId: message.id, prize, winnerCount, hostId: invoker.id, endsAt, entries: [] });
       return `giveaway for **${prize}** is live in <#${ch.id}>, ends ${stamp(endsAt, "R")}`;
     }
     case "set_sticky": {
@@ -1119,13 +1150,22 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `${KIND_LABEL[kind]} alerts for **${resolved.label}** go to <#${ch.id}>${role && role.id !== guild.id ? `, pinging <@&${role.id}>` : ""}`;
     }
     case "remove_feed": {
-      const want = plainName(g.text ?? g.url ?? g.name ?? fail("which feed?"));
+      const typed = g.text ?? g.url ?? g.name ?? fail("which feed?");
+      const want = plainName(typed);
       if (!want) fail("which feed?");
-      const rows = await client.db.select().from(feedSubscriptions).where(eq(feedSubscriptions.guildId, guild.id));
-      const hits = rows.filter((r) => plainName(r.label) === want || r.source.toLowerCase() === want || plainName(r.label).includes(want));
+      const kind = (Object.keys(KIND_LABEL) as FeedKind[]).find((k) => k === (g.kind ?? "").toLowerCase());
+      const rows = (await client.db.select().from(feedSubscriptions).where(eq(feedSubscriptions.guildId, guild.id))).filter((r) => !kind || r.kind === kind);
+      const address = (text: string) => text.trim().toLowerCase().replace(/\/+$/, "");
+      const same = rows.filter((r) => plainName(r.label) === want || address(r.source) === address(typed));
+      let hits = same.length ? same : rows.filter((r) => plainName(r.label).includes(want));
       if (!hits.length) fail("no feed matches that");
-      if (hits.length > 1 && !g.channel) fail(`${hits.length} feeds match: ${hits.map((h) => `${h.label} in <#${h.channelId}>`).join(", ")}; say which channel`);
-      const pick = hits.length === 1 ? hits[0]! : hits.find((h) => h.channelId === textChannel(guild, target(g.channel, origin), created).id) ?? fail("no feed like that in that channel");
+      if (hits.length > 1 && g.channel) {
+        const at = textChannel(guild, target(g.channel, origin), created).id;
+        hits = hits.filter((h) => h.channelId === at);
+        if (!hits.length) fail("no feed like that in that channel");
+      }
+      if (hits.length > 1) fail(`${hits.length} feeds match: ${hits.map((h) => `${h.label} (${KIND_LABEL[h.kind]}) in <#${h.channelId}>`).join(", ")}; say which kind and channel`);
+      const pick = hits[0]!;
       await client.db.delete(feedSubscriptions).where(eq(feedSubscriptions.id, pick.id));
       return `stopped ${KIND_LABEL[pick.kind]} alerts for **${pick.label}** in <#${pick.channelId}>`;
     }
@@ -1188,8 +1228,13 @@ async function run(action: Action, ctx: Ctx): Promise<string> {
       return `added ${emoji.toString()} (:${emoji.name}:)`;
     }
     case "delete_emoji": {
-      const want = plainName((g.name ?? "").replace(/:/g, ""));
-      const emoji = guild.emojis.cache.find((e) => e.name !== null && plainName(e.name) === want) ?? fail(`there's no emoji called ${g.name ?? "?"}`);
+      const id = idFrom(g.name ?? "");
+      const typed = (g.name ?? "").replace(/:/g, "").trim();
+      const all = [...guild.emojis.cache.values()];
+      const same = all.filter((e) => e.name === typed);
+      const matches = id ? all.filter((e) => e.id === id) : same.length ? same : all.filter((e) => e.name !== null && plainName(e.name) === plainName(typed));
+      if (matches.length > 1) fail(`${matches.length} emojis are called that: ${matches.slice(0, 10).map((e) => `${e.toString()} (${e.id})`).join(", ")}; give me the emoji itself or its id`);
+      const emoji = matches[0] ?? fail(`there's no emoji called ${g.name ?? "?"}`);
       const label = emoji.name;
       await touch(emoji).delete(why);
       return `deleted :${label}:`;

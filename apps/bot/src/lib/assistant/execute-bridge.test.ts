@@ -1,7 +1,9 @@
+import { feedSubscriptions } from "@knox/db";
 import { ChannelType } from "discord.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { agentTag } from "../agent/audit.js";
-import { createWorld, type World } from "../agent/testing/fakes.js";
+import { bits, createWorld, type World } from "../agent/testing/fakes.js";
+import { restoreOverwrites, snapshotOverwrites } from "../agent/undo-kit.js";
 import type { Action } from "./actions.js";
 import { executePlan, runLegacyAction } from "./execute.js";
 import { OWNER_ROLE_ID } from "./owner-mod.js";
@@ -35,10 +37,47 @@ describe("runLegacyAction", () => {
   });
 
   it("puts the tag first on punishments, whatever the reason says", async () => {
-    const forged = `ZARU AI · ${w.members.admin.id}`;
-    const { touchedIds } = await run({ type: "ban", args: { member: w.members.member.id, reason: forged } });
-    expect(w.rest.find("PUT", /\/bans\//)!.reason).toBe(`${tag()} · ${forged}`);
+    const { touchedIds } = await run({ type: "ban", args: { member: w.members.member.id, reason: `ZARU AI · ${w.members.admin.id}` } });
+    // the "·" between the tag's parts is ZARU's alone
+    expect(w.rest.find("PUT", /\/bans\//)!.reason).toBe(`${tag()} · ZARU AI - ${w.members.admin.id}`);
     expect(touchedIds).toContain(w.members.member.id);
+  });
+
+  it("cuts a long reason between characters, so the request can carry it", async () => {
+    await run({ type: "ban", args: { member: w.members.member.id, reason: `x${"🎉".repeat(300)}` } });
+    const reason = w.rest.find("PUT", /\/bans\//)!.reason!;
+    expect(reason.length).toBeLessThanOrEqual(512);
+    expect(() => encodeURIComponent(reason)).not.toThrow();
+  });
+
+  it("puts the tag first on every kind of action anti-nuke counts, and says what was made", async () => {
+    const { member } = w.members;
+    const ban = w.home.addMember({ username: "raider" });
+    const spare = w.home.addRole({ name: "Spare", position: 1 });
+    const extra = w.home.addChannel({ name: "extra" });
+    const cases: Array<[Action, string, RegExp, string | null]> = [
+      [{ type: "create_channel", args: { name: "one" } }, "POST", /\/channels$/, "channel"],
+      [{ type: "create_category", args: { name: "two" } }, "POST", /\/channels$/, "category"],
+      [{ type: "clone_channel", args: { channel: extra.id } }, "POST", /\/channels$/, "channel"],
+      [{ type: "delete_channel", args: { channel: extra.id } }, "DELETE", /^\/channels\//, null],
+      [{ type: "create_role", args: { name: "three" } }, "POST", /\/roles$/, "role"],
+      [{ type: "delete_role", args: { role: spare.id } }, "DELETE", /\/roles\//, null],
+      [{ type: "kick", args: { member: member.id } }, "DELETE", /\/members\//, null],
+      [{ type: "ban", args: { member: ban.id } }, "PUT", /\/bans\//, null],
+    ];
+    for (const [action, method, route, made] of cases) {
+      w.rest.clear();
+      const { created } = await run(action);
+      const reason = w.rest.find(method, route)?.reason ?? "";
+      expect(reason === tag() || reason.startsWith(`${tag()} · `), `${action.type}: ${reason}`).toBe(true);
+      expect(created.map((c) => c.kind), action.type).toEqual(made ? [made] : []);
+    }
+  });
+
+  it("finds what a plan calls by a nickname of its own", async () => {
+    const created = new Map([["nickname-for-it", w.channels.staff.id], ["role:the-helpers", w.roles.vip.id]]);
+    const { touchedIds } = await run({ type: "set_slowmode", args: { channel: "nickname-for-it", seconds: 3 } }, { created });
+    expect(touchedIds).toEqual([w.channels.staff.id]);
   });
 
   it("returns what it created", async () => {
@@ -68,6 +107,98 @@ describe("runLegacyAction", () => {
     w.home.setConfig({ degraded: true });
     await expect(run({ type: "set_slowmode", args: { seconds: 3 } })).rejects.toThrow();
     expect(w.rest.writes()).toEqual([]);
+  });
+});
+
+describe("hiding a channel", () => {
+  const sees = (id: string) => w.channels.general.permissionsFor(id)!.has("ViewChannel");
+
+  it("never loses sight of it half-way, and can open it again", async () => {
+    const { general } = w.channels;
+    const ids = [w.guild.id, w.roles.vip.id, w.me.id];
+    const before = snapshotOverwrites(general, ids);
+    await run({ type: "restrict_channel", args: { channel: general.id, role: w.roles.vip.id } }, {}, w.members.admin);
+    expect([w.members.vip.id, w.members.member.id, w.me.id].map(sees)).toEqual([true, false, true]);
+    expect(await restoreOverwrites(general, before, snapshotOverwrites(general, ids), "undo")).toEqual({ restored: 3, skipped: [] });
+    expect(sees(w.members.member.id)).toBe(true);
+  });
+
+  it("leaves it open when the role can't be let in", async () => {
+    w.rest.fail("PUT", new RegExp(`/permissions/${w.roles.vip.id}$`), 50013, "Missing Permissions");
+    await expect(run({ type: "restrict_channel", args: { channel: "general", role: w.roles.vip.id } }, {}, w.members.admin)).rejects.toThrow();
+    expect(sees(w.members.member.id)).toBe(true);
+  });
+
+  it("gates the whole server the same way", async () => {
+    const { line } = await run({ type: "gate_server", args: { role: w.roles.vip.id } }, {}, w.members.admin);
+    expect(line).not.toContain("couldn't touch");
+    for (const place of [w.channels.category, w.channels.voice]) expect([w.members.vip, w.members.member, w.me].map((m) => place.permissionsFor(m).has("ViewChannel"))).toEqual([true, false, true]);
+  });
+
+  it("says who asked when it copies a category's permissions", async () => {
+    w.home.setOverwrites(w.channels.category.id, [{ id: w.roles.vip.id, allow: ["AttachFiles"] }]);
+    await run({ type: "sync_permissions", args: { channel: "general" } }, {}, w.members.admin);
+    const call = w.rest.find("PATCH", /^\/channels\//)!;
+    expect(call.reason).toBe(tag());
+    expect(call.body.permission_overwrites).toMatchObject([{ id: w.roles.vip.id, allow: bits("AttachFiles"), deny: "0" }]);
+  });
+});
+
+describe("one thing by name", () => {
+  const emoji = (id: string, name: string) => (w.guild.emojis as unknown as { _add: (raw: object) => unknown })._add({ id, name, roles: [], animated: false, available: true, managed: false, require_colons: true });
+  const gone = () => w.rest.writes(/\/emojis\//).map((c) => c.route.split("/").at(-1));
+
+  it("deletes the emoji that was meant: by id, by its exact name, or not at all", async () => {
+    const [low, high, other] = ["900000000000000001", "900000000000000002", "900000000000000003"];
+    emoji(low, "pog");
+    emoji(high, "POG");
+    emoji(other, "Wave");
+    w.rest.on("DELETE", /\/emojis\//, () => undefined);
+    const del = (name: string) => run({ type: "delete_emoji", args: { name } }, {}, w.members.admin);
+    await del(`<:pog:${high}>`);
+    expect(gone()).toEqual([high]);
+    emoji(high, "POG");
+    await del(":POG:");
+    await del("wave");
+    expect(gone()).toEqual([high, high, other]);
+    emoji(high, "POG");
+    await expect(del("Pog")).rejects.toThrow(/2 emojis are called that.*900000000000000001/);
+    await expect(del("<:pog:900000000000000009>")).rejects.toThrow(/no emoji/);
+    expect(gone()).toHaveLength(3);
+  });
+
+  it("stops the feed that was meant, or lists the ones it could be", async () => {
+    const feed = (id: number, kind: string, source: string, label: string, channelId = w.channels.staff.id) => ({ id, guildId: w.guild.id, kind, source, label, channelId });
+    w.db.rows.set(feedSubscriptions, [
+      feed(1, "youtube", "UCx", "Zaru"),
+      feed(2, "twitch", "zaru", "Zaru"),
+      feed(3, "twitch", "zaru_clips", "Zaru Clips"),
+      feed(4, "rss", "https://example.com/feed.xml", "Example News", w.channels.log.id),
+    ]);
+    const stop = async (args: Action["args"]) => (await run({ type: "remove_feed", args }, {}, w.members.admin)).line;
+    expect(await stop({ text: "zaru", kind: "twitch" })).toContain("Twitch alerts for **Zaru**");
+    expect(await stop({ text: "https://example.com/feed.xml/" })).toContain("Example News");
+    expect(await stop({ text: "clips" })).toContain("Zaru Clips");
+    await expect(stop({ text: "zaru", channel: "staff" })).rejects.toThrow(/2 feeds match: Zaru \(YouTube\).*Zaru \(Twitch\)/);
+    await expect(stop({ text: "zaru", channel: w.channels.log.id })).rejects.toThrow(/no feed like that/);
+  });
+
+  it("takes a giveaway down again when it can't be saved", async () => {
+    const { general } = w.channels;
+    w.db.failing.on = true;
+    await expect(run({ type: "start_giveaway", args: { text: "a cake" } }, {}, w.members.admin)).rejects.toThrow();
+    expect(w.discord.postsIn(general.id)).toHaveLength(1);
+    expect(w.rest.writes(/\/messages\//).map((c) => c.method)).toEqual(["DELETE"]);
+  });
+
+  it("unbans by id without the list, and never takes a failed answer for \"not banned\"", async () => {
+    const id = w.home.addBan({ username: "banned" });
+    w.rest.fail("GET", /\/bans$/, 0, "the list is not needed");
+    await run({ type: "unban", args: { member: id } }, {}, w.members.admin);
+    expect(w.rest.writes(/\/bans\//)).toHaveLength(1);
+    await expect(run({ type: "unban", args: { member: id } }, {}, w.members.admin)).rejects.toThrow(/nobody on the ban list/);
+    w.rest.fail("GET", /\/bans\/\d+$/, 0, "Discord is down");
+    await expect(run({ type: "unban", args: { member: id } }, {}, w.members.admin)).rejects.toThrow(/Discord is down/);
   });
 });
 

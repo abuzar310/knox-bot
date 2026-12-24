@@ -7,10 +7,12 @@ import {
   GuildMFALevel,
   OverwriteType,
   PermissionFlagsBits,
+  PermissionsBitField,
   type Guild,
   type GuildBasedChannel,
   type GuildMember,
   type MessageMentionOptions,
+  type NonThreadGuildBasedChannel,
   type Role,
   type ThreadChannel,
 } from "discord.js";
@@ -26,7 +28,7 @@ import { findPhishingHost } from "../safety/phish-list.js";
 import { ToolRefusal } from "./errors.js";
 import { agentCaps, guildAiPolicy } from "./flags.js";
 import { bitsOf, permissionKeysOf, permissionWord } from "./perm-words.js";
-import { oneLine } from "./sanitize.js";
+import { cleanText, oneLine } from "./sanitize.js";
 import type { AnyAgentTool, Asker, PermissionKey, TargetRule, ToolContext } from "./types.js";
 
 const P = PermissionFlagsBits;
@@ -225,6 +227,13 @@ function isMfaTool(tool: AnyAgentTool): boolean {
 /** the commands for talking to ZARU, not for doing something through it */
 const TALKING: ReadonlySet<string> = new Set([...COMMAND_FAMILIES.zaru, ...COMMAND_FAMILIES.ask]);
 
+/** a timeout takes every power away in Discord until it ends (administrators and the owner can't be timed out), so ZARU lends none */
+function requireNotTimedOut(ctx: ToolContext): void {
+  const { member } = ctx;
+  if (member.id === ctx.guild.ownerId || !member.isCommunicationDisabled() || member.permissions.has(P.Administrator)) return;
+  throw new ToolRefusal("asker_permission", "You're timed out on this server, so I can't do that for you.");
+}
+
 /** checks 1-7 of §1.2 with ctx.rank and ctx.mode (live); throws ToolRefusal */
 export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readonly CommandOverrideRow[]): void {
   const write = tool.risk !== "read";
@@ -254,7 +263,9 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
     throw new ToolRefusal("rank", `That needs ZARU rank **${tool.minRank}** or higher, and you are **${ctx.rank}**.`);
   }
 
-  // 5. the asker's own server-wide permissions (owner and Administrator pass)
+  // 5. the asker's own server-wide permissions (owner and Administrator pass), while they may use them. A tool for the
+  // asker's own things (a reminder to themselves) lends nobody any power
+  if ((write && tool.targetRule !== "self_only") || tool.askerPerms.length) requireNotTimedOut(ctx);
   if (!isOwner) {
     const missing = ctx.member.permissions.missing([...tool.askerPerms]) as PermissionKey[];
     if (missing.length) throw new ToolRefusal("asker_permission", missingPermsLine("asker", missing, "server"));
@@ -294,18 +305,24 @@ export async function memberCanView(member: GuildMember, channel: GuildBasedChan
   );
 }
 
+/** the one answer for a channel that doesn't exist, is on another server or can't be seen, so it never says which */
+export const NO_SUCH_CHANNEL = "I can't find that channel (or you can't see it).";
+
 function missingIn(member: GuildMember, channel: GuildBasedChannel, perms: readonly PermissionKey[]): PermissionKey[] {
   const held = channel.permissionsFor(member);
   if (!held) return [...perms];
-  return perms.filter((perm) => !held.has(P[perm]));
+  const missing = perms.filter((perm) => !held.has(P[perm]));
+  // in a voice or stage channel nothing but View Channel works without Connect
+  if (channel.isVoiceBased() && !held.has(P.Connect) && !missing.includes("Connect") && perms.some((perm) => perm !== "ViewChannel")) missing.push("Connect");
+  return missing;
 }
 
 /** the asker and/or ZARU hold these in the channel; a place the asker can't see reads as not found */
 export async function requireChannelPerms(ctx: ToolContext, channel: GuildBasedChannel, perms: readonly PermissionKey[], who: "both" | "asker" | "bot" = "both"): Promise<void> {
-  if (channel.guild.id !== ctx.guild.id) throw new ToolRefusal("not_found", "I can't find that channel on this server.");
+  if (channel.guild.id !== ctx.guild.id) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
   const needs = [...new Set(perms)];
   if (who !== "bot") {
-    if (!(await memberCanView(ctx.member, channel))) throw new ToolRefusal("not_found", "I can't find that channel (or you can't see it).");
+    if (!(await memberCanView(ctx.member, channel))) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
     const missing = missingIn(ctx.member, channel, needs);
     if (missing.length) throw new ToolRefusal("asker_permission", missingPermsLine("asker", missing, channel));
   }
@@ -392,9 +409,17 @@ export function requireHoldsPerms(ctx: ToolContext, perms: readonly PermissionKe
   if (ctx.member.id === ctx.guild.ownerId) return;
   const keys = typeof perms === "bigint" ? permissionKeysOf(perms) : [...new Set(perms)];
   const held = channel ? channel.permissionsFor(ctx.member) : ctx.member.permissions;
+  const isAdmin = !!held?.has(P.Administrator);
+  const where = !channel ? "" : held?.has(P.ViewChannel) ? ` in <#${channel.id}>` : " in a channel you can't see";
+  // Discord lets only administrators allow or deny Manage Permissions in a channel
+  if (channel && !isAdmin && keys.includes("ManageRoles")) {
+    throw new ToolRefusal("asker_permission", `Only an administrator can change who has **${permissionWord("ManageRoles")}** (Manage Permissions)${where}.`);
+  }
+  if (typeof perms === "bigint" && !isAdmin && (perms & ~(held?.bitfield ?? 0n) & ~PermissionsBitField.All) !== 0n) {
+    throw new ToolRefusal("asker_permission", "That has a permission ZARU doesn't know yet and you don't have, so only the server owner can give it.");
+  }
   const missing = keys.filter((key) => !held?.has(P[key]));
   if (missing.length) {
-    const where = channel ? ` in <#${channel.id}>` : "";
     const names = joinAnd(missing.map((key) => `**${permissionWord(key)}**`));
     throw new ToolRefusal("asker_permission", `You need ${names}${where} yourself to give it to someone else.`);
   }
@@ -430,9 +455,21 @@ export function selfRolePanelRoleIds(ctx: ToolContext): ReadonlySet<string> {
   return ids;
 }
 
+/** the moderator powers a role holds only in single channels, from their permission overwrites: giving the role gives those too */
+function requireChannelPowers(ctx: ToolContext, role: Role, to: GuildMember | "automatic" | "many"): void {
+  for (const channel of ctx.guild.channels.cache.values()) {
+    if (channel.isThread()) continue;
+    const powers = grantsDanger(channel.permissionOverwrites.cache.get(role.id)?.allow.bitfield ?? 0n);
+    if (!powers.length) continue;
+    if (typeof to === "string") throw new ToolRefusal("protected", `ZARU won't hand out <@&${role.id}> automatically: that role has moderator powers in a channel.`);
+    requireHoldsPerms(ctx, powers, channel);
+  }
+}
+
 /**
  * A role being given: never managed, above the asker or ZARU; rank-mapped and protected roles only by the guild owner;
- * a self-grant only for roles the server's own self-role panels offer; the asker holds every permission it carries;
+ * a self-grant only for roles the server's own self-role panels offer; the asker holds every permission it carries, on
+ * the server and in single channels;
  * automatic grants (auto role, verify role, everyone at once) must also pass roleGrantProblem.
  */
 export function requireGrantable(ctx: ToolContext, role: Role, to: GuildMember | "automatic" | "many"): void {
@@ -449,6 +486,7 @@ export function requireGrantable(ctx: ToolContext, role: Role, to: GuildMember |
     }
   }
   requireHoldsPerms(ctx, role.permissions.bitfield);
+  if (!isOwner) requireChannelPowers(ctx, role, to);
   if (to === "automatic" || to === "many") {
     const problem = roleGrantProblem(role);
     if (problem) throw new ToolRefusal("protected", `ZARU won't hand out <@&${role.id}> automatically: ${problem}.`);
@@ -461,13 +499,28 @@ function isBotRole(role: Role): boolean {
   return role.managed && !!role.tags?.botId;
 }
 
+/** a role without staff rank, or a member named in the channel's overwrites, holds this permission there; true for a member ZARU doesn't know */
+function nonStaffHas(channel: NonThreadGuildBasedChannel, perm: bigint, rows: readonly PermissionRoleRow[]): boolean {
+  for (const role of channel.guild.roles.cache.values()) {
+    if (!isBotRole(role) && !isStaffRole(role, rows) && channel.permissionsFor(role)?.has(perm)) return true;
+  }
+  for (const overwrite of channel.permissionOverwrites.cache.values()) {
+    if (overwrite.type !== OverwriteType.Member || !overwrite.allow.has(perm)) continue;
+    const member = channel.guild.members.cache.get(overwrite.id);
+    if (!member || (!member.user.bot && !isStaffMember(member, rows))) return true;
+  }
+  return false;
+}
+
 /** a member without staff rank can view it: @everyone, or any role that is not rank-mapped and has no moderation power */
 export function nonStaffCanView(channel: GuildBasedChannel, rows: readonly PermissionRoleRow[]): boolean {
   try {
     const guild = channel.guild;
     if (channel.type === ChannelType.PrivateThread) {
-      // seen by its members: staff-only only when ZARU knows every member and all of them are staff
       const thread = channel as ThreadChannel;
+      // seen by everyone with Manage Threads in its channel…
+      if (!thread.parent || nonStaffHas(thread.parent, P.ManageThreads, rows)) return true;
+      // …and by its members: staff-only only when ZARU knows every member and all of them are staff
       const known = [...thread.members.cache.values()];
       if (thread.memberCount === null || known.length < thread.memberCount) return true;
       return known.some((tm) => {
@@ -493,13 +546,17 @@ export function nonStaffCanView(channel: GuildBasedChannel, rows: readonly Permi
   }
 }
 
-function canSee(channel: GuildBasedChannel, who: Role | GuildMember, fallback: boolean): boolean {
+function holds(channel: GuildBasedChannel, who: Role | GuildMember, needs: bigint, fallback: boolean): boolean {
   const perms = channel.permissionsFor(who);
-  return perms ? perms.has(P.ViewChannel) : fallback;
+  return perms ? perms.has(needs) : fallback;
 }
 
-/** every role that can view `reply` can also view `source` (starboard's boardMayShow rule); a private thread is never covered; false whenever it can't decide */
-export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChannel): boolean {
+/**
+ * Every role that can view `reply` can also view `source` (starboard's boardMayShow rule); a private thread is never
+ * covered; false whenever it can't decide. `what`: only that the place exists (its name), or what was written in it,
+ * which in a voice or stage channel needs Connect too
+ */
+export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChannel, what: "place" | "messages" = "place"): boolean {
   try {
     if (source.id === reply.id) return true;
     if (source.guild.id !== reply.guild.id) return false;
@@ -509,9 +566,11 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
     if (!from || !to) return false;
     if (from.id === to.id) return true;
     const guild = source.guild;
+    const needs = what === "messages" && from.isVoiceBased() ? P.ViewChannel | P.Connect : P.ViewChannel;
+    const outside = (who: Role | GuildMember): boolean => holds(to, who, P.ViewChannel, true) && !holds(from, who, needs, false);
     for (const role of guild.roles.cache.values()) {
       // unknown → assume the role reads the reply and can't read the source
-      if (canSee(to, role, true) && !canSee(from, role, false)) return false;
+      if (outside(role)) return false;
     }
     // members named in either channel's overwrites
     const named = new Set<string>();
@@ -520,12 +579,11 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
     }
     for (const id of named) {
       const member = guild.members.cache.get(id);
-      if (!member) return false;
-      if (canSee(to, member, true) && !canSee(from, member, false)) return false;
+      if (!member || outside(member)) return false;
     }
-    // a role that denies View on the source can still read the reply through another role: check its holders
+    // a role that denies it on the source can still read the reply through another role: check its holders
     const denying = [...from.permissionOverwrites.cache.values()].filter(
-      (o) => o.type === OverwriteType.Role && o.id !== guild.id && o.deny.has(P.ViewChannel) && !o.allow.has(P.ViewChannel),
+      (o) => o.type === OverwriteType.Role && o.id !== guild.id && (o.deny.bitfield & ~o.allow.bitfield & needs) !== 0n,
     );
     if (denying.length) {
       const complete = guild.memberCount > 0 && guild.members.cache.size >= guild.memberCount;
@@ -533,9 +591,7 @@ export function audienceCovers(source: GuildBasedChannel, reply: GuildBasedChann
       for (const overwrite of denying) {
         const role = guild.roles.cache.get(overwrite.id);
         if (!role) return false;
-        for (const member of role.members.values()) {
-          if (canSee(to, member, true) && !canSee(from, member, false)) return false;
-        }
+        for (const member of role.members.values()) if (outside(member)) return false;
       }
     }
     return true;
@@ -555,7 +611,7 @@ const SECRETS: Array<[RegExp, string]> = [
   [/\bAIza[0-9A-Za-z_-]{35}\b/, "Google API key"],
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/, "Slack token"],
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, "private key"],
-  [/discord(?:app)?\.com\/api\/webhooks\/\d{17,20}\/[\w-]{20,}/i, "webhook link"],
+  [/discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d{17,20}\/[\w-]{20,}/i, "webhook link"],
   [/[A-Za-z0-9+/]{200,}={0,2}/, "long encoded blob"],
 ];
 
@@ -565,16 +621,20 @@ export function secretIn(text: string): string | null {
   return null;
 }
 
-/** a masked link whose visible text is itself a link to somewhere else: "[discord.com](https://evil.example)" */
+/** a host name at the start of a link's text, with or without https:// ("Node.js" isn't one: js is no top-level domain) */
+const SHOWN_HOST = /^(?:https?:\/\/)?((?:[\p{L}\p{N}][\p{L}\p{N}\p{M}-]*\.)+(?!jsx?\b)\p{L}[\p{L}\p{N}\p{M}-]+)/u;
+
+const hostOf = (url: string): string => new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+
+/** a masked link whose text starts with another site's name: "[discord.com](https://evil.example)". Takes cleaned text */
 function deceptiveMaskedLink(text: string): boolean {
-  for (const match of text.matchAll(/\[([^\]]{1,300})\]\(\s*<?(https?:\/\/[^\s)>]+)>?\s*\)/gi)) {
-    const shown = match[1]!.trim().toLowerCase();
-    const looksLikeLink = /^(?:https?:\/\/)?(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?:[/?#]\S*)?$/u.test(shown);
-    if (!looksLikeLink) continue;
+  for (const match of text.matchAll(/\[((?:[^\]\n]|\](?!\()){1,300})\]\(\s*<?(https?:\/\/[^\s)>]+)/gi)) {
+    // what a reader sees: without markup, and from the first letter on
+    const shown = match[1]!.replace(/[*_~|`\\]/g, "").replace(/[。｡]/g, ".").replace(/^[^\p{L}\p{N}]+/u, "").toLowerCase();
+    const said = SHOWN_HOST.exec(shown)?.[1];
+    if (!said) continue;
     try {
-      const real = new URL(match[2]!).hostname.toLowerCase().replace(/^www\./, "");
-      const said = new URL(shown.startsWith("http") ? shown : `https://${shown}`).hostname.toLowerCase().replace(/^www\./, "");
-      if (real !== said) return true;
+      if (hostOf(match[2]!) !== hostOf(`https://${said}`)) return true;
     } catch {
       return true;
     }
@@ -582,19 +642,37 @@ function deceptiveMaskedLink(text: string): boolean {
   return false;
 }
 
+/** where each link in the text really goes, as a browser reads it: "https://a@b%2dc.example/x" → "https://b-c.example/" */
+function linkTargets(text: string): string {
+  const hosts = new Set<string>();
+  for (const [link] of text.matchAll(/https?:\/\/[^\s<>)\]]+/gi)) {
+    try {
+      hosts.add(new URL(link).hostname);
+    } catch {
+      // not a link a browser would open
+    }
+  }
+  return [...hosts].map((host) => `https://${host}/`).join("\n");
+}
+
 /** the text ZARU may post for the asker, or a "blocked_text" refusal: scam and look-alike links, blocked words, secrets, disguised links */
 export function checkPostText(ctx: ToolContext, text: string): string {
   const raw = String(text ?? "");
   if (!raw.trim()) throw new ToolRefusal("invalid", "There's nothing to post.");
-  const checked = checkReply(raw, { hasScamLink: (said) => findPhishingHost(said) !== null, blockedWords: ctx.settings.moderation.blockedWords });
-  if (!checked.ok) {
-    if (checked.reason === "scam link") throw new ToolRefusal("blocked_text", "That text has a link that looks like a scam or a fake Discord site, so I won't post it.");
-    if (checked.reason === "blocked word") throw new ToolRefusal("blocked_text", "That text has one of this server's blocked words, so I won't post it.");
-    throw new ToolRefusal("blocked_text", "I can't post that text.");
+  // as written, as a reader sees it (look-alike letters, invisible characters), and where its links lead
+  const seen = cleanText(raw, Infinity);
+  for (const said of new Set([raw, seen, linkTargets(`${raw}\n${seen}`)])) {
+    if (!said.trim()) continue;
+    const checked = checkReply(said, { hasScamLink: (part) => findPhishingHost(part) !== null, blockedWords: ctx.settings.moderation.blockedWords });
+    if (!checked.ok) {
+      if (checked.reason === "scam link") throw new ToolRefusal("blocked_text", "That text has a link that looks like a scam or a fake Discord site, so I won't post it.");
+      if (checked.reason === "blocked word") throw new ToolRefusal("blocked_text", "That text has one of this server's blocked words, so I won't post it.");
+      throw new ToolRefusal("blocked_text", "I can't post that text.");
+    }
+    const secret = secretIn(said);
+    if (secret) throw new ToolRefusal("blocked_text", `That text looks like it holds a ${secret}; ZARU never posts secrets.`);
   }
-  const secret = secretIn(raw);
-  if (secret) throw new ToolRefusal("blocked_text", `That text looks like it holds a ${secret}; ZARU never posts secrets.`);
-  if (deceptiveMaskedLink(raw)) throw new ToolRefusal("blocked_text", "That text hides a link behind link text that points somewhere else, so I won't post it.");
+  if (deceptiveMaskedLink(seen)) throw new ToolRefusal("blocked_text", "That text hides a link behind link text that points somewhere else, so I won't post it.");
   return raw.trim();
 }
 

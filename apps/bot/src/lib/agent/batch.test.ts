@@ -93,6 +93,23 @@ describe("locks", () => {
     expect(log).toContain("b-");
   });
 
+  it("Stop ends the wait at once, and who waits behind still waits for the holder", async () => {
+    const log: string[] = [];
+    const stop = new AbortController();
+    const first = withTargetLock(["1"], job(log, "a"));
+    const second = withTargetLock(["1"], job(log, "b"), stop.signal).catch((err: { code: string }) => log.push(`b ${err.code}`));
+    const third = withTargetLock(["1"], job(log, "c"));
+    await vi.advanceTimersByTimeAsync(20);
+    stop.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log).toEqual(["a+", "b limit"]);
+    await vi.runAllTimersAsync();
+    await Promise.all([first, second, third]);
+    expect(log).toEqual(["a+", "b limit", "a-", "c+", "c-"]);
+    await expect(withRequesterLock("g", "u", job(log, "d"), AbortSignal.abort())).rejects.toMatchObject({ code: "limit", reason: "Stopped before this step ran." });
+    expect(log).not.toContain("d+");
+  });
+
   it("keeps one mass job per guild and one step per requester", async () => {
     const log: string[] = [];
     const all = Promise.all([
@@ -135,6 +152,20 @@ describe("reads", () => {
     vi.advanceTimersByTime(61_000);
     await fetchAllMembers(w.guild);
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("never passes part of the member list off as all of it", async () => {
+    const w = createWorld();
+    w.home.addMember({ username: "unseen" }, { cached: false });
+    const fetch = vi.spyOn(w.guild.members, "fetch").mockRejectedValue(new Error("gateway"));
+    await expect(fetchAllMembers(w.guild)).rejects.toThrow("gateway");
+    vi.advanceTimersByTime(12_000);
+    await expect(fetchAllMembers(w.guild)).rejects.toMatchObject({ code: "limit", reason: expect.stringContaining("try again in 18 seconds") });
+    // once ZARU knows everyone, its own list is the whole list
+    w.home.addMember({ username: "seen" });
+    w.guild.memberCount = w.guild.members.cache.size;
+    expect((await fetchAllMembers(w.guild)).size).toBe(w.guild.memberCount);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
 

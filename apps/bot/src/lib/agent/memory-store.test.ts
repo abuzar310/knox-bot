@@ -6,11 +6,8 @@ import { snowflake } from "./testing/ids.js";
 storeContract("the memory store", () => {
   // rows get older while the caller's clock stands still, as shifting a database's rows back would do
   let shift = 0;
-  const inner = createMemoryStore({ now: () => Date.now() + shift });
-  // since-dates come from the caller's clock: move them along with the store's
-  const store = { ...inner, velocity: { ...inner.velocity, sum: (g: string, u: string, since: Date) => inner.velocity.sum(g, u, new Date(since.getTime() + shift)) } };
   return {
-    store,
+    store: createMemoryStore({ now: () => Date.now() + shift }),
     guildA: snowflake(1),
     guildB: snowflake(2),
     advance: (ms) => {

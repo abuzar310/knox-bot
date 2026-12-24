@@ -85,7 +85,7 @@ describe("overwrite edits", () => {
   });
 
   it("reports nothing when nothing changes", () => {
-    expect(overwrites(w.channels.general)).toEqual({ grants: false, lowers: false, raises: false, membersLosing: 0, lines: [] });
+    expect(overwrites(w.channels.general)).toEqual({ grants: false, lowers: false, raises: false, membersLosing: 0, gains: "", lines: [] });
   });
 });
 
@@ -224,9 +224,58 @@ describe("sync, role permissions and member roles", () => {
     expect(d.lines.at(-1)).toBe("held by about 2 members");
   });
 
-  it("taking permissions from a role raises, and counts who loses them", () => {
+  it("taking permissions raises a protection only from @everyone, and counts who loses them", () => {
     const d = accessDiff(w.guild, { kind: "role_permissions", roleId: w.roles.mod.id, permissions: "0" }, rows);
-    expect(d).toMatchObject({ grants: false, lowers: false, raises: true, membersLosing: 2 });
+    expect(d).toMatchObject({ grants: false, lowers: false, raises: false, membersLosing: 2 });
+    expect(accessDiff(w.guild, { kind: "role_permissions", roleId: w.guild.id, permissions: "0" }, rows)).toMatchObject({ grants: false, lowers: false, raises: true });
+  });
+
+  it("sight of a channel is a grant for someone who then opens its private threads too", () => {
+    const place = w.home.addChannel({ name: "club", overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.vip.id, allow: ["ViewChannel"] }] });
+    const give = (role: Role) => accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add: [role.id], remove: [] }, rows);
+    // VIPs see it already, so it is no staff-only channel
+    expect(give(w.roles.vip).grants).toBe(false);
+    w.home.setOverwrites(place.id, [{ id: w.guild.id, deny: ["ViewChannel"], allow: ["ManageThreads"] }, { id: w.roles.vip.id, allow: ["ViewChannel"] }]);
+    expect(give(w.roles.vip).grants).toBe(true);
+  });
+
+  it("names every moderator power and puts staff-only channels first", () => {
+    const strong = w.home.addRole({ name: "Strong", position: 1 });
+    const many: PermissionKey[] = ["CreateInstantInvite", "AddReactions", "Stream", "SendTTSMessages", "KickMembers", "ManageMessages", "MentionEveryone", "ManageNicknames", "ManageWebhooks", "MoveMembers"];
+    const d = accessDiff(w.guild, { kind: "role_permissions", roleId: strong.id, permissions: bits(...many) }, rows);
+    for (const word of ["Kick Members", "Manage Messages", "Mention @everyone", "Manage Nicknames", "Manage Webhooks", "Move Members"]) expect(d.lines[0]).toContain(word);
+    expect(d.lines[0]).toMatch(/\(and \d+ more\) server-wide$/);
+    const all = accessDiff(w.guild, { kind: "role_permissions", roleId: w.guild.id, permissions: bits("Administrator", "SendMessages") }, rows);
+    expect(all.lines[0]).toBe("@everyone can now use every permission (Administrator) server-wide");
+    // eight open rooms by position, and the staff one last: it is named first
+    const see = w.home.addRole({ name: "Insider", position: 1 });
+    const closed = [{ id: w.guild.id, deny: ["ViewChannel" as const] }];
+    for (let i = 0; i < 8; i++) w.home.addChannel({ name: `x${i}`, position: i, overwrites: [...closed, { id: w.roles.vip.id, allow: ["ViewChannel"] }, { id: see.id, allow: ["ViewChannel"] }] });
+    const secret = w.home.addChannel({ name: "inner", position: 90, overwrites: [...closed, { id: see.id, allow: ["ViewChannel"] }] });
+    const mapped = [...rows, { roleId: see.id, rank: "mod" as const }];
+    const member = accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add: [see.id], remove: [] }, mapped);
+    expect(member.lines[0]).toMatch(new RegExp(`^<@${w.members.member.id}> gain View in <#${secret.id}>, `));
+  });
+
+  it("puts the more important gains first when there is no room for all", () => {
+    const small = Array.from({ length: 12 }, (_, i) => w.home.addRole({ name: `small${i}`, position: 4 }));
+    const flags: PermissionKey[] = ["AttachFiles", "EmbedLinks", "UseExternalEmojis", "SendTTSMessages", "UseExternalStickers", "SendPolls", "CreatePublicThreads", "CreatePrivateThreads", "Stream", "UseVAD", "PrioritySpeaker", "UseSoundboard"];
+    const low = w.home.addRole({ name: "low", position: 1 });
+    const d = overwrites(w.channels.general, ...small.map((r, i) => allow(r.id, flags[i]!)), allow(low.id, "ManageMessages"));
+    expect(d.lines).toHaveLength(8);
+    expect(d.lines[0]).toBe(`<@&${low.id}> gain Manage Messages in <#${w.channels.general.id}>`);
+    expect(d.lines.at(-1)).toMatch(/^\(and 6 more changes\)$/);
+  });
+
+  it("always says how many members hold the role", () => {
+    const role = w.home.addRole({ name: "Everywhere", position: 1 });
+    const flags: PermissionKey[] = ["AttachFiles", "EmbedLinks", "UseExternalEmojis", "SendTTSMessages", "UseExternalStickers", "SendPolls", "CreatePublicThreads", "CreatePrivateThreads", "Stream", "UseVAD"];
+    // each room denies something else to the role, so each gets its own line
+    for (const [i, flag] of flags.entries()) w.home.addChannel({ name: `y${i}`, overwrites: [{ id: role.id, deny: [flag] }] });
+    const d = accessDiff(w.guild, { kind: "role_permissions", roleId: role.id, permissions: bits(...flags) }, rows);
+    expect(d.lines).toHaveLength(8);
+    expect(d.lines.at(-1)).toBe("held by about 0 members");
+    expect(d.lines.at(-2)).toMatch(/more changes\)$/);
   });
 
   it("giving a member a staff role shows them staff-only channels", () => {
@@ -250,6 +299,49 @@ describe("sync, role permissions and member roles", () => {
   });
 });
 
+describe("what a change reaches", () => {
+  it("names the channels that follow a category", () => {
+    const { category } = w.channels;
+    const hide = [{ id: w.guild.id, deny: ["ViewChannel" as const] }];
+    w.home.setOverwrites(category.id, hide);
+    const kids = Array.from({ length: 3 }, (_, i) => w.home.addChannel({ name: `k${i}`, parentId: category.id, overwrites: hide }));
+    const apart = w.home.addChannel({ name: "apart", parentId: category.id, overwrites: [...hide, { id: w.roles.mod.id, allow: ["ViewChannel"] }] });
+    const open = () => overwrites(category, { id: w.guild.id, type: "role", remove: true });
+    const d = open();
+    expect(d.lines).toEqual([`@everyone can now see in <#${category.id}>, <#${kids[0]!.id}> and <#${kids[1]!.id}> (and 1 more)`]);
+    // the one that no longer follows it isn't reached, and that makes it another change
+    w.home.setOverwrites(kids[2]!.id, [...hide, { id: w.roles.mod.id, allow: ["ViewChannel"] }]);
+    expect(open().lines[0]).not.toMatch(/more\)/);
+    expect(open().gains).not.toBe(d.gains);
+    expect(d.lines[0]).not.toContain(apart.id);
+  });
+
+  it("leaves a member's own overwrite out when the change doesn't touch it", () => {
+    const { general } = w.channels;
+    w.home.setOverwrites(general.id, [{ id: w.members.vip.id, type: "member", allow: ["EmbedLinks"] }, { id: "999999999999999999", type: "member", allow: ["EmbedLinks"] }]);
+    const lock = overwrites(general, deny(w.guild.id, "SendMessages"));
+    expect(lock).toMatchObject({ grants: false, lowers: false, raises: true });
+    expect(lock.lines).toEqual([`@everyone can no longer send messages in <#${general.id}>`]);
+    expect(overwrites(general, { id: "999999999999999999", type: "member", allow: "0", deny: "0" }).grants).toBe(true);
+  });
+
+  it("gives every set of gains its own fingerprint, also where the lines look the same", () => {
+    const roles = Array.from({ length: 6 }, (_, i) => w.home.addRole({ name: `r${i}`, position: 1 }));
+    const rooms = Array.from({ length: 5 }, (_, i) => w.home.addChannel({ name: `z${i}`, overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, ...(i < 4 ? [{ id: roles[0]!.id, allow: ["ViewChannel" as const] }] : [])] }));
+    const give = () => accessDiff(w.guild, { kind: "member_roles", memberId: w.members.member.id, add: [roles[0]!.id], remove: [] }, rows);
+    const first = give();
+    expect(first.lines[0]).toMatch(/\(and 1 more\)$/);
+    expect(give().gains).toBe(first.gains);
+    // another fourth room behind "(and 1 more)"
+    w.home.setOverwrites(rooms[3]!.id, [{ id: w.guild.id, deny: ["ViewChannel"] }]);
+    w.home.setOverwrites(rooms[4]!.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: roles[0]!.id, allow: ["ViewChannel"] }]);
+    const second = give();
+    expect(second.lines).toEqual(first.lines);
+    expect(second.gains).not.toBe(first.gains);
+    expect(overwrites(w.channels.general, deny(w.guild.id, "SendMessages")).gains).toBe("");
+  });
+});
+
 describe("what can't be worked out", () => {
   it("counts as a grant", () => {
     const unknown = "123456789012345678";
@@ -266,6 +358,7 @@ describe("what can't be worked out", () => {
       const d = accessDiff(w.guild, change, rows);
       expect(d.grants, JSON.stringify(change)).toBe(true);
       expect(d.lines.some(isGainLine)).toBe(true);
+      expect(d.gains).not.toBe("");
     }
   });
 });
