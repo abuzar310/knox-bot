@@ -1,13 +1,13 @@
 // What every lookup shares (design.md §2.1): places filtered to what the asker can open, people as ids with one names
 // block, member-written strings only as untrusted text, and the channels a result names or draws on (the leak guard).
-import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type Role, type User } from "discord.js";
+import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMember, type PrivateThreadChannel, type Role, type User } from "discord.js";
 import { and, eq } from "drizzle-orm";
 import { tempVoiceChannels, tickets } from "@knox/db";
 import { isObfuscated } from "../../access-diff.js";
 import { aiReadSlot } from "../../batch.js";
 import { ToolRefusal } from "../../errors.js";
-import { contextConfig, memberCanView, nonStaffCanView } from "../../gate.js";
-import { canRead, canView, channelKind, discordCode, resolveChannel, resolveMember, resolveRole, resolveUser, visibleChannels, type ChannelKind } from "../../resolve.js";
+import { NO_SUCH_CHANNEL, contextConfig, memberCanView, nonStaffCanView } from "../../gate.js";
+import { canRead, canView, channelKind, discordCode, resolveChannel, resolveMember, resolveRole, resolveUser, type ChannelKind } from "../../resolve.js";
 import { cleanText, cut, namesBlock, oneLine, stripTrustedTags } from "../../sanitize.js";
 import type { AgentMode, JsonObject, JsonValue, ToolContext, ToolOutcome, UntrustedText } from "../../types.js";
 
@@ -58,12 +58,42 @@ export async function mayRead(ctx: ToolContext, channel: GuildBasedChannel): Pro
   return !!channel.permissionsFor(ctx.member)?.has(P.Connect);
 }
 
-/** every channel, category and cached thread the asker can open, in the server's order */
-export async function openPlaces(ctx: ToolContext): Promise<GuildBasedChannel[]> {
-  return (await visibleChannels(ctx)).filter((channel) => !isObfuscated(channel));
+/** when these lookups read a private thread's member list; core keeps the list as long (gate.ts memberCanView) */
+const listedThreads = new WeakMap<GuildBasedChannel, number>();
+const LISTED_MS = 600_000;
+
+/** mayOpen for a private thread, where Discord may have to say who is in it: that request takes an AI read slot */
+async function opensPrivateThread(ctx: ToolContext, thread: PrivateThreadChannel): Promise<boolean> {
+  const known = (member: GuildMember) => !!thread.permissionsFor(member)?.has(P.ManageThreads) || thread.members.cache.has(member.id);
+  // Discord tells ZARU which threads it is in, and refuses the member list of the others
+  if (!known(ctx.me) || !thread.permissionsFor(ctx.member)?.has(P.ViewChannel)) return false;
+  if (known(ctx.member) || Date.now() - (listedThreads.get(thread) ?? 0) < LISTED_MS) return mayOpen(ctx, thread);
+  await aiReadSlot(ctx.signal);
+  const open = await mayOpen(ctx, thread);
+  // a list that didn't come is asked for again, and waits for a slot again
+  if (thread.members.cache.size) listedThreads.set(thread, Date.now());
+  return open;
 }
 
-const NO_PLACE = "I can't find that channel (or you can't open it).";
+/** every channel, category and (unless `threads` is false) cached thread the asker can open, in the server's order */
+export async function openPlaces(ctx: ToolContext, { threads = true }: { threads?: boolean } = {}): Promise<GuildBasedChannel[]> {
+  const all = [...ctx.guild.channels.cache.values()].filter((channel) => threads || !channel.isThread());
+  const open = await Promise.all(all.map((channel) => (channel.type === ChannelType.PrivateThread ? opensPrivateThread(ctx, channel as PrivateThreadChannel) : mayOpen(ctx, channel))));
+  const position = (channel: GuildBasedChannel | null, none: number) => (channel && "position" in channel ? channel.position : none);
+  return all
+    .filter((_, i) => open[i])
+    .sort((a, b) => position(a.parent, -1) - position(b.parent, -1) || position(a, 0) - position(b, 0) || (a.id < b.id ? -1 : 1));
+}
+
+/** the place a name fits when it may be of any kind, or null; an id or a mention already says which kind it is */
+async function placeOfAnyKind(ctx: ToolContext, ref: string): Promise<GuildBasedChannel | null> {
+  if (/\d{17,20}/.test(ref)) return null;
+  const channel = await resolveChannel(ctx, ref, { exact: false }).catch((err: unknown) => {
+    if (err instanceof ToolRefusal) return null;
+    throw err;
+  });
+  return channel && !isObfuscated(channel) ? channel : null;
+}
 
 /** core's resolveChannel, with one answer for a channel that doesn't exist and one the asker can't open */
 export async function resolvePlace(ctx: ToolContext, ref: string, opts: { kinds?: readonly ChannelKind[]; exact?: boolean } = {}): Promise<GuildBasedChannel> {
@@ -71,10 +101,13 @@ export async function resolvePlace(ctx: ToolContext, ref: string, opts: { kinds?
   try {
     channel = await resolveChannel(ctx, ref, { exact: false, ...opts });
   } catch (err) {
-    if (err instanceof ToolRefusal && err.code === "not_found" && err.reason.startsWith("I can't find")) throw new ToolRefusal("not_found", NO_PLACE);
-    throw err;
+    if (!(err instanceof ToolRefusal) || err.code !== "not_found" || !err.reason.startsWith("I can't find")) throw err;
+    const other = opts.kinds ? await placeOfAnyKind(ctx, ref) : null;
+    if (!other) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
+    const kind = kindOf(other);
+    throw new ToolRefusal("invalid", `<#${other.id}> is a ${kind} channel; this needs ${opts.kinds!.join(" or ")}.${kind === "forum" || kind === "media" ? " Name one of its posts; list_channels shows the open ones." : ""}`);
   }
-  if (isObfuscated(channel)) throw new ToolRefusal("not_found", NO_PLACE);
+  if (isObfuscated(channel)) throw new ToolRefusal("not_found", NO_SUCH_CHANNEL);
   return channel;
 }
 
@@ -220,11 +253,11 @@ export function blocksOf(source: UntrustedText["source"], lines: readonly string
   return out;
 }
 
-/** the names of these people as one block; nobody twice, and none when it is only the asker (their own name isn't news) */
+/** the names of these people as one block; nobody twice, and none when they are only the asker and ZARU, whose names aren't news */
 export function peopleBlock(ctx: ToolContext, people: Iterable<GuildMember | null | undefined>): UntrustedText[] {
   const unique = new Map<string, GuildMember>();
   for (const member of people) if (member) unique.set(member.id, member);
-  if (!unique.size || (unique.size === 1 && unique.has(ctx.member.id))) return [];
+  if ([...unique.keys()].every((id) => id === ctx.member.id || id === ctx.me.id)) return [];
   const list = [...unique.values()];
   const texts: string[] = [];
   // core lists 50 people per block

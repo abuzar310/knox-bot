@@ -23,11 +23,13 @@ import type { CommandOverrideRow, PermissionRoleRow } from "../../types.js";
 import type { KnoxClient } from "../../client.js";
 import { SETTINGS_LOADING_REASON, isConfigUnknown, overrideDecision, resolveKnoxRank } from "../../permissions/resolve.js";
 import { checkReply } from "../ai-reply-guard.js";
+import { keptRoleAbove } from "../role-guard.js";
 import { roleGrantProblem } from "../roles.js";
 import { findPhishingHost } from "../safety/phish-list.js";
 import { ToolRefusal } from "./errors.js";
 import { agentCaps, guildAiPolicy } from "./flags.js";
 import { bitsOf, permissionKeysOf, permissionWord } from "./perm-words.js";
+import { soon } from "./context/soon.js";
 import { cleanText, oneLine } from "./sanitize.js";
 import type { AnyAgentTool, Asker, PermissionKey, TargetRule, ToolContext } from "./types.js";
 
@@ -290,8 +292,10 @@ export function gateTool(tool: AnyAgentTool, ctx: ToolContext, overrides: readon
 
 // ───────────────────────────────────────────────────────────── channels (check 9)
 
-/** when ZARU read a private thread's whole member list; from then on the gateway keeps the cached one true */
-const listedThreads = new WeakMap<ThreadChannel, number>();
+/** when ZARU read a private thread's whole member list (from then on the gateway keeps the cached one true), or was refused it */
+const listedThreads = new WeakMap<ThreadChannel, { at: number; refused: boolean }>();
+/** Discord's "Missing Access": ZARU isn't in that thread */
+const NO_ACCESS = 50001;
 const LISTED_MS = 600_000;
 
 /** View Channel by discord.js's math; a private thread also needs membership or Manage Threads in its parent */
@@ -304,19 +308,24 @@ export async function memberCanView(member: GuildMember, channel: GuildBasedChan
   if (perms.has(P.ManageThreads)) return true;
   const thread = channel as ThreadChannel;
   if (thread.members.cache.has(member.id)) return true;
-  if (Date.now() - (listedThreads.get(thread) ?? 0) < LISTED_MS) return false;
+  const listed = listedThreads.get(thread);
+  // a refusal lasts until someone adds ZARU to the thread
+  if (listed && Date.now() - listed.at < LISTED_MS && !(listed.refused && thread.joined)) return false;
   // the whole list at once: asking about one person at a time costs a request for each of them, every time
   return thread.members.fetch().then(
     (all) => {
-      listedThreads.set(thread, Date.now());
+      listedThreads.set(thread, { at: Date.now(), refused: false });
       return all.has(member.id);
     },
-    () => false,
+    (err: unknown) => {
+      if ((err as { code?: unknown } | null)?.code === NO_ACCESS) listedThreads.set(thread, { at: Date.now(), refused: true });
+      return false;
+    },
   );
 }
 
 /** the one answer for a channel that doesn't exist, is on another server or can't be seen, so it never says which */
-export const NO_SUCH_CHANNEL = "I can't find that channel (or you can't see it).";
+export const NO_SUCH_CHANNEL = "I can't find that among the channels we can both open.";
 
 function missingIn(member: GuildMember, channel: GuildBasedChannel, perms: readonly PermissionKey[]): PermissionKey[] {
   const held = channel.permissionsFor(member);
@@ -386,6 +395,8 @@ export function requireMemberTarget(
     if (ctx.member.id !== ctx.guild.ownerId && ctx.member.roles.highest.comparePositionTo(target.roles.highest) <= 0) {
       throw new ToolRefusal("hierarchy", `<@${target.id}>'s top role is at or above yours, so you can't do that to them.`);
     }
+    const kept = ctx.member.id === ctx.guild.ownerId ? null : keptRoleAbove(target, ctx.member.roles.highest);
+    if (kept) throw new ToolRefusal("hierarchy", `<@${target.id}> is quarantined and gets <@&${kept.id}> back after it, at or above your own top role, so you can't do that to them.`);
     if (opts.protectedApplies) {
       const hit = ctx.settings.features.protectedRoleIds.find((id) => target.roles.cache.has(id));
       if (hit) throw new ToolRefusal("protected", `<@${target.id}> has a protected role (<@&${hit}>), so ZARU won't do that to them.`);
@@ -444,7 +455,7 @@ export async function loadSelfRolePanels(client: KnoxClient, guildId: string, no
   const cached = panelCache.get(guildId);
   if (cached && now - cached.at < PANEL_TTL_MS) return;
   try {
-    const rows = await client.db.select({ mapping: reactionPanels.mapping }).from(reactionPanels).where(eq(reactionPanels.guildId, guildId));
+    const rows = await soon(client.db.select({ mapping: reactionPanels.mapping }).from(reactionPanels).where(eq(reactionPanels.guildId, guildId)));
     const ids = new Set<string>();
     for (const row of rows) for (const entry of row.mapping ?? []) if (entry?.roleId) ids.add(entry.roleId);
     panelCache.set(guildId, { at: now, roleIds: ids });

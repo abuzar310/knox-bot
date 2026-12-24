@@ -144,6 +144,100 @@ describe("purge_messages", () => {
   });
 });
 
+describe("purge_messages: what it counts", () => {
+  const SCAM = { attachments: 4, mentionEveryone: true };
+  const everywhere = () => purge({ channel: "everywhere", filter: "scam_images" });
+
+  it("leaves the request itself out, of what it deletes and of what it keeps", async () => {
+    const askedAt = ago(1);
+    const [older, newer] = [say("a", { at: ago(5) }), say("b", { at: ago(4) })];
+    const request = say("zaru delete the last message", { at: askedAt, authorId: w.members.mod.id });
+    const one = await w.prepare("purge_messages", purge({ count: 1 }), w.members.mod, { askedAt });
+    expect(one.prepared.targets.map((t) => t.id)).toEqual([newer]);
+    const keeping = await w.prepare("purge_messages", purge({ keep_newest: 1 }), w.members.mod, { askedAt });
+    expect(keeping.prepared.targets.map((t) => t.id)).toEqual([older]);
+    await w.approve(one);
+    expect(await w.left(general)).toEqual([older, request]);
+  });
+
+  it("clears another bot's messages by author, as filter bots does, but not ZARU's or those of someone above", async () => {
+    const id = say("beep", { authorId: w.members.bot.id });
+    const step = await w.prepare("purge_messages", purge({ author: `<@${w.members.bot.id}>` }), w.members.mod);
+    expect(step.prepared.targets.map((t) => t.id)).toEqual([id]);
+    const code = (who: { id: string }) => w.refusalCode("purge_messages", purge({ author: `<@${who.id}>` }), w.members.mod);
+    expect(await code(w.me)).toBe("protected");
+    expect(await code(w.members.owner)).toBe("owner");
+    expect(await code(w.members.admin)).toBe("hierarchy");
+  });
+
+  it("the card says when older messages were left because of their age", async () => {
+    say("ancient", { at: Date.now() - 15 * DAY });
+    for (let i = 0; i < 3; i++) say(`m${i}`, { at: ago(10 - i) });
+    const note = "ℹ️ Discord lets bots clear only the last 14 days, so older messages stay";
+    expect((await w.prepare("purge_messages", purge({ count: 50 }), w.members.mod)).prepared).toMatchObject({ count: 3, warnings: [note] });
+    // all that was asked for: nothing to say
+    expect((await w.prepare("purge_messages", purge({ count: 3 }), w.members.mod)).prepared.warnings).toBeUndefined();
+  });
+
+  it("the card says how far it looked when it stopped before the channel's start", async () => {
+    say("needle", { at: ago(3_000) });
+    for (let i = 0; i < 999; i++) say("hay", { at: ago(2_000 - i) });
+    say("needle", { at: ago(5) });
+    say("needle", { at: ago(4) });
+    const looked = "the newest 1,000 messages";
+    expect((await w.prepare("purge_messages", purge({ contains: "needle" }), w.members.mod)).prepared).toMatchObject({ count: 2, warnings: [`ℹ️ I looked through ${looked}`] });
+    expect(await w.refusal("purge_messages", purge({ contains: "thread" }), w.members.mod)).toContain(looked);
+    // a channel it read to the end
+    say("needle", {}, w.channels.staff.id);
+    expect((await w.prepare("purge_messages", purge({ channel: `<#${w.channels.staff.id}>`, contains: "needle" }), w.members.mod)).prepared.warnings).toBeUndefined();
+  });
+
+  it("Stop between two channels of a sweep says how many went, and the rest stay", async () => {
+    for (const at of [ago(5), ago(4)]) say("@everyone", { ...SCAM, at });
+    const kept = [ago(5), ago(4)].map((at) => say("@everyone", { ...SCAM, at }, w.channels.staff.id));
+    const step = await w.prepare("purge_messages", everywhere(), w.members.mod);
+    const stop = new AbortController();
+    const ran = await w.approve(step, { signal: stop.signal, progress: () => stop.abort() });
+    expect(ran.outcome).toMatchObject({ ok: true, data: { deleted: 2, bound: 4 } });
+    expect(ran.line).toContain("(2 not deleted: stopped)");
+    expect(await w.left(general)).toEqual([]);
+    expect(await w.left(w.channels.staff.id)).toEqual(kept);
+  });
+
+  it("a channel Discord closes halfway through a sweep doesn't hide what was deleted before it", async () => {
+    say("@everyone", SCAM);
+    say("@everyone", SCAM, w.channels.staff.id);
+    const step = await w.prepare("purge_messages", everywhere(), w.members.mod);
+    const ran = await w.approve(step, { progress: () => w.rest.fail("GET", new RegExp(`^/channels/${w.channels.staff.id}/messages$`), 50001) });
+    expect(ran.outcome).toMatchObject({ ok: true, data: { deleted: 1, bound: 2 } });
+    expect(ran.line).toContain("(1 not deleted: Discord refused the rest");
+  });
+
+  it("a sweep goes on without a channel that was deleted or closed to the asker since the card", async () => {
+    const extra = w.home.addChannel({ name: "extra" });
+    const lose: Array<(id: string) => unknown> = [(id) => w.guild.channels.cache.delete(id), (id) => w.home.setOverwrites(id, [{ id: w.roles.mod.id, deny: ["ManageMessages"] }])];
+    for (const [channel, gone] of [[extra.id, lose[0]!], [w.channels.staff.id, lose[1]!]] as const) {
+      say("@everyone", SCAM);
+      say("@everyone", SCAM, channel);
+      const step = await w.prepare("purge_messages", everywhere(), w.members.mod);
+      expect(step.prepared.count).toBe(2);
+      gone(channel);
+      const ran = await w.approve(step);
+      expect(ran.outcome).toMatchObject({ ok: true, data: { deleted: 1 } });
+      expect(ran.line).toContain(`deleted 1 message in <#${general}>`);
+      expect(ran.line).toContain("1 channel left out");
+      expect(await w.left(general)).toEqual([]);
+    }
+  });
+
+  it("one channel that is gone refuses the step with the reason", async () => {
+    say("x");
+    const step = await w.prepare("purge_messages", purge(), w.members.mod);
+    w.guild.channels.cache.delete(general);
+    expect((await w.approve(step)).line).toContain("That channel is gone.");
+  });
+});
+
 describe("delete_message", () => {
   const link = (id: string, channel = general) => `https://discord.com/channels/${w.guild.id}/${channel}/${id}`;
 

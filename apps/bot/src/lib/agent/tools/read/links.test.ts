@@ -82,6 +82,34 @@ describe("check_link", () => {
     expect((await check("discord.gg/odd")).data).toEqual({ verdict: "invite", works: null });
   });
 
+  it("finds the link in Markdown, behind an emoji or a word, and with invisible characters in it", async () => {
+    const link = "https://dlscord-nitro.example/claim";
+    const written = [
+      `**${link}**`, `*${link}*`, `__${link}__`, `~~${link}~~`, `||${link}||`, `\`${link}\``, `> ${link}`, `"${link}"`,
+      `\u{1F381}${link}`, `\u27A1\uFE0F${link}`, `\u201C${link}\u201D`, `\u200B${link}`, "https://dlscord\u200B-nitro.example/claim",
+      `click:${link}`, `[steam](${link})`, `[https://steamcommunity.com](${link} "Steam")`, `hello.there ${link}`,
+      "**dlscord-nitro[.]example/claim**", "__hxxps://dlscord-nitro[.]example/claim__",
+    ];
+    for (const url of written) expect(await verdict(url), url).toBe("look_alike");
+    for (const url of ["**bad-walnut.example**", "steam link -> bad-walnut.example", "||bad-walnut[.]example/x||", "a.example/?to=https://bad-walnut.example"]) expect(await verdict(url), url).toBe("known_scam");
+  });
+
+  it("checks every link in a text, and says when the answer is about one of several", async () => {
+    const two = await check("https://example.org/ and https://bad-walnut.example/x");
+    expect(two.data).toMatchObject({ verdict: "known_scam", host: "bad-walnut[.]example", notes: [expect.stringMatching(/this is the bad one/)] });
+    expect(await verdict("https://example.org/ then https://grabify.link/ABC")).toBe("shortener");
+    expect((await check("https://example.org/ https://example.com/")).data).toMatchObject({ verdict: "no_known_problem", notes: [expect.stringMatching(/more links/)] });
+    // a price is no address, a number address is, and the same site twice is one site
+    expect((await check("for 3.50 at https://example.org/a or https://example.org/b")).data).toEqual({ verdict: "no_known_problem", host: "example[.]org" });
+    for (const url of ["https://[2001:db8::1]/x", "(https://[2001:db8::1])", "203.0.113.7", "**http://203.0.113.7/a**"]) expect((await check(url)).data, url).toMatchObject({ notes: expect.arrayContaining([expect.stringMatching(/number address/)]) });
+  });
+
+  it("looks up an invite in Markdown too", async () => {
+    world.rest.on("GET", /^\/invites\/[\w-]+$/, invite({ id: "222222222222222222", name: "Palace" }));
+    for (const url of ["**https://discord.gg/abcDEF**", "**abcDEF**", "[join](https://discord.gg/abcDEF)", "<https://discord.gg/abcDEF>"]) expect((await check(url)).data, url).toMatchObject({ verdict: "invite", works: true });
+    expect(world.rest.calls.every((call) => call.route === "/invites/abcDEF")).toBe(true);
+  });
+
   it("refuses what isn't a web link", async () => {
     expect(await refusalAs(world, world.members.member, "check_link", { url: "is this safe?" })).toMatch(/doesn't look like a link/);
     expect(await refusalAs(world, world.members.member, "check_link", { url: "javascript://alert(1)" })).toMatch(/isn't a web link/);

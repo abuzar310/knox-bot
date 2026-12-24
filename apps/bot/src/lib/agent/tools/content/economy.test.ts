@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { memberProfiles } from "@knox/db";
+import { applyLevelUp } from "../../../level-up.js";
+import { levelFromXp } from "../../../profiles.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { contentWorld, perform, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
 import { memoryTables, type Tables } from "./testing/tables.js";
 
 // the balance itself is changed by one SQL statement, which the tables in memory can't run
 const CAP = 1_000_000;
+vi.mock("../../../level-up.js", async (original) => ({ ...(await original<object>()), applyLevelUp: vi.fn(async () => undefined) }));
 vi.mock("../../../xp.js", async (original) => {
   const change = async (db: any, guildId: string, userId: string, key: string, by: number) => {
     const { getProfile } = await import("../../../profiles.js");
@@ -21,7 +24,14 @@ vi.mock("../../../xp.js", async (original) => {
     addWallet: (db: any, g: string, u: string, n: number) => change(db, g, u, "wallet", n),
     takeWallet: async (db: any, g: string, u: string, n: number) => (await change(db, g, u, "wallet", -n), true),
     grantMoney: (db: any, g: string, u: string, n: number, bank?: boolean) => change(db, g, u, bank ? "bank" : "wallet", n),
-    addXp: async (db: any, g: string, u: string, n: number) => ({ xp: await change(db, g, u, "xp", n), level: 0, previousLevel: 0, leveled: false }),
+    addXp: async (db: any, g: string, u: string, n: number) => {
+      const { getProfile, levelFromXp: levelOf } = await import("../../../profiles.js");
+      const previousLevel = (await getProfile(db, g, u)).level;
+      const xp = await change(db, g, u, "xp", n);
+      const level = levelOf(xp);
+      if (level > previousLevel) await change(db, g, u, "level", level - previousLevel);
+      return { xp, level: Math.max(level, previousLevel), previousLevel, leveled: level > previousLevel };
+    },
   };
 });
 
@@ -30,6 +40,7 @@ let tables: Tables;
 beforeEach(() => {
   w = contentWorld();
   tables = memoryTables(w);
+  vi.mocked(applyLevelUp).mockClear();
 });
 afterEach(clearAgentRuntimeForTests);
 
@@ -70,6 +81,18 @@ describe("adjust_economy", () => {
     const done = await perform(w, "adjust_economy", w.members.admin, move("xp", -900));
     expect(profile()).toMatchObject({ xp: 100, level: 1 });
     expect(done.outcome!.undo!.fidelity).toBe("partial");
+  });
+
+  it("puts taken XP back without celebrating a level nobody earned", async () => {
+    has({ xp: 1_000, level: levelFromXp(1_000) });
+    const done = await perform(w, "adjust_economy", w.members.admin, move("xp", -900));
+    expect(profile().level).toBeLessThan(levelFromXp(1_000));
+    await takeBack(w, done.row!.id, w.members.admin);
+    expect(profile()).toMatchObject({ xp: 1_000, level: levelFromXp(1_000) });
+    expect(applyLevelUp).not.toHaveBeenCalled();
+    // a gift that lifts them a level still counts as one
+    await perform(w, "adjust_economy", w.members.admin, move("xp", 20_000));
+    expect(applyLevelUp).toHaveBeenCalledTimes(1);
   });
 
   it("needs a card for large amounts and refuses more than /eco moves", async () => {

@@ -22,12 +22,15 @@ import {
  */
 export function ActionForm({
   action,
+  locked = false,
   className,
   style,
   children,
 }: {
   /** which dashboard save this form runs */
   action: DashboardFormName;
+  /** the person may look but not save: every field and button is off (the save itself checks again) */
+  locked?: boolean;
   className?: string;
   style?: CSSProperties;
   children: ReactNode;
@@ -54,7 +57,13 @@ export function ActionForm({
   return (
     <form ref={formRef} action={formAction} onSubmit={onSubmit} className={className} style={style} aria-busy={pending}>
       <input type="hidden" name="dashboardAction" value={action} />
-      {children}
+      {locked ? (
+        <fieldset disabled className="locked-fields">
+          {children}
+        </fieldset>
+      ) : (
+        children
+      )}
       {result && !result.ok ? (
         <p role="alert" className="form-error">
           {result.error}

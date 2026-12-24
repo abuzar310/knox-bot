@@ -108,6 +108,21 @@ describe("list_managed", () => {
     expect(items((await managed("autopublish")).data)).toEqual([{ channel: { id: world.channels.general.id, name: "general" } }, { channel: { gone: true } }]);
   });
 
+  it("doesn't call a full page of rows the whole number", async () => {
+    const tag = (id: number) => ({ ...(world.db.rows.get(customTags)![0] as object), id, name: `tag${id}` });
+    world.db.rows.set(customTags, Array.from({ length: 200 }, (_, i) => tag(i + 1)));
+    const full = await managed("tags");
+    expect(full.data).toMatchObject({ more: 150, atLeast: true });
+    expect(full.summary).toMatch(/^at least 200 tags here; the first 50 are listed/);
+    world.db.rows.set(customTags, Array.from({ length: 199 }, (_, i) => tag(i + 1)));
+    const whole = await managed("tags");
+    expect(whole.data).not.toHaveProperty("atLeast");
+    expect(whole.summary).toMatch(/^199 tags here/);
+    // the channels in the settings are all there
+    world.settings.features.autoPublishChannelIds = Array.from({ length: 200 }, () => world.channels.general.id);
+    expect((await managed("autopublish")).data).not.toHaveProperty("atLeast");
+  });
+
   it("lists quarantines by member and case", async () => {
     expect(items((await managed("quarantines")).data)).toMatchObject([{ id: 51, who: `<@${world.members.vip.id}>`, case: 3, rolesKept: 1 }]);
     expect(await refusalAs(world, world.members.member, "list_managed", { kind: "tags" })).not.toBeNull();

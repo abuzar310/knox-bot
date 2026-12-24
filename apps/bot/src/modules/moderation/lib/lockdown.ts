@@ -23,7 +23,7 @@ import { logLine } from "./modlog.js";
 /** the most channels one lockdown closes */
 export const MAX_LOCKDOWN_CHANNELS = 100;
 /** the most channels the settings can remember (lockdownChannelIds in packages/config) */
-const MAX_RECORDED = 200;
+export const MAX_RECORDED = 200;
 
 export type LockdownResult =
   | {
@@ -36,6 +36,8 @@ export type LockdownResult =
       skippedIds: string[];
       /** the ones Discord refused to change; when ending, only told apart from the rest with `include` */
       failedIds: string[];
+      /** ending: the ones that stay closed because a moderator closed them with /lock as well */
+      keptIds: string[];
     }
   | { ok: false; error: string };
 
@@ -135,7 +137,7 @@ export async function lockdownGuild(
     // the list from before the lockdown is what has to be written back
     await persistGuildSettings(client, guild.id, { ...saved, moderation: { ...saved.moderation, lockdownChannelIds: recorded(locked) } });
     await logLine(guild, cached.settings, "Lockdown on", `${locked.length} channels locked by ${actorTag} · ${reason}`, 0xff5c5c);
-    return { ok: true, count: locked.length, message: `Locked ${locked.length} channel${locked.length === 1 ? "" : "s"}. /raidmode lockdown off opens them again.${failed.length ? ` Discord refused ${failed.length}, still open: ${failed.slice(0, 10).map((id) => `<#${id}>`).join(" ")}` : ""}`, channelIds: locked, skippedIds, failedIds: failed };
+    return { ok: true, count: locked.length, message: `Locked ${locked.length} channel${locked.length === 1 ? "" : "s"}. /raidmode lockdown off opens them again.${failed.length ? ` Discord refused ${failed.length}, still open: ${failed.slice(0, 10).map((id) => `<#${id}>`).join(" ")}` : ""}`, channelIds: locked, skippedIds, failedIds: failed, keptIds: [] };
   }
 
   if (!mod.lockdownChannelIds.length) return { ok: false, error: "No lockdown is on." };
@@ -143,7 +145,7 @@ export async function lockdownGuild(
   /** left alone by the filter, or refused by Discord while there is one: these stay in the record */
   const skippedIds: string[] = [];
   const failedIds: string[] = [];
-  let kept = 0;
+  const keptIds: string[] = [];
   // put back what each channel had before (see lockdownReopenValue), not always "not set"
   const reopen = lockdownReopenValue(guild.roles.everyone.permissions.has(PermissionFlagsBits.SendMessages));
   // a channel a moderator also closed with /lock during the lockdown stays closed until /unlock
@@ -156,7 +158,7 @@ export async function lockdownGuild(
       continue;
     }
     if (lockRecords.has(id)) {
-      kept++;
+      keptIds.push(id);
       continue;
     }
     const ok = await channel.permissionOverwrites
@@ -171,6 +173,7 @@ export async function lockdownGuild(
     if (channel.isTextBased()) await channel.send({ embeds: [knoxEmbed("#3ddc84").setTitle("🔓 Channel unlocked")] }).catch(() => undefined);
   }
   await persistGuildSettings(client, guild.id, { ...cached.settings, moderation: { ...mod, lockdownChannelIds: include ? [...skippedIds, ...failedIds] : [] } });
+  const kept = keptIds.length;
   const keptNote = kept ? ` ${kept} stay${kept === 1 ? "s" : ""} locked by /lock; /unlock opens ${kept === 1 ? "it" : "them"}.` : "";
   await logLine(guild, cached.settings, "Lockdown off", `${unlocked.length} channels unlocked by ${actorTag}${keptNote}`, 0x3ddc84);
   return {
@@ -180,6 +183,7 @@ export async function lockdownGuild(
     channelIds: unlocked,
     skippedIds,
     failedIds,
+    keptIds,
   };
 }
 
@@ -207,7 +211,7 @@ export async function findChannelLock(client: KnoxClient, guildId: string, chann
 }
 
 /** the channels in this server that have a /lock record; empty when the records can't be read */
-async function channelLockIds(client: KnoxClient, guildId: string): Promise<Set<string>> {
+export async function channelLockIds(client: KnoxClient, guildId: string): Promise<Set<string>> {
   const rows = await client.db
     .select({ payload: auditLogs.payload })
     .from(auditLogs)

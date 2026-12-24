@@ -192,6 +192,15 @@ input[type="color"] {
   color: var(--knox-muted);
 }
 
+/* groups a form's fields to switch them off, without a box of its own */
+.locked-fields {
+  display: contents;
+}
+
+.locked-value {
+  overflow-wrap: anywhere;
+}
+
 .nav {
   display: flex;
   flex-wrap: wrap;

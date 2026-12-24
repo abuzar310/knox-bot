@@ -14,7 +14,7 @@ import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
 import { resolveMember, resolveUser, targetOf } from "../../resolve.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
-import type { AgentTool, JsonValue, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
+import type { AgentTool, JsonValue, Prepared, StepEffect, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
 import { MEMBER_REF, MODES, caseLine, caseNote, caseReason, charge, cleanReason, fingerprint, freshMember, isServerOwner, memberStillHere, mentions, roleCarriesDanger, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
@@ -49,6 +49,9 @@ function releaseEffect(ctx: ToolContext, userId: string, record: Held, member: G
     gains: fingerprint(back.map((r) => `${r.id}:${r.permissions.bitfield}`).sort()),
   });
 }
+
+/** roles with dangerous permissions that come back count as one grant, however many they are: counted one by one, a few of them would be more than one release may give */
+const powersBack = (effect: StepEffect, member: GuildMember | null): Pick<Prepared, "velocity"> => (effect.grants ? { velocity: [charge("grant", member)] } : {});
 
 async function runRelease(ctx: ToolContext, userId: string, reason: string): Promise<ToolOutcome> {
   try {
@@ -89,8 +92,10 @@ async function requireQuarantinable(ctx: ToolContext, member: GuildMember): Prom
 
 const quarantineInput = z.object({ member: z.string(), reason: z.string(), hours: z.number().int().min(0).max(8_760) }).strict();
 const releaseBack = z.object({ member: z.string(), case: z.number() }).strict();
+/** `running`: the quarantine this one gives a new end */
+type QuarantineStep = { member: string; reason: string; ms: number | null; running: { case: number | null; until: string | null } | null };
 
-const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, { member: string; reason: string; ms: number | null; again: boolean }> = {
+const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, QuarantineStep> = {
   name: "quarantine_member",
   group: "moderation",
   description:
@@ -113,7 +118,7 @@ const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, { member: strin
     // the new end gives the kept roles back by timer, so setting it takes the same rank as releasing them now
     if (held) releaseEffect(ctx, member.id, held, member, false);
     return {
-      input: { member: member.id, reason, ms, again: held !== null },
+      input: { member: member.id, reason, ms, running: held && { case: held.caseNumber, until: held.until?.toISOString() ?? null } },
       summary: withReason(`quarantine <@${member.id}> ${ms === null ? "until someone releases them" : `for ${formatDuration(ms)}`}`, reason),
       risk: "confirm",
       targets: [targetOf(member)],
@@ -121,6 +126,15 @@ const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, { member: strin
       effect: stepEffect({ punishes: true }),
       velocity: [charge("punish", member)],
     };
+  },
+  async recheck(prepared, ctx) {
+    const { member, reason, ms, running } = prepared.input;
+    const fresh = await quarantineTool.prepare({ member: `<@${member}>`, reason, hours: ms === null ? 0 : ms / HOUR_MS }, ctx);
+    const now = fresh.input.running;
+    if (now && ms !== null && now.case !== running?.case && (now.until === null || Date.parse(now.until) > Date.now() + ms)) {
+      throw new ToolRefusal("drift", `<@${member}> is quarantined ${now.until === null ? "until someone releases them" : `until ${stamp(Date.parse(now.until))}`} by now${caseNote(now.case)}, and this would end it sooner.`);
+    }
+    return fresh;
   },
   async execute({ input }, ctx) {
     const member = await memberStillHere(ctx, input.member);
@@ -132,7 +146,7 @@ const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, { member: strin
       summary: `quarantined <@${input.member}>${until}${caseNote(result.caseNumber)}${result.told ? "" : "; their DMs are closed, so they weren't told"}${sees}`,
       data: { case: result.caseNumber, until: result.until?.toISOString() ?? null },
       // changing a running quarantine has no simple reverse
-      ...(input.again
+      ...(input.running
         ? {}
         : { undo: { tool: "quarantine_member", data: { member: input.member, case: result.caseNumber }, summary: `release <@${input.member}> from quarantine`, fidelity: "full" as const } }),
     };
@@ -145,12 +159,14 @@ const quarantineTool: AgentTool<z.infer<typeof quarantineInput>, { member: strin
     const member = await freshMember(ctx, plan.member);
     if (member) requireMemberTarget(ctx, member, { rule: "affect", protectedApplies: false, botNeeds: "manage" });
     await requireNoNewerAction(ctx, row, [plan.member]);
+    const effect = releaseEffect(ctx, plan.member, record, member, true);
     return {
       input: plan as JsonValue,
       summary: `release <@${plan.member}> from quarantine${caseNote(plan.case)}`,
       risk: "low",
       targets: [member ? targetOf(member) : { kind: "user", id: plan.member, label: plan.member }],
-      effect: releaseEffect(ctx, plan.member, record, member, true),
+      effect,
+      ...powersBack(effect, member),
     };
   },
   undo: (prepared, ctx) => {
@@ -185,13 +201,15 @@ const releaseTool: AgentTool<z.infer<typeof releaseInput>, { member: string; rea
     const reason = cleanReason(input.reason);
     const [held] = record.caseNumber === null ? [] : await ctx.client.db.select().from(modCases).where(and(eq(modCases.guildId, ctx.guild.id), eq(modCases.caseNumber, record.caseNumber))).limit(1);
     const target: TargetRef = who.member ? targetOf(who.member) : { kind: "user", id: who.id, label: who.label };
+    const effect = releaseEffect(ctx, who.id, record, who.member, false);
     return {
       input: { member: who.id, reason, caseReason: cleanReason(held?.reason ?? ""), until: record.until?.toISOString() ?? null },
       summary: withReason(`release <@${who.id}> from quarantine${caseNote(record.caseNumber)}`, reason),
       risk: "confirm",
       targets: [target],
       ...(held ? { warnings: [caseLine(held.caseNumber, held.reason)] } : {}),
-      effect: releaseEffect(ctx, who.id, record, who.member, false),
+      effect,
+      ...powersBack(effect, who.member),
     };
   },
   async execute({ input }, ctx) {

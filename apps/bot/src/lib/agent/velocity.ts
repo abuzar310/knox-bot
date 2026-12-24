@@ -1,8 +1,9 @@
 // The agent's own brakes (design.md §4.3). Anti-nuke skips ZARU's own executor and the requester approves their own
 // cards, so every AI write is counted per affected item against the person whose authority runs it, from Postgres
-// (restarts don't reset anything). A per-minute trip puts a hold on that person until the guild owner lifts it; an
-// hourly ceiling refuses more of that kind for the rest of the hour; a whole plan over one person's limits is refused
-// before its card. Only the Discord guild owner is exempt: co-owners mapped to owner rank are counted like anyone.
+// (restarts don't reset anything). A per-minute trip puts a hold on that person until the guild owner lifts it, except
+// that only making channels or roles waits instead; an hourly ceiling refuses more of that kind for the rest of the
+// hour; a whole plan over one person's limits is refused before its card. Only the Discord guild owner is exempt:
+// co-owners mapped to owner rank are counted like anyone.
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
 import type { GuildSettings } from "@knox/config";
 import { streamChannelId } from "../log-target.js";
@@ -198,6 +199,11 @@ export async function checkVelocity(ctx: ToolContext, charges: readonly Velocity
   for (const kind of kinds) {
     const over = overMinute(kind, limits[kind], add(minute[kind], sums[kind]!));
     if (!over) continue;
+    // making several channels, threads or roles is how a server is set up: that waits, unless this minute deletes some too
+    if (kind === "channel" || kind === "role") {
+      const mixed = !!sums[`${kind}_delete`] || !!minute[`${kind}_delete`];
+      if (!mixed) throw new ToolRefusal("limit", `ZARU makes ${over.limit} ${kind === "channel" ? "channels or threads" : "roles"} a minute for one person; ask again in a minute for the rest.`);
+    }
     const line = `ZARU paused AI actions asked by <@${requesterId}>: ${words(kind, over.count)} in a minute (the limit is ${over.limit}).`;
     try {
       const added = await ctx.store.holds.add({ guildId, userId: requesterId, reason: `${words(kind, over.count)} in a minute` });

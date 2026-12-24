@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { modCases } from "@knox/db";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { discordError } from "../../testing/fakes.js";
-import { toolWorld, type ToolWorld } from "./testing/world.js";
+import { toolNamed, toolWorld, type ToolWorld } from "./testing/world.js";
 
 let w: ToolWorld;
 beforeEach(() => {
@@ -46,6 +46,12 @@ describe("who can be punished", () => {
 });
 
 describe("timeout_member", () => {
+  it("tells the model what to do with more than 28 days", () => {
+    const { description } = toolNamed("timeout_member");
+    expect(description).toContain("28 days is Discord's limit");
+    expect(description).toContain("never shorten it silently");
+  });
+
   it("always waits for a card, makes a case and tells them", async () => {
     const step = await w.prepare("timeout_member", timeout(w.members.member), w.members.mod);
     expect(step.prepared).toMatchObject({ risk: "confirm", effect: { punishes: true }, velocity: [{ kind: "punish", established: 1 }], summary: `time out ${at(w.members.member)} for 1h (reason: spam)` });
@@ -87,6 +93,38 @@ describe("timeout_member", () => {
     w.home.removeMember(w.members.vip.id);
     expect((await w.approve(other)).ok).toBe(false);
     expect(cases()).toEqual([]);
+  });
+});
+
+describe("a timeout someone gave while the card waited", () => {
+  const HOUR = 3_600_000;
+
+  it("isn't ended sooner by a shorter one, but a longer one still goes on", async () => {
+    const step = await w.prepare("timeout_member", timeout(w.members.member, 10), w.members.mod);
+    await w.members.member.timeout(24 * HOUR, "admin");
+    const until = w.members.member.communicationDisabledUntilTimestamp;
+    const ran = await w.approve(step);
+    expect(ran).toMatchObject({ ok: false, line: expect.stringContaining("would end it sooner") });
+    expect(w.members.member.communicationDisabledUntilTimestamp).toBe(until);
+
+    const longer = await w.prepare("timeout_member", timeout(w.members.vip, 24 * 60), w.members.mod);
+    await w.members.vip.timeout(HOUR, "admin");
+    expect((await w.approve(longer)).ok).toBe(true);
+  });
+
+  it("a card that already named the running one may shorten it", async () => {
+    await w.members.member.timeout(24 * HOUR, "admin");
+    expect((await w.approve(await w.prepare("timeout_member", timeout(w.members.member, 10), w.members.mod))).ok).toBe(true);
+    expect(w.members.member.communicationDisabledUntilTimestamp!).toBeLessThan(Date.now() + HOUR);
+  });
+
+  it("isn't lifted by a card about the one before", async () => {
+    await w.run("timeout_member", timeout(w.members.member, 10), w.members.mod);
+    const step = await w.prepare("remove_timeout", { member: at(w.members.member), reason: "" }, w.members.mod2);
+    await w.members.member.timeout(24 * HOUR, "admin");
+    const ran = await w.approve(step);
+    expect(ran).toMatchObject({ ok: false, line: expect.stringContaining("timeout runs until") });
+    expect(w.members.member.isCommunicationDisabled()).toBe(true);
   });
 });
 
@@ -145,6 +183,32 @@ describe("warn_member", () => {
     expect(w.members.member.isCommunicationDisabled()).toBe(true);
     // taking back only the warn would hide why the timeout is there
     expect(ran.undoable).toBe(false);
+  });
+
+  it("Approve refuses when other warns made the automatic punishment a harsher one", async () => {
+    w.settings.moderation.warnBanAt = 4;
+    for (const reason of ["one", "two"]) await w.run("warn_member", warn(w.members.member, reason), w.members.mod);
+    const step = await w.prepare("warn_member", warn(w.members.member, "three"), w.members.mod);
+    w.tables.add(modCases, { guildId: w.guild.id, caseNumber: 9, type: "warn", targetId: w.members.member.id, moderatorId: w.members.mod2.id, reason: "meanwhile" });
+    const ran = await w.approve(step);
+    expect(ran).toMatchObject({ ok: false, line: expect.stringContaining("this warn would now ban them") });
+    expect(w.home.raw.bans.size).toBe(0);
+    expect(cases("warn")).toHaveLength(3);
+  });
+
+  it("a warn whose automatic timeout is shorter than the timeout on the same card leaves both to run", async () => {
+    for (const reason of ["one", "two"]) await w.run("warn_member", warn(w.members.member, reason), w.members.mod);
+    const steps = [await w.prepare("warn_member", warn(w.members.member, "three"), w.members.mod), await w.prepare("timeout_member", timeout(w.members.member, 60), w.members.mod)];
+    for (const step of steps) expect((await w.approve(step)).ok).toBe(true);
+    expect(w.members.member.communicationDisabledUntilTimestamp!).toBeGreaterThan(Date.now() + 45 * 60_000);
+  });
+
+  it("says so when the automatic punishment couldn't be confirmed, and offers no Undo", async () => {
+    w.settings.moderation.warnBanAt = 1;
+    w.rest.fail("PUT", /\/bans\//, 50013);
+    const ran = await w.run("warn_member", warn(w.members.member), w.members.mod);
+    expect(ran).toMatchObject({ ok: true, undoable: false });
+    expect(ran.line).toBe(`✅ warned ${at(w.members.member)} (case #1); I couldn't confirm the automatic ban, so check them`);
   });
 
   it("two warns prepared at the same count: the second one learns the risk rose and waits for a tap", async () => {

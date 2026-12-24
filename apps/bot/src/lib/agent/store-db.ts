@@ -3,10 +3,11 @@
 // Only this file takes the ai_* tables from @knox/db, and it is loaded dynamically: a stale @knox/db build must not
 // stop the bot from starting (§4.6).
 import { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity, type KnoxDb } from "@knox/db";
-import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql, sum, type SQL } from "drizzle-orm";
+import { and, arrayContains, arrayOverlaps, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, sum, type SQL } from "drizzle-orm";
+import { logger } from "../../logger.js";
 import { agentCaps } from "./flags.js";
 import { cut } from "./sanitize.js";
-import type { ActionRow, AgentStore, HoldRow, MemoryRow, MemoryScope, PlanRecord, StepResult, TurnRow, UndoPlan, VelocityKind } from "./types.js";
+import type { ActionRow, AgentMode, AgentStore, CutOffTurn, HoldRow, MemoryRow, MemoryScope, PlanRecord, StepResult, TurnRow, UndoPlan, VelocityKind } from "./types.js";
 
 /** the tables, for retention.ts */
 export const agentTables = { aiActions, aiHolds, aiMemories, aiPlans, aiTurnMessages, aiTurns, aiVelocity };
@@ -58,12 +59,28 @@ const holdRow = (row: typeof aiHolds.$inferSelect): HoldRow => row;
 /** a line to the database that went silent gives no answer and no error: after this long, waiting for one has failed */
 const ANSWER_MS = 15_000;
 
-/** the same store, whose every call settles within `ms`: its callers hold locks and turn slots while they wait */
-export function withAnswerLimit(store: AgentStore, ms: number): AgentStore {
+/** the claims, and what gives a claimed row back */
+type LateClaims = { "plans.claim"?: (row: PlanRecord) => Promise<void>; "actions.claimUndo"?: (row: ActionRow) => Promise<void> };
+
+/**
+ * The same store, whose every call settles within `ms`: its callers hold locks and turn slots while they wait. The
+ * statement of a call that was given up on may still go through: a row claimed that late has nobody to work on it, so
+ * `free` gives it back.
+ */
+export function withAnswerLimit(store: AgentStore, ms: number, free: LateClaims = {}): AgentStore {
   const limited = (name: string, run: (...args: unknown[]) => Promise<unknown>) => (...args: unknown[]) =>
     new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`the database did not answer ${name} within ${ms} ms`)), ms);
-      run(...args).then(resolve, reject).finally(() => clearTimeout(timer));
+      let gaveUp = false;
+      const timer = setTimeout(() => {
+        gaveUp = true;
+        reject(Object.assign(new Error(`the database did not answer ${name} within ${ms} ms`), { code: "DB_NO_ANSWER" }));
+      }, ms);
+      const settle = (answer: unknown) => {
+        const giveBack = free[name as keyof LateClaims] as ((row: unknown) => Promise<void>) | undefined;
+        if (!gaveUp) resolve(answer);
+        else if (answer !== null) giveBack?.(answer).catch((err: unknown) => logger.error({ err, call: name }, "a claim the database answered too late could not be given back"));
+      };
+      run(...args).then(settle, reject).finally(() => clearTimeout(timer));
     });
   return Object.fromEntries(
     Object.entries(store).map(([group, methods]) => [group, Object.fromEntries(Object.entries(methods).map(([name, run]) => [name, limited(`${group}.${name}`, run as (...args: unknown[]) => Promise<unknown>)]))]),
@@ -119,6 +136,15 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
         const [row] = await db.select().from(aiTurns).where(turnIs(guildId, id));
         return row ? turnRow(row) : null;
       },
+      async recent(guildId, { userId, mode, sinceMinutes, limit }) {
+        const rows = await db
+          .select()
+          .from(aiTurns)
+          .where(and(eq(aiTurns.guildId, guildId), eq(aiTurns.userId, userId), eq(aiTurns.mode, mode), isNotNull(aiTurns.status), gte(aiTurns.createdAt, fromNow(-sinceMinutes, "minute"))))
+          .orderBy(desc(aiTurns.createdAt))
+          .limit(limit);
+        return rows.map(turnRow);
+      },
       async countToday(guildId, userId, mode) {
         const [row] = await db
           .select({ turns: count(), searchTurns: sql<number>`count(*) filter (where ${aiTurns.webSearches} > 0)`.mapWith(Number) })
@@ -134,13 +160,22 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
         return { costUsd: row?.costUsd ?? 0, webSearches: row?.webSearches ?? 0 };
       },
       async failInterrupted(before) {
+        const cutOff = () => and(isNull(aiTurns.status), lt(aiTurns.createdAt, onDatabaseClock(before)));
+        // looked up first: a second try after an error would no longer find what the update closed
         const rows = await db
-          .update(aiTurns)
-          // nothing says what the turn had read by then: a turn that continues it must assume the worst
-          .set({ status: "failed", tainted: true, sensitive: true })
-          .where(and(isNull(aiTurns.status), lt(aiTurns.createdAt, onDatabaseClock(before))))
-          .returning({ id: aiTurns.id });
-        return rows.length;
+          .select({ id: aiTurns.id, guildId: aiTurns.guildId, mode: aiTurns.mode, channelId: aiTurnMessages.channelId, messageId: aiTurnMessages.messageId })
+          .from(aiTurns)
+          .leftJoin(aiTurnMessages, eq(aiTurnMessages.turnId, aiTurns.id))
+          .where(cutOff());
+        // nothing says what the turn had read by then: a turn that continues it must assume the worst
+        await db.update(aiTurns).set({ status: "failed", tainted: true, sensitive: true }).where(cutOff());
+        const turns = new Map<string, CutOffTurn>();
+        for (const { id, guildId, mode, channelId, messageId } of rows) {
+          const turn = turns.get(id) ?? { id, guildId, mode: mode as AgentMode, messages: [] };
+          if (channelId && messageId) turn.messages.push({ channelId, messageId });
+          turns.set(id, turn);
+        }
+        return [...turns.values()];
       },
     },
 
@@ -183,6 +218,15 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
         const [row] = await db.select().from(aiPlans).where(planIs(guildId, id));
         return row ? planRecord(row) : null;
       },
+      async recent(guildId, { requesterId, sinceMinutes, limit }) {
+        const rows = await db
+          .select({ plan: aiPlans, late: sql<boolean>`${aiPlans.expiresAt} <= now()` })
+          .from(aiPlans)
+          .where(and(eq(aiPlans.guildId, guildId), eq(aiPlans.requesterId, requesterId), gte(aiPlans.createdAt, fromNow(-sinceMinutes, "minute"))))
+          .orderBy(desc(aiPlans.createdAt))
+          .limit(limit);
+        return rows.map(({ plan, late }) => planRecord(plan.status === "pending" && late ? { ...plan, status: "expired" } : plan));
+      },
       async expireDue() {
         const rows = await db
           .update(aiPlans)
@@ -223,7 +267,11 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
           .where(and(actionIs(guildId, id), eq(aiActions.status, "running")));
       },
       async progress(id, guildId, doneIds) {
-        await db.update(aiActions).set({ progressIds: doneIds }).where(actionIs(guildId, id));
+        // the list only grows, and these writes can arrive out of order
+        await db
+          .update(aiActions)
+          .set({ progressIds: doneIds })
+          .where(and(actionIs(guildId, id), sql`jsonb_array_length(${aiActions.progressIds}) < ${doneIds.length}`));
       },
       async get(guildId, id) {
         return newestAction(actionIs(guildId, id));
@@ -375,5 +423,14 @@ export function createDbStore(db: KnoxDb, opts: { answerMs?: number } = {}): Age
       },
     },
   };
-  return withAnswerLimit(store, opts.answerMs ?? ANSWER_MS);
+  return withAnswerLimit(store, opts.answerMs ?? ANSWER_MS, {
+    // nobody else can claim a row while it is "running", so these are still the late claim's own
+    "plans.claim": async ({ guildId, id }) => {
+      await db
+        .update(aiPlans)
+        .set({ status: "pending", decidedBy: null, decidedAt: null })
+        .where(and(planIs(guildId, id), eq(aiPlans.status, "running")));
+    },
+    "actions.claimUndo": ({ guildId, id }) => store.actions.finishUndo(guildId, id, false, "the database answered too late"),
+  });
 }

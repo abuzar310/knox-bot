@@ -1,5 +1,6 @@
 import { ChannelType } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { tickets } from "@knox/db";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { createdRegistry } from "../../step.js";
 import { ZARU_PERMS, bits, nextId } from "../../testing/fakes.js";
@@ -81,6 +82,18 @@ describe("create_channel", () => {
     expect(ran.outcome!.created![0]!.kind).toBe("category");
     expect(overwrite(named("VIP area").id, w.guild.id)).toEqual(["0", bits("ViewChannel")]);
     expect(overwrite(named("VIP area").id, w.roles.vip.id)![1]).toBe("0");
+  });
+
+  it("private to a role the asker doesn't have: it says so, and they can still undo it", async () => {
+    const lead = w.home.addRole({ name: "Lead", position: 7, perms: ["ManageChannels", "ManageRoles", "ViewChannel", "SendMessages"] });
+    w.home.mapRank(lead.id, "admin");
+    const person = w.home.addMember({ username: "leader", roles: [lead.id] });
+    const ran = await w.run("create_channel", create({ private_to_role: "VIP" }), person);
+    expect(ran.line).toContain("the asker can't see it themselves (Undo removes it)");
+    expect(await w.undo(ran, person)).toMatchObject({ ok: true });
+    expect(named("plans")).toBeUndefined();
+    // the owner sees everything
+    expect((await w.run("create_channel", create({ private_to_role: "VIP" }), w.members.owner)).line).not.toContain("can't see it");
   });
 
   it("in a category it starts with that category's permissions", async () => {
@@ -267,11 +280,52 @@ describe("edit_channel", () => {
     w.home.addChannel({ name: "second", parentId: w.channels.category.id });
     for (const name of ["Den", "Attic"]) w.home.addChannel({ name, type: ChannelType.GuildVoice, parentId: w.channels.category.id });
     expect(await at(w.channels.general, "bottom")).toBe(1);
-    await at(w.channels.general, "top");
-    expect(await at(w.channels.general, "40")).toBe(1);
+    expect(await at(w.channels.general, "1")).toBe(0);
+    expect(await w.refusal("edit_channel", edit(w.channels.general, "position", "3"), w.members.admin)).toContain("from 1 to 2");
     // five categories, and fewer or more loose channels than that
     for (const name of ["A", "B", "C", "D"]) w.home.addChannel({ name, type: ChannelType.GuildCategory });
     expect(await at(w.channels.category, "bottom")).toBe(4);
+  });
+
+  it("a channel that is already at the top or the bottom is no change", async () => {
+    const [first, last] = ["first", "last"].map((name) => w.home.addChannel({ name, type: ChannelType.GuildForum, parentId: w.home.addChannel({ name: `${name} area`, type: ChannelType.GuildCategory }).id }));
+    const second = w.home.addChannel({ name: "second", parentId: first!.parentId! });
+    const code = (channel: { id: string }, value: string) => w.refusalCode("edit_channel", edit(channel, "position", value), w.members.admin);
+    for (const [channel, value] of [[first!, "top"], [first!, "1"], [second, "Bottom"], [second, "2"], [last!, "top"], [last!, "bottom"]] as const) expect(await code(channel, value), value).toBe("invalid");
+  });
+
+  it("tells the place it moved to as people count, from 1", async () => {
+    w.home.addChannel({ name: "second", parentId: w.channels.category.id });
+    const ran = await w.run("edit_channel", edit(w.channels.general, "position", "bottom"), w.members.admin);
+    expect(ran.line).toBe(`✅ done: move ${ch(w.channels.general)} to the bottom`);
+    expect(ran.outcome).toMatchObject({ data: { setting: "position", before: 1, after: 2 } });
+    expect(ran.outcome!.cardLine).toBeUndefined();
+    const { prepared } = await w.prepareUndo(ran, w.members.admin);
+    expect(prepared.summary).toBe(`move ${ch(w.channels.general)} to position 1`);
+    await w.undo(ran, w.members.admin);
+    expect(w.channels.general.position).toBe(0);
+  });
+
+  it("can move a channel into a category an earlier step on the card creates", async () => {
+    const created = createdRegistry();
+    created.set("category", "Hangout", "pending");
+    const step = await w.prepare("edit_channel", edit(w.channels.general, "category", "Hangout"), w.members.admin, { created });
+    expect(step.prepared).toMatchObject({ risk: "low", summary: `move ${ch(w.channels.general)} into the new category "Hangout"` });
+    const made = w.home.addChannel({ name: "Hangout", type: ChannelType.GuildCategory });
+    created.set("category", "Hangout", made.id);
+    expect(await w.approve(step)).toMatchObject({ ok: true, line: `✅ done: move ${ch(w.channels.general)} into <#${made.id}>` });
+    expect(w.channels.general.parentId).toBe(made.id);
+    expect(await w.refusalCode("edit_channel", edit(w.channels.general, "category", "Nowhere"), w.members.admin)).toBe("not_found");
+  });
+
+  it("says when more people see a channel than the category it moves into", async () => {
+    const area = w.home.addChannel({ name: "Area", type: ChannelType.GuildCategory, overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }] });
+    const note = "It keeps its own permissions, so more people can see it than its new category; ask me to sync it";
+    expect((await w.prepare("edit_channel", edit(w.channels.general, "category", "Area"), w.members.owner)).prepared.warnings).toEqual([`ℹ️ ${note}.`]);
+    const ran = await w.run("edit_channel", edit(w.channels.general, "category", "Area"), w.members.owner);
+    expect(ran.line).toBe(`✅ done: move ${ch(w.channels.general)} into ${ch(area)}. ${note}`);
+    const back = await w.run("edit_channel", edit(w.channels.general, "category", "Main"), w.members.owner);
+    expect(back.line).toBe(`✅ done: move ${ch(w.channels.general)} into ${ch(w.channels.category)}`);
   });
 
   it("the Undo of a rename knows the name the way Discord writes it", async () => {
@@ -349,7 +403,41 @@ describe("delete_channel", () => {
   });
 });
 
+describe("an open ticket", () => {
+  const ticket = (open: boolean) => {
+    const room = w.home.addChannel({ name: `ticket-${open}` });
+    w.tables.add(tickets, { guildId: w.guild.id, channelId: room.id, openerId: w.members.member.id, open });
+    return { channel: ch(room) };
+  };
+  const steps = (input: { channel: string }) => [["delete_channel", input], ["lock_channel", { ...input, locked: true, reason: "" }], ["make_private", { ...input, role: "VIP", private: true }]] as const;
+
+  it("is closed with its own command, not deleted, locked or hidden; a closed one is a channel like any other", async () => {
+    const live = ticket(true);
+    for (const [tool, input] of steps(live)) {
+      expect(await w.refusalCode(tool, input, w.members.owner), tool).toBe("protected");
+      expect(await w.refusal(tool, input, w.members.owner), tool).toContain("close it with /ticket close first");
+    }
+    const done = ticket(false);
+    for (const [tool, input] of steps(done)) expect((await w.prepare(tool, input, w.members.owner)).prepared.targets[0]!.id, tool).toBe(done.channel.slice(2, -1));
+    expect((await w.run("delete_channel", done, w.members.admin)).ok).toBe(true);
+  });
+});
+
 describe("clone_channel", () => {
+  it("names the permissions Discord wouldn't let ZARU copy, before it tries", async () => {
+    const copy = { channel: ch(w.channels.staff), name: "staff-2" };
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.roles.vip.id, allow: ["UseExternalApps"], deny: ["SendMessages"] }]);
+    expect(await w.refusalCode("clone_channel", copy, w.members.admin)).toBe("bot_permission");
+    expect(await w.refusal("clone_channel", copy, w.members.admin)).toMatch(/its permissions set Use External Apps, and ZARU's role needs that/);
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.roles.vip.id, allow: ["ManageRoles"] }]);
+    expect(await w.refusal("clone_channel", copy, w.members.admin)).toContain("takes Administrator");
+    // what the role has is copied, also without Manage Permissions
+    w.home.setPerms(w.roles.zaru.id, ZARU_PERMS.filter((key) => key !== "ManageRoles"));
+    w.home.setOverwrites(w.channels.staff.id, [{ id: w.roles.vip.id, allow: ["SendMessages"], deny: ["AttachFiles"] }]);
+    expect((await w.run("clone_channel", copy, w.members.admin)).ok).toBe(true);
+    expect(overwrite(named("staff-2").id, w.roles.vip.id)).toEqual([bits("SendMessages"), bits("AttachFiles")]);
+  });
+
   it("copies at once and can delete the copy again", async () => {
     const ran = await w.run("clone_channel", { channel: ch(w.channels.staff), name: "staff-2" }, w.members.admin);
     const copy = named("staff-2");
@@ -366,12 +454,22 @@ describe("create_thread", () => {
 
   it("starts a thread with a first message that pings nobody; the Undo deletes it while nobody posted", async () => {
     const step = await w.prepare("create_thread", thread({ first_message: "Post bugs here" }), w.members.mod);
-    expect(step.prepared).toMatchObject({ risk: "low", text: "Post bugs here", velocity: [{ kind: "channel" }], creates: [{ kind: "thread", name: "Bug reports" }] });
+    expect(step.prepared.velocity).toBeUndefined();
+    expect(step.prepared).toMatchObject({ risk: "low", text: "Post bugs here", creates: [{ kind: "thread", name: "Bug reports" }] });
     const ran = await w.run("create_thread", thread({ first_message: "Post bugs here" }), w.members.mod);
     const id = ran.outcome!.created![0]!.id;
     expect(w.discord.postsIn(id)).toMatchObject([{ content: "Post bugs here", allowed_mentions: { parse: [] } }]);
     expect(await w.undo(ran, w.members.mod)).toMatchObject({ ok: true, risk: "low" });
     expect(w.guild.channels.cache.has(id)).toBe(false);
+  });
+
+  it("many in a row leave room for a lock and a new channel", async () => {
+    const lots = [];
+    for (let i = 0; i < 6; i++) lots.push(await w.run("create_thread", thread({ name: `Report ${i}` }), w.members.admin));
+    expect(lots.map((ran) => ran.ok)).toEqual(Array(6).fill(true));
+    for (const ran of lots) expect((await w.undo(ran, w.members.admin)).ok).toBe(true);
+    expect((await w.run("lock_channel", { channel: "here", locked: true, reason: "" }, w.members.admin)).ok).toBe(true);
+    expect((await w.run("create_channel", create(), w.members.admin)).ok).toBe(true);
   });
 
   it("the Undo leaves a thread people posted in", async () => {

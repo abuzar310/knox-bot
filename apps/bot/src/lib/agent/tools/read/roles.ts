@@ -1,9 +1,9 @@
 // Role lookups (design.md §2.1): list_roles and role_info. A role's name is written by staff, so it may be a label;
 // its powers and its holders are staff fields.
 import { PermissionFlagsBits, type Role } from "discord.js";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { guildIncomeRoles, levelRewards, reactionPanels, shopItems } from "@knox/db";
+import { applicationForms, guildIncomeRoles, levelRewards, reactionPanels, shopItems } from "@knox/db";
 import { fetchAllMembers } from "../../batch.js";
 import { contextConfig, grantsDanger } from "../../gate.js";
 import { permissionKeysOf, permissionWord } from "../../perm-words.js";
@@ -109,11 +109,12 @@ const listRoles = readTool<{ query: string }>({
 async function waysToGet(ctx: ToolContext, role: Role, places: Places): Promise<{ ways: JsonObject; untrusted: string[] }> {
   const db = ctx.client.db;
   const guildId = ctx.guild.id;
-  const [rewards, panels, items, salaries] = await Promise.all([
+  const [rewards, panels, items, salaries, forms] = await Promise.all([
     optional(ctx, "level rewards", db.select().from(levelRewards).where(eq(levelRewards.guildId, guildId)), []),
     optional(ctx, "role panels", db.select().from(reactionPanels).where(eq(reactionPanels.guildId, guildId)), []),
     optional(ctx, "shop items", db.select().from(shopItems).where(eq(shopItems.guildId, guildId)), []),
     optional(ctx, "role salaries", db.select().from(guildIncomeRoles).where(eq(guildIncomeRoles.guildId, guildId)), []),
+    optional(ctx, "application forms", db.select().from(applicationForms).where(and(eq(applicationForms.guildId, guildId), eq(applicationForms.open, true))), []),
   ]);
   const untrusted: string[] = [];
   const find = placeFinder(ctx);
@@ -135,6 +136,8 @@ async function waysToGet(ctx: ToolContext, role: Role, places: Places): Promise<
   }
   const shop = ofGuild(ctx, items).filter((item) => item.roleId === role.id);
   for (const item of shop) untrusted.push(`shop item #${item.id}: ${flat(item.name, 80)}${item.description ? ` - ${flat(item.description, 150)}` : ""}`);
+  const applied = ofGuild(ctx, forms).filter((form) => form.open && form.roleId === role.id);
+  for (const form of applied) untrusted.push(`application form: ${flat(form.name, 80)} (used with /apply)`);
   const { community, features } = ctx.settings;
   const delayed = (features.delayedRoles ?? []).find((entry) => entry.roleId === role.id);
   return {
@@ -143,6 +146,7 @@ async function waysToGet(ctx: ToolContext, role: Role, places: Places): Promise<
       atLevels: ofGuild(ctx, rewards).filter((row) => row.roleId === role.id).map((row) => row.level).sort((a, b) => a - b),
       panels: panelRows,
       shopItems: shop.map((item) => lean({ id: item.id, price: item.price, stock: item.stock })),
+      applications: applied.length || undefined,
       salary: ofGuild(ctx, salaries).find((row) => row.roleId === role.id)?.amount,
       onJoining: community.autoRoleId === role.id || undefined,
       afterVerifying: features.verifyRoleId === role.id || undefined,
@@ -156,7 +160,7 @@ const roleInfo = readTool<{ role: string }>({
   name: "role_info",
   group: "lookup",
   description:
-    "Everything about one role: what it is for and how members get it (level rewards, self-role menus and reaction panels, shop items, role salaries), plus, for staff, its permissions, who can manage it and up to 25 holders.",
+    "Everything about one role: what it is for and how members get it (level rewards, self-role menus and reaction panels, shop items, application forms), any role salary, plus, for staff, its permissions, who can manage it and up to 25 holders.",
   inputSchema: toolSchema({ role: p.str("A role: <@&id>, an id, its name, or everyone") }),
   input: z.object({ role: z.string().max(200) }).strict(),
   modes: BOTH_MODES,
@@ -182,6 +186,15 @@ const roleInfo = readTool<{ role: string }>({
       managedBy: managedBy(role),
       howToGet: ways,
     });
+    const manager = managedBy(role);
+    // a salary is what the role pays, not a way to get it
+    const known = isEveryone
+      ? "everyone has it"
+      : Object.keys(ways).some((way) => way !== "salary")
+        ? "ZARU knows how members get it (howToGet)"
+        : manager
+          ? `it is managed by ${manager}, so nobody can hand it out`
+          : "ZARU has no automatic way to get it: staff know how members get it";
     const staff = staffTurn(ctx);
     let holders: ReturnType<typeof peopleBlock> = [];
     if (staff) {
@@ -205,7 +218,7 @@ const roleInfo = readTool<{ role: string }>({
       }
     }
     return found({
-      summary: `${mention} is held by ${count(counts.of(role), "member")}${Object.keys(ways).length ? "; ZARU knows how members get it (howToGet)" : "; ZARU has no automatic way to get it, so staff give it by hand"}.`,
+      summary: `${mention} is held by ${count(counts.of(role), "member")}; ${known}.`,
       data,
       untrusted: [...blocksOf("other", how.untrusted), ...holders],
       places,

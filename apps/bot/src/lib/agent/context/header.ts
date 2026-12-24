@@ -6,17 +6,22 @@ import { ChannelType, PermissionFlagsBits, type GuildBasedChannel, type GuildMem
 import { and, eq } from "drizzle-orm";
 import type { GuildSettings } from "@knox/config";
 import { tempVoiceChannels, tickets } from "@knox/db";
+import { hasMinRank } from "@knox/shared";
 import { logger } from "../../../logger.js";
 import type { KnoxClient } from "../../../client.js";
 import type { PermissionRoleRow } from "../../../types.js";
 import { AGENT_LIMITS } from "../flags.js";
-import { MODERATION_POWERS, audienceCovers, nonStaffCanView } from "../gate.js";
+import { MODERATION_POWERS, askerFrom, audienceCovers, nonStaffCanView } from "../gate.js";
 import { canView, channelKind } from "../resolve.js";
 import { oneLine, quoted as inQuotes } from "../sanitize.js";
-import type { ActionRow, AgentStore, Asker, TurnEntry } from "../types.js";
+import type { ActionRow, AgentStore, Asker, PlanRecord, TurnEntry } from "../types.js";
+import { soon } from "./soon.js";
 
 const MAX_CHANNELS = 60;
 const MAX_ACTIONS = 8;
+const MAX_CARDS = 4;
+/** how long a card stays in the context after it was posted */
+const CARDS_MINUTES = 120;
 const MAX_MENTIONS = 20;
 
 const ENTRY_WORDS: Record<TurnEntry, string> = {
@@ -60,12 +65,20 @@ function isoWithOffset(d: Date): string {
 /** a name staff gave something, as a one-line label in quotes */
 const quoted = (name: string): string => inQuotes(oneLine(name, 100));
 
+/** what kind of turn this is; staff who only get answers here are told where they can act, so nobody sends them to the staff */
+function modeWords({ asker, member, channel, settings }: HeaderInput): string {
+  if (asker.mode === "agent") return "staff agent";
+  if (!hasMinRank(asker.rank, "mod")) return "answers only";
+  const mayAct = settings.moduleFlags.admin && askerFrom(member, asker.rank, channel.id).mode === "agent";
+  return `answers only (${mayAct ? 'the asker is staff: they act by starting a message with "zaru,"' : "the asker is staff, but AI actions are off for them: they use slash commands"})`;
+}
+
 /** which channels carry a name a member chose: threads and forum posts, join-to-create rooms, ticket channels */
 async function memberNamedPlaces(client: KnoxClient, guildId: string, settings: GuildSettings): Promise<(channel: GuildBasedChannel) => boolean> {
   const made = new Set<string>();
   const [rooms, open] = await Promise.allSettled([
-    client.db.select().from(tempVoiceChannels).where(eq(tempVoiceChannels.guildId, guildId)),
-    client.db.select().from(tickets).where(and(eq(tickets.guildId, guildId), eq(tickets.open, true))),
+    soon(client.db.select().from(tempVoiceChannels).where(eq(tempVoiceChannels.guildId, guildId))),
+    soon(client.db.select().from(tickets).where(and(eq(tickets.guildId, guildId), eq(tickets.open, true)))),
   ]);
   if (rooms.status === "fulfilled") for (const row of rooms.value) if (row.channelId) made.add(row.channelId);
   if (open.status === "fulfilled") for (const row of open.value) if (row.channelId) made.add(row.channelId);
@@ -85,8 +98,23 @@ async function memberNamedPlaces(client: KnoxClient, guildId: string, settings: 
   };
 }
 
+const ago = (at: Date, now: Date): string => {
+  const minutes = Math.max(0, Math.round((now.getTime() - at.getTime()) / 60_000));
+  return minutes < 60 ? `${minutes} min ago` : `${Math.round(minutes / 60)} h ago`;
+};
+
+const CARD_STATE: Partial<Record<PlanRecord["status"], string>> = { pending: "WAITING for their tap, nothing ran yet", running: "running now", cancelled: "cancelled, nothing ran", expired: "expired, nothing ran" };
+
+/** the asker's cards that did nothing (yet), in ids only; what a card did is in the ledger */
+function cardLine(plan: PlanRecord, id: (value: string) => string, now: Date): string {
+  const steps = plan.steps.slice(0, 5).map((step) => `${step.tool}${step.prepared.targets.length ? ` on ${step.prepared.targets.slice(0, 3).map((t) => id(t.id)).join(", ")}` : ""}`);
+  const more = plan.steps.length - steps.length;
+  return `${steps.join(" + ")}${more > 0 ? ` and ${more} more` : ""} · ${ago(plan.createdAt, now)} in <#${id(plan.channelId)}> · ${CARD_STATE[plan.status]}`;
+}
+
 /** the ledger, in ids only: never a reason, a name or a text */
 function actionLine(row: ActionRow, id: (value: string) => string, now: Date): string {
+  const made = row.createdIds.slice(0, 3).map(id);
   const targets = row.targetIds.slice(0, 5).map(id);
   const more = row.targetIds.length - targets.length;
   const undo =
@@ -97,7 +125,7 @@ function actionLine(row: ActionRow, id: (value: string) => string, now: Date): s
         : row.undoState === "done"
           ? "undone"
           : "no undo";
-  return `#${row.id} ${row.tool}${targets.length ? ` on ${targets.join(", ")}${more > 0 ? ` and ${more} more` : ""}` : ""} for <@${id(row.requesterId)}> · ${row.status} · ${undo}`;
+  return `#${row.id} ${row.tool}${targets.length ? ` on ${targets.join(", ")}${more > 0 ? ` and ${more} more` : ""}` : ""}${made.length ? `, made ${made.join(", ")}` : ""} for <@${id(row.requesterId)}> · ${ago(row.createdAt, now)} · ${row.status} · ${undo}`;
 }
 
 /** builds system[1] and returns the ids it names */
@@ -106,7 +134,8 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
   const guild = member.guild;
   const ids = new Set<string>();
   const id = (value: string): string => {
-    if (/^\d{17,20}$/.test(value)) ids.add(value);
+    // a ledger target may carry a prefix ("post:123")
+    for (const match of value.matchAll(/(?<!\d)\d{17,20}(?!\d)/g)) ids.add(match[0]);
     return value;
   };
   const memberNamed = await memberNamedPlaces(client, guild.id, settings);
@@ -124,10 +153,10 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
 
   const lines = [
     `now ${isoWithOffset(now)} (${Intl.DateTimeFormat().resolvedOptions().timeZone}) · UTC ${now.toISOString().slice(0, 19)}Z · ${new Intl.DateTimeFormat("en-GB", { weekday: "long" }).format(now)}`,
-    `server ${quoted(guild.name)} (id ${id(guild.id)}) · ${guild.memberCount} members · owner <@${id(guild.ownerId)}>`,
-    `asker <@${id(asker.userId)}> @${asker.username} · agent rank ${asker.rank} · roles ${asker.roleNames.slice(0, 8).map((name) => `"${name.replace(/"/g, "'")}"`).join(", ") || "none"} · discord: ${held.join(", ") || "no staff permissions"} · mode: ${asker.mode === "agent" ? "staff agent" : "answers only"}`,
+    `server ${quoted(guild.name)} (id ${id(guild.id)}) · ${guild.memberCount} members, bots included · owner <@${id(guild.ownerId)}>`,
+    `asker <@${id(asker.userId)}> @${asker.username} · agent rank ${asker.rank} · roles ${asker.roleNames.slice(0, 8).map((name) => `"${name.replace(/"/g, "'")}"`).join(", ") || "none"} · discord: ${held.join(", ") || "no staff permissions"} · mode: ${modeWords(input)}`,
     [
-      `channel <#${id(where.id)}> ${place(where)}`,
+      `the asker is writing in channel <#${id(where.id)}> ${place(where)}`,
       channelKind(where),
       nonStaffCanView(where, rows) ? "non-staff can read" : "staff only",
       ...(parent ? [`thread in <#${id(parent.id)}> ${place(parent)}`] : []),
@@ -140,13 +169,31 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
   ];
 
   if (asker.mode === "agent") {
-    const recent = await input.store.actions.recent(guild.id, { channelId: where.id, sinceHours: 24, limit: MAX_ACTIONS }).catch((err: unknown) => {
-      logger.warn({ err, guildId: guild.id }, "the AI's recent actions could not be read for its context");
-      return null;
-    });
-    if (!recent) lines.push("your recent actions here (24 h): could not be read just now");
-    else if (!recent.length) lines.push("your recent actions here (24 h): none");
-    else lines.push("your recent actions here (24 h), newest first:", ...recent.map((row) => `- ${actionLine(row, id, now)}`));
+    // what happened here, and what the asker had done elsewhere, unless this reply can be read by people who can't open that place
+    const mayName = (channelId: string): boolean => {
+      const place = guild.channels.cache.get(channelId);
+      return channelId === where.id || (!!place && (!input.publicReply || audienceCovers(place, where)));
+    };
+    const [recent, plans] = await Promise.all([
+      soon(Promise.all([
+        input.store.actions.recent(guild.id, { channelId: where.id, sinceHours: 24, limit: MAX_ACTIONS }),
+        input.store.actions.recent(guild.id, { requesterId: asker.userId, sinceHours: 24, limit: MAX_ACTIONS }),
+      ]))
+        .then((lists) => [...new Map(lists.flat().filter((row) => mayName(row.channelId)).map((row) => [row.id, row])).values()].sort((a, b) => b.id - a.id).slice(0, MAX_ACTIONS))
+        .catch((err: unknown) => {
+          logger.warn({ err, guildId: guild.id }, "the AI's recent actions could not be read for its context");
+          return null;
+        }),
+      soon(input.store.plans.recent(guild.id, { requesterId: asker.userId, sinceMinutes: CARDS_MINUTES, limit: 20 })).catch((err: unknown) => {
+        logger.warn({ err, guildId: guild.id }, "the asker's cards could not be read for the AI's context");
+        return [];
+      }),
+    ]);
+    const cards = plans.filter((plan) => CARD_STATE[plan.status] && mayName(plan.channelId)).slice(0, MAX_CARDS);
+    if (cards.length) lines.push("the asker's recent cards that haven't run, newest first:", ...cards.map((plan) => `- ${cardLine(plan, id, now)}`));
+    if (!recent) lines.push("your recent actions here or for the asker (24 h): could not be read just now");
+    else if (!recent.length) lines.push("your recent actions here or for the asker (24 h): none");
+    else lines.push("your recent actions here or for the asker (24 h), newest first:", ...recent.map((row) => `- ${actionLine(row, id, now)}`));
   }
 
   const web = input.searchesLeft === null ? "web search is off" : input.searchesLeft > 0 ? `web searches left today ${input.searchesLeft}` : "web search unavailable today";

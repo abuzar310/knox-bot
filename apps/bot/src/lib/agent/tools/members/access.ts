@@ -12,7 +12,7 @@ import { commandFamily, dragAboveLine, isStaffRole, requireChannelPerms, require
 import { parsePermissionWords, permissionWord } from "../../perm-words.js";
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
-import { channelKind, resolveChannel, resolveMember, resolveRole, targetOf } from "../../resolve.js";
+import { channelKind, requireSeen, resolveChannel, resolveMember, resolveRole, targetOf } from "../../resolve.js";
 import { label } from "../../sanitize.js";
 import { requireNoNewerAction, restoreOverwrites, snapshotOverwrites, type OverwriteSnapshot } from "../../undo-kit.js";
 import type { ActionRow, AgentTool, JsonValue, PermissionKey, Prepared, StepEffect, ToolContext, ToolOutcome, UndoPlan } from "../../types.js";
@@ -39,8 +39,9 @@ import {
   permissionsAfter,
   plural,
   refuseLogChannel,
+  refuseOpenTicket,
   refuseOpeningQuarantine,
-  requireSeenId,
+  requireAdmin,
   requireUnchanged,
   rowsOf,
   sameEntry,
@@ -72,9 +73,18 @@ async function restoreEffect(ctx: ToolContext, channel: AreaChannel, entries: re
   return stepEffect({ lowers: diff.lowers || diff.grants, raises: diff.raises, restores: true, grants: dangerComingBack(ctx, channel, entries).length > 0, access: diff.lines, gains: diff.gains });
 }
 
-/** the newest step ZARU did to this channel, when it was this tool and nobody undid it */
+/** the steps that change who can use a channel; a new topic or slowmode leaves a lock or a closed channel as it was */
+const CHANGES_ACCESS: ReadonlySet<string> = new Set(["lock_channel", "set_channel_access", "make_private", "sync_channel_permissions"]);
+const LOOK_BACK = 500;
+
+/** the newest step ZARU did to who can use this channel, when it was this tool and nobody undid it */
 async function newestBy(ctx: ToolContext, channelId: string, tool: string): Promise<ActionRow | null> {
-  const row = await ctx.store.actions.newerTouching(ctx.guild.id, 0, [channelId]).catch(() => null);
+  let row = await ctx.store.actions.newerTouching(ctx.guild.id, 0, [channelId]).catch(() => null);
+  if (row && !CHANGES_ACCESS.has(row.tool)) {
+    const rows = await ctx.store.actions.recent(ctx.guild.id, { limit: LOOK_BACK }).catch(() => []);
+    // one that failed counts when it may have changed something
+    row = rows.find((r) => CHANGES_ACCESS.has(r.tool) && r.targetIds.includes(channelId) && r.status !== "running" && (r.status !== "failed" || r.undoState !== "none")) ?? null;
+  }
   return row && row.tool === tool && row.status === "done" && row.undoState !== "done" ? row : null;
 }
 
@@ -156,12 +166,39 @@ async function undoOverwrites(prepared: Prepared, ctx: ToolContext): Promise<Too
 // ───────────────────────────────────────────────────────────── lock_channel
 
 const lockInput = z.object({ channel: z.string(), locked: z.boolean(), reason: z.string() }).strict();
-type LockStep = { channel: string; locked: boolean; reason: string; thread: boolean; exact: boolean };
+/** `open`: roles that can still write or react in the locked channel */
+type LockStep = { channel: string; locked: boolean; reason: string; thread: boolean; exact: boolean; open: string[] };
 const threadUndo = z.object({ thread: z.string(), locked: z.boolean() }).strict();
 const LOCKABLE = ["text", "announcement", "voice", "stage", "forum", "media", "thread"] as const;
 
 const everyoneState = (ctx: ToolContext, channel: AreaChannel): OverwriteState => overwriteState(channel.permissionOverwrites.cache.get(ctx.guild.id));
 const isLockedState = (state: OverwriteState): boolean => LOCK_PERMISSIONS.every((key) => state[key] === false);
+
+const LOCK_BITS = LOCK_PERMISSIONS.reduce((sum, key) => sum | PermissionFlagsBits[key], 0n);
+/** the locked permissions this entry sets another way than they are now */
+function lockChanges(channel: AreaChannel, entry: OverwriteSnapshot): PermissionKey[] {
+  const live = channel.permissionOverwrites.cache.get(entry.id);
+  const [allow, deny] = "absent" in entry ? [0n, 0n] : [BigInt(entry.allow), BigInt(entry.deny)];
+  const changed = ((live?.allow.bitfield ?? 0n) ^ allow) | ((live?.deny.bitfield ?? 0n) ^ deny);
+  return LOCK_PERMISSIONS.filter((key) => (changed & PermissionFlagsBits[key]) !== 0n);
+}
+
+/** a lock closes the channel for @everyone only: roles, other than staff's and bots', whose own overwrite there still lets them write or react */
+const openDespiteLock = (ctx: ToolContext, channel: AreaChannel): string[] =>
+  [...channel.permissionOverwrites.cache.values()].flatMap((ow) => {
+    const role = ow.id === ctx.guild.id || (ow.allow.bitfield & LOCK_BITS) === 0n ? undefined : ctx.guild.roles.cache.get(ow.id);
+    return role && !role.tags?.botId && !isStaffRole(role, rowsOf(ctx)) ? [role.id] : [];
+  });
+const stillWrite = (roleIds: readonly string[]): string => `${mentions(roleIds, "@&")} can still write or react there through ${roleIds.length === 1 ? "its" : "their"} own access`;
+
+/** ZARU's own entry as it was before its lock, when the lock added it and nobody changed it since; null when there is nothing to put back */
+async function ownBeforeLock(ctx: ToolContext, channel: AreaChannel): Promise<OverwriteSnapshot | null> {
+  const parsed = overwriteUndo.safeParse((await newestBy(ctx, channel.id, "lock_channel"))?.undo?.data);
+  if (!parsed.success || parsed.data.mode !== "lock" || parsed.data.channel !== channel.id) return null;
+  const mine = (entries: readonly OverwriteSnapshot[]) => entries.find((e) => e.id === ctx.me.id);
+  const [was, wrote] = [mine(parsed.data.before as OverwriteSnapshot[]), mine(parsed.data.after as OverwriteSnapshot[])];
+  return was && wrote && stillAs(channel, [wrote]) ? was : null;
+}
 
 /** the @everyone entry an unlock writes, and whether it is exactly what the lock changed */
 async function unlockPlan(ctx: ToolContext, channel: AreaChannel): Promise<{ entry: OverwriteSnapshot; exact: boolean; record: { state: unknown } | null }> {
@@ -181,7 +218,7 @@ async function prepareThreadLock(ctx: ToolContext, thread: AnyThreadChannel, loc
   const did = locked ? null : threadUndo.safeParse((await newestBy(ctx, thread.id, "lock_channel"))?.undo?.data);
   const own = did?.success === true && did.data.thread === thread.id && !did.data.locked;
   return {
-    input: { channel: thread.id, locked, reason, thread: true, exact: own },
+    input: { channel: thread.id, locked, reason, thread: true, exact: own, open: [] },
     summary: withReason(`${locked ? "lock" : "unlock"} the thread <#${thread.id}>`, reason),
     risk: "low",
     targets: [targetOf(thread)],
@@ -212,22 +249,28 @@ const lockChannel: AgentTool<z.infer<typeof lockInput>, LockStep> = {
     if (channel.isThread()) return prepareThreadLock(ctx, channel, input.locked, reason);
     await requireChannelPerms(ctx, channel, ["ManageRoles"]);
     if (input.locked) {
+      await refuseOpenTicket(ctx, channel);
       if (isLockedState(everyoneState(ctx, channel))) throw new ToolRefusal("invalid", `<#${channel.id}> is already locked.`);
       const entry = editedEntry(channel, ctx.guild.id, "role", lockEdit());
+      requireZaruMaySet(ctx, channel, lockChanges(channel, entry));
       const diff = await overwritesDiff(ctx, channel, [entry]);
+      const open = openDespiteLock(ctx, channel);
       return {
-        input: { channel: channel.id, locked: true, reason, thread: false, exact: false },
+        input: { channel: channel.id, locked: true, reason, thread: false, exact: false, open },
         summary: withReason(`lock <#${channel.id}>`, reason),
         risk: "low",
         targets: [targetOf(channel)],
+        ...(open.length ? { warnings: [`${stillWrite(open)}.`] } : {}),
         effect: stepEffect({ raises: true, access: diff.lines, gains: diff.gains }),
       };
     }
-    const { entry, exact } = await unlockPlan(ctx, channel);
-    const diff = await overwritesDiff(ctx, channel, [entry]);
     const lockdown = ctx.settings.moderation.lockdownChannelIds.includes(channel.id);
+    if (lockdown) requireAdmin(ctx, "open a channel while a lockdown is on");
+    const { entry, exact } = await unlockPlan(ctx, channel);
+    requireZaruMaySet(ctx, channel, lockChanges(channel, entry));
+    const diff = await overwritesDiff(ctx, channel, [entry]);
     return {
-      input: { channel: channel.id, locked: false, reason, thread: false, exact },
+      input: { channel: channel.id, locked: false, reason, thread: false, exact, open: [] },
       summary: withReason(`unlock <#${channel.id}>`, reason),
       risk: "low",
       targets: [targetOf(channel)],
@@ -266,11 +309,13 @@ const lockChannel: AgentTool<z.infer<typeof lockInput>, LockStep> = {
       if (plan.replaceOld) await forgetChannelLock(client, guild.id, channel.id);
       if (plan.save) await rememberChannelLock(client, guild.id, channel.id, ctx.member.id, plan.save);
       lock = plan.save ? null : (record?.state ?? null);
-      return { ok: true, summary: `locked <#${channel.id}>`, undo: overwritePlan("lock_channel", `unlock <#${channel.id}> exactly as it was`, { channel: channel.id, before, after: entries, mode: "lock", lock }) };
+      return { ok: true, summary: `locked <#${channel.id}>${input.open.length ? `; ${stillWrite(input.open)}` : ""}`, undo: overwritePlan("lock_channel", `unlock <#${channel.id}> exactly as it was`, { channel: channel.id, before, after: entries, mode: "lock", lock }) };
     }
-    const { entry, record } = await unlockPlan(ctx, channel);
-    entries = [entry];
-    const before = snapshotOverwrites(channel, [guild.id]);
+    const { entry, exact, record } = await unlockPlan(ctx, channel);
+    // what the lock gave ZARU itself goes too, or the channel would stop following its category
+    const own = exact ? await ownBeforeLock(ctx, channel) : null;
+    entries = own && !zaruLoses(ctx, channel, [entry, own]).length ? [entry, own] : [entry];
+    const before = snapshotOverwrites(channel, entries.map((e) => e.id));
     await writeEntries(ctx, channel, entries, reason);
     if (record) await forgetChannelLock(client, guild.id, channel.id);
     return {
@@ -312,7 +357,7 @@ async function resolveWho(ctx: ToolContext, ref: string): Promise<Role | GuildMe
   if (/^<@!?\d+>$/.test(raw)) return resolveMember(ctx, raw, { exact: true });
   if (/^<@&\d+>$/.test(raw) || /^@?everyone$/i.test(raw)) return resolveRole(ctx, raw, { exact: true, allowEveryone: true });
   if (/^\d{17,20}$/.test(raw)) {
-    requireSeenId(ctx, raw);
+    requireSeen(ctx, raw);
     return ctx.guild.roles.cache.has(raw) ? resolveRole(ctx, raw, { exact: true, allowEveryone: true }) : resolveMember(ctx, raw, { exact: true });
   }
   const missing = (err: unknown): null => {
@@ -444,7 +489,8 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
 // ───────────────────────────────────────────────────────────── make_private
 
 const privateInput = z.object({ channel: z.string(), role: z.string(), private: z.boolean() }).strict();
-type PrivateStep = { channel: string; role: string | null; private: boolean; entries: OverwriteSnapshot[]; exact: boolean; blind: boolean };
+/** `others`: who still sees it through an entry of their own; `apart`: channels of the category that don't follow it and stay visible */
+type PrivateStep = { channel: string; role: string | null; private: boolean; entries: OverwriteSnapshot[]; exact: boolean; blind: boolean; others: string[]; apart: string[] };
 
 /** what the role a channel is kept for gets there */
 const useOf = (channel: AreaChannel): PermissionKey[] => ["ViewChannel", isVoice(channel) ? "Connect" : "SendMessages"];
@@ -468,6 +514,27 @@ function keptForHigher(ctx: ToolContext, role: Role): string | null {
   if (ctx.me.roles.highest.comparePositionTo(role) <= 0) throw new ToolRefusal("hierarchy", `<@&${role.id}> is at or above ZARU's top role, so ZARU can't manage it. ${dragAboveLine(role)}`);
   return `<@&${role.id}> is at or above your own top role.`;
 }
+
+/** the roles and members, as mentions, whose own entry lets them see the channel, besides the role it is for and ZARU */
+const seenThrough = (ctx: ToolContext, channel: AreaChannel, roleId: string): string[] =>
+  [...channel.permissionOverwrites.cache.values()]
+    .filter((ow) => ow.allow.has("ViewChannel") && ow.id !== ctx.guild.id && ow.id !== roleId && ow.id !== ctx.me.id && !ctx.me.roles.cache.has(ow.id))
+    .map((ow) => (ow.type === OverwriteType.Member ? `<@${ow.id}>` : `<@&${ow.id}>`));
+const named = (list: readonly string[], max = 5): string => (list.length > max ? `${list.slice(0, max).join(", ")} and ${list.length - max} more` : joinAnd(list));
+
+/** channels in a category that keep permissions of their own and stay visible to more people than the role; only ones the asker can see */
+function staysVisible(ctx: ToolContext, channel: AreaChannel, roleId: string): string[] {
+  if (!("children" in channel)) return [];
+  const open = (child: AreaChannel): boolean =>
+    child.permissionsFor(ctx.guild.roles.everyone).has("ViewChannel") ||
+    child.permissionOverwrites.cache.some((ow) => {
+      const role = ow.id === roleId || !ow.allow.has("ViewChannel") ? undefined : ctx.guild.roles.cache.get(ow.id);
+      return !!role && !role.tags?.botId && !isStaffRole(role, rowsOf(ctx));
+    });
+  return [...channel.children.cache.values()].filter((child) => child.permissionsLocked === false && child.permissionsFor(ctx.member).has("ViewChannel") && open(child)).map((child) => child.id);
+}
+const apartLine = (ids: readonly string[]): string =>
+  ids.length === 1 ? `<#${ids[0]}> in it keeps its own permissions and stays visible; ask me to sync it` : `${ids.length} channels in it keep their own permissions and stay visible (${mentions(ids, "#")}); ask me to sync them`;
 
 /** what ZARU's own make_private left and replaced, when that is still exactly how the channel is */
 async function ownClosing(ctx: ToolContext, channel: AreaChannel): Promise<OverwriteUndo | null> {
@@ -506,6 +573,7 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
     const kind = channelKind(channel) === "category" ? "category" : "channel";
     const followers = followersWarning(channel);
     if (input.private) {
+      await refuseOpenTicket(ctx, channel);
       const role = resolveRole(ctx, input.role, { exact: true });
       refuseOpeningQuarantine(ctx, role.id);
       const higher = keptForHigher(ctx, role);
@@ -514,10 +582,11 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
       if (stillAs(channel, entries.slice(0, 2))) throw new ToolRefusal("invalid", `<#${channel.id}> is already private to <@&${role.id}>.`);
       const diff = await overwritesDiff(ctx, channel, entries.filter((e) => e.id !== ctx.me.id));
       const blind = !isServerOwner(ctx) && (permissionsAfter(ctx, channel, entries, ctx.member.id) & PermissionFlagsBits.ViewChannel) === 0n;
-      const others = channel.permissionOverwrites.cache.filter((ow) => ow.type === OverwriteType.Role && ow.id !== role.id && ow.id !== ctx.guild.id && ow.allow.has("ViewChannel")).map((ow) => ow.id);
-      const warnings = [...(higher ? [higher] : []), ...(others.length ? [`${mentions(others, "@&")} can still see it: ${others.length === 1 ? "it has" : "they have"} access of ${others.length === 1 ? "its" : "their"} own there.`] : []), ...(blind ? ["You won't see it yourself after this."] : []), ...followers];
+      const others = seenThrough(ctx, channel, role.id);
+      const apart = staysVisible(ctx, channel, role.id);
+      const warnings = [...(higher ? [higher] : []), ...(others.length ? [`${named(others)} can still see it through access of their own there.`] : []), ...(apart.length ? [`${apartLine(apart)}.`] : []), ...(blind ? ["You won't see it yourself after this."] : []), ...followers];
       return {
-        input: { channel: channel.id, role: role.id, private: true, entries, exact: false, blind },
+        input: { channel: channel.id, role: role.id, private: true, entries, exact: false, blind, others, apart },
         summary: `make the ${kind} <#${channel.id}> visible only to <@&${role.id}>`,
         risk: higher ? "confirm" : "low",
         targets: [targetOf(channel), targetOf(role)],
@@ -531,7 +600,7 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
       if (danger.length) requireHoldsPerms(ctx, danger, channel);
       inSafeOrder(ctx, channel, own.before);
       return {
-        input: { channel: channel.id, role: null, private: false, entries: own.before, exact: true, blind: false },
+        input: { channel: channel.id, role: null, private: false, entries: own.before, exact: true, blind: false, others: [], apart: [] },
         summary: `open the ${kind} <#${channel.id}> again, as it was before ZARU made it private`,
         risk: "low",
         targets: [targetOf(channel)],
@@ -544,7 +613,7 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
     const entries = [settled(editedEntry(channel, ctx.guild.id, "role", { ViewChannel: null }))];
     const diff = await overwritesDiff(ctx, channel, entries);
     return {
-      input: { channel: channel.id, role: null, private: false, entries, exact: false, blind: false },
+      input: { channel: channel.id, role: null, private: false, entries, exact: false, blind: false, others: [], apart: [] },
       summary: `open the ${kind} <#${channel.id}> to everyone`,
       risk: "low",
       targets: [targetOf(channel)],
@@ -561,7 +630,8 @@ const makePrivate: AgentTool<z.infer<typeof privateInput>, PrivateStep> = {
       await requireUnchanged(ctx, channel, before.map((e) => e.id));
       const { line } = await legacy(ctx, { type: "restrict_channel", args: { channel: channel.id, role: input.role! } });
       await untilSeen(() => stillAs(channel, input.entries));
-      return { ok: true, summary: `made <#${channel.id}> visible only to <@&${input.role}>${input.blind ? "; the asker can't see it now (Undo opens it again)" : ""}`, cardLine: line, undo: undo("close", `open <#${channel.id}> again, exactly as it was`) };
+      const notes = [...(input.others.length ? [`${named(input.others)} can still see it through access of their own`] : []), ...(input.apart.length ? [apartLine(input.apart)] : []), ...(input.blind ? ["the asker can't see it now (Undo opens it again)"] : [])];
+      return { ok: true, summary: [`made <#${channel.id}> visible only to <@&${input.role}>`, ...notes].join("; "), cardLine: line, undo: undo("close", `open <#${channel.id}> again, exactly as it was`) };
     }
     await writeEntries(ctx, channel, input.entries, reason);
     return { ok: true, summary: `opened <#${channel.id}>${input.exact ? ", as it was before ZARU made it private" : " to everyone"}`, undo: undo("open", `make <#${channel.id}> private again, exactly as it was`) };

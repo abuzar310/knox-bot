@@ -88,6 +88,28 @@ describe("ban_user", () => {
   });
 });
 
+describe("a ban someone gave while the card waited", () => {
+  const until = () => cases("ban").map((c) => c.durationMs);
+  const HOUR = 3_600_000;
+
+  it("isn't ended sooner by a shorter one; a permanent one still replaces it", async () => {
+    const [short, forever] = [await w.prepare("ban_user", ban(at(w.members.member), { duration_hours: 1 }), w.members.mod), await w.prepare("ban_user", ban(at(w.members.member)), w.members.mod)];
+    expect((await w.run("ban_user", ban(at(w.members.member), { duration_hours: 72 }), w.members.admin)).ok).toBe(true);
+    const ran = await w.approve(short);
+    expect(ran).toMatchObject({ ok: false, line: expect.stringContaining("(case #1), and this would end it sooner") });
+    expect(until()).toEqual([72 * HOUR]);
+    expect((await w.approve(forever)).ok).toBe(true);
+    expect(cases("ban").filter((c) => c.active)).toMatchObject([{ durationMs: null }]);
+  });
+
+  it("a card that already named the running one may shorten it", async () => {
+    await w.run("ban_user", ban(at(w.members.member), { duration_hours: 72 }), w.members.admin);
+    const step = await w.prepare("ban_user", ban(at(w.members.member), { duration_hours: 1 }), w.members.mod);
+    expect((await w.approve(step)).ok).toBe(true);
+    expect(cases("ban").filter((c) => c.active)).toMatchObject([{ durationMs: HOUR }]);
+  });
+});
+
 describe("unban_user", () => {
   it("shows the ban's case on a card and lifts it; the Undo bans again on a card", async () => {
     await w.run("ban_user", ban(at(w.members.member)), w.members.mod);

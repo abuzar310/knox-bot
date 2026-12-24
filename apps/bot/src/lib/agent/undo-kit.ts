@@ -156,14 +156,14 @@ function changesSince(ctx: ToolContext, action: Since, wanted: readonly string[]
   /** every newer row that changed one of the ids */
   const newer = () =>
     (read ??= (async () => {
-      const hours = Math.ceil((Date.now() - action.createdAt.getTime()) / 3_600_000) + 1;
       let rows: ActionRow[];
       try {
-        rows = await actions.recent(guildId, { sinceHours: hours, limit: SCAN_LIMIT });
+        rows = await actions.recent(guildId, { limit: SCAN_LIMIT });
       } catch {
         throw cantCheck();
       }
-      if (rows.length >= SCAN_LIMIT) throw cantCheck();
+      // newest first: the scan is whole once it is back at the action itself, or out of rows
+      if (rows.length >= SCAN_LIMIT && rows.at(-1)!.id > action.id) throw cantCheck();
       return {
         rows: rows.filter((r) => r.id > action.id && acted(r) && touches(r, idSet)),
         undone: new Set(rows.filter((r) => r.undoState === "done").map((r) => r.id)),

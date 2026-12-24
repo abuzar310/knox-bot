@@ -8,8 +8,9 @@ import {
   canManageGuild,
   getPermissionRoles,
 } from "@/lib/guilds";
-import { checkRankMappingAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
 import { ActionForm } from "@/components/action-form";
+import { SaveAccessNote } from "@/components/save-access-note";
 
 export default async function PermissionsPage({
   params,
@@ -26,8 +27,7 @@ export default async function PermissionsPage({
 
   const rows = await getPermissionRoles(guildId);
   const map = new Map(rows.map((r) => [r.rank, r.roleId]));
-  // the save checks this again; here it only explains why the fields are locked
-  const access = await checkRankMappingAccess(guild, session.accessToken, rows);
+  const access = await getSaveAccess(guild, session.accessToken);
   const locked = access !== "allowed";
 
   return (
@@ -40,21 +40,11 @@ export default async function PermissionsPage({
       <p className="muted">
         Map Discord role IDs to ZARU ranks. Guild owner always has owner rank.
       </p>
-      {access === "denied" ? (
-        <p className="muted">
-          Only the server owner or a ZARU admin can change rank roles. Ask one of them, or have them use{" "}
-          <code>/set-rank-role</code> in Discord.
-        </p>
-      ) : access === "need-roles" ? (
-        <p className="muted">
-          ZARU couldn&apos;t read your roles in this server, so it can&apos;t tell whether you are a ZARU admin. Sign out
-          and sign in again (ZARU now asks Discord for your server roles), or use <code>/set-rank-role</code> in Discord.
-        </p>
-      ) : null}
+      <SaveAccessNote access={access} />
 
       <div className="panel grid">
         {KNOX_RANKS.filter((r) => r !== "owner").map((rank) => (
-          <ActionForm key={rank} action="saveRankRoleAction" className="row">
+          <ActionForm key={rank} action="saveRankRoleAction" locked={locked} className="row">
             <input type="hidden" name="guildId" value={guildId} />
             <input type="hidden" name="rank" value={rank} />
             <label style={{ flex: 1 }}>
@@ -64,11 +54,10 @@ export default async function PermissionsPage({
                 name="roleId"
                 placeholder="Discord role snowflake"
                 defaultValue={map.get(rank) ?? ""}
-                disabled={locked}
                 required
               />
             </label>
-            <button className="btn secondary" type="submit" disabled={locked}>
+            <button className="btn secondary" type="submit">
               Save
             </button>
           </ActionForm>

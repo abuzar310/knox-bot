@@ -21,6 +21,8 @@ describe("member_info", () => {
   it("gives a member the public card only, never a case, a nickname outside the names block, or voice", async () => {
     const outcome = await callAs(world, world.members.vip, "member_info", { member: `<@${world.members.member.id}>` });
     expect(outcome.data).toMatchObject({ who: `<@${world.members.member.id}>`, level: 3, rep: 2, birthday: "9 April", topRoles: [{ id: world.roles.member.id, name: "Member" }] });
+    // dates show in each reader's own time zone
+    expect(outcome.data).toMatchObject({ joined: expect.stringMatching(/^<t:\d+:F>/), accountMade: expect.stringMatching(/^<t:\d+:F>/) });
     expect(outcome.data).not.toHaveProperty("staffOnly");
     expect(outcome.sensitive).toBe(false);
     expect(everything(outcome)).not.toMatch(/walnut|case|warn/i);
@@ -90,6 +92,16 @@ describe("list_members", () => {
     expect(ids(await list("joined_within_days", "1"))).toContain(fresh.id);
     world.home.setRoles(members.member.id, [roles.vip.id]);
     expect((await list("has_role", `<@&${roles.vip.id}>`)).total).toBe(2);
+  });
+
+  it("knows who joined, left or changed roles since the list was last asked for", async () => {
+    const { members, roles } = world;
+    expect((await list("has_role", "VIP")).total).toBe(1);
+    const fresh = world.home.addMember({ username: "justcame", joinedAt: Date.now() - 1000, roles: [roles.vip.id] });
+    expect(ids(await list("joined_within_days", "1"))).toEqual([fresh.id]);
+    expect(ids(await list("has_role", "VIP"))).toEqual([fresh.id, members.vip.id].sort());
+    world.home.removeMember(members.vip.id);
+    expect(ids(await list("has_role", "VIP"))).toEqual([fresh.id]);
   });
 
   it("only counts voice rooms the asker can see, and lists them as sources", async () => {

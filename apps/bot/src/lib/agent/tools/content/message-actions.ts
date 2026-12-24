@@ -168,7 +168,7 @@ export const messageAction: AgentTool<MessageActionInput, MessageActionPlan> = {
     const reverse = input.action in REVERSE ? REVERSE[input.action as keyof typeof REVERSE] : null;
     return {
       ok: true,
-      summary: `${DONE[input.action]} a message in <#${input.channelId}>: ${linkOf(ctx, input)}`,
+      summary: `${DONE[input.action]} a message in <#${input.channelId}>: ${linkOf(ctx, input)}${reverse ? "" : "; that can't be undone"}`,
       sensitive: false,
       sourceChannelIds: [input.channelId],
       ...(reverse

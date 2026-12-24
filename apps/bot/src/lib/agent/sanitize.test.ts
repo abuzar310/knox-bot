@@ -21,6 +21,12 @@ describe("cleanText", () => {
   it("normalises look-alike forms, keeps new lines and other scripts, and cuts", () => {
     expect(cleanText("\uFF22\uFF21\uFF2E")).toBe("BAN");
     expect(cleanText("one\r\ntwo\tthree")).toBe("one\ntwo three");
+  });
+
+  it("keeps powers and fractions apart from the number in front of them", () => {
+    expect(cleanText("12² + x³ = (a+b)¹⁰, 10⁻³")).toBe("12^2 + x^3 = (a+b)^10, 10^\u22123");
+    expect(cleanText("5½ cups, ½ cup")).toBe("5 1\u20442 cups, 1\u20442 cup");
+    expect(cleanText("ᴮᵒᵇ ¹")).toBe("Bob 1");
     expect(cleanText("नमस्ते مرحبا 👋")).toBe("नमस्ते مرحبا 👋");
     expect(cleanText("abcdef", 4)).toBe("abc…");
     expect(cut("ab😀cd", 4)).toBe("ab…");

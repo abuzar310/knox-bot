@@ -263,7 +263,7 @@ export async function runUndo(input: {
 /** "undone: …; skipped: …", for the presser and for Claude: ids only, never a member's name. A long list ends in "and N more", so what was skipped always follows */
 export function reportLines(report: UndoReport, room = 900): string[] {
   const lines: string[] = [];
-  if (report.undone.length) lines.push(`↩️ Undone: ${listed(report.undone.map((u) => u.line), "; ", room)}.`);
+  if (report.undone.length) lines.push(`↩️ Undone: ${listed(report.undone.map((u) => u.line.replace(/\.$/, "")), "; ", room)}.`);
   if (report.card) {
     const n = report.card.plan.steps.length;
     lines.push(`${n} undo step${n === 1 ? " needs" : "s need"} an OK on a card for <@${report.card.plan.requesterId}>: ${report.card.message.url}`);
@@ -297,8 +297,38 @@ export async function mayActFor(guild: Guild, client: KnoxClient, presserId: str
 
 // ───────────────────────────────────────────────────────────── the cards those actions came from
 
-/** "↩️ undone by <@x>" on the plan cards of these actions; the last one takes [Undo all] away */
+/** the Done block an immediate action is in, for an undo that doesn't come from its own button; after a restart that block stays as it was */
+const doneAt = new Map<number, Message>();
+const DONE_KEPT = 200;
+
+export function rememberDone(message: Message, actionIds: readonly number[]): void {
+  for (const id of actionIds) if (!doneAt.has(id)) doneAt.set(id, message);
+  for (const id of doneAt.keys()) if (doneAt.size > DONE_KEPT) doneAt.delete(id);
+}
+
+/** the same mark in the Done blocks of immediate actions, where this process knows them */
+async function markDoneBlocks(guild: Guild, store: AgentStore, actions: readonly ActionRow[], by: string): Promise<void> {
+  const blocks = new Map<string, { message: Message; turnId: string; steps: Set<number> }>();
+  for (const action of actions) {
+    const message = doneAt.get(action.id);
+    if (!message || !action.turnId || action.planId) continue;
+    doneAt.delete(action.id);
+    const block = blocks.get(message.id) ?? { message, turnId: action.turnId, steps: new Set<number>() };
+    blocks.set(message.id, block);
+    block.steps.add(action.step);
+  }
+  for (const { message, turnId, steps } of blocks.values()) {
+    const left = await actionsFor(store, guild.id, { kind: "t", id: turnId }).then(
+      (rows) => rows.some(canUndoNow),
+      () => true,
+    );
+    void editMessage(message, (now) => withUndone(now, { turnId }, steps, by, !left));
+  }
+}
+
+/** "↩️ undone by <@x>" on the cards and Done blocks of these actions; the last one takes the Undo button away */
 export async function markUndone(guild: Guild, store: AgentStore, actions: readonly ActionRow[], by: string): Promise<void> {
+  await markDoneBlocks(guild, store, actions, by);
   const byPlan = new Map<string, Set<number>>();
   for (const action of actions) if (action.planId) byPlan.set(action.planId, (byPlan.get(action.planId) ?? new Set()).add(action.step));
   for (const [id, steps] of byPlan) {
@@ -352,7 +382,10 @@ export async function pressUndo(interaction: ButtonInteraction<"cached">, client
   const turnId = open[0]!.turnId ?? "undo";
   const instruction = `undo ${open.length === 1 ? open[0]!.summary : `${open.length} steps`}`;
   const base = await contextBaseFor({ client, guild, channel, member: presser, turnId, instruction, replyVisibility: "private" });
-  const report = await runUndo({ actions: open, base, presserId: user.id, store, signal: new AbortController().signal, mode: "run", instruction });
+  // what ran and can't be taken back is named too: "Undo all" sounds as if it were
+  const leftOut = rows.filter((row) => row.status === "done" && (row.undo === null || hasExpired(row))).map((action) => ({ action, reason: action.undo === null ? "it can't be undone" : "its Undo has expired" }));
+  const report = await runUndo({ actions: open, base, presserId: user.id, store, signal: new AbortController().signal, mode: "run", instruction, leftOut });
+  if (scope.kind === "t") rememberDone(message, report.card?.plan.steps.flatMap((step) => step.undoOf ?? []) ?? []);
 
   const undone = report.undone.map((u) => u.action);
   if (undone.length) {
@@ -360,11 +393,15 @@ export async function pressUndo(interaction: ButtonInteraction<"cached">, client
     const steps = new Set(undone.map((a) => a.step));
     if (scope.kind === "p") void editMessage(message, (now) => withUndone(now, { planId: scope.id }, steps, user.id, !left));
     else if (undone[0]!.planId) void markUndone(guild, store, undone, user.id);
-    else void editMessage(message, (now) => withUndone(now, { turnId: undone[0]!.turnId ?? "" }, steps, user.id, !left, scope.kind === "a" ? undoButtonId("a", scope.id) : null));
+    else {
+      void editMessage(message, (now) => withUndone(now, { turnId: undone[0]!.turnId ?? "" }, steps, user.id, !left, scope.kind === "a" ? undoButtonId("a", scope.id) : null));
+      // pressed in a private reply: what the turn did for all to see is in the channel
+      void markDoneBlocks(guild, store, undone.filter((action) => doneAt.get(action.id)?.id !== message.id), user.id);
+    }
     await logUndo(guild, client, { presserId: user.id, turnId, report });
   }
 
-  const reasons = new Set(report.skipped.map((s) => s.reason));
+  const reasons = new Set(report.skipped.filter((s) => !leftOut.includes(s)).map((s) => s.reason));
   const refusedAll = !undone.length && !report.card && reasons.size === 1;
   await answer(refusedAll ? asSentence([...reasons][0]!) : reportLines(report).map(safeLine).join("\n"));
 }

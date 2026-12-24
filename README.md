@@ -116,6 +116,10 @@ Monitors hit `/healthz` and `/api/health` with keyword `"ok":true` (fast JSON, n
 
 ## Talk to ZARU
 
+Anyone can ask ZARU anything with `/ask`, `zaru, …` or an @mention, and go on by replying to its answer: it searches the web, looks at images and knows what the asker may see in the server. Staff have it run the server in plain words. Making things stricter and small changes run at once with an Undo button; bans, deletions, permissions and bulk changes wait on a card for the asker's tap. What it can do, its settings, limits and privacy: [`docs/ai-agent.md`](./docs/ai-agent.md).
+
+`AI_AGENT=off` brings back the planner and chat described below, which also run whenever ZARU doesn't use Claude.
+
 Staff can give ZARU instructions in plain words, in a message starting with `ZARU,` (or an @mention) or with `/zaru do:…`:
 
 ```
@@ -142,6 +146,8 @@ ZARU runs on Claude whenever `ANTHROPIC_API_KEY` is in the env file (it comes be
 | `plan` | turns "ZARU, …" instructions into actions | medium |
 | `scan` | reads a whole server on join and on `/setup scan` | medium |
 | `moderation` | AI moderation verdict on a message | low |
+| `agent` | staff work ([ZARU's AI](./docs/ai-agent.md)); follows the `plan` model unless it has its own | medium |
+| `answer` | answers to everyone; follows the `chat` model unless it has its own | medium |
 
 `CLAUDE_MODEL` changes the model for every job, `CLAUDE_<JOB>_MODEL` for one job, and `CLAUDE_<JOB>_EFFORT` how hard it thinks. Plans, scans and verdicts come back as JSON with structured outputs, the planner's long fixed prompt is cached (cache reads cost 5% of normal input), and a request Claude's safety classifiers decline is retried server-side on Anthropic's recommended model.
 

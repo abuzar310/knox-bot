@@ -4,7 +4,7 @@ All of this work is on the branch `claude/sleepy-hypatia-isr1bj`. It has not bee
 
 ## In one line
 
-ZARU went from a bot with a basic AI to a Claude-powered bot with about 170 bug fixes and a $5/day AI budget. Its next big upgrade, a new "AI brain" that can answer anything and act for staff, is fully researched and designed, and ready to build.
+ZARU went from a bot with a basic AI to a Claude-powered bot with about 170 bug fixes and a $5/day AI budget. Its next big upgrade, a new "AI brain" that can answer anything and act for staff, is built; it still needs a first run with the real Claude and in the real server.
 
 ## By the numbers
 
@@ -50,7 +50,7 @@ ZARU went from a bot with a basic AI to a Claude-powered bot with about 170 bug 
 - **Second research round:** what ZARU does today, everything Discord lets a bot control, the exact Claude API rules and the best AI-bot features, plus Agent Reach sweeps of GitHub, YouTube and Reddit/X.
 - **The new AI brain was designed:** one Claude tool-use loop.
   - **Anyone can ask anything.** ZARU uses web search, image understanding and server facts, and only shows each person what they are allowed to see.
-  - **The owner, admins and mods can have ZARU do almost any server job** in plain words, about 98 tools in all, but only within their own rank and Discord permissions.
+  - **The owner, admins and mods can have ZARU do almost any server job** in plain words, with 79 tools to start with, but only within their own rank and Discord permissions.
   - **Safety net:** actions that loosen protection, delete things or punish people wait for a one-tap confirm card; making the server stricter runs at once.
   - **Traceability:** there is an Undo button, a full audit log, and anti-nuke counts every action against the person who asked for it.
   - **Rollback:** `AI_AGENT=off` brings back today's behaviour in one line.
@@ -69,7 +69,7 @@ ZARU went from a bot with a basic AI to a Claude-powered bot with about 170 bug 
 
 ## What comes next
 
-1. **Build the AI brain.** Follow `docs/ai-brain/README.md`: 8 packages, each reviewed, then integration and a security review.
+1. **Check the AI brain against the real Claude.** It is built (`docs/ai-agent.md` says how to use it): `pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --yes` asks it the practice questions, for a few dollars.
 2. **Deploy it to the PC** and try it: `@ZARU` questions from members, and plain-language jobs from staff.
 3. **Owner to-dos:**
    - Make a new Claude API key in the Anthropic Console and delete the old one, because the old one was pasted in chats.

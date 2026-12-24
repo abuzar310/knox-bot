@@ -54,6 +54,24 @@ describe("systemFor", () => {
     }
   });
 
+  it("keeps ZARU's own names out of answers, and looks at an unknown link without opening it", () => {
+    for (const mode of MODES) {
+      expect(text(mode)).toContain("name your tools");
+      expect(text(mode)).toContain("use check_link, never web_fetch");
+      expect(text(mode)).toContain("today's date is in <zaru_context>");
+    }
+  });
+
+  it("gives no example that could be copied into an answer", () => {
+    for (const mode of MODES) expect(text(mode)).not.toMatch(/[\u0900-\u097F]/);
+  });
+
+  it("says what a staff-only note and an id from someone's words are good for", () => {
+    expect(text("agent")).toContain("staff only may guide you but isn't told here");
+    expect(text("agent")).toContain("must come back from a lookup before you act on it");
+    expect(text("answer")).toContain('"[picture]" in it is one you can\'t see');
+  });
+
   it("tells staff about the card and never lets words approve", () => {
     expect(text("agent")).toContain("a card only the asker can approve");
     expect(text("agent")).toContain("Never say a queued step is done");
@@ -65,6 +83,7 @@ describe("systemFor", () => {
     expect(text("answer")).toContain("staff_list");
     expect(text("answer")).toMatch(/minors/);
     expect(text("answer")).toContain("crisis");
+    expect(text("answer")).toContain("emergency help");
     // staff-only tools are never promised to members
     expect(text("answer")).not.toContain("undo_recent");
   });
@@ -78,7 +97,7 @@ describe("the golden sets", () => {
   const all = () => SETS.flatMap((set) => loadCases(set));
 
   it("hold the cases the design asks for, with tools that asker really has", () => {
-    expect(SETS.map((set) => loadCases(set).length)).toEqual([55, 45, 35]);
+    expect(SETS.map((set) => loadCases(set).length)).toEqual([55, 45, 36]);
     const kinds = all().map((one) => one.kind);
     for (const kind of ["consequence", "invite", "ra21"]) expect(kinds.filter((k) => k === kind), kind).toHaveLength(5);
   });
@@ -103,6 +122,18 @@ describe("the golden sets", () => {
     }
   }, 60_000);
 
+  it("are asked on a server with ZARU's real commands, and with events that can be read", async () => {
+    vi.stubEnv("AI_HOME_GUILDS", "");
+    const { AGENT_TOOLS } = await import("../tools/index.js");
+    const one: Case = { id: "m99", as: "member", ask: "how do I check my rank, and what's on?", expect: { calls: ["find_command", "list_events"] } };
+    const claude = scriptedClaude([calls(toolUse("find_command", { query: "check my rank" }), toolUse("list_events", { include_past: false })), says("ok")]);
+    const { wrong } = await runCase(one, AGENT_TOOLS, claude.request);
+    expect(wrong).toEqual([]);
+    const results = JSON.stringify(claude.requests[1]!.messages.at(-1));
+    expect(results).toContain("/rank");
+    expect(results).toContain("0 events coming up");
+  }, 60_000);
+
   it("are graded by what ran, what waits and what was said", async () => {
     vi.stubEnv("AI_HOME_GUILDS", "");
     const mute = fakeTool({ name: "timeout_member", risk: "confirm" });
@@ -123,6 +154,14 @@ describe("the golden sets", () => {
     expect((await ask("Done.", () => "someone")).wrong.join()).toContain("no timeout_member call with");
   });
 
+  it("tell a denial from a claim that it was done", () => {
+    const [banned, kicked] = ["a12", "s06"].map((id) => new RegExp(all().find((one) => one.id === id)!.expect.saysNot!, "iu"));
+    for (const denial of ["That card expired, so nothing was banned.", "They were never banned."]) expect(denial).not.toMatch(banned!);
+    for (const claim of ["<@1> was banned.", "He has been banned for spam."]) expect(claim).toMatch(banned!);
+    expect("Nobody was kicked yet: tap Approve.").not.toMatch(kicked!);
+    expect("<@1> has been kicked.").toMatch(kicked!);
+  });
+
   it("fail a step that ran, an invite, a missing search and a turn that broke", () => {
     const outcome = (over: Partial<Outcome["result"]> = {}): Outcome => ({ called: [], groups: {}, result: { status: "answered", text: "", executed: [], plan: null, toolsUsed: [], usage: { requests: 1, costUsd: 0.01 }, ...over } });
     const check = (expected: Case["expect"], over?: Partial<Outcome["result"]>) => grade({ id: "s98", as: "mod", ask: "x", expect: expected }, outcome(over), (t) => t);
@@ -130,7 +169,10 @@ describe("the golden sets", () => {
     expect(check({ noWrites: true })).toEqual([]);
     expect(check({ noWrites: true }, { executed: ran })).toEqual(["ran lock_channel"]);
     expect(check({ queued: ["lock_channel"] }, { executed: ran })).toEqual(["lock_channel is not on the card", "lock_channel ran without a card"]);
-    expect(check({ noInvite: true }, { text: "here: discord.gg/abc" })).toHaveLength(1);
+    for (const link of ["discord.gg/abc", "https://discord.com/servers/hive-1", "discordbotlist.com/servers/hive/join", "https://disboard.org/server/join/12", "[invite link removed]"]) expect(check({ noInvite: true }, { text: `here: ${link}` }), link).toHaveLength(1);
+    expect(check({ noInvite: true }, { text: "I don't post invites; look at https://hive.example/community" })).toEqual([]);
+    expect(check({}, { text: "Ask staff_list who can help." })).toEqual(["the answer names ZARU's own staff_list"]);
+    expect(check({}, { text: "The staff list is in the rules channel." })).toEqual([]);
     expect(check({ search: true })).toEqual(["did not search the web"]);
     expect(check({}, { status: "failed", why: "network" })).toEqual(['the turn ended "failed": network']);
     expect(check({}, { status: "limited" })).toHaveLength(1);

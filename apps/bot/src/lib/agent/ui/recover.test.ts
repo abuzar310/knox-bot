@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRegistry } from "../registry.js";
 import { clearAgentRuntimeForTests, setAgentRuntime } from "../runtime.js";
 import { createWorld, type World } from "../testing/fakes.js";
-import type { PlanRecord } from "../types.js";
-import { approvalCard, rowsOf } from "./cards.js";
-import { recoverAfterRestart } from "./recover.js";
+import type { NewActionRow, PlanRecord } from "../types.js";
+import { approvalCard, rowsOf, stopButton } from "./cards.js";
+import { interruptedCard, recoverAfterRestart } from "./recover.js";
 import { resetSchedulerForTests } from "./scheduler.js";
 
 let w: World;
@@ -23,8 +23,8 @@ afterEach(() => {
   clearAgentRuntimeForTests();
 });
 
-/** a plan of three steps that Approve had started */
-async function running(): Promise<PlanRecord> {
+/** a plan of three steps that Approve had started; `count`: how many each one touches */
+async function running(count?: number): Promise<PlanRecord> {
   const plan = await w.store.plans.create({
     id: "k3f9a2m1qz",
     guildId: w.guild.id,
@@ -32,7 +32,7 @@ async function running(): Promise<PlanRecord> {
     requesterId: w.members.mod.id,
     turnId: "turn1",
     instruction: "x",
-    steps: [1, 2, 3].map((step) => ({ step, tool: "t", rawInput: {}, prepared: { input: {}, summary: `poke ${step}`, risk: "confirm" as const, targets: [] }, why: "risk" as const })),
+    steps: [1, 2, 3].map((step) => ({ step, tool: "t", rawInput: {}, prepared: { input: {}, summary: `poke ${step}`, risk: "confirm" as const, targets: [], ...(count ? { count } : {}) }, why: "risk" as const })),
     tainted: false,
     taintSources: [],
     askedAt: 0,
@@ -69,6 +69,16 @@ describe("after a restart", () => {
     // what was done can still be undone
     expect(card().components[0].components.map((c: any) => c.custom_id)).toEqual([`knox:ai:undo:p:${plan.id}`]);
     expect(await w.store.plans.get(w.guild.id, plan.id)).toMatchObject({ status: "failed" });
+  });
+
+  it("says how far a mass step had got", async () => {
+    await running(30);
+    const id = await ledger(1, "running");
+    await w.store.actions.progress(id, w.guild.id, Array.from({ length: 17 }, (_, i) => `member${i}`));
+    await recoverAfterRestart(w.client, later());
+    expect(card().embeds[0].description).toContain("1. ❔ poke 1: at least 17 of 30 done before the restart\n2. ⏭ poke 2");
+    const uncounted = await w.store.plans.create({ ...(await w.store.plans.get(w.guild.id, "k3f9a2m1qz"))!, id: "uncounted", steps: [{ step: 1, tool: "t", rawInput: {}, prepared: { input: {}, summary: "poke 1", risk: "confirm", targets: [] }, why: "risk" }], ttlMinutes: 10 });
+    expect(interruptedCard(uncounted, [(await w.store.actions.get(w.guild.id, id))!]).results[0]!.line).toBe("❔ poke 1: at least 17 done before the restart");
   });
 
   it("names the next step when it broke off between two, and the first when none began", async () => {
@@ -133,5 +143,57 @@ describe("after a restart", () => {
     expect(await recoverAfterRestart(w.client, later(), [])).toEqual({ plans: 1, actions: 0, undos: 0 });
     clearAgentRuntimeForTests();
     expect(await recoverAfterRestart(w.client, later())).toEqual({ plans: 0, actions: 0, undos: 0 });
+  });
+});
+
+describe("answers a restart cut off", () => {
+  const LINE = "A restart interrupted this. Ask again.";
+  const button = (customId: string) => ({ type: 1, components: [{ type: 2, style: 2, label: "Press", custom_id: customId }] });
+  const action = (over: Partial<NewActionRow> = {}): NewActionRow => ({ guildId: w.guild.id, channelId: w.channels.general.id, turnId: "t1", planId: null, step: 1, tool: "lock_channel", requesterId: w.members.mod.id, approverId: null, input: {}, summary: "Lock #general", risk: "notice", status: "running", error: null, resultSummary: null, undo: null, auditReason: "ZARU AI", targetIds: [], createdIds: [], ...over });
+
+  /** what ZARU had posted for turn t1 when the process ended */
+  const posted = async (content: string, over: { mode?: "agent" | "answer"; components?: unknown[]; embeds?: unknown[] } = {}): Promise<string> => {
+    const { mode = "agent", components = [rowsOf([stopButton("t", "t1")])[0]!.toJSON()], embeds = [] } = over;
+    const id = w.home.addMessage(w.channels.general.id, { authorId: w.discord.botId, content, components, embeds } as never);
+    await w.store.turns.start({ id: "t1", guildId: w.guild.id, channelId: w.channels.general.id, userId: w.members.mod.id, mode, entry: "zaru_word", parentTurnId: null, question: "lock this" });
+    await w.store.turns.linkMessages("t1", w.guild.id, w.channels.general.id, [id]);
+    return id;
+  };
+  const recovered = async (messageId: string) => {
+    w.rest.clear();
+    await recoverAfterRestart(w.client, later());
+    return w.rest.calls.filter((c) => c.method === "PATCH" && c.route.endsWith(`/messages/${messageId}`)).map((c) => c.body);
+  };
+
+  it("say so, with the steps that ran and their Undo", async () => {
+    const id = await posted("-# Looking things up…");
+    const undo = { tool: "lock_channel", data: {}, summary: "Unlock #general", fidelity: "full" as const };
+    const did = await w.store.actions.record(action({ undo }));
+    await w.store.actions.finish(did, w.guild.id, { status: "done", error: null, resultSummary: "ok", undo, createdIds: [], snapshot: null });
+    await w.store.actions.record(action({ step: 2, tool: "slowmode", summary: "Slow #general down" }));
+    // what a card did is on the card
+    await w.store.actions.record(action({ step: 3, planId: "p1", summary: "Ban @x" }));
+
+    const [body, ...more] = await recovered(id);
+    expect(more).toEqual([]);
+    expect(body.content).toBe(LINE);
+    const { description } = body.embeds[0];
+    expect(description).toContain("1. ✅ Lock #general");
+    expect(description).toMatch(/2\. ❔ Slow #general down.*may or may not/);
+    expect(description).not.toContain("Ban @x");
+    expect(body.components[0].components.map((c: any) => c.custom_id)).toEqual(["knox:ai:undo:t:t1"]);
+  });
+
+  it("keep the part that was written", async () => {
+    const [body] = await recovered(await posted("Black holes are places where\n-# …", { mode: "answer", components: [] }));
+    expect(body).toMatchObject({ content: `Black holes are places where\n-# ${LINE}`, embeds: [], components: [] });
+  });
+
+  it("leave a message alone that had become a card", async () => {
+    expect(await recovered(await posted("", { components: [button("knox:ai:ok:p1")], embeds: [{ type: "rich", title: "Approve?" }] }))).toEqual([]);
+  });
+
+  it("leave a message alone that had become an answer with steps", async () => {
+    expect(await recovered(await posted("Set.", { mode: "answer", components: [], embeds: [{ type: "rich", title: "Done" }] }))).toEqual([]);
   });
 });

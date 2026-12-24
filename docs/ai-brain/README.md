@@ -1,6 +1,6 @@
 # ZARU's new AI brain: handoff
 
-This folder lets any Claude Code session pick up the work on ZARU's new AI brain where it stopped.
+This folder holds the design of ZARU's AI brain and how it was built, so any Claude Code session can go on from here.
 
 ## The goal
 
@@ -21,11 +21,9 @@ Risky actions go on a one-tap confirm card first. Every action is logged, and ge
 
 ## State on 2026-12-24
 
-- **Branch:** `claude/sleepy-hypatia-isr1bj`. It holds the Claude client (`apps/bot/src/lib/claude.ts`), about 170 bug fixes and the deploy fixes. It is not merged into `main`; that needs the owner's OK.
-- **The brain is not built yet. The `core` package is about two thirds done** and saved on the branch: 17 files in `apps/bot/src/lib/agent/`, plus the optional `guessFromNames` parameter in `apps/bot/src/permissions/resolve.ts`. They type-check with zero errors, and nothing in the bot imports them yet, so the bot runs exactly as before.
-  - **Written:** `types`, `errors`, `flags`, `sanitize`, `perm-words`, `runtime`, `policy`, `audit`, `registry`, `gate`, `resolve`, `access-diff`, `assets`, `undo-kit`, `batch`, `rest-guard`, `velocity`.
-  - **Still to do in `core`:** `step.ts`; the edits to `apps/bot/src/lib/assistant/execute.ts` (`runLegacyAction`) and `apps/bot/src/lib/anti-nuke.ts` (agent-tag attribution); the testing helpers (`testing/fakes.ts`, `testing/memory-store.ts`, `testing/store-contract.ts`); and every `core` test.
-  - **Then the other 7 packages.** Run `build-workflow.js` with the fold-in step skipped, because `design.md` already includes it. Tell the `core` builder to finish the existing files rather than start over.
+- **Branch:** `claude/sleepy-hypatia-isr1bj`. It holds the Claude client (`apps/bot/src/lib/claude.ts`), about 170 bug fixes, the deploy fixes and the brain. It is not merged into `main`; that needs the owner's OK.
+- **The brain is built and integrated:** all 8 packages, in `apps/bot/src/lib/agent/`, with 79 tools, `/ask`, approval cards and Undo. How to use it, its settings and the way back are in [`docs/ai-agent.md`](../ai-agent.md).
+- **Not done yet:** a run of the practice questions against the real Claude (`pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --yes`; it costs a few dollars), and a first try in a real server.
 - **The bot runs on the owner's Windows PC (Node 24):**
   - Checkout: `D:\zaru verce\knox-bot\knox-bot`.
   - Settings: `D:\zaru verce\project-envs\knox-bot.env`. It holds `ANTHROPIC_API_KEY`, `AI_DAILY_BUDGET_USD=5`, and the owner's models: `CLAUDE_PLAN_MODEL` / `CLAUDE_SCAN_MODEL` = `claude-sonnet-5-5`, `CLAUDE_CHAT_MODEL` / `CLAUDE_MODERATION_MODEL` = `claude-haiku-5-5`.
@@ -35,11 +33,10 @@ Risky actions go on a one-tap confirm card first. Every action is logged, and ge
 
 ## How a new session should continue
 
-1. Read this file and §0, §6 and §7 of `design.md`.
-2. Run the build with the Workflow tool (ultracode), passing the packages from `plan.json`:
-   `Workflow({ scriptPath: "docs/ai-brain/build-workflow.js", args: { skip_fold_in: true, packages: <the "packages" array from plan.json> } })`
-3. When it finishes, check everything: build packages/shared, packages/config and packages/db; run `pnpm --filter @knox/bot lint`, `pnpm --filter @knox/web exec tsc --noEmit -p tsconfig.json`, and the bot, shared, config and web tests. Commit one package at a time and push to `claude/sleepy-hypatia-isr1bj`.
-4. Deploy on the PC: `git pull`, `pnpm install --frozen-lockfile`, the build command above, then restart the bot. The new database tables are created automatically when the bot starts. `AI_AGENT=off` in the settings file brings back today's behaviour in one line.
+1. Read this file, `docs/ai-agent.md`, and §0, §5 and §7 of `design.md`. Wave 2 is listed in §2.10 and §5.
+2. After a change, build packages/shared, packages/config and packages/db; run `pnpm --filter @knox/bot lint`, `pnpm --filter @knox/web exec tsc --noEmit -p tsconfig.json`, and the bot, shared, config and web tests. Set `TEST_DATABASE_URL` to a Postgres, or the tests of the database code are skipped.
+3. Commit in small steps and push to `claude/sleepy-hypatia-isr1bj`.
+4. Deploy on the PC: `git pull`, `pnpm install --frozen-lockfile`, the build command above, then restart the bot. The new database tables are created automatically when the bot starts. `AI_AGENT=off` in the settings file brings back the planner and chat from before in one line.
 
 ## Rules to keep
 

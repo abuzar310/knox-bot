@@ -7,6 +7,7 @@ import {
 import type { GuildSettings } from "@knox/config";
 import { formatDuration } from "./duration.js";
 import { postLog, streamChannelId, type LogStream } from "../../../lib/log-target.js";
+import { keptRoleAbove } from "../../../lib/role-guard.js";
 import { logger } from "../../../logger.js";
 
 /**
@@ -109,6 +110,9 @@ export function canModerate(
     moderator.roles.highest.position <= target.roles.highest.position
   ) {
     return "You can't moderate someone with an equal or higher role.";
+  }
+  if (moderator.id !== moderator.guild.ownerId && keptRoleAbove(target, moderator.roles.highest)) {
+    return "They are quarantined, and the roles they get back are equal to or higher than yours.";
   }
   const me = moderator.guild.members.me;
   if (me && me.roles.highest.position <= target.roles.highest.position) {

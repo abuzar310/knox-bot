@@ -7,15 +7,17 @@ import { formatDuration, parseDuration } from "../../../../modules/moderation/li
 import { auditReason } from "../../audit.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, commandFamily, requireChannelPerms } from "../../gate.js";
+import { permissionKeysOf } from "../../perm-words.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { channelKind, pendingTarget, resolveChannel, targetOf } from "../../resolve.js";
 import { label, quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, snapshotOverwrites, type FieldUndoData, type OverwriteSnapshot } from "../../undo-kit.js";
 import type { AgentTool, CreatedKind, StepEffect, TargetRef, ToolContext } from "../../types.js";
+import { permissionList } from "./access.js";
 import { createdChannelUndo, prepareCreatedChannelUndo, undoCreatedChannel } from "./created.js";
 import { channelSnapshot, settingsKeysFor } from "./snapshots.js";
-import { CHANNEL_REF, MODES, ROLE_REF, areaStillHere, channelStillHere, charge, editedEntry, legacy, plural, refuseLogChannel, requireAdmin, roleOrPending, undoData, undoneRow, writeEntries } from "./shared.js";
+import { CHANNEL_REF, MODES, ROLE_REF, areaStillHere, channelStillHere, charge, editedEntry, legacy, plural, refuseLogChannel, refuseOpenTicket, requireAdmin, roleOrPending, undoData, undoneRow, writeEntries } from "./shared.js";
 
 const NAME_MAX = 100;
 const CHANNELS_MAX = 500;
@@ -165,7 +167,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
     if (topic && kind !== "text") await writeSetting(channel, "topic", topic, auditReason(ctx.auditReason)).catch(note("I couldn't set the topic"));
     return {
       ok: true,
-      summary: `created <#${channel.id}>${role ? `, only for <@&${role}>` : ""}${notes.length ? `; ${notes.join("; ")}` : ""}`,
+      summary: `created <#${channel.id}>${role ? `, only for <@&${role}>` : ""}${notes.length ? `; ${notes.join("; ")}` : ""}${role && !channel.permissionsFor(ctx.member).has("ViewChannel") ? "; the asker can't see it themselves (Undo removes it)" : ""}`,
       data: { channel: channel.id, kind },
       created: [{ kind: made, name, id: channel.id }],
       cardLine: line,
@@ -186,9 +188,12 @@ const MOD_SETTINGS: readonly Setting[] = ["topic", "slowmode_seconds"];
 const TEXT_SETTINGS: readonly Setting[] = ["name", "topic"];
 const VOICE_SETTINGS: readonly Setting[] = ["user_limit", "bitrate_kbps", "voice_region"];
 
+const KEEPS_OWN = "It keeps its own permissions, so more people can see it than its new category; ask me to sync it";
+
 const editInput = z.object({ channel: z.string(), setting: lowerEnum(SETTINGS), value: z.string() }).strict();
 type Scalar = string | number | boolean | null;
-type Edit = { channel: string; setting: Setting; value: Scalar; before: Scalar };
+/** `apart`: moved into a category that fewer people see than the channel, which keeps its own permissions */
+type Edit = { channel: string; setting: Setting; value: Scalar; before: Scalar; apart: boolean };
 
 /** the setting as it is now, in the form this tool stores; undefined when this channel doesn't have it */
 function readSetting(channel: GuildBasedChannel, setting: Setting): Scalar | undefined {
@@ -213,6 +218,12 @@ function readSetting(channel: GuildBasedChannel, setting: Setting): Scalar | und
       return channel.isThread() || channel.type === ChannelType.GuildCategory ? undefined : (channel.parentId ?? "none");
   }
 }
+
+/** Discord sorts categories, voice rooms and the rest apart, each within its category */
+const sortedWith = (channel: GuildBasedChannel): string => (channel.type === ChannelType.GuildCategory ? "category" : `${channel.isVoiceBased() ? "voice" : "text"} ${channel.parentId}`);
+const placesOf = (channel: GuildBasedChannel): number => channel.guild.channels.cache.filter((c) => !c.isThread() && sortedWith(c) === sortedWith(channel)).size;
+const TOP_OR_BOTTOM = /^(top|bottom)$/i;
+const NO_CATEGORY = /^(none)?$/i;
 
 const YES = /^(true|yes|on|1)$/i;
 const NO = /^(false|no|off|0)$/i;
@@ -252,11 +263,13 @@ async function parseSetting(ctx: ToolContext, channel: GuildBasedChannel, settin
       if (!/^[a-z-]{2,30}$/.test(region)) throw new ToolRefusal("invalid", 'Give a voice region like "rotterdam" or "us-east", or "auto".');
       return region;
     }
-    case "position":
-      if (/^(top|bottom)$/i.test(value)) return value.toLowerCase();
-      return wholeNumber(value, "position (1 is the top; or say top or bottom)", 1, CHANNELS_MAX) - 1;
+    case "position": {
+      const places = placesOf(channel);
+      if (TOP_OR_BOTTOM.test(value)) return /^top$/i.test(value) ? 0 : places - 1;
+      return wholeNumber(value, "position (1 is the top; or say top or bottom)", 1, places) - 1;
+    }
     case "category": {
-      if (!value || /^none$/i.test(value)) return "none";
+      if (NO_CATEGORY.test(value)) return "none";
       return (await resolveChannel(ctx, value, { kinds: ["category"], exact: true })).id;
     }
   }
@@ -319,7 +332,7 @@ function executorFor(channel: GuildBasedChannel, setting: Setting, value: Scalar
     case "voice_region":
       return { type: "set_voice_region", args: { channel: id, name: String(value) } };
     case "position":
-      return { type: "set_channel_position", args: { channel: id, ...(typeof value === "string" ? { name: value } : { amount: Number(value) }) } };
+      return { type: "set_channel_position", args: { channel: id, amount: Number(value) } };
     case "category":
       return value === "none" ? null : { type: "move_channel", args: { channel: id, category: String(value) } };
   }
@@ -402,34 +415,53 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     await requireSetting(ctx, channel, setting);
     const before = readSetting(channel, setting);
     if (before === undefined) throw new ToolRefusal("invalid", `<#${channel.id}> is a ${channelKind(channel)} channel; it has no ${WORDS[setting]}${VOICE_SETTINGS.includes(setting) ? " (only voice channels do)" : ""}.`);
+    const into = setting === "category" && !NO_CATEGORY.test(input.value.trim()) ? await categoryOrPending(ctx, input.value) : null;
+    if (into && "pending" in into) {
+      // prepared again, with every check, once the card has made it
+      return {
+        input: { channel: channel.id, setting, value: null, before, apart: false },
+        summary: `move <#${channel.id}> into the new category ${quoted(into.pending)}`,
+        risk: "low",
+        targets: [targetOf(channel), pendingTarget("category", into.pending)],
+        effect: settingEffect(setting, before, null),
+      };
+    }
     const value = await parseSetting(ctx, channel, setting, input.value);
     if (value === before) throw new ToolRefusal("invalid", `Nothing to change: the ${WORDS[setting]} of <#${channel.id}> is already that.`);
     const targets = [targetOf(channel)];
+    let apart = false;
     if (setting === "category" && value !== "none") {
       await requireCategory(ctx, String(value));
-      targets.push(targetOf(ctx.guild.channels.cache.get(String(value))!));
+      const category = ctx.guild.channels.cache.get(String(value))!;
+      targets.push(targetOf(category));
+      apart = !channel.isThread() && !category.isThread() && seenByMore(channel, category);
     }
     return {
-      input: { channel: channel.id, setting, value, before },
-      summary: describe(channel.id, setting, value),
+      input: { channel: channel.id, setting, value, before, apart },
+      // "the bottom" as they said it, not the number it comes down to
+      summary: describe(channel.id, setting, setting === "position" && TOP_OR_BOTTOM.test(input.value.trim()) ? input.value.trim().toLowerCase() : value),
       risk: "low",
       targets,
+      ...(apart ? { warnings: [`ℹ️ ${KEEPS_OWN}.`] } : {}),
       effect: settingEffect(setting, before, value),
     };
   },
   async execute({ input, targets, summary }, ctx) {
-    const { setting, value, before } = input;
+    const { setting, value, before, apart } = input;
     const channel = channelStillHere(ctx, input.channel);
     const action = executorFor(channel, setting, value);
     const line = action ? (await legacy(ctx, action)).line : undefined;
     if (!action) await writeSetting(channel, setting, value, auditReason(ctx.auditReason));
     // read back: Discord settles where a channel ends up and how its name is written
     const after = readSetting(ctx.guild.channels.cache.get(channel.id) ?? channel, setting) ?? value;
+    // people count places from 1, and today's executor's line from 0
+    const place = setting === "position";
+    const shown = place ? { before: Number(before) + 1, after: Number(after) + 1 } : { before, after };
     return {
       ok: true,
-      summary: `done: ${summary}`,
-      data: { channel: channel.id, setting, ...(TEXT_SETTINGS.includes(setting) ? {} : { before, after }) },
-      ...(line ? { cardLine: line } : {}),
+      summary: `done: ${summary}${apart ? `. ${KEEPS_OWN}` : ""}`,
+      data: { channel: channel.id, setting, ...(TEXT_SETTINGS.includes(setting) ? {} : shown) },
+      ...(line && !place ? { cardLine: line } : {}),
       undo: fieldUndo("edit_channel", targets[0]!, { [setting]: before }, { [setting]: after }, `put the ${WORDS[setting]} of <#${channel.id}> back`),
     };
   },
@@ -491,6 +523,7 @@ const deleteChannel: AgentTool<z.infer<typeof oneChannel>, { channel: string }> 
     if (channel.isThread()) throw new ToolRefusal("unsupported", "I delete channels and empty categories, not threads.");
     if (channel.id === ctx.channel.id || channel.id === ctx.channel.parentId) throw new ToolRefusal("protected", "I won't delete the channel this conversation is in.");
     refuseLogChannel(ctx, channel);
+    await refuseOpenTicket(ctx, channel);
     if ("children" in channel && channel.children.cache.size) throw new ToolRefusal("invalid", `<#${channel.id}> still has ${plural(channel.children.cache.size, "channel")} in it; move or delete them first.`);
     if (channel.id === ctx.guild.rulesChannelId || channel.id === ctx.guild.publicUpdatesChannelId) throw new ToolRefusal("unsupported", `Discord needs <#${channel.id}> while Community is on, so it can't be deleted.`);
     await requireChannelPerms(ctx, channel, ["ManageChannels"]);
@@ -517,6 +550,14 @@ const deleteChannel: AgentTool<z.infer<typeof oneChannel>, { channel: string }> 
 
 const cloneInput = z.object({ channel: z.string(), name: z.string() }).strict();
 
+/** a new channel may only allow or deny what ZARU's role has on the server, and Manage Permissions only for an administrator: Discord refuses the whole copy otherwise */
+function requireMayCopy(ctx: ToolContext, channel: NonThreadGuildBasedChannel): void {
+  if (ctx.me.permissions.has("Administrator")) return;
+  const set = channel.permissionOverwrites.cache.reduce((bits, ow) => bits | ow.allow.bitfield | ow.deny.bitfield, 0n);
+  const missing = permissionKeysOf(set).filter((key) => key === "ManageRoles" || !ctx.me.permissions.has(key));
+  if (missing.length) throw new ToolRefusal("bot_permission", `Discord doesn't let ZARU copy <#${channel.id}>: its permissions set ${permissionList(missing)}, and ${missing.includes("ManageRoles") ? "that takes Administrator" : "ZARU's role needs that on the server first"}.`);
+}
+
 const cloneChannel: AgentTool<z.infer<typeof cloneInput>, { channel: string; name: string }> = {
   name: "clone_channel",
   group: "channels",
@@ -535,6 +576,7 @@ const cloneChannel: AgentTool<z.infer<typeof cloneInput>, { channel: string; nam
     if (channel.isThread()) throw new ToolRefusal("unsupported", "Threads can't be copied.");
     await requireChannelPerms(ctx, channel, ["ManageChannels"]);
     if (channel.parentId) await requireCategory(ctx, channel.parentId);
+    requireMayCopy(ctx, channel);
     requireRoom(ctx);
     const name = input.name.trim() ? channelName(ctx, input.name) : channel.name;
     return {

@@ -7,11 +7,12 @@ import {
 import type { KnoxClient } from "../client.js";
 import { executeChatCommand } from "../interactions/command-dispatch.js";
 import { logger } from "../logger.js";
+import { agentReady } from "./agent/entry.js";
 import { aliasRewrite } from "./command-aliases.js";
 import { parseMusicAsk } from "./music-words.js";
 import { runMusicAsk } from "./music-request.js";
 import { mayCommand } from "./assistant/run.js";
-import { handlePrefixZaruChat, prefixGamesHint } from "./prefix-zaru.js";
+import { handlePrefixZaruChat, prefixGamesHint, sentenceForAi } from "./prefix-zaru.js";
 import { extractInstruction } from "../modules/admin/events/assistant.js";
 import {
   DEFAULT_PREFIX,
@@ -404,6 +405,8 @@ async function runCatchUp(client: KnoxClient) {
       const ordered = [...recent.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
       for (const message of ordered) {
         if (message.author.bot || message.webhookId || message.createdTimestamp < cutoff) continue;
+        // Discord wrote it (a new thread's title, say) and nobody asks for anything: as routeZaruSentence does live
+        if (message.system && agentReady()) continue;
         // only what the gateway never delivered: anything else is a live handler's (possibly still being planned)
         if (taken.has(message.id)) continue;
         const prefix = cached.settings.features.commandPrefix || DEFAULT_PREFIX;
@@ -424,7 +427,12 @@ async function runCatchUp(client: KnoxClient) {
         // taken now, so neither a later catch-up nor a late live delivery runs it again while this one works on it
         take(message.id, "replay");
         if (message.guild && !message.member) await message.guild.members.fetch(message.author.id).catch(() => undefined);
-        if (asCommand) {
+        // "zaru lock this channel, they are fighting" is a sentence, live and late; null while the AI is off
+        const sentence = asCommand ? await sentenceForAi(message, client).catch(() => null) : null;
+        if (sentence) {
+          logger.info({ channelId: channel.id }, "answering zaru missed while the gateway was down");
+          await handlePrefixZaruChat(message, client, sentence.text);
+        } else if (asCommand) {
           logger.info({ channelId: channel.id }, "answering a command missed while the gateway was down");
           await handlePrefixMessage(message, client, true);
         } else {

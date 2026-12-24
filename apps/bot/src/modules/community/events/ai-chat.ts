@@ -8,6 +8,7 @@ import { conversationalReply } from "../../../lib/assistant/chat.js";
 import { extractInstruction } from "../../admin/events/assistant.js";
 import { prefixRouterTakes } from "../../../lib/prefix-message.js";
 import { DEFAULT_PREFIX } from "../../../lib/prefix.js";
+import { agentReady, startAgentTurn } from "../../../lib/agent/entry.js";
 import { logger } from "../../../logger.js";
 
 const cooldown = new Map<string, number>();
@@ -38,6 +39,7 @@ export const aiChatEvent: KnoxBoundEvent = {
     // "zaru, …" belongs to the assistant only while the Admin module is on; otherwise nobody would answer it
     if (cached.settings.moduleFlags.admin && extractInstruction(message.content, client.user?.id)) return;
     if (!aiProvider()) return; // no key: stay quiet rather than nag every message
+    if (agentReady() && (await startAgentTurn({ client, source: { kind: "message", message }, text: message.content, entry: "ai_channel", private: false })) === "handled") return;
 
     if (onCooldown(`${message.channelId}:${message.author.id}`)) return;
 

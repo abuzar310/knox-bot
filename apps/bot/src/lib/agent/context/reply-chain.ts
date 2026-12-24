@@ -5,8 +5,8 @@
 import { MessageReferenceType, MessageType, type Attachment, type GuildTextBasedChannel, type Message } from "discord.js";
 import { logger } from "../../../logger.js";
 import { aiReadSlot } from "../batch.js";
-import { isZaruCard } from "../resolve.js";
 import type { AgentStore } from "../types.js";
+import { soon } from "./soon.js";
 
 export const MAX_HOPS = 6;
 const HOP_MAX = 1_500;
@@ -56,13 +56,20 @@ async function read(channel: GuildTextBasedChannel, id: string): Promise<Message
   }
 }
 
-/** what a reader sees in the message: its text, what its embeds and forwarded messages say, and what is attached */
+/** the Approve and Cancel buttons of a card, whose text asks for a tap; Undo, Stop and Show me sit under ordinary answers */
+const CARD_BUTTON = /^knox:(?:agent:|ai:(?:ok|no):)/;
+
+const isCard = (message: Message): boolean =>
+  message.components.some((row) => "components" in row && row.components.some((c) => "customId" in c && typeof c.customId === "string" && CARD_BUTTON.test(c.customId)));
+
+/** what a reader sees in the message: its text, what its embeds, poll and forwarded messages say, and what is attached */
 function visibleText(message: Message, max: number): string {
   const parts = [message.content.trim()];
   for (const embed of message.embeds.slice(0, 5)) {
     const said = [embed.author?.name, embed.title, embed.description, ...embed.fields.slice(0, 10).map((f) => `${f.name}: ${f.value}`), embed.footer?.text].filter((s): s is string => !!s?.trim());
     if (said.length) parts.push(`[embed] ${said.join(" — ").slice(0, 1_000)}`);
   }
+  if (message.poll) parts.push(`[poll] ${message.poll.question.text ?? ""}: ${[...message.poll.answers.values()].map((a) => a.text).filter(Boolean).join(" / ")}`.slice(0, 1_000));
   for (const snapshot of message.messageSnapshots?.values() ?? []) if (snapshot.content) parts.push(`[forwarded] ${snapshot.content.slice(0, 1_000)}`);
   if (message.attachments.size) parts.push(`[${message.attachments.size} file${message.attachments.size === 1 ? "" : "s"} attached]`);
   if (message.stickers?.size) parts.push("[sticker]");
@@ -92,12 +99,12 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
       // only what they typed: an embed under their message is the linked page's words
       out.hops.push({ kind: "asker", text: current.content.trim().slice(0, HOP_MAX) || "(no text)", ...base });
     } else if (authorId === botId) {
-      const turn = await store.turns.byMessage(guildId, current.id).catch((err: unknown) => {
+      const turn = await soon(store.turns.byMessage(guildId, current.id)).catch((err: unknown) => {
         logger.warn({ err, guildId }, "the AI turn behind a replied-to answer could not be read: it counts as other people's words");
         return null;
       });
       if (turn && !out.parentTurnId) out.parentTurnId = turn.id;
-      const own = turn?.mode === "agent" && turn.userId === askerId && !!turn.status && turn.tainted === false && !isZaruCard(current);
+      const own = turn?.mode === "agent" && turn.userId === askerId && !!turn.status && turn.tainted === false && !isCard(current);
       if (own) out.hops.push({ kind: "zaru", text: current.content.trim().slice(0, HOP_MAX) || "(no text)", ...base });
       else out.hops.push({ kind: "zaru_answer", text: visibleText(current, HOP_MAX), ...base });
     } else if (hop === 0) {

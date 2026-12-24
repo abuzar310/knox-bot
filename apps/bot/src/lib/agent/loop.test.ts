@@ -209,6 +209,32 @@ describe("an answer", () => {
 
 // ───────────────────────────────────────────────────────────── tool calls
 
+describe("an answer in several blocks", () => {
+  it("keeps what was said before a search apart from the answer, and joins cited pieces without a gap", async () => {
+    const { result } = await turn([message([text("One moment."), ...webSearch("x", [{ url: "https://a.example/p" }]), text("They won "), text("by three.")], { webSearches: 1 })]);
+    expect(result.text).toContain("One moment.\n\nThey won by three.");
+  });
+
+  it("shows the same words while it streams as when it is done", async () => {
+    const { result, ui } = await turn([message([text("One moment."), ...webSearch("x", [{ url: "https://a.example/p" }]), text("\n\n"), text("They won "), text("by three.")])], { mode: "answer" });
+    expect(ui.of("text").at(-1)).toBe("One moment.\n\nThey won by three.");
+    expect(result.text).toContain("One moment.\n\nThey won by three.");
+  });
+
+  it("carries a sentence on when a second model finishes it, and still sets a search apart", async () => {
+    const one = await turn([message([text("They won by"), fallbackBlock(), thinking("hm"), text(" three runs.")])], { mode: "answer" });
+    expect(one.result.text).toBe("They won by three runs.");
+    expect(one.ui.of("text").at(-1)).toBe("They won by three runs.");
+    const two = await turn([message([text("Let me look."), fallbackBlock(), ...webSearch("x", [{ url: "https://a.example/p" }]), text("Three runs.")])], { mode: "answer" });
+    expect(two.result.text).toContain("Let me look.\n\nThree runs.");
+  });
+
+  it("drops a source line whose link was taken out", async () => {
+    const { result } = await turn([says("KKR bought him.\nSource: https://never-seen.example/x")]);
+    expect(result.text).toBe("KKR bought him.");
+  });
+});
+
 describe("tool calls", () => {
   it("runs reads side by side and answers them in call order", async () => {
     let running = 0;
@@ -260,6 +286,18 @@ describe("tool calls", () => {
     expect(result.plan).toBeNull();
     expect(toolResults(claude.requests[1]!)[0]!.text).toBe("poked a");
     expect(await w.store.actions.recent(w.guild.id, { limit: 5 })).toHaveLength(1);
+  });
+
+  it("numbers the steps that ran without gaps, whatever was looked up or refused in between", async () => {
+    const s = await setup([
+      calls(toolUse("look", { q: "a" })),
+      calls(toolUse("fake_poke", { id: "a" })),
+      calls(toolUse("look", { q: "b" }), toolUse("fake_no", { id: "x" })),
+      calls(toolUse("fake_poke", { id: "b" })),
+      says("Both done."),
+    ], { tools: [lookup({ ok: true, summary: "found it", sensitive: false }), poke(), poke({}, { name: "fake_no", prepare: async () => { throw new ToolRefusal("invalid", "not that one"); } })] });
+    const result = await s.run();
+    expect(result.executed.map((step) => [step.step, step.ok])).toEqual([[1, true], [2, true]]);
   });
 
   it("gives who gained access along with the step that ran", async () => {
@@ -399,6 +437,56 @@ describe("endings", () => {
     const running = s.run();
     await vi.advanceTimersByTimeAsync(151_000);
     expect(await running).toMatchObject({ status: "failed", why: "took too long" });
+  });
+
+  it("does not wait for a step that is still being prepared, at the deadline or after Stop", async () => {
+    const stuck = () => poke({}, { prepare: () => new Promise<never>(() => undefined) });
+    const s = await setup([calls(toolUse("fake_poke", { id: "a" }))], { tools: [stuck()] });
+    const stop = new AbortController();
+    const t = await setup([calls(toolUse("fake_poke", { id: "a" }))], { tools: [stuck()], signal: stop.signal });
+    vi.useFakeTimers();
+    const ended: string[] = [];
+    void s.run().then((result) => ended.push(result.why ?? ""));
+    void t.run().then((result) => ended.push(result.why ?? ""));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ended).toEqual([]);
+    stop.abort();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ended).toEqual(["stopped"]);
+    await vi.advanceTimersByTimeAsync(150_000);
+    expect(ended).toEqual(["stopped", "took too long"]);
+  });
+
+  it("counts what a request had cost that broke off or was stopped", async () => {
+    const spent = { costUsd: 0.05, webSearches: 2 };
+    const broken = await turn([calls(toolUse("look", { q: "a" })), Object.assign(new ClaudeError("overloaded", "busy"), { spent })]);
+    expect(broken.result.usage).toMatchObject({ webSearches: 2 });
+    expect(broken.result.usage.costUsd).toBeCloseTo(0.051, 6);
+    const stop = new AbortController();
+    const stopped = await turn(
+      [
+        async (req) => {
+          setTimeout(() => stop.abort(), 5);
+          await new Promise((resolve) => req.signal.addEventListener("abort", resolve, { once: true }));
+          // the request says what it cost a moment after the turn was stopped
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return Object.assign(new ClaudeError("error", "the request was stopped"), { spent });
+        },
+      ],
+      { signal: stop.signal },
+    );
+    expect(stopped.result).toMatchObject({ status: "stopped", usage: { costUsd: 0.05, webSearches: 2 } });
+  });
+
+  it("does not wait for a stopped request that never says what it cost", async () => {
+    const stop = new AbortController();
+    const s = await setup([() => new Promise<never>(() => undefined)], { signal: stop.signal });
+    vi.useFakeTimers();
+    const running = s.run();
+    await vi.advanceTimersByTimeAsync(10);
+    stop.abort();
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect((await running).status).toBe("stopped");
   });
 
   it("keeps the text so far when someone presses Stop", async () => {
@@ -635,6 +723,21 @@ describe("ids", () => {
     expect(early!.text).toContain("haven't seen that id");
     expect(toolResults(claude.requests[4]!)[0]).toMatchObject({ failed: false });
     expect(result.plan!.steps).toHaveLength(1);
+  });
+
+  it("lets a lookup start from an id only other people's text named, and a step only after that lookup", async () => {
+    const { id } = w.members.member;
+    const who = lookup({ ok: true, summary: "", sensitive: false }, {
+      prepare: async (_input, ctx) => {
+        const target = await resolveMember(ctx, id);
+        return { input: {}, summary: "look them up", risk: "read", targets: [targetOf(target)] } as Prepared;
+      },
+    });
+    const poked = (at: string) => calls(toolUse("fake_poke", { id }, at));
+    const { result, claude } = await turn([poked("early"), calls(toolUse("look", { q: "who" })), poked("late"), says("ok")], { tools: [who, wave()], tainted: true });
+    expect(claude.requests.slice(1).map((req) => toolResults(req)[0]!.failed)).toEqual([true, false, false]);
+    // what the turn read before still sends the step to the card
+    expect(result).toMatchObject({ status: "queued", executed: [] });
   });
 
   it("lists who an ambiguous name could mean as other people's names, and then takes those ids", async () => {

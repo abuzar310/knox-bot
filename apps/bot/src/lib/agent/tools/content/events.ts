@@ -9,7 +9,7 @@ import { p, toolSchema } from "../../registry.js";
 import { channelKind, discordCode, resolveChannel } from "../../resolve.js";
 import { label } from "../../sanitize.js";
 import type { AgentTool, JsonObject, PermissionKey, Prepared, ToolContext, ToolOutcome } from "../../types.js";
-import { RESTORES, parseWhen, readUndo, requireLatest, rowTarget, shortHash, stamp } from "./shared.js";
+import { RESTORES, driftSince, parseWhen, readUndo, requireLatest, rowTarget, shortHash, stamp } from "./shared.js";
 
 type CreateEventInput = { name: string; start: string; minutes: number; channel: string; location: string; description: string };
 type CreateEventPlan = { name: string; startAt: string; endAt: string; channelId: string | null; stage: boolean; location: string | null; description: string | null };
@@ -17,7 +17,8 @@ type CreateEventPlan = { name: string; startAt: string; endAt: string; channelId
 /** what Discord asks for in the channel: a stage event is started by its moderators */
 const channelNeeds = (stage: boolean): PermissionKey[] => ["ViewChannel", "Connect", "CreateEvents", ...(stage ? (["ManageChannels", "MuteMembers", "MoveMembers"] as const) : [])];
 
-const undoSchema = z.object({ eventId: z.string(), startAt: z.string() }).strict();
+/** the event as Discord made it; an older action's undo has no name or description */
+const undoSchema = z.object({ eventId: z.string(), startAt: z.string(), name: z.string().optional(), description: z.string().nullable().optional() }).strict();
 
 /** Discord takes events up to five years ahead */
 const MAX_AHEAD_MS = 5 * 365 * 86_400_000;
@@ -111,15 +112,21 @@ export const createEvent: AgentTool<CreateEventInput, CreateEventPlan> = {
       sensitive: false,
       ...(input.channelId ? { sourceChannelIds: [input.channelId] } : {}),
       created: [{ kind: "event", name: input.name, id: event.id }],
-      undo: { tool: "create_event", data: { eventId: event.id, startAt: input.startAt }, summary: "delete the event ZARU created", fidelity: "full" },
+      undo: { tool: "create_event", data: { eventId: event.id, startAt: input.startAt, name: event.name, description: event.description || null }, summary: "delete the event ZARU created", fidelity: "full" },
     };
   },
   async prepareUndo(data, ctx): Promise<Prepared> {
-    const { eventId } = readUndo(undoSchema, data);
+    const { eventId, startAt, name, description } = readUndo(undoSchema, data);
     const event = await fetchEvent(ctx, eventId);
     if (event.creatorId !== ctx.me.id) throw new ToolRefusal("drift", "That event isn't ZARU's.");
     const started = event.status !== GuildScheduledEventStatus.Scheduled || (event.scheduledStartTimestamp !== null && event.scheduledStartTimestamp <= Date.now());
     if (started) throw new ToolRefusal("drift", "That event has already started, so I won't delete it.");
+    const seconds = (at: number | null) => Math.floor((at ?? 0) / 1000);
+    const changed =
+      seconds(event.scheduledStartTimestamp) !== seconds(Date.parse(startAt)) ||
+      (name !== undefined && event.name !== name) ||
+      (description !== undefined && (event.description || null) !== description);
+    if (changed) throw driftSince("someone changed that event");
     await requireLatest(ctx, [eventId]);
     return {
       input: { eventId } as JsonObject,

@@ -4,8 +4,9 @@ import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
 import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
 import { ActionForm } from "@/components/action-form";
+import { SaveAccessNote } from "@/components/save-access-note";
 
 export default async function MusicPage({ params }: { params: Promise<{ guildId: string }> }) {
   const { guildId } = await params;
@@ -16,6 +17,8 @@ export default async function MusicPage({ params }: { params: Promise<{ guildId:
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   const features = (await getGuildSettings(guildId)).features;
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -27,7 +30,8 @@ export default async function MusicPage({ params }: { params: Promise<{ guildId:
       <p className="muted">
         <code>?musicroom</code> makes a Music voice channel in the voice category and keeps ZARU there. People type in the music chat and the panel appears in that channel. <code>?play song name</code> also works. A DJ rank on the Permissions page keeps skip votes for everyone else.
       </p>
-      <ActionForm action="saveMusicAction" className="panel grid">
+      <SaveAccessNote access={access} />
+      <ActionForm action="saveMusicAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Request channel id

@@ -7,14 +7,16 @@ import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import type { PermissionRoleRow } from "../../../types.js";
-import { loadRecentChat } from "../../assistant/chat.js";
+import { CHAT_LOOKBACK, loadRecentChat, renderChatLine, type ChatMessage } from "../../assistant/chat.js";
 import { aiReadSlot } from "../batch.js";
+import { audienceCovers, nonStaffCanView } from "../gate.js";
 import { canRead } from "../resolve.js";
-import { cleanText, newNonce, oneLine, stripTrustedTags, untrustedBlock } from "../sanitize.js";
+import { cleanText, cut, newNonce, oneLine, stripTrustedTags, untrustedBlock } from "../sanitize.js";
 import type { AgentStore, Asker, AttachmentRef, TurnEntry, UntrustedSource, UntrustedText } from "../types.js";
 import { buildHeader } from "./header.js";
 import { imageBlocks } from "./images.js";
 import { readReplyChain, type ChainHop, type ReplyChain } from "./reply-chain.js";
+import { soon } from "./soon.js";
 
 export type TurnSource = { kind: "message"; message: Message } | { kind: "interaction"; interaction: ChatInputCommandInteraction; attachment: Attachment | null };
 
@@ -51,11 +53,25 @@ export type ContentInput = {
 const REQUEST_MAX = 4_000;
 const MAX_NOTES = 10;
 const MAX_LESSONS = 20;
+/** the asker's last requests a staff turn sees, so "same for her" needs no Discord reply */
+const EARLIER_TURNS = 4;
+const EARLIER_MINUTES = 120;
 
 const idsIn = (text: string): string[] => text.match(/(?<!\d)\d{17,20}(?!\d)/g) ?? [];
 
-/** the asker's own words: cleaned, but with their links whole, so a page they pasted can be read */
-const ownWords = (text: string, max: number): string => stripTrustedTags(cleanText(text, max)).trim();
+/** characters nobody sees, except the line break and what joins letters and emoji (U+200C, U+200D, U+FE0F) */
+const UNSEEN = /(?![\n\u200C\u200D\uFE0F])[\p{Cc}\p{Cf}\p{Co}\p{Cs}\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u{E0000}-\u{E007F}\u034F\u115F\u1160\u3164\uFFA0]/gu;
+
+/**
+ * The asker's own words as they typed them (12² stays 12², a joined emoji stays one), with their links whole, so a page
+ * they pasted can be read. Only when the cleaned text shows one of ZARU's own tags is that text used instead.
+ */
+function ownWords(text: string, max: number): string {
+  const clean = cleanText(text, Infinity);
+  const safe = stripTrustedTags(clean);
+  const typed = safe === clean ? stripTrustedTags(text.replace(/\r\n?/g, "\n").replace(/\t/g, " ").replace(UNSEEN, "")) : safe;
+  return cut(typed, max).trim();
+}
 
 async function placeOf(client: KnoxClient, source: TurnSource, userId: string): Promise<{ channel: GuildTextBasedChannel; member: GuildMember }> {
   const from = source.kind === "message" ? source.message : source.interaction;
@@ -67,15 +83,57 @@ async function placeOf(client: KnoxClient, source: TurnSource, userId: string): 
   return { channel, member };
 }
 
+/** authorIds: who wrote those lines, as Discord says, so a lookup may use them */
+type RecentChat = { text: string; authorIds: string[] };
+const NO_CHAT: RecentChat = { text: "", authorIds: [] };
+
+/** "[picture]" for each picture a message carries and "[file]" for each other file: a member's "what is this?" may mean one */
+const filesOf = (message: Message | undefined): string => [...(message?.attachments.values() ?? [])].slice(0, 5).map((file) => (file.contentType?.startsWith("image/") ? "[picture]" : "[file]")).join(" ");
+
 /** the last messages of the channel, for a member's "this" and "that"; empty when they (or ZARU) can't read back */
-async function recentChat(client: KnoxClient, member: GuildMember, channel: GuildTextBasedChannel, excludeId?: string): Promise<string> {
+async function recentChat(client: KnoxClient, member: GuildMember, channel: GuildTextBasedChannel, excludeId?: string): Promise<RecentChat> {
   try {
-    if (!(await canRead(member, channel))) return "";
+    if (!(await canRead(member, channel))) return NO_CHAT;
     await aiReadSlot();
-    return (await loadRecentChat(client, channel, excludeId)).text;
+    const { window } = await soon(loadRecentChat(client, channel, excludeId));
+    // loadRecentChat keeps what has words; it fetched the rest too, and a picture on its own is put back in its place
+    const { cache } = channel.messages;
+    const wordless = [...cache.values()].filter((m) => !m.partial && m.id !== excludeId && m.attachments.size > 0 && !m.content.trim() && !window.some((line) => line.id === m.id));
+    const lines: ChatMessage[] = [...window, ...wordless.map((m) => ({ id: m.id, authorId: m.author.id, authorName: m.member?.displayName ?? m.author.username, content: "", embeds: [], controls: [] }))]
+      .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))
+      .slice(-CHAT_LOOKBACK);
+    // who is who comes first and from Discord. A name is in quotes and a message on one line, so neither can pass for another person's line
+    const who = (line: ChatMessage): string => (line.authorId === client.user?.id ? "you (ZARU)" : `<@${line.authorId}> ${line.authorId === member.id ? "(the asker)" : `"${oneLine(line.authorName, 40)}"`}`);
+    const text = lines.map((line) => renderChatLine(undefined, { ...line, authorName: who(line), content: `${filesOf(cache.get(line.id))} ${line.content}` }).replace(/\s+/g, " ")).join("\n");
+    return { text, authorIds: lines.map((line) => line.authorId) };
   } catch (err) {
     logger.debug({ err, channelId: channel.id }, "recent chat could not be read for an AI answer");
-    return "";
+    return NO_CHAT;
+  }
+}
+
+/**
+ * The asker's own last requests in a staff turn, oldest first. Their words are theirs; ZARU's answer is only shown when that
+ * turn had read nobody else's words and everyone reading along may know it. Another channel's only when this one's readers can open it.
+ */
+async function earlierTurns(input: ContentInput, channel: GuildTextBasedChannel, publicReply: boolean, shown: string, repliedTurn: string | null): Promise<string[]> {
+  const { asker, store } = input;
+  const now = (input.now ?? new Date()).getTime();
+  try {
+    const rows = await soon(store.turns.recent(asker.guildId, { userId: asker.userId, mode: "agent", sinceMinutes: EARLIER_MINUTES, limit: EARLIER_TURNS }));
+    return rows.reverse().flatMap((row) => {
+      const place = channel.guild.channels.cache.get(row.channelId);
+      if (row.channelId !== channel.id && !(place && (!publicReply || audienceCovers(place, channel)))) return [];
+      const asked = ownWords(row.question, 300);
+      if (!asked || row.id === repliedTurn || shown.includes(asked)) return [];
+      const minutes = Math.max(0, Math.round((now - row.createdAt.getTime()) / 60_000));
+      // a private answer was never judged for who else may read it
+      const mayShow = row.status !== undefined && row.tainted === false && !(publicReply && (row.sensitive || row.entry.startsWith("slash_")));
+      return [`the asker, ${minutes} min ago${row.channelId === channel.id ? "" : ` in <#${row.channelId}>`}: ${asked}`, mayShow && row.answer ? `you, then: ${ownWords(row.answer, 500)}` : "you, then: (answered, not shown here)"];
+    });
+  } catch (err) {
+    logger.debug({ err, guildId: asker.guildId }, "the asker's earlier requests could not be read");
+    return [];
   }
 }
 
@@ -123,12 +181,12 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
       publicReply,
       now: input.now ?? new Date(),
     }),
-    store.memories.list(asker.guildId, "self", asker.userId, { limit: MAX_NOTES }).catch((err: unknown) => {
+    soon(store.memories.list(asker.guildId, "self", asker.userId, { limit: MAX_NOTES })).catch((err: unknown) => {
       logger.warn({ err, guildId: asker.guildId }, "what a member asked ZARU to remember could not be read");
       return [];
     }),
     imageBlocks({ own, replied: chain?.attachments ?? [], text: input.text, mode: asker.mode }),
-    agent ? Promise.resolve("") : recentChat(client, member, channel, message?.id),
+    agent ? Promise.resolve(NO_CHAT) : recentChat(client, member, channel, message?.id),
   ]);
 
   const content: Anthropic.Beta.BetaContentBlockParam[] = [];
@@ -137,7 +195,9 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
   // 1. notes: facts, never instructions
   const kept = memories.filter((row) => !row.originTainted);
   const lessons = agent ? (settings.features.staffLessons ?? []).slice(-MAX_LESSONS) : [];
-  const notes = [...kept.map((row) => `- the asker asked you to remember: ${oneLine(row.text, 300)}`), ...lessons.map((lesson) => `- from the server owner: ${oneLine(lesson.text, 400)}`)];
+  // the owner wrote these for the staff: where members read along they are marked
+  const from = publicReply && nonStaffCanView(channel, input.rows) ? "from the server owner, staff only" : "from the server owner";
+  const notes = [...kept.map((row) => `- the asker asked you to remember: ${oneLine(row.text, 300)}`), ...lessons.map((lesson) => `- ${from}: ${oneLine(lesson.text, 400)}`)];
   if (notes.length) say(`<notes>\n${notes.join("\n")}\n</notes>`);
   const doubtful = memories.filter((row) => row.originTainted);
   if (doubtful.length) say(untrusted("memory", { text: doubtful.map((row) => `- ${oneLine(row.text, 300)}`).join("\n") }, "a saved note"));
@@ -147,15 +207,16 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
   content.push(...pictures.blocks);
   if (agent && pictures.shown) taints.add("a picture");
 
-  // 3. the asker's words
+  // 3. the asker's words, which are said last
   const request = ownWords(input.text, REQUEST_MAX);
-  say(`<request from="<@${asker.userId}>">${request || "(no words)"}</request>`);
   for (const id of idsIn(request)) seen.add(id);
 
-  // 4. what the request replies to, oldest first
-  if (chain?.hops.length) {
-    const lines = chain.hops.map((hop) => hopLine(hop, channel.id));
-    say(`<conversation>\n${lines.join("\n")}\n</conversation>`);
+  // 4. what they asked before and what the request replies to, oldest first
+  const hops = (chain?.hops ?? []).map((hop) => hopLine(hop, channel.id));
+  const earlier = agent ? await earlierTurns(input, channel, publicReply, hops.join("\n"), chain?.parentTurnId ?? null) : [];
+  for (const line of earlier) if (line.startsWith("the asker,")) for (const id of idsIn(line)) seen.add(id);
+  if (earlier.length || hops.length) {
+    say(`<conversation>\n${[...earlier, ...(earlier.length && hops.length ? ["what this request replies to:"] : []), ...hops].join("\n")}\n</conversation>`);
   }
   // 5. the replied-to message, when someone else wrote it
   if (chain?.repliedText) {
@@ -163,7 +224,12 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
     say(untrusted("replied_message", { text, authorId, messageId }, `messages by <@${authorId}> in <#${channel.id}>`));
   }
   // 6. members only: what was said here just now
-  if (recent) say(untrusted("recent_chat", { text: recent, channelId: channel.id }, `messages in <#${channel.id}>`));
+  if (recent.text) {
+    say(untrusted("recent_chat", { text: recent.text, channelId: channel.id }, `messages in <#${channel.id}>`));
+    for (const id of recent.authorIds) seen.add(id);
+  }
+  // 7. the request itself
+  say(`<request from="<@${asker.userId}>">${request || "(no words)"}</request>`);
 
   for (const id of header.ids) seen.add(id);
   return {

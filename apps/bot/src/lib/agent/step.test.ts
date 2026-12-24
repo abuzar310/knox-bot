@@ -818,3 +818,28 @@ it("the fake tool's input is strict", () => {
   expect(fakeTool().input).toBeInstanceOf(z.ZodObject);
   expect(fakeTool().input.safeParse({ id: "a", confirmed: true }).success).toBe(false);
 });
+
+describe("a step that can't reach the database or Discord", () => {
+  const PLAIN = "I can't reach something I need right now; try again in a minute.";
+  const down = (code: string, over: object = {}) => Object.assign(new Error(`getaddrinfo ${code} db-host.invalid`), { code, ...over });
+
+  it.each([
+    ["a name that can't be found", down("ENOTFOUND")],
+    ["a refused connection", down("ECONNREFUSED")],
+    ["a closed connection", down("CONNECTION_CLOSED")],
+    ["a call the store gave up on", down("DB_NO_ANSWER")],
+    ["the database's own error", down("57P01", { name: "PostgresError" })],
+  ])("says so in plain words: %s", async (_what, err) => {
+    const done = await runNow(tool({}, { execute: async () => Promise.reject(err) }));
+    expect(done.executed.line).toBe(`❌ poke a: ${PLAIN}`);
+    const asked = await prepareCall(tool({}, { prepare: async () => Promise.reject(err) }), { id: "a" }, ctx);
+    expect(asked).toMatchObject({ ok: false, error: PLAIN });
+    expect(JSON.stringify(await rows())).not.toContain("db-host");
+  });
+
+  it("keeps what Discord and discord.js say", async () => {
+    const said = async (err: Error) => (await runNow(tool({}, { execute: async () => Promise.reject(err) }))).executed.line;
+    expect(await said(discordError(30005, "Maximum number of guild roles reached (250)"))).toContain("Maximum number of guild roles reached");
+    expect(await said(Object.assign(new Error("The channel is not cached."), { code: "ChannelNotCached" }))).toContain("The channel is not cached.");
+  });
+});

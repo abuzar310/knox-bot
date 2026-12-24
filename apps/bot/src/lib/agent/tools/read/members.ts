@@ -74,9 +74,9 @@ function publicCard(ctx: ToolContext, member: GuildMember, profile: ProfileRow |
     who: `<@${member.id}>`,
     bot: member.user.bot || undefined,
     guildOwner: member.id === ctx.guild.ownerId || undefined,
-    joined: iso(member.joinedTimestamp),
+    joined: member.joinedTimestamp ? stamp(member.joinedTimestamp) : undefined,
     daysHere: member.joinedTimestamp ? daysSince(member.joinedTimestamp) : undefined,
-    accountMade: iso(member.user.createdTimestamp),
+    accountMade: stamp(member.user.createdTimestamp),
     accountDays: daysSince(member.user.createdTimestamp),
     topRoles: roles.slice(0, TOP_ROLES).map((role) => ({ id: role.id, name: nameLabel(role.name) })),
     moreRoles: roles.length > TOP_ROLES ? roles.length - TOP_ROLES : undefined,
@@ -295,7 +295,9 @@ const listMembers = readTool<{ filter: Filter; value: string; limit: number }>({
   status: () => "Going through the members…",
   async run(input, ctx) {
     const filter = await filterOf(ctx, input.filter, input.value);
-    const everyone = await discordRead(ctx, "the member list", () => fetchAllMembers(ctx.guild));
+    await discordRead(ctx, "the member list", () => fetchAllMembers(ctx.guild));
+    // the list is asked for once a minute at most; the cache it fills also knows who joined or left since
+    const everyone = ctx.guild.members.cache;
     const hits = [...everyone.values()].filter(filter.test).sort((a, b) => (b.joinedTimestamp ?? 0) - (a.joinedTimestamp ?? 0) || (a.id < b.id ? -1 : 1));
     const shown = hits.slice(0, input.limit);
     const short = everyone.size < ctx.guild.memberCount;

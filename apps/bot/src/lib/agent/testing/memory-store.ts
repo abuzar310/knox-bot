@@ -20,7 +20,7 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
   const copy = <T>(value: T): T => structuredClone(value);
 
   const turns = new Map<string, TurnRow>();
-  const links = new Map<string, string>();
+  const links = new Map<string, { guildId: string; turnId: string; channelId: string; messageId: string }>();
   const plans = new Map<string, PlanRecord>();
   const actions = new Map<number, ActionRow>();
   const memories = new Map<number, MemoryRow>();
@@ -58,15 +58,19 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
         const row = turnOf(guildId, id);
         if (row) Object.assign(row, copy(patch));
       },
-      async linkMessages(turnId, guildId, _channelId, messageIds) {
-        for (const messageId of messageIds) links.set(`${guildId}:${messageId}`, turnId);
+      async linkMessages(turnId, guildId, channelId, messageIds) {
+        for (const messageId of messageIds) links.set(`${guildId}:${messageId}`, { guildId, turnId, channelId, messageId });
       },
       async byMessage(guildId, messageId) {
-        const id = links.get(`${guildId}:${messageId}`);
+        const id = links.get(`${guildId}:${messageId}`)?.turnId;
         return copy((id && turnOf(guildId, id)) || null);
       },
       async get(guildId, id) {
         return copy(turnOf(guildId, id) ?? null);
+      },
+      async recent(guildId, { userId, mode, sinceMinutes, limit }) {
+        const rows = [...turns.values()].filter((t) => t.guildId === guildId && t.userId === userId && t.mode === mode && t.status !== undefined && t.createdAt.getTime() >= now() - sinceMinutes * 60_000);
+        return copy(rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, limit));
       },
       async countToday(guildId, userId, mode) {
         const rows = [...turns.values()].filter((t) => t.guildId === guildId && t.userId === userId && t.mode === mode && today(t));
@@ -80,7 +84,10 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
         const rows = [...turns.values()].filter((t) => t.status === undefined && t.createdAt < before);
         // nobody knows what it had read by then
         for (const row of rows) Object.assign(row, { status: "failed", tainted: true, sensitive: true });
-        return rows.length;
+        return rows.map(({ id, guildId, mode }) => {
+          const posted = [...links.values()].filter((link) => link.guildId === guildId && link.turnId === id);
+          return { id, guildId, mode, messages: posted.map(({ channelId, messageId }) => ({ channelId, messageId })) };
+        });
       },
     },
 
@@ -125,6 +132,11 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async get(guildId, id) {
         return copy(planOf(guildId, id) ?? null);
+      },
+      async recent(guildId, { requesterId, sinceMinutes, limit }) {
+        const rows = [...plans.values()].filter((p) => p.guildId === guildId && p.requesterId === requesterId && p.createdAt.getTime() >= now() - sinceMinutes * 60_000);
+        rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        return copy(rows.slice(0, limit)).map((p) => (p.status === "pending" && !live(p.expiresAt) ? { ...p, status: "expired" as const } : p));
       },
       async expireDue() {
         const rows = [...plans.values()].filter((p) => p.status === "pending" && !live(p.expiresAt));
@@ -171,7 +183,8 @@ export function createMemoryStore(opts: MemoryStoreOptions = {}): AgentStore {
       },
       async progress(id, guildId, doneIds) {
         const row = actionOf(guildId, id);
-        if (row) row.progressIds = [...doneIds];
+        // the list only grows: a late, shorter one is an earlier save
+        if (row && doneIds.length > row.progressIds.length) row.progressIds = [...doneIds];
       },
       async get(guildId, id) {
         return copy(actionOf(guildId, id) ?? null);

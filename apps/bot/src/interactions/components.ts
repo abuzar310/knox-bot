@@ -12,6 +12,7 @@ import { SETUP_AUTO_ID, isTidyButton, takeShownTidy } from "../modules/community
 import { autoSetup } from "../modules/community/lib/auto-setup.js";
 import { applyTidy } from "../lib/server-tidy.js";
 import { AGENT_PREFIX, handleAssistantButton } from "./assistant-buttons.js";
+import { agentReady } from "../lib/agent/entry.js";
 import { VC_PREFIX, handleVoiceButton } from "../lib/temp-voice.js";
 import { BJ_PREFIX, handleBlackjackButton } from "../modules/levels/lib/blackjack.js";
 import { HLO_PREFIX, handleHigherLowerButton } from "../modules/levels/lib/higher-lower.js";
@@ -22,8 +23,21 @@ import { RANK_OPEN_ID, RANK_SAVE_ID, RANK_SKIP_ID, handleRankSetupButton } from 
 import { MOD_YESNO_PREFIX, handleModYesNo } from "../modules/moderation/lib/yes-no.js";
 import { APPEAL_OPEN_ID, isAppealButton, openAppealForm, startDecision } from "../modules/moderation/lib/appeals.js";
 
+/** the cards and answers of ZARU's AI */
+const AI_BUTTONS = "knox:ai:";
+
 export async function handleKnoxButton(interaction: ButtonInteraction, client: KnoxClient) {
   const id = interaction.customId;
+  // before the server-only check: the owner gets one of these in a DM
+  if (id.startsWith(AI_BUTTONS)) {
+    if (!agentReady()) {
+      await interaction.reply({ content: "ZARU's AI is off right now, so this button does nothing. Try again later.", ephemeral: true });
+      return;
+    }
+    const { handleAgentButton } = await import("../lib/agent/ui/buttons.js");
+    await handleAgentButton(interaction, client);
+    return;
+  }
   if (!interaction.guild) {
     await interaction.reply({ content: "Server only.", ephemeral: true });
     return;

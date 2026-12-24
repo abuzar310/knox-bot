@@ -108,6 +108,24 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         expect(await s.turns.byMessage(h.guildA, snowflake(913))).toBeNull();
       });
 
+      it("lists one person's finished turns of the last minutes, newest first", async () => {
+        const [old, running, other] = [turn(), turn(), turn({ userId: OTHER })];
+        await s.turns.start(old);
+        await s.turns.finish(old.id, h.guildA, finish());
+        await h.advance(3 * HOUR);
+        const made = [turn(), turn()];
+        for (const t of [...made, running, other]) {
+          await s.turns.start(t);
+          await h.advance(1_000);
+          if (t !== running) await s.turns.finish(t.id, h.guildA, finish());
+        }
+        const ask = (over: object = {}) => s.turns.recent(h.guildA, { userId: USER, mode: "agent", sinceMinutes: 120, limit: 5, ...over });
+        expect((await ask()).map((t) => t.id)).toEqual([made[1]!.id, made[0]!.id]);
+        expect((await ask({ limit: 1 })).map((t) => t.id)).toEqual([made[1]!.id]);
+        expect(await ask({ mode: "answer" })).toEqual([]);
+        expect(await s.turns.recent(h.guildB, { userId: USER, mode: "agent", sinceMinutes: 120, limit: 5 })).toEqual([]);
+      });
+
       it("counts one person's turns and a guild's spend for the UTC day", async () => {
         const [a, b, c, d] = [turn(), turn(), turn({ mode: "answer" }), turn({ guildId: h.guildB })];
         for (const t of [a, b, c, d]) await s.turns.start(t);
@@ -138,13 +156,24 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
 
       it("fails turns a restart interrupted, and only those", async () => {
         const [old, ended, fresh] = [turn(), turn(), turn()];
-        await s.turns.start(old);
-        await s.turns.start(ended);
+        const silent = turn({ guildId: h.guildB, mode: "answer" });
+        for (const t of [old, ended, silent]) await s.turns.start(t);
         await s.turns.finish(ended.id, h.guildA, finish());
+        const messages = [snowflake(921), snowflake(922)];
+        await s.turns.linkMessages(old.id, h.guildA, CHANNEL, messages);
+        await s.turns.linkMessages(ended.id, h.guildA, CHANNEL, [snowflake(923)]);
         await h.advance(HOUR);
         await s.turns.start(fresh);
         const cut = (await s.turns.get(h.guildA, fresh.id))!.createdAt;
-        expect(await s.turns.failInterrupted(new Date(cut.getTime() - 60_000))).toBe(1);
+        const before = new Date(cut.getTime() - 60_000);
+        const failed = (await s.turns.failInterrupted(before)).sort((a, b) => a.mode.localeCompare(b.mode));
+        for (const t of failed) t.messages.sort((a, b) => a.messageId.localeCompare(b.messageId));
+        // with what they had posted, so that it can say so
+        expect(failed).toEqual([
+          { id: old.id, guildId: h.guildA, mode: "agent", messages: messages.map((messageId) => ({ channelId: CHANNEL, messageId })) },
+          { id: silent.id, guildId: h.guildB, mode: "answer", messages: [] },
+        ]);
+        expect(await s.turns.failInterrupted(before)).toEqual([]);
         // nobody knows what it had read by then
         expect(await s.turns.get(h.guildA, old.id)).toMatchObject({ status: "failed", tainted: true, sensitive: true });
         expect(await s.turns.get(h.guildA, ended.id)).toMatchObject({ status: "answered", tainted: false, sensitive: false });
@@ -245,6 +274,19 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
       });
     });
 
+    describe("a person's recent plans", () => {
+      it("come newest first, and one past its time counts as expired", async () => {
+        const first = await card();
+        await h.advance(11 * 60_000);
+        const second = await card();
+        await card({ requesterId: OTHER });
+        const rows = await s.plans.recent(h.guildA, { requesterId: USER, sinceMinutes: 120, limit: 5 });
+        expect(rows.map((p) => [p.id, p.status])).toEqual([[second.id, "pending"], [first.id, "expired"]]);
+        expect(await s.plans.recent(h.guildA, { requesterId: USER, sinceMinutes: 5, limit: 5 })).toHaveLength(1);
+        expect(await s.plans.recent(h.guildB, { requesterId: USER, sinceMinutes: 120, limit: 5 })).toEqual([]);
+      });
+    });
+
     describe("actions", () => {
       it("records a running row and finishes it, only in its own guild", async () => {
         const rowId = await s.actions.record(action());
@@ -310,6 +352,9 @@ export function storeContract(name: string, makeHarness: () => Promise<StoreHarn
         await s.actions.progress(rowId, h.guildB, ["1"]);
         expect((await s.actions.get(h.guildA, rowId))?.progressIds).toEqual([]);
         await s.actions.progress(rowId, h.guildA, [USER, OTHER]);
+        expect((await s.actions.get(h.guildA, rowId))?.progressIds).toEqual([USER, OTHER]);
+        // an earlier save that arrives late never shortens the list
+        await s.actions.progress(rowId, h.guildA, [USER]);
         expect((await s.actions.get(h.guildA, rowId))?.progressIds).toEqual([USER, OTHER]);
       });
 

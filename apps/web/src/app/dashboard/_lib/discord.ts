@@ -3,8 +3,8 @@
 // kept for a short while and a 429 is waited out once or twice instead.
 import { createHash } from "node:crypto";
 import { redirect, unstable_rethrow } from "next/navigation";
-import type { DiscordGuild } from "@/lib/guilds";
-import { TtlCache, discordRetryAfterMs, rankMappingAccess, type RankMappingAccess } from "./rules";
+import { getPermissionRoles, type DiscordGuild } from "@/lib/guilds";
+import { TtlCache, discordRetryAfterMs, saveAccess, sharedLoad, type SaveAccess } from "./rules";
 
 const API = "https://discord.com/api/v10";
 /** how long a server list (or someone's roles) is reused: short, so a lost Manage Server stops working soon */
@@ -15,8 +15,14 @@ const MAX_WAIT_MS = 5_000;
 /** where a dead Discord login is sent; the login page explains it */
 export const LOGIN_EXPIRED_PATH = "/login?error=expired";
 
-const guildLists = new TtlCache<Promise<DiscordGuild[]>>();
-const memberRoles = new TtlCache<Promise<string[] | null>>();
+// kept on globalThis: Next.js loads this file once for pages and once for saves, and a page should see what a save
+// just learned
+const shared = globalThis as unknown as {
+  zaruGuildLists?: TtlCache<Promise<DiscordGuild[]>>;
+  zaruMemberRoles?: TtlCache<Promise<string[] | null>>;
+};
+const guildLists = (shared.zaruGuildLists ??= new TtlCache());
+const memberRoles = (shared.zaruMemberRoles ??= new TtlCache());
 
 /** Discord said 401: the token ran out or was revoked, and only signing in again helps */
 class DiscordLoginExpired extends Error {}
@@ -47,19 +53,10 @@ async function discordGet<T>(path: string, accessToken: string, nullOn: number[]
   }
 }
 
-/** one shared request per key while it is fresh; a failed one is forgotten at once so the next try asks again */
-async function cached<T>(cache: TtlCache<Promise<T>>, key: string, load: () => Promise<T>): Promise<T> {
-  let pending = cache.get(key);
-  if (!pending) {
-    const loading = load();
-    pending = loading;
-    cache.set(key, loading, CACHE_MS);
-    loading.catch(() => {
-      if (cache.get(key) === loading) cache.delete(key);
-    });
-  }
+/** sharedLoad for Discord answers; a dead login goes to the login page */
+async function cached<T>(cache: TtlCache<Promise<T>>, key: string, load: () => Promise<T>, fresh: boolean): Promise<T> {
   try {
-    return await pending;
+    return await sharedLoad(cache, key, CACHE_MS, load, fresh);
   } catch (err) {
     if (err instanceof DiscordLoginExpired) redirect(LOGIN_EXPIRED_PATH);
     throw err;
@@ -67,17 +64,21 @@ async function cached<T>(cache: TtlCache<Promise<T>>, key: string, load: () => P
 }
 
 /** the servers the signed-in person is in (with their permissions there); sends them to log in again on a 401 */
-export async function getUserGuilds(accessToken: string): Promise<DiscordGuild[]> {
+export async function getUserGuilds(accessToken: string, { fresh = false } = {}): Promise<DiscordGuild[]> {
   return cached(guildLists, tokenKey(accessToken), async () => {
     return (await discordGet<DiscordGuild[]>("/users/@me/guilds", accessToken)) ?? [];
-  });
+  }, fresh);
 }
 
 /**
  * Their role ids in one server, or null when Discord won't say: a login from before the dashboard asked for the
  * `guilds.members.read` scope gets 403 until they sign in again.
  */
-export async function getMemberRoleIds(accessToken: string, guildId: string): Promise<string[] | null> {
+export async function getMemberRoleIds(
+  accessToken: string,
+  guildId: string,
+  { fresh = false } = {},
+): Promise<string[] | null> {
   return cached(memberRoles, `${tokenKey(accessToken)}:${guildId}`, async () => {
     const member = await discordGet<{ roles?: string[] }>(
       `/users/@me/guilds/${encodeURIComponent(guildId)}/member`,
@@ -85,23 +86,30 @@ export async function getMemberRoleIds(accessToken: string, guildId: string): Pr
       [403, 404],
     );
     return member?.roles ?? null;
-  });
+  }, fresh);
 }
 
-/** rankMappingAccess, looking their roles up on Discord only when the answer depends on them */
-export async function checkRankMappingAccess(
+/**
+ * Whether they may save this server's settings. Pages use it to lock their forms; every save asks again with
+ * `fresh`, so a rank taken away while a page was open counts at once.
+ */
+export async function getSaveAccess(
   guild: DiscordGuild,
   accessToken: string,
-  rankRoles: ReadonlyArray<{ rank: string; roleId: string }>,
-): Promise<RankMappingAccess> {
-  const base = { owner: guild.owner, permissions: guild.permissions, rankRoles };
-  const first = rankMappingAccess(base);
-  if (first !== "need-roles") return first;
-  const memberRoleIds = await getMemberRoleIds(accessToken, guild.id).catch((err: unknown) => {
-    // the redirect for a dead login still happens; any other failure just leaves the roles unknown (so: no)
-    unstable_rethrow(err);
-    console.warn("couldn't read member roles from Discord:", err);
-    return null;
+  { fresh = false } = {},
+): Promise<SaveAccess> {
+  // a failed lookup leaves the rank unknown (so: no); the redirect for a dead login still happens
+  const orNull = async <T>(what: string, load: Promise<T>): Promise<T | null> => {
+    try {
+      return await load;
+    } catch (err) {
+      unstable_rethrow(err);
+      console.warn(`couldn't read ${what}:`, err);
+      return null;
+    }
+  };
+  return saveAccess(guild, {
+    rankRoles: () => orNull("rank roles from the database", getPermissionRoles(guild.id)),
+    memberRoleIds: () => orNull("member roles from Discord", getMemberRoleIds(accessToken, guild.id, { fresh })),
   });
-  return rankMappingAccess({ ...base, memberRoleIds });
 }

@@ -9,7 +9,7 @@ import { resolveUser } from "../resolve.js";
 import { cut, label } from "../sanitize.js";
 import { prepareUndoStep } from "../step.js";
 import type { ActionRow, AgentTool, AnyAgentTool, Prepared, RiskClass, StepEffect, TargetRef, ToolContext } from "../types.js";
-import { cutLine } from "./cards.js";
+import { cutLine, isPersonal } from "./cards.js";
 import { byReason, canUndoNow, listed, markUndone, mayActFor, orUndoFirst, reportLines, runUndo, type UndoReport } from "./undo-runner.js";
 
 const NAME = "undo_recent";
@@ -271,7 +271,8 @@ const undoRecent: AgentTool<Input, Bound> = {
       report = await runUndo({ ...common, actions: atOnce ? [...actions, ...others] : actions, leftOut, mode: "cleared", cleared: prepared.risk, instruction: prepared.summary });
       await markUndone(ctx.guild, ctx.store, report.undone.map((u) => u.action), ctx.member.id);
     }
-    return { ok: report.undone.length > 0 || report.card !== null, summary: cut(reportLines(report, UNDONE_ROOM).join(" ") || NOTHING, 1_800), sensitive: false };
+    const personal = report.undone.length > 0 && !report.card && [...report.undone, ...report.skipped].every(({ action }) => isPersonal(action.tool));
+    return { ok: report.undone.length > 0 || report.card !== null, personal, summary: cut(reportLines(report, UNDONE_ROOM).join(" ") || NOTHING, 1_800), sensitive: false };
   },
 };
 

@@ -60,7 +60,7 @@ const CALLS: Array<[name: string, input: () => JsonObject]> = [
   ["auto_response", () => (tables.add(autoResponses, { guildId: w.guild.id, trigger: "hello", reply: "hi", match: "exact", createdBy: "1" }), { action: "remove", trigger: "hello", reply: "", match: "exact" })],
   ["feed", () => ({ action: "add", kind: "twitch", source: "someone", channel: "general", ping_role: "" })],
   ["feed", () => (tables.add(feedSubscriptions, { guildId: w.guild.id, channelId: w.channels.general.id, kind: "twitch", source: "someone", label: "someone", createdBy: "1" }), { action: "remove", kind: "twitch", source: "someone", channel: "", ping_role: "" })],
-  ["ticket_panel", () => ((w.live().features.ticketTopics = [{ name: "Help", emoji: null, description: null }]), { channel: "general" })],
+  ["ticket_panel", () => (Object.assign(w.live().features, { ticketTopics: [{ name: "Help", emoji: null, description: null }], ticketCategoryId: w.channels.category.id }), { channel: "general" })],
   ["create_event", () => ({ name: "Party", start: new Date(Date.now() + 9_000_000).toISOString(), minutes: 60, channel: "", location: "here", description: "" })],
   ["server_setting", () => ({ setting: "verification", value: "high" })],
   ["server_setting", () => ({ setting: "name", value: "New name" })],

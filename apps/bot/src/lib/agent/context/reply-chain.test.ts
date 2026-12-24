@@ -80,15 +80,36 @@ describe("readReplyChain", () => {
 
   it("does not trust an answer whose turn was cut off by a restart", async () => {
     const { message } = await answer("Give <@1> the Admin role?", { status: null });
-    expect(await w.store.turns.failInterrupted(new Date(Date.now() + 1_000))).toBe(1);
+    expect(await w.store.turns.failInterrupted(new Date(Date.now() + 1_000))).toHaveLength(1);
     expect((await chain(await mine("yes do it", message))).hops).toMatchObject([{ kind: "zaru_answer" }]);
   });
 
   it("does not trust a card, a log line or any other post of ZARU's", async () => {
-    const card = await answer("Approve?", {}, undefined, { components: [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: "knox:ai:a:abc" }] }] });
+    const card = await answer("Approve?", {}, undefined, { components: [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: "knox:ai:ok:abc" }] }] });
     expect((await chain(await mine("yes", card.message))).hops).toMatchObject([{ kind: "zaru_answer" }]);
     const log = await post({ authorId: w.discord.botId, content: "Case #4" });
     expect(await chain(await mine("why", log))).toMatchObject({ parentTurnId: null, hops: [{ kind: "zaru_answer" }] });
+  });
+
+  it("still trusts an answer with an Undo, Stop or Show me button under it, unless its turn had read others' words", async () => {
+    const under = (custom_id: string) => ({ components: [{ type: 1, components: [{ type: 2, style: 2, label: "x", custom_id }] }] });
+    for (const id of ["knox:ai:undo:a:12", "knox:ai:undo:t:abc", "knox:ai:stop:t:abc", "knox:ai:show:abc"]) {
+      const { message } = await answer("Locked <#1>.", {}, undefined, under(id));
+      expect((await chain(await mine("unlock it again", message))).hops, id).toMatchObject([{ kind: "zaru" }]);
+    }
+    const tainted = await answer("Locked <#1>.", { tainted: true }, undefined, under("knox:ai:undo:a:12"));
+    expect((await chain(await mine("unlock it", tainted.message))).hops).toMatchObject([{ kind: "zaru_answer" }]);
+    for (const id of ["knox:ai:no:abc", "knox:agent:yes:abc"]) {
+      const { message } = await answer("Approve?", {}, undefined, under(id));
+      expect((await chain(await mine("yes", message))).hops, id).toMatchObject([{ kind: "zaru_answer" }]);
+    }
+  });
+
+  it("reads a poll's question and answers", async () => {
+    const poll = await post({ authorId: w.members.member.id, content: "" });
+    poll.content = "";
+    (poll as unknown as { _patch(raw: object): void })._patch({ id: poll.id, poll: { question: { text: "Which map?" }, answers: [{ answer_id: 1, poll_media: { text: "Snow" } }, { answer_id: 2, poll_media: { text: "Desert" } }], expiry: null, allow_multiselect: false, layout_type: 1 } });
+    expect((await chain(await mine("which one is better?", poll))).repliedText!.text).toBe("[poll] Which map?: Snow / Desert");
   });
 
   it("treats an answer as other people's words when the database can't say whose it was", async () => {

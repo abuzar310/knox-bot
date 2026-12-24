@@ -433,13 +433,15 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     }
   });
   def("PATCH", /^\/guilds\/(\d+)$/, (c, m) => ({ ...(serverOf(m[1]!) as any).rawGuild(), ...c.body }));
+  def("GET", /^\/guilds\/(\d+)\/auto-moderation\/rules$/, () => []);
+  def("POST", /^\/guilds\/(\d+)\/auto-moderation\/rules$/, (c, m) => ({ id: nextId(), guild_id: m[1], creator_id: botId, trigger_metadata: {}, actions: [], exempt_roles: [], exempt_channels: [], enabled: true, ...c.body }));
   def("GET", /^\/guilds\/(\d+)\/channels$/, (_c, m) => [...serverOf(m[1]!).raw.channels.values()].filter((r) => !r.thread_metadata && sees(serverOf(m[1]!), r)));
   def("POST", /^\/guilds\/(\d+)\/channels$/, (c, m) => {
     const server = serverOf(m[1]!);
     if (!(botPerms(server) & PermissionFlagsBits.ManageChannels)) raise(50013, "Missing Permissions");
     channelLimits(c.body, c.body.type);
     mayChange(server, null, [], c.body.permission_overwrites ?? []);
-    const raw = { id: nextId(), guild_id: m[1], position: server.raw.channels.size, permission_overwrites: [], parent_id: null, ...c.body };
+    const raw = { id: nextId(), guild_id: m[1], position: server.raw.channels.size, permission_overwrites: [], parent_id: null, topic: null, ...c.body };
     server.raw.channels.set(raw.id, raw);
     return raw;
   });

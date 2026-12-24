@@ -32,7 +32,7 @@ vi.mock("@anthropic-ai/sdk", async (original) => {
 });
 
 import Anthropic from "@anthropic-ai/sdk";
-import { fakeStream, message, says, text, thinking, toolUse, webSearch } from "./agent/testing/fake-claude.js";
+import { fallbackBlock, fakeStream, message, says, text, thinking, toolUse, webSearch, webSearchError } from "./agent/testing/fake-claude.js";
 import {
   ClaudeError,
   askClaude,
@@ -207,6 +207,14 @@ describe("what a request sends", () => {
     expect(res.message.stop_reason).toBe("end_turn");
   });
 
+  it("streams a paragraph break after a search, and none where a second model carries the sentence on", async () => {
+    const shown: string[] = [];
+    sdk.answer = () => fakeStream(message([text("Let me look."), ...webSearch("x", [{ url: "https://a.example" }]), text("They won by"), fallbackBlock(), thinking("hm"), text(" three runs.")]));
+    await claudeToolRequest(request({ onText: (_d, soFar) => shown.push(soFar) }));
+    expect(shown.at(-1)).toBe("Let me look.\n\nThey won by three runs.");
+    expect(shown.every((snapshot) => shown.at(-1)!.startsWith(snapshot))).toBe(true);
+  });
+
   it("resolves with a refusal instead of throwing: the loop decides what to say", async () => {
     sdk.answer = () => fakeStream(message([], { stop: "refusal", category: "cyber" }));
     const res = await claudeToolRequest(request());
@@ -259,8 +267,53 @@ describe("what it costs", () => {
   });
 });
 
+describe("a request that gives no answer", () => {
+  const half = () => message([...webSearch("x", [{ url: "https://a.example" }]), ...webSearch("y", [{ url: "https://b.example" }]), ...webSearchError(), text("half")], { usage: { input_tokens: 1_000_000, output_tokens: 1 } });
+
+  it("says what it had cost, with the searches it had made", async () => {
+    const before = spent();
+    sdk.answer = () => fakeStream(new Anthropic.APIConnectionError({ message: "terminated" }), { partial: half() });
+    const err = await claudeToolRequest(request()).catch((e: ClaudeError) => e);
+    expect(err).toMatchObject({ reason: "network", spent: { webSearches: 2 } });
+    expect((err as ClaudeError).spent!.costUsd).toBeCloseTo(2.02, 3);
+    expect(spent() - before).toBeCloseTo((err as ClaudeError).spent!.costUsd, 6);
+  });
+
+  it("says so when it was stopped too", async () => {
+    const stop = new AbortController();
+    sdk.answer = (_p, options) => fakeStream("hang", { signal: options.signal, aborted: () => new Anthropic.APIUserAbortError(), partial: half() });
+    const running = claudeToolRequest(request({ signal: stop.signal })).catch((e: ClaudeError) => e);
+    setTimeout(() => stop.abort(), 5);
+    expect(await running).toMatchObject({ message: "the request was stopped", spent: { webSearches: 2 } });
+  });
+
+  it("counts them with the answer when the second try worked", async () => {
+    const answers = [
+      () => fakeStream(new Anthropic.AnthropicError("Unable to parse tool parameter JSON"), { partial: half() }),
+      () => fakeStream(says("ok", { webSearches: 1, usage: { input_tokens: 0, output_tokens: 0 } })),
+    ];
+    sdk.answer = () => answers.shift()!();
+    const before = spent();
+    const res = await claudeToolRequest(request());
+    expect(res.webSearches).toBe(3);
+    expect(res.costUsd).toBeCloseTo(2.03, 3);
+    expect(spent() - before).toBeCloseTo(res.costUsd, 6);
+  });
+});
+
 describe("a 400 about an optional part", () => {
   // each part stays off for the rest of the process once refused, so the order of these tests matters
+  it("keeps every part for later turns when leaving it out didn't help", async () => {
+    const before = currentApiFlags("agent");
+    for (const why of ["tools.1: web_search and strict fallbacks were refused", "This request was restricted by your organization"]) {
+      sdk.answer = () => fakeStream(badRequest(why));
+      await expect(claudeToolRequest(request())).rejects.toMatchObject({ reason: "bad_request" });
+      expect(currentApiFlags("agent"), why).toEqual(before);
+    }
+    // the last one is about none of them
+    expect(sdk.calls).toHaveLength(5);
+  });
+
   it("fails a later request of the turn instead of changing its tools", async () => {
     sdk.answer = () => fakeStream(badRequest("tools.0: strict schema is too complex"));
     await expect(claudeToolRequest(request({ ladder: false }))).rejects.toMatchObject({ reason: "error" });
@@ -315,6 +368,26 @@ describe("answers that break", () => {
     await expect(claudeToolRequest(request())).rejects.toMatchObject({ reason: "rate_limited" });
     sdk.answer = () => fakeStream(new Anthropic.APIConnectionTimeoutError());
     await expect(claudeToolRequest(request())).rejects.toMatchObject({ reason: "timeout" });
+  });
+
+  it("names what went wrong in the middle of an answer, and an account's own limit whatever its status", async () => {
+    const inStream = (type: string, message = "x") => new Anthropic.APIError(undefined, { type: "error", error: { type, message } }, undefined, new Headers(), type as never);
+    const limit = "You have reached your specified API usage limits. You will regain access on 2099-01-01 at 00:00 UTC.";
+    const cases: Array<[Error, string]> = [
+      [inStream("overloaded_error"), "overloaded"],
+      [inStream("api_error"), "overloaded"],
+      [inStream("timeout_error"), "overloaded"],
+      [inStream("rate_limit_error"), "rate_limited"],
+      [inStream("billing_error"), "billing"],
+      [badRequest(limit), "billing"],
+      [new Anthropic.RateLimitError(429, { type: "error", error: { type: "rate_limit_error", message: limit } }, limit, new Headers()), "billing"],
+      [new Anthropic.PermissionDeniedError(403, { type: "error", error: { type: "permission_error", message: "x", details: { error_code: "enforced_spend_limit_reached" } } }, "x", new Headers()), "billing"],
+      [new Anthropic.APIConnectionError({ message: "terminated" }), "network"],
+    ];
+    for (const [err, reason] of cases) {
+      sdk.answer = () => fakeStream(err);
+      await expect(claudeToolRequest(request()), reason).rejects.toMatchObject({ reason });
+    }
   });
 });
 

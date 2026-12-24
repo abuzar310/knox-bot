@@ -233,6 +233,29 @@ describe("my_memory", () => {
     expect(await world.store.memories.count(world.guild.id, "server", null)).toBe(1);
   });
 
+  it("forgets every note of the asker's in one step, and one Undo brings them back in their order", async () => {
+    const { member, vip } = world.members;
+    expect(await refusalAs(world, member, "my_memory", { ...base, action: "forget_all" })).toMatch(/no notes about you/);
+    for (const text of ["one", "two", "three"]) await add({ text, originTainted: text === "two" });
+    await add({ subjectId: vip.id });
+    await add({ guildId: world.away.guild.id });
+    const step = await prepared(member, "my_memory", { ...base, action: "forget_all", text: "" });
+    expect(step).toMatchObject({ risk: "low", summary: `forget 3 notes about <@${member.id}>`, effect: { fanout: 1 } });
+    const gone = await callAs(world, member, "my_memory", { ...base, action: "forget_all", text: "" });
+    expect(gone.summary).toBe(`3 notes about <@${member.id}> forgotten.`);
+    expect(await all()).toEqual([]);
+    expect(await all(vip.id)).toHaveLength(1);
+    expect(await world.store.memories.count(world.away.guild.id, "self", member.id)).toBe(1);
+
+    await expect(undo(vip, gone)).rejects.toThrow(/Only the person/);
+    await undo(member, gone);
+    expect((await all()).sort((a, b) => a.id - b.id).map((row) => [row.text, row.originTainted])).toEqual([["one", false], ["two", true], ["three", false]]);
+    // only while there is room for all of them
+    const again = await callAs(world, member, "my_memory", { ...base, action: "forget_all", text: "" });
+    for (let n = 0; n < MAX_MEMORIES - 2; n++) await add({ text: `newer ${n}` });
+    await expect(undo(member, again)).rejects.toThrow(/already keep 30/);
+  });
+
   it("undoing a remember forgets it, undoing a forget brings it back as it was, and only for its owner", async () => {
     const { member, vip } = world.members;
     const made = await callAs(world, member, "my_memory", base);
@@ -335,6 +358,29 @@ describe("server_facts", () => {
     expect(outcome.sensitive).toBe(false);
     await add("staff fact", { audience: "staff" });
     expect((await callAs(world, admin, "server_facts", { ...base, action: "list" })).sensitive).toBe(true);
+  });
+
+  it("says in the answer that a public fact names a channel members can't open", async () => {
+    const { admin } = world.members;
+    const say = async (text: string, audience: string) => (await callAs(world, admin, "server_facts", { ...base, text, audience })).summary;
+    expect(await say(`sign up in <#${world.channels.staff.id}>`, "public")).toContain(`It names <#${world.channels.staff.id}>, which members can't open.`);
+    expect(await say(`staff sign up in <#${world.channels.staff.id}>`, "staff")).not.toMatch(/names/);
+    expect(await say(`sign up in <#${world.channels.general.id}>`, "public")).not.toMatch(/names/);
+  });
+
+  it("lists every fact of a full list, long ones shortened, within what Claude gets of a result", async () => {
+    const { admin, owner } = world.members;
+    const ids: number[] = [];
+    for (let n = 0; n < MAX_FACTS; n++) ids.push((await world.store.memories.add({ guildId: world.guild.id, scope: "server", subjectId: null, text: `fact ${n} ${"goes on and on ".repeat(32)}`, authorId: n % 5 ? owner.id : world.members.boss.id, audience: "public", originTainted: false, sourceMessageId: null })).id);
+    const outcome = await callAs(world, admin, "server_facts", { ...base, action: "list" });
+    expect(trustedText(outcome).length).toBeLessThan(24_000);
+    expect(untrustedText(outcome).length).toBeLessThan(24_000);
+    expect((outcome.data as { facts: Array<{ id: number }> }).facts.map((row) => row.id).sort((a, b) => a - b)).toEqual(ids);
+    expect(outcome.summary).toContain("Long ones are shortened here.");
+    for (const id of ids.slice(3)) await world.store.memories.remove(world.guild.id, "server", null, id);
+    const few = await callAs(world, admin, "server_facts", { ...base, action: "list" });
+    expect(few.summary).not.toMatch(/shortened/);
+    expect(trustedText(few)).toContain("goes on and on ".repeat(32).trim());
   });
 
   it("removes by id in this server only, and undoes both ways", async () => {

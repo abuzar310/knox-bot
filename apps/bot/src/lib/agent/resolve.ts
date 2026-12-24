@@ -39,10 +39,10 @@ export const AI_BUTTON_PREFIX = "knox:ai:" as const;
 
 export type ChannelKind = "text" | "voice" | "category" | "announcement" | "forum" | "stage" | "media" | "thread";
 
-const NOT_SEEN = "I haven't seen that id in this conversation; look them up by name first.";
+const NOT_SEEN = "I haven't seen that id in a lookup result yet. Look it up first (member_info, channel_info, role_info or read_messages), then call this again.";
 
 /** lesson 12: a raw id, mention or link must have appeared in a trusted place this turn (null = Approve, Undo, jobs) */
-function requireSeen(ctx: ToolContext, ...ids: string[]): void {
+export function requireSeen(ctx: ToolContext, ...ids: string[]): void {
   if (!ctx.seenIds) return;
   if (ids.some((id) => !ctx.seenIds!.has(id))) throw new ToolRefusal("not_found", NOT_SEEN);
 }
@@ -161,19 +161,6 @@ function quickView(member: GuildMember, channel: GuildBasedChannel): boolean {
   if (!perms?.has(P.ViewChannel)) return false;
   if (channel.type !== ChannelType.PrivateThread) return true;
   return perms.has(P.ManageThreads) || channel.members.cache.has(member.id);
-}
-
-/** every channel and cached thread the actor (and ZARU) can view, in the server's order */
-export async function visibleChannels(ctx: ToolContext): Promise<GuildBasedChannel[]> {
-  const all = [...ctx.guild.channels.cache.values()];
-  const seen = await Promise.all(all.map((channel) => canView(ctx.member, channel)));
-  const parentOrder = (c: GuildBasedChannel) => {
-    const parent = c.isThread() ? c.parent : c.parent ?? null;
-    return parent && "position" in parent ? parent.position : -1;
-  };
-  return all
-    .filter((_, i) => seen[i])
-    .sort((a, b) => parentOrder(a) - parentOrder(b) || ("position" in a ? a.position : 0) - ("position" in b ? b.position : 0) || (a.id < b.id ? -1 : 1));
 }
 
 // ───────────────────────────────────────────────────────────── members and users

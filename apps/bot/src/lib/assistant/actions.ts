@@ -367,12 +367,24 @@ const POSTS: ReadonlySet<ActionType> = new Set<ActionType>([
   "add_feed",
 ]);
 
+/** what Discord asked for these jobs before it split them off */
+const BEFORE_THE_SPLIT: Partial<Record<ActionType, bigint>> = {
+  pin_last: P.ManageMessages,
+  create_event: P.ManageEvents,
+  create_emoji: P.ManageGuildExpressions,
+};
+
+/** what the asker must hold. The planner from before the AI brain keeps asking for what it always did, so AI_AGENT=off changes nothing for staff */
+export function askerPermission(type: ActionType, byAgent: boolean): bigint {
+  return (byAgent ? undefined : BEFORE_THE_SPLIT[type]) ?? PERMISSION_FOR[type];
+}
+
 /**
  * What the asker must hold IN the channel an action touches, not only server-wide: a mod with Manage Messages
  * everywhere still may not clear a staff room they can't open, or rewrite the #rules post they can't write in.
  */
-export function channelPermissions(type: ActionType): bigint[] {
-  const needs = [P.ViewChannel, PERMISSION_FOR[type]];
+export function channelPermissions(type: ActionType, byAgent = false): bigint[] {
+  const needs = [P.ViewChannel, askerPermission(type, byAgent)];
   if (POSTS.has(type)) needs.push(P.SendMessages);
   return [...new Set(needs)];
 }

@@ -1,7 +1,7 @@
 // Claude for tests: scripted answers for the loop (scriptedClaude), and a stand-in for the SDK's stream
 // (fakeStream) for the tests of claude.ts itself. Neither needs a key or a network.
 import type Anthropic from "@anthropic-ai/sdk";
-import { ClaudeError, webSearchCostUsd, type ClaudeToolRequest, type ClaudeToolResponse, type claudeToolRequest } from "../../claude.js";
+import { ClaudeError, answerText, webSearchCostUsd, type ClaudeToolRequest, type ClaudeToolResponse, type claudeToolRequest } from "../../claude.js";
 
 export type BetaMessage = Anthropic.Beta.BetaMessage;
 export type BetaBlock = Anthropic.Beta.BetaContentBlock;
@@ -160,17 +160,17 @@ export function scriptedClaude(replies: ScriptedReply[], opts: { costUsd?: numbe
       reply = wait!.reply;
     }
 
-    let soFar = "";
+    const said = answerText();
     for (const block of reply.content) {
+      said.block(block.type);
       onBlockStart?.("name" in block && typeof block.name === "string" ? { type: block.type, name: block.name } : { type: block.type });
       if (block.type === "thinking" && block.thinking) onThinking?.(block.thinking);
       if (block.type !== "text") continue;
       // two deltas a block, as a real stream has several
       const half = Math.ceil(block.text.length / 2);
       for (const delta of [block.text.slice(0, half), block.text.slice(half)]) {
-        if (!delta) continue;
-        soFar += delta;
-        onText?.(delta, soFar);
+        const soFar = delta && said.add(delta);
+        if (soFar) onText?.(delta, soFar);
       }
     }
     const webSearches = reply.usage.server_tool_use?.web_search_requests ?? 0;

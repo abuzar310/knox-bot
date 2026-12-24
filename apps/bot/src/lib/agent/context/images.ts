@@ -21,6 +21,9 @@ const FLAGGED = (1 << 4) | (1 << 6) | (1 << 7);
 /** the asker wants a hidden picture looked at when their words are about a picture */
 const ASKS_ABOUT_PICTURE = /\b(spoiler|image|img|picture|pic|photo|screenshot|ss|meme|look|see|read|show|this|dekh\w*|tasveer|yeh?|isme|isko)\b|तस्वीर|फोटो|देख|यह|ये|इस/iu;
 
+/** …unless they say to leave it: "don't open the pic", "ye mat dekhna" */
+const LEAVE_CLOSED = /\b(?:don['’]?t|do not|never|without|mat|nahi)\b[^.?!]{0,25}\b(?:open|look|see|view|dekh\w*|khol\w*)|\b(?:dekh|khol)\w*\s+mat\b|मत(?!लब)/iu;
+
 const typeOf = (file: Attachment): string => (file.contentType ?? "").split(";")[0]!.trim().toLowerCase();
 
 /** what the bytes are, whatever the file calls itself: a wrong type would fail the whole request */
@@ -40,7 +43,7 @@ function skipReason(file: Attachment, text: string): Skip | null {
   if ((file.width ?? 0) > MAX_SIDE || (file.height ?? 0) > MAX_SIDE) return "unreadable";
   const flags = Number(file.flags?.bitfield ?? 0);
   if (flags & FLAGGED) return "flagged";
-  if ((file.spoiler || flags & SPOILER) && !ASKS_ABOUT_PICTURE.test(text)) return "spoiler";
+  if ((file.spoiler || flags & SPOILER) && (!ASKS_ABOUT_PICTURE.test(text) || LEAVE_CLOSED.test(text))) return "spoiler";
   return null;
 }
 

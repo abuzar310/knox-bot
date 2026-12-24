@@ -2,7 +2,6 @@
 // Everything here is Discord's own permission math on the live cache, filtered to the places the asker can open.
 import { ChannelType, OverwriteType, PermissionFlagsBits, type GuildBasedChannel, type Role, type VoiceBasedChannel } from "discord.js";
 import { z } from "zod";
-import { formatVisibility, type VisibilityCategory } from "../../../assistant/visibility.js";
 import { classifyChannelName } from "../../../server-brain.js";
 import { ToolRefusal } from "../../errors.js";
 import { commandFamily, contextConfig, grantsDanger, nonStaffCanView } from "../../gate.js";
@@ -44,6 +43,8 @@ const P = PermissionFlagsBits;
 const MAX_ROWS = 80;
 const MAX_OVERWRITES = 50;
 const MAX_ROOMS = 30;
+/** what who_can_see lists in all, categories included; the loop cuts a result's data at 24,000 characters */
+const LISTED_CHARS = 20_000;
 const TOPIC_MAX = 120;
 
 type NonThread = Exclude<GuildBasedChannel, { isThread(): true }>;
@@ -149,7 +150,7 @@ const listChannels = readTool<{ category: string; kind: (typeof CHANNEL_KINDS)[n
     const more = wanted.length - shown.length;
     const hidden = staffTurn(ctx) ? [...ctx.guild.channels.cache.values()].filter((channel) => !channel.isThread() && !visible.has(channel.id)).length : 0;
     return found({
-      summary: `${count(wanted.length, "place")} the asker can open${only ? ` in <#${only.id}>` : ""}${more > 0 ? `; the first ${shown.length} are listed and ${more} more are not` : ""}.${hidden ? ` ${count(hidden, "more channel")} here can't be opened by the asker or by ZARU.` : ""}`,
+      summary: `${count(wanted.length, "place")} the asker can open${only ? ` in <#${only.id}>` : ""}${more > 0 ? `; the first ${shown.length} are listed and ${more} more are not` : ""}.${hidden ? ` ${count(hidden, "more channel")} here ${hidden === 1 ? "is" : "are"} not listed: either the asker or ZARU can't open ${hidden === 1 ? "it" : "them"}.` : ""}`,
       data: { groups: [...groups.values()], more, ...(staffTurn(ctx) ? { notShown: hidden } : {}) },
       untrusted: [...lines.blocks(), ...blocksOf("other", topics)],
       places,
@@ -265,12 +266,12 @@ const channelInfo = readTool<{ channel: string }>({
 function mayPost(subject: Subject, channel: GuildBasedChannel): boolean {
   const perms = channel.permissionsFor(subject.holder);
   if (!perms) return false;
-  if (channel.isThread()) return perms.has(P.SendMessagesInThreads);
+  if (channel.isThread()) return perms.has(P.SendMessagesInThreads) && (!channel.locked || perms.has(P.ManageThreads));
   if (isRoom(channel)) return perms.has(P.Connect);
   return perms.has(P.SendMessages);
 }
 
-const NONE_CATEGORY = "(no category)";
+type SeenChannel = { channel: GuildBasedChannel; sees: boolean; readOnly: boolean };
 
 const whoCanSee = readTool<{ subject: string; place: string }>({
   name: "who_can_see",
@@ -293,50 +294,67 @@ const whoCanSee = readTool<{ subject: string; place: string }>({
       throw new ToolRefusal("rank", `I can only tell you what you yourself can see; staff can ask about other people and roles.${staffHint(ctx)}`);
     }
     const place = input.place.trim() ? await resolvePlace(ctx, input.place) : null;
-    const [open, names] = await Promise.all([openPlaces(ctx), placeNames(ctx)]);
+    const [open, names] = await Promise.all([openPlaces(ctx, { threads: false }), placeNames(ctx)]);
     const lines = new NameLines(names);
     const places = new Places(ctx);
     const inScope = open.filter((channel) => {
       if (channel.type === ChannelType.GuildCategory) return false;
-      if (!place) return !channel.isThread();
-      if (place.type === ChannelType.GuildCategory) return !channel.isThread() && channel.parentId === place.id;
-      return channel.id === place.id;
+      if (!place) return true;
+      return place.type === ChannelType.GuildCategory ? channel.parentId === place.id : channel.id === place.id;
     });
     if (place && place.type !== ChannelType.GuildCategory && !inScope.some((channel) => channel.id === place.id)) inScope.push(place);
 
     // an id follows every name, because a name in an answer isn't clickable; member-made names are left to the block
     const shownName = (channel: GuildBasedChannel) => {
       const label = lines.label(channel);
-      return label === null ? `<#${channel.id}>` : `${label} <#${channel.id}>`;
+      const kind = kindOf(channel);
+      return [label, kind === "text" || kind === "category" ? "" : `(${kind})`, `<#${channel.id}>`].filter(Boolean).join(" ");
     };
-    const groups = new Map<string, VisibilityCategory>();
-    const readOnly: string[] = [];
-    let sees = 0;
+    const groups = new Map<string, { category: GuildBasedChannel | null; channels: SeenChannel[] }>();
     const visible = new Set(open.map((channel) => channel.id));
-    if (place?.type === ChannelType.GuildCategory) {
-      places.add(place);
-      groups.set(place.id, { name: `${nameLabel(place.name)} <#${place.id}>`, visible: await subjectSees(subject, place), channels: [] });
-    }
+    if (place?.type === ChannelType.GuildCategory) groups.set(place.id, { category: place, channels: [] });
     for (const channel of inScope) {
       const own = categoryOf(channel);
       const category = own && visible.has(own.id) ? own : null;
-      let group = groups.get(category?.id ?? "none");
-      if (!group) {
-        if (category) places.add(category);
-        group = category ? { name: `${nameLabel(category.name)} <#${category.id}>`, visible: await subjectSees(subject, category), channels: [] } : { name: NONE_CATEGORY, visible: null, channels: [] };
-        groups.set(category?.id ?? "none", group);
-      }
+      const key = category?.id ?? "none";
+      const group = groups.get(key) ?? { category, channels: [] };
+      groups.set(key, group);
       places.add(channel);
       const see = await subjectSees(subject, channel);
-      if (see) sees++;
-      if (see && !mayPost(subject, channel)) readOnly.push(`<#${channel.id}>`);
-      group.channels.push({ name: shownName(channel), kind: kindOf(channel), visible: see });
+      group.channels.push({ channel, sees: see, readOnly: see && !mayPost(subject, channel) });
+    }
+
+    // the hidden channels of every category take their place first, then those they can see but not write in: what a
+    // long list leaves out is only channels they can use
+    const all = [...groups.values()].flatMap((group) => group.channels);
+    const listed = new Map<SeenChannel, string>();
+    let room = LISTED_CHARS - [...groups.values()].reduce((sum, { category }) => sum + (category ? nameLabel(category.name).length : 0) + 100, 0);
+    for (const one of [...all.filter((c) => !c.sees), ...all.filter((c) => c.readOnly), ...all.filter((c) => c.sees && !c.readOnly)]) {
+      // measured first: only a listed channel's name goes into the names block
+      if (room < nameLabel(one.channel.name).length + 60) break;
+      const text = shownName(one.channel);
+      room -= text.length + (one.readOnly ? 28 : 3);
+      listed.set(one, text);
+    }
+    const rows: JsonObject[] = [];
+    for (const { category, channels } of groups.values()) {
+      if (category) places.add(category);
+      const which = (sees: boolean) => channels.flatMap((one) => (one.sees === sees && listed.has(one) ? [listed.get(one)!] : []));
+      rows.push({ category: category ? shownName(category) : null, categoryVisible: category ? await subjectSees(subject, category) : null, hidden: which(false), sees: which(true) });
     }
     const who = subjectMention(subject);
-    const facts = formatVisibility([{ label: `${who}:`, categories: [...groups.values()] }]);
+    const sees = all.filter((one) => one.sees).length;
+    const more = all.length - listed.size;
     return found({
-      summary: `${who} can see ${sees} of ${count(inScope.length, "channel")} checked${place ? ` (<#${place.id}>)` : ""}. Only channels the asker can open were checked.`,
-      data: { subject: { kind: subject.kind, id: subject.id }, sees, checked: inScope.length, facts, seesButCannotPostIn: readOnly },
+      summary: `${who} can see ${sees} of ${count(all.length, "channel")} checked${place ? ` (<#${place.id}>)` : ""}. Only channels the asker can open were checked${more ? `; ${more} more are not listed, so name a category to see those` : ""}.`,
+      data: {
+        subject: { kind: subject.kind, id: subject.id },
+        sees,
+        checked: all.length,
+        categories: rows,
+        seesButCannotPostIn: all.filter((one) => one.readOnly && listed.has(one)).map((one) => `<#${one.channel.id}>`),
+        ...(more ? { more } : {}),
+      },
       untrusted: [...lines.blocks(), ...(subject.kind === "member" ? peopleBlock(ctx, [subject.holder]) : [])],
       places,
       staffOnly: aboutOthers,
@@ -358,7 +376,7 @@ const voiceOverview = readTool<{ channel: string }>({
   botPerms: [],
   async run(input, ctx) {
     const one = input.channel.trim() ? await resolvePlace(ctx, input.channel, { kinds: ["voice", "stage"] }) : null;
-    const rooms = (one ? [one] : await openPlaces(ctx)).filter(isRoom);
+    const rooms = (one ? [one] : await openPlaces(ctx, { threads: false })).filter(isRoom);
     const names = await placeNames(ctx);
     const lines = new NameLines(names);
     const places = new Places(ctx);
@@ -518,8 +536,12 @@ const permissionsView = readTool<{ subject: string; channel: string }>({
         return lean({ permission: permissionWord(key), from: decision.roles?.length ? decision.roles.slice(0, 6).map(roleMention) : decision.by });
       });
       const danger = grantsDanger(bits).map(permissionWord);
+      const owner = subject.kind === "member" && subject.id === ctx.guild.ownerId;
       return found({
-        summary: `${who} has ${count(held.length, "server-wide permission")}${danger.length ? `, including ${danger.slice(0, 6).join(", ")}${danger.length > 6 ? " and more" : ""}` : " and no staff power"}. Channels can still allow or deny them things.`,
+        summary:
+          owner || bits & P.Administrator
+            ? `${who} ${owner ? "owns this server" : "has Administrator"}: every permission in every channel, and no channel setting can take any away.`
+            : `${who} has ${count(held.length, "server-wide permission")}${danger.length ? `, including ${danger.slice(0, 6).join(", ")}${danger.length > 6 ? " and more" : ""}` : " and no staff power"}. Channels can still allow or deny them things.`,
         data: { subject: { kind: subject.kind, id: subject.id }, permissions: rows, ...(notes.length ? { notes } : {}) },
         untrusted: names,
       });
@@ -532,11 +554,20 @@ const permissionsView = readTool<{ subject: string; channel: string }>({
     if (channel.isThread()) {
       if (base && (await mayOpen(ctx, base))) places.add(base);
       notes.push("A thread uses the permissions of the channel it is in; writing in it needs Send Messages in Threads.");
-      if (channel.type === ChannelType.PrivateThread) notes.push((await subjectSees(subject, channel)) ? `${who} can open this private thread.` : `${who} isn't in this private thread, so they can't see it.`);
+      if (channel.locked) notes.push(`This thread is locked: only people with Manage Threads can write in it, whatever the list says.${channel.archived ? " It is closed (archived) too, and only they can open it again." : ""}`);
     }
     const perms = channel.permissionsFor(subject.holder);
-    const sees = !!perms?.has(P.ViewChannel);
-    if (!sees) notes.push(`${who} can't see the channel, so nothing else in the list works for them there.`);
+    const sees = await subjectSees(subject, channel);
+    // only a private thread stays shut to someone who can see the channel it is in
+    const uninvited = !sees && !!perms?.has(P.ViewChannel);
+    if (!sees) notes.push(`${who} ${uninvited ? "isn't in this private thread, so they can't see it and" : "can't see the channel, so"} nothing else in the list works for them there.`);
+    else if (channel.type === ChannelType.PrivateThread) notes.push(`${who} can open this private thread.`);
+    if (isRoom(channel) && subject.kind === "member" && subject.holder.voice.channelId === channel.id) {
+      const { serverMute, serverDeaf, suppress } = subject.holder.voice;
+      if (serverMute) notes.push(`${who} is muted there by staff: nobody hears them until that is lifted, whatever the list says.`);
+      if (serverDeaf) notes.push(`${who} is deafened there by staff: they hear nobody until that is lifted.`);
+      if (suppress && channel.type === ChannelType.GuildStageVoice) notes.push(`${who} is in the audience of this stage: they can't speak until they are made a speaker.`);
+    }
     const locked = base && "permissionsLocked" in base ? base.permissionsLocked : null;
     if (locked && base?.parent && (await mayOpen(ctx, base.parent))) {
       places.add(base.parent);
@@ -545,6 +576,7 @@ const permissionsView = readTool<{ subject: string; channel: string }>({
     if (slowmodeOf(channel) > 0) notes.push(`Slowmode is ${slowmodeOf(channel)} s.`);
     const keys = isRoom(channel) ? VOICE_KEYS : TEXT_KEYS;
     const rows = keys.map((key) => {
+      if (key === "ViewChannel" && uninvited) return lean({ permission: permissionWord(key), allowed: false, decidedBy: "not in this private thread" });
       const decision = decide(subject, key, base);
       return lean({ permission: permissionWord(key), allowed: !!perms?.has(P[key]), decidedBy: decision.by, roles: decision.roles?.slice(0, 6).map(roleMention) });
     });
