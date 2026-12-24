@@ -256,7 +256,7 @@ The answer default is `medium`, not `low`: Haiku 5.5 at low can stop early in lo
 | Wall clock per turn (one deadline signal for requests and tools) | 150 s | 60 s |
 | Time to first byte per request (claude.ts `CALL`) | 120 s, 1 SDK retry | 45 s, 1 SDK retry |
 | Stream idle timeout per request (`streamIdleTimeout`) | 45 s | 30 s |
-| `max_tokens` per request (thinking + text) | 8,000 | 4,000 |
+| `max_tokens` per request (thinking + text) | 8,000 | 8,000 (4,000 cut web answers short in the exam) |
 | One retry when cut off while calling a tool | 16,000 | 8,000 |
 | Dollars per turn (checked between requests) | $0.30 | $0.04 |
 | Client tool-result tokens per turn (estimated) | 60,000 | 20,000 |
@@ -2491,7 +2491,7 @@ What they can't do is change the server. Asked to ban someone or create a channe
 8. `store.turns.start`, then the streamer replies with typing.
 9. `buildTurnContent` (§1.3) in answer mode.
 10. `toolset("answer", rank, {search, fetch}, flags)`.
-11. `runTurn` with the answer limits (5 requests, 60 s, 4,000 `max_tokens`, $0.04, 3 Discord reads).
+11. `runTurn` with the answer limits (5 requests, 60 s, 8,000 `max_tokens`, $0.04, 3 Discord reads).
 12. `finish`: answer, plus "Sources:" when web results were cited, and [🎫 Talk to staff] when the turn used `staff_list` and tickets are set up.
 13. `turns.finish` and `linkMessages`, so replies continue the conversation.
 
@@ -2701,7 +2701,7 @@ Approval is one tap by the asker, as the fixed decisions require. A two-person r
 
 Eight layers:
 1. **Per request:** `blockedFor(job)` before every loop iteration, counting in-flight estimates (the existing ledger and $5/day). Answers stop at 65 % of the day, staff turns at 85 %; AI moderation keeps its 50 % share and the last 15 % for itself.
-2. **Per turn:** request count, wall clock and stream idle timeouts, `max_tokens` (8,000 / 4,000), a dollar ceiling ($0.30 / $0.04), a tool-result token ceiling (60K / 20K), Discord reads (24 / 3), web `max_uses`, image counts and sizes (§1.4).
+2. **Per turn:** request count, wall clock and stream idle timeouts, `max_tokens` (8,000), a dollar ceiling ($0.30 / $0.04), a tool-result token ceiling (60K / 20K), Discord reads (24 / 3), web `max_uses`, image counts and sizes (§1.4).
 3. **Concurrency:** 3 answers per guild and 8 per host at once, 2 staff turns per guild; beyond that a "busy" line.
 4. **Per member and per staff member:** daily turn counts from `ai_turns`, the in-memory hourly limit, and no answers for brand-new members and accounts or during raids.
 5. **Per guild:** answers per day, web searches per day, and dollars per day for any server that isn't ZARU's home (default $0.25, answer mode only unless listed in `AI_AGENT_GUILDS`).
@@ -3201,6 +3201,8 @@ The owner answered every open question; each answer is applied in the sections n
 ---
 
 ## Appendix A. Prompt drafts (both are frozen strings)
+
+The drafts below are what the build started from. The words ZARU uses are in `apps/bot/src/lib/agent/context/`, changed since then by what the practice exam showed (the exam sets in `evals/` have grown too).
 
 The final text is in `lib/agent/context/prompts.ts`. It grew from these drafts with the practice questions: what "him", "that" and "again" refer to, how to speak about cards that haven't run, when no lookup is needed, short follow-ups, telling staff in the AI channel how to act, and fuller words for someone in danger.
 

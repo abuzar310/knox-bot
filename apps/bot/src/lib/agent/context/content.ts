@@ -176,6 +176,8 @@ export async function buildTurnContent(input: ContentInput): Promise<BuiltConten
       entry: input.entry,
       replied: chain?.replied ?? null,
       text: input.text,
+      earlier: (chain?.hops ?? []).filter((hop) => hop.kind === "asker").map((hop) => hop.text),
+      followsUp: !agent && chain?.replied?.authorId === client.user?.id && !!chain?.hops.some((hop) => hop.kind === "asker"),
       settings,
       rows: input.rows,
       store,

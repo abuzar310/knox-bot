@@ -170,8 +170,9 @@ export const AGENT_LIMITS: Record<AgentMode, TurnLimits> = {
   answer: {
     maxRequests: 5,
     wallClockMs: 60_000,
-    maxTokens: 4_000,
-    maxTokensRetry: 8_000,
+    // thinking counts too, and so does all of it in a request that searches the web; Hindi in its own letters takes 3 times the tokens
+    maxTokens: 8_000,
+    maxTokensRetry: 12_000,
     // answer mode only writes the asker's own reminders and memories, and those never wait for a card
     maxImmediateWrites: 4,
     maxQueuedSteps: 0,

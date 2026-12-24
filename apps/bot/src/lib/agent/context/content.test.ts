@@ -137,6 +137,55 @@ describe("<zaru_context>", () => {
     expect(await mode({ entry: "slash_ask" })).toContain("AI actions are off for them");
   });
 
+  it("ends with the language or the letters to answer in when code can tell", async () => {
+    const last = async (text: string, opts: Opts = {}) => (await build(text, opts)).header.split("\n").at(-2)!;
+    const latin = /^letters: the request is written in Latin letters only/;
+    const { member } = w.members;
+    for (const text of ["lock this", "10 min mute <@1>", "¿dónde está?"]) expect(await last(text), text).toMatch(latin);
+    const hinglish = /^language: the asker writes Hinglish \(Hindi in Latin letters\)/;
+    expect(await last("is channel ko lock kar do")).toMatch(hinglish);
+    expect(await last("bhai rules bata de", { member })).toMatch(hinglish);
+    // other letters, or none: what Discord writes for a mention, an emoji, a time or a link are not the asker's letters
+    for (const text of ["इस चैनल को लॉक करो", "BGMI कब आएगा", "ನಾಳೆ ಏನು", "?", "👍", "<:wave:1> <a:wave:2>", "<@1> <#2> <t:3:R> </rank:4> https://hive.example/a"]) {
+      expect(await last(text), text).not.toMatch(/^(letters|language):/);
+      expect(await last(text, { member }), text).not.toMatch(/^(letters|language):/);
+    }
+  });
+
+  it("goes on in the language of the talk when a reply is too short to show its own", async () => {
+    const asked = await post({ authorId: w.members.mod.id, content: "zaru isko solve karke samjha: x² - 7x + 10 = 0" });
+    const said = await post({ authorId: w.discord.botId, content: "x = 2 ya x = 5." }, { to: asked });
+    expect((await build("and 3?", { to: said })).header).toMatch(/^language: the asker writes Hinglish/m);
+    expect((await build("and 3?")).header).toMatch(/^letters: /m);
+  });
+
+  it("tells a member's turn to say only what is new when it goes on from ZARU's answer to them", async () => {
+    const { member } = w.members;
+    const asked = await post({ authorId: member.id, content: "zaru is that link safe" });
+    const said = await post({ authorId: w.discord.botId, content: "No, don't open it." }, { to: asked });
+    const line = /^follow-up: the asker replies to your own earlier answer/m;
+    expect((await build("my friend sent it", { member, to: said })).header).toMatch(line);
+    // staff turns have their own rule, and an answer to somebody else is not theirs
+    expect((await build("my friend sent it", { to: said })).header).not.toMatch(line);
+    expect((await build("why?", { member, to: asked })).header).not.toMatch(line);
+    expect((await build("why?", { member, to: await post({ authorId: w.discord.botId, content: "Hi." }, { to: await post({ authorId: w.members.vip.id, content: "zaru hi" }) }) })).header).not.toMatch(line);
+  });
+
+  it("names the private way to ask where others read the answer, while /ask is on", async () => {
+    const reply = async (opts: Opts) => /^reply: (.*)$/m.exec((await build("what level am I", opts)).header)![1];
+    const { member } = w.members;
+    expect(await reply({ member })).toBe("everyone who can read this channel sees it; /ask private:True gives an answer only the asker sees");
+    expect(await reply({})).toBe("everyone who can read this channel sees it");
+    expect(await reply({ source: slash({ ephemeral: true }), member })).toBe("only the asker sees it");
+    w.settings.moduleFlags.admin = false;
+    expect(await reply({ member })).toBe("everyone who can read this channel sees it");
+  });
+
+  it("tells a mod's turn what takes an admin or the owner, and nobody else's", async () => {
+    expect((await build("hi")).header).toMatch(/^not for this asker: .*A ZARU admin can ask you for those; staff roles only the server owner can$/m);
+    for (const opts of [{ member: w.members.admin }, { member: w.members.owner }, { member: w.members.member }, { answerMode: true }]) expect((await build("hi", opts)).header).not.toContain("not for this asker");
+  });
+
   it("leaves other people's reminders and notes out of the recent actions, however many there are", async () => {
     const act = (tool: string, requesterId: string) => w.store.actions.record({ guildId: w.guild.id, channelId: w.channels.general.id, turnId: "t", planId: null, step: 1, tool, requesterId, approverId: null, input: {}, summary: "s", risk: "low", status: "running", error: null, resultSummary: null, undo: null, auditReason: "r", targetIds: [], createdIds: [] });
     const lock = await act("lock_channel", w.members.mod2.id);

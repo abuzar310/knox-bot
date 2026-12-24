@@ -18,6 +18,7 @@ import { oneLine, quoted as inQuotes } from "../sanitize.js";
 import { PERSONAL } from "../tools/read/moderation-reads.js";
 import type { ActionRow, AgentStore, Asker, PlanRecord, TurnEntry } from "../types.js";
 import { soon } from "./soon.js";
+import { languageLine } from "./language.js";
 
 const MAX_CHANNELS = 60;
 const MAX_ACTIONS = 8;
@@ -49,6 +50,10 @@ export type HeaderInput = {
   replied: { messageId: string; authorId: string | null } | null;
   /** the asker's words as Discord has them, for who and what they mention */
   text: string;
+  /** the asker's own earlier lines in the reply chain, oldest first */
+  earlier?: readonly string[];
+  /** a member replies to ZARU's answer to them */
+  followsUp?: boolean;
   settings: GuildSettings;
   rows: readonly PermissionRoleRow[];
   store: AgentStore;
@@ -132,6 +137,10 @@ function actionLine(row: ActionRow, id: (value: string) => string, now: Date): s
   return `#${row.id} ${row.tool}${targets.length ? ` on ${targets.join(", ")}${more > 0 ? ` and ${more} more` : ""}` : ""}${made.length ? `, made ${made.join(", ")}` : ""} for <@${id(row.requesterId)}> · ${ago(row.createdAt, now)} · ${row.status} · ${undo}`;
 }
 
+/** said next to the request, where it is kept better than among the rules of the system prompt */
+const FOLLOWS_UP =
+  "follow-up: the asker replies to your own earlier answer, which is in <conversation>. Say only what it doesn't say yet: leave out every fact, price, warning, step, refusal reason, offer and introduction it already gave, also in other words. If they correct you or name another model, person or time, answer anew for that one. If they did one of the steps you gave, name the steps still open";
+
 /** builds system[1] and returns the ids it names */
 export async function buildHeader(input: HeaderInput): Promise<{ text: string; ids: string[] }> {
   const { client, channel, member, asker, rows, settings, now } = input;
@@ -167,12 +176,15 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
       ...(category ? [`category ${quoted(category.name)}`] : []),
       ...(nsfw ? ["age-restricted"] : []),
     ].join(" · "),
-    `reply: ${input.publicReply ? "everyone who can read this channel sees it" : "only the asker sees it"}`,
+    `reply: ${input.publicReply ? `everyone who can read this channel sees it${asker.mode === "answer" && settings.moduleFlags.admin ? "; /ask private:True gives an answer only the asker sees" : ""}` : "only the asker sees it"}`,
     `entry: ${ENTRY_WORDS[input.entry]}${input.replied ? ` · the asker replied to message ${id(input.replied.messageId)}${input.replied.authorId ? ` by <@${id(input.replied.authorId)}>${input.replied.authorId === client.user?.id ? " (you)" : ""}` : ""}` : ""}`,
     `mentions: ${mentions.join(", ") || "none"}`,
   ];
 
   if (asker.mode === "agent") {
+    if (asker.rank === "mod") {
+      lines.push("not for this asker: permanent roles, nicknames, role permissions, making or deleting channels and roles, server and ZARU settings. A ZARU admin can ask you for those; staff roles only the server owner can");
+    }
     // what happened here, and what the asker had done elsewhere, unless this reply can be read by people who can't open that place
     const mayName = (channelId: string): boolean => {
       const place = guild.channels.cache.get(channelId);
@@ -225,6 +237,10 @@ export async function buildHeader(input: HeaderInput): Promise<{ text: string; i
     for (const [name, channels] of groups) lines.push(`- ${name}: ${channels.join(", ")}`);
     if (open.length > MAX_CHANNELS) lines.push(`(and ${open.length - MAX_CHANNELS} more: list_channels has them all)`);
   }
+
+  if (input.followsUp) lines.push(FOLLOWS_UP);
+  const language = languageLine(input.text, input.earlier);
+  if (language) lines.push(language);
 
   return { text: `<zaru_context>\n${lines.join("\n")}\n</zaru_context>`, ids: [...ids] };
 }
