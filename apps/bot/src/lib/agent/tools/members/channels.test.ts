@@ -441,7 +441,7 @@ describe("delete_channel", () => {
     expect(step.prepared).toMatchObject({ risk: "confirm", effect: { destroys: true }, irreversible: "its messages are gone for good" });
     expect(step.prepared.velocity!.map((v) => v.kind)).toEqual(["channel", "channel_delete"]);
     const ran = await w.approve(step);
-    expect(ran).toMatchObject({ ok: true, undoable: false });
+    expect(ran).toMatchObject({ ok: true, undoable: true, row: { undo: { tool: "restore_deleted", data: { do: "bring_back", kind: "channel", id: room.id }, fidelity: "partial" } } });
     expect(w.guild.channels.cache.has(room.id)).toBe(false);
     expect(ran.outcome!.snapshot).toMatchObject({
       what: "channel", id: room.id, kind: "text", name: "old-room", topic: "bye", slowmode: 30, nsfw: false, category: w.channels.category.id,

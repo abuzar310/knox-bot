@@ -103,6 +103,22 @@ describe("channel changes on the fake Discord", () => {
   });
 });
 
+describe("emojis, stickers and AutoMod rules on the fake Discord", () => {
+  const png = Buffer.from("png");
+
+  it("are there once made, and gone once deleted", async () => {
+    const { emojis, stickers, autoModerationRules } = w.guild;
+    const emoji = await emojis.create({ attachment: png, name: "party" });
+    const sticker = await stickers.create({ file: png, name: "wave", tags: "wave" });
+    const rule = await autoModerationRules.create({ name: "no links", eventType: 1, triggerType: 1, triggerMetadata: { keywordFilter: ["x"] }, actions: [{ type: 1 }] });
+    expect([emojis.cache.get(emoji.id)?.name, stickers.cache.get(sticker.id)?.name, (await autoModerationRules.fetch()).get(rule.id)?.triggerMetadata.keywordFilter]).toEqual(["party", "wave", ["x"]]);
+    for (const made of [emoji, sticker, rule]) await made.delete();
+    expect([emojis.cache.size, stickers.cache.size, (await autoModerationRules.fetch()).size]).toEqual([0, 0, 0]);
+    expect(await code(autoModerationRules.fetch({ autoModerationRule: rule.id, force: true }))).toBe(10066);
+    expect(await code(emojis.delete(emoji.id))).toBe(10014);
+  });
+});
+
 describe("buttons, menus and forms on the fake Discord", () => {
   const panel = () => w.channels.general.messages.fetch(w.home.addMessage(w.channels.general.id, { authorId: w.discord.botId, content: "the panel" }));
   const now = async (id: string) => (await w.channels.general.messages.fetch({ message: id, force: true })).content;

@@ -8,13 +8,14 @@ import { ToolRefusal } from "../../errors.js";
 import { checkPostText, grantsDanger, requireHoldsPerms, requireRoleInReach } from "../../gate.js";
 import { bitsOf, permissionKeysOf } from "../../perm-words.js";
 import { stepEffect } from "../../policy.js";
+import { bringBackPlan } from "../../recovery/shapes.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { resolveRole, targetOf } from "../../resolve.js";
 import { quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, type FieldUndoData } from "../../undo-kit.js";
 import type { AgentTool, JsonObject, JsonValue, PermissionKey, TargetRef, ToolContext } from "../../types.js";
 import { permissionList, permissionWords, requireNoOverlap } from "./access.js";
-import { roleSnapshot, settingsKeysFor } from "./snapshots.js";
+import { HOLDERS_MAX, roleSnapshot, settingsKeysFor } from "./snapshots.js";
 import { MODES, ROLE_REF, charge, isProtectedRole, isServerOwner, legacy, mappedRank, plural, refuseOpeningQuarantine, roleStillHere, rowsOf, staffLike, staffLikeWarning, undoData, undoneRow, untilSeen } from "./shared.js";
 
 const NAME_MAX = 100;
@@ -448,7 +449,7 @@ const deleteInput = z.object({ role: z.string() }).strict();
 const deleteRole: AgentTool<z.infer<typeof deleteInput>, { role: string }> = {
   name: "delete_role",
   group: "roles",
-  description: "Delete a role. Goes on the approval card. Staff roles (mapped to ZARU ranks) and protected roles can only be deleted by the server owner. Undo can't bring a deleted role back yet.",
+  description: "Delete a role. Goes on the approval card. Staff roles (mapped to ZARU ranks) and protected roles can only be deleted by the server owner. Undo brings it back with a new id.",
   inputSchema: toolSchema({ role: p.str(ROLE_REF) }),
   input: deleteInput,
   strict: true,
@@ -469,27 +470,29 @@ const deleteRole: AgentTool<z.infer<typeof deleteInput>, { role: string }> = {
       if (isProtectedRole(ctx, role.id)) throw new ToolRefusal("protected", `<@&${role.id}> is a protected role, so only the server owner can delete it.`);
     }
     const used = settingsKeysFor(ctx.settings, role.id);
+    const holders = await holderCount(ctx, role);
     const zaruLoses = powersFrom(ctx, role, 0n);
     const warnings = [
       ...(zaruLoses.length ? [`ZARU itself gets ${permissionList(zaruLoses)} from it and loses that.`] : []),
       ...(rank ? [`It is mapped to ZARU rank ${rank}; its members lose that rank.`] : []),
       ...(used.length ? [`ZARU uses it for ${used.slice(0, 5).join(", ")}${used.length > 5 ? ` and ${used.length - 5} more settings` : ""}.`] : []),
+      ...(holders > HOLDERS_MAX ? [`ℹ️ Undo gives it back to the first ${HOLDERS_MAX.toLocaleString("en-US")} people only.`] : []),
+      "ℹ️ If you undo this, it comes back with a new id.",
     ];
     return {
       input: { role: role.id },
       summary: `delete the role <@&${role.id}>`,
       risk: "confirm",
       targets: [targetOf(role)],
-      irreversible: "a deleted role can't be brought back yet",
-      ...(warnings.length ? { warnings } : {}),
-      effect: stepEffect({ destroys: true, access: [`held by about ${plural(await holderCount(ctx, role), "member")}`] }),
+      warnings,
+      effect: stepEffect({ destroys: true, access: [`held by about ${plural(holders, "member")}`] }),
       velocity: [charge("role"), charge("role_delete")],
     };
   },
   async execute({ input }, ctx) {
     const snapshot = await roleSnapshot(ctx, roleStillHere(ctx, input.role));
     const { line } = await legacy(ctx, { type: "delete_role", args: { role: input.role } });
-    return { ok: true, summary: `deleted the role (id ${input.role})`, cardLine: line, snapshot };
+    return { ok: true, summary: `deleted the role (id ${input.role})`, cardLine: line, snapshot, undo: bringBackPlan("role", input.role) };
   },
 };
 

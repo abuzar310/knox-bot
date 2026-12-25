@@ -1,15 +1,19 @@
-// What a delete removes, captured right before it (design.md RA7): plain JSON on the ledger row, never sent to the
-// model, so a later version can put a channel or role back. ZARU settings are kept as the names of the keys that
-// point at it, never their values, so no webhook token or text can end up here.
+// What a delete removes, captured right before it (design.md RA7): plain JSON on the ledger row in the shapes of
+// recovery/shapes.ts, never sent to the model, so that its Undo and restore_deleted can put a channel or role back.
+// ZARU settings are kept as the names of the keys that point at it, never their values, so no webhook token or text
+// can end up here.
 import type { Role } from "discord.js";
+import { and, eq } from "drizzle-orm";
 import type { GuildSettings } from "@knox/config";
+import { tempRoles } from "@knox/db";
 import { contextConfig } from "../../gate.js";
 import { fetchAllMembers } from "../../batch.js";
-import { channelKind } from "../../resolve.js";
-import type { JsonObject, JsonValue, ToolContext } from "../../types.js";
-import { overwriteKind, type AreaChannel } from "./shared.js";
+import { channelShapeOf, roleShapeOf, type RoleShape } from "../../recovery/shapes.js";
+import type { JsonObject, ToolContext } from "../../types.js";
+import type { AreaChannel } from "./shared.js";
 
-const HOLDERS_MAX = 1_000;
+/** a role goes back to this many people at most */
+export const HOLDERS_MAX = 1_000;
 const PATHS_MAX = 50;
 
 /** the settings keys whose value is this id: "logChannelId", "features.starboardChannelId", "features.delayedRoles[2].roleId" */
@@ -25,38 +29,20 @@ export function settingsKeysFor(settings: GuildSettings, id: string): string[] {
   return found;
 }
 
-function overwritesOf(channel: AreaChannel): JsonValue {
-  return channel.permissionOverwrites.cache.map((ow) => ({ id: ow.id, type: overwriteKind(ow.type), allow: ow.allow.bitfield.toString(), deny: ow.deny.bitfield.toString() }));
-}
-
 /** everything needed to make the channel again, except its messages */
 export function channelSnapshot(ctx: ToolContext, channel: AreaChannel): JsonObject {
-  const snapshot: JsonObject = {
-    what: "channel",
-    id: channel.id,
-    type: channel.type,
-    kind: channelKind(channel),
-    name: channel.name,
-    category: channel.parentId,
-    position: channel.rawPosition,
-    overwrites: overwritesOf(channel),
-    topic: "topic" in channel ? (channel.topic ?? null) : null,
-    slowmode: "rateLimitPerUser" in channel ? (channel.rateLimitPerUser ?? 0) : 0,
-    nsfw: "nsfw" in channel ? channel.nsfw : false,
-    settings: settingsKeysFor(ctx.settings, channel.id),
-  };
-  if (channel.isVoiceBased()) Object.assign(snapshot, { userLimit: channel.userLimit, bitrate: channel.bitrate, region: channel.rtcRegion ?? null });
-  if ("availableTags" in channel) {
-    snapshot.forum = {
-      tags: channel.availableTags.map((tag) => ({ name: tag.name, moderated: tag.moderated, emoji: tag.emoji ? { id: tag.emoji.id, name: tag.emoji.name } : null })),
-      defaultReaction: channel.defaultReactionEmoji ? { id: channel.defaultReactionEmoji.id, name: channel.defaultReactionEmoji.name } : null,
-      sortOrder: channel.defaultSortOrder ?? null,
-      layout: "defaultForumLayout" in channel ? (channel.defaultForumLayout as number) : null,
-      threadSlowmode: channel.defaultThreadRateLimitPerUser ?? null,
-      autoArchive: channel.defaultAutoArchiveDuration ?? null,
-    };
+  return { ...channelShapeOf(channel), settings: settingsKeysFor(ctx.settings, channel.id) } as unknown as JsonObject;
+}
+
+/** who has the role only for a while, and until when; undefined when that can't be read */
+async function holderEnds(ctx: ToolContext, roleId: string): Promise<Array<[string, string]> | undefined> {
+  try {
+    const rows = await ctx.client.db.select().from(tempRoles).where(and(eq(tempRoles.guildId, ctx.guild.id), eq(tempRoles.roleId, roleId)));
+    return rows.map((row) => [row.userId, row.expiresAt.toISOString()]);
+  } catch (err) {
+    ctx.log.warn({ err, roleId }, "could not read who has a role for a while only");
+    return undefined;
   }
-  return snapshot;
 }
 
 /** everything needed to make the role again and give it back to the people who had it */
@@ -64,28 +50,21 @@ export async function roleSnapshot(ctx: ToolContext, role: Role): Promise<JsonOb
   // the whole member list, so holders ZARU hasn't seen yet are on record too
   await fetchAllMembers(ctx.guild).catch(() => undefined);
   const holders = [...role.members.keys()];
+  const ends = await holderEnds(ctx, role.id);
   const config = contextConfig(ctx);
-  const overwrites: JsonValue[] = [];
+  const overwrites: RoleShape["overwrites"] = [];
   for (const channel of ctx.guild.channels.cache.values()) {
     const ow = channel.isThread() ? undefined : channel.permissionOverwrites.cache.get(role.id);
     if (ow) overwrites.push({ channel: channel.id, allow: ow.allow.bitfield.toString(), deny: ow.deny.bitfield.toString() });
   }
   return {
-    what: "role",
-    id: role.id,
-    name: role.name,
-    colors: { primary: role.colors.primaryColor, secondary: role.colors.secondaryColor ?? null, tertiary: role.colors.tertiaryColor ?? null },
-    icon: role.icon ?? null,
-    emoji: role.unicodeEmoji ?? null,
-    permissions: role.permissions.bitfield.toString(),
-    position: role.rawPosition,
-    hoist: role.hoist,
-    mentionable: role.mentionable,
+    ...roleShapeOf(role),
     holderCount: holders.length,
     holders: holders.slice(0, HOLDERS_MAX),
+    ...(ends ? { holderEnds: ends } : {}),
     overwrites,
     settings: settingsKeysFor(ctx.settings, role.id),
     ranks: (config?.rows ?? []).filter((row) => row.roleId === role.id).map((row) => row.rank),
     commandRules: (config?.overrides ?? []).filter((row) => row.allowType === "role" && row.allowId === role.id).map((row) => ({ command: row.commandName, effect: row.effect })),
-  };
+  } as unknown as JsonObject;
 }

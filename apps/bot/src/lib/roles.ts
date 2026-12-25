@@ -30,12 +30,15 @@ const POWER = [
   PermissionFlagsBits.BypassSlowmode,
 ];
 
+/** whether these permission bits hold a staff-only power; also for a role that isn't there yet */
+export const hasStaffPower = (bits: bigint): boolean => POWER.some((p) => (bits & p) === p);
+
 /** why this role must not be given out automatically, or null when it is fine */
 export function roleGrantProblem(role: Role): string | null {
   if (role.id === role.guild.id) return "that is @everyone";
   if (role.managed) return "that role belongs to an integration and can't be given out";
   if (!role.editable) return "that role is above ZARU's highest role, so ZARU can't give it";
-  if (POWER.some((p) => role.permissions.has(p))) return "that role has moderator powers, so ZARU won't hand it out automatically";
+  if (hasStaffPower(role.permissions.bitfield)) return "that role has moderator powers, so ZARU won't hand it out automatically";
   return null;
 }
 

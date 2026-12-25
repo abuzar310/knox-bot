@@ -346,6 +346,38 @@ describe("[Change...]", () => {
   });
 });
 
+describe("[Archive instead] and [Which ones?]", () => {
+  const labels = (steps: PlannedStep[]) => approvalCard(plan(steps), {}).buttons.map((b) => (b.toJSON() as { label: string }).label);
+  const remove = (kind: "channel" | "category" = "channel", over: Partial<PlannedStep> = {}) => step(1, { targets: [{ kind, id: CHANNEL, label: "old" }] }, { tool: "delete_channel", ...over });
+  const counted = (unnamed: number) => step(1, { input: { unnamed } }, { tool: "restore_deleted" });
+
+  it("archiving stands on a card that deletes one channel and does nothing else", () => {
+    expect(labels([remove()])).toEqual(["Approve", "Archive instead", "Cancel"]);
+    expect(labels([remove("category")])).toEqual(["Approve", "Cancel"]);
+    expect(labels([remove("channel", { undoOf: 4 })])).toEqual(["Approve", "Cancel"]);
+    expect(labels([remove(), step(2, {})])).toEqual(["Approve", "Change...", "Cancel"]);
+    expect(labels([step(1, { targets: [{ kind: "channel", id: CHANNEL, label: "old" }] })])).toEqual(["Approve", "Cancel"]);
+  });
+
+  it("the names stand behind a button when the card only counts them, also on an Undo", () => {
+    expect(labels([counted(2)])).toEqual(["Approve", "Which ones?", "Cancel"]);
+    expect(labels([counted(0)])).toEqual(["Approve", "Cancel"]);
+    expect(labels([{ ...counted(1), undoOf: 7 }])).toEqual(["Approve", "Which ones?", "Cancel"]);
+  });
+
+  it("both go with the card, in every state it can end in", async () => {
+    const w = createWorld();
+    for (const p of [plan([remove()]), plan([counted(1)])]) {
+      const waiting = approvalCard(p, {});
+      const message = await w.channels.general.send({ embeds: [waiting.embed], components: rowsOf([...waiting.buttons, showButton("turn1")]) });
+      const after = (card: Parameters<typeof withPlanCard>[2]) => withPlanCard(message, p.id, card).components.flatMap((row) => row.toJSON().components.map((c) => (c as { label?: string }).label));
+      expect(after(progressCard(p, { results: [], current: 1 }))).toEqual(["Stop", "Show me"]);
+      expect(after(resultCard(p, { title: "Done", results: [{ step: 1, ok: true, line: "✅ a", actionId: 1 }], undoable: true }))).toEqual(["Undo all", "Show me"]);
+      for (const line of [CANCELLED, REPLACED, "Expired. Ask again."]) expect(after(closedCard(p.id, line))).toEqual(["Show me"]);
+    }
+  });
+});
+
 describe("running and finished cards", () => {
   const p = plan([step(1, { effect: stepEffect({ grants: true, access: ["@everyone can now speak"] }) }), step(2, { summary: "second_thing" }), step(3, {})], { decidedBy: ASKER });
 
