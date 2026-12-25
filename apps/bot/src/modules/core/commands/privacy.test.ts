@@ -1,7 +1,7 @@
 // /privacy as people use it: in a server and in a DM, with the AI on and off, with old and made-up ids. The panels read and
 // delete on a real Postgres when TEST_DATABASE_URL names a server.
 import path from "node:path";
-import { aiMemberPrefs, aiMemories, aiPolicies, aiTurns, applyMigrations, createDb, guilds, modCases, reminders, type KnoxDb, type KnoxPool } from "@knox/db";
+import { aiActions, aiBackups, aiMemberPrefs, aiMemories, aiPolicies, aiTurns, applyMigrations, createDb, guilds, modCases, reminders, type KnoxDb, type KnoxPool } from "@knox/db";
 import { ComponentType, type GuildMember } from "discord.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,9 @@ import { executeChatCommand } from "../../../interactions/command-dispatch.js";
 import { handleKnoxButton } from "../../../interactions/components.js";
 import { hands } from "../../../lib/agent/areas/hands.js";
 import { forgetGovernance } from "../../../lib/agent/governance/policy-cache.js";
+import { hashOf, packed } from "../../../lib/agent/recovery/capture.js";
 import { createWorld, type FakePress, type World } from "../../../lib/agent/testing/fakes.js";
+import { emptyBackup } from "../../../lib/agent/testing/recovery-contract.js";
 import { resetPrefsForTests } from "../../../lib/ai-prefs.js";
 import { privacyId, type PrivacyAction } from "../../../lib/privacy/ids.js";
 import { BOXES_FIELD } from "../../../lib/privacy/panel.js";
@@ -264,5 +266,28 @@ describe.skipIf(!SERVER)("the panels, on Postgres", () => {
     // somebody else's server in the id: still the presser's own rows only
     await press(member, "allyes", w.away.guild.id, undefined, true);
     expect(await notes()).toEqual(["likes tea", "likes coffee"]);
+  });
+
+  it("asks in a DM about a server that has them only in its backups or its records of deletes", async () => {
+    const { member, vip } = w.members;
+    const [here, away] = [w.guild.id, w.away.guild.id];
+    const backup = async (guildId: string, content = emptyBackup({ holders: [["5", [vip.id]]] })) => {
+      const data = await packed(content);
+      await db.insert(aiBackups).values({ guildId, kind: "daily", counts: {}, hash: hashOf(content), size: data.length, data });
+    };
+    await backup(away);
+    const only = await use(vip, { dm: true });
+    expect(only.text).toContain(w.away.guild.name);
+    expect(only.text).toContain("which roles you had, and channels opened or closed for you, in 1 backup of this server");
+    expect((await use(member, { dm: true })).text).toContain("nothing stored about you");
+    await db.insert(aiActions).values({ guildId: here, channelId: "1", step: 1, tool: "delete_role", requesterId: "2", summary: "delete", risk: "confirm", status: "done", snapshot: { name: "x", holders: [vip.id] }, auditReason: "x" });
+    const menu = await use(vip, { dm: true });
+    expect(menu.body.components[0].components[0].options.map((one: any) => one.value).sort()).toEqual([here, away].sort());
+    // one that can't be read is offered as well, and its panel says so
+    await db.delete(aiBackups);
+    Object.assign(hands, { personal: { lines: async () => Promise.reject(new Error("no")), forget: async () => ({}) } });
+    const unsure = await use(member, { dm: true });
+    expect(unsure.text).toContain(w.guild.name);
+    expect(unsure.text).toContain("Something more that I can't read right now");
   });
 });

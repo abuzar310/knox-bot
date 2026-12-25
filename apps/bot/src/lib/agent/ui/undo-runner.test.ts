@@ -27,6 +27,8 @@ let charge: VelocityCharge[];
 let extras: Record<string, Partial<Prepared>>;
 /** what its tool says instead when it can't be put back */
 let refusals: Record<string, string>;
+/** what its tool adds for people once it is back */
+let details: Record<string, string>;
 const [undoRecent] = UNDO_TOOLS;
 
 type Change = { id: string; before: number; after: number };
@@ -46,7 +48,7 @@ const setTool = fakeTool({
     const { id, before } = prepared.input as { id: string; before: number };
     state.set(id, before);
     undone.push(id);
-    return { ok: true, summary: `set ${id} back to ${before}` };
+    return { ok: true, summary: `set ${id} back to ${before}`, ...(details[id] ? { cardLine: details[id] } : {}) };
   },
 });
 
@@ -58,6 +60,7 @@ beforeEach(() => {
   charge = [];
   extras = {};
   refusals = {};
+  details = {};
   resetRestGuardForTests();
   resetBatchStateForTests();
   resetSchedulerForTests();
@@ -70,7 +73,7 @@ afterEach(() => {
 });
 
 /** ZARU set something for someone, as the ledger has it */
-async function did(id: string, over: { by?: GuildMember; step?: number; turnId?: string; planId?: string; undo?: boolean; ttlHours?: number; on?: GuildMember; at?: string; also?: string; made?: string; tool?: string } = {}): Promise<ActionRow> {
+async function did(id: string, over: { by?: GuildMember; step?: number; turnId?: string; planId?: string; undo?: boolean; ttlHours?: number; on?: GuildMember; at?: string; also?: string; made?: string; tool?: string; undoTool?: string } = {}): Promise<ActionRow> {
   const before = state.get(id) ?? 0;
   const change: Change = { id, before, after: before + 1 };
   state.set(id, change.after);
@@ -94,7 +97,7 @@ async function did(id: string, over: { by?: GuildMember; step?: number; turnId?:
     targetIds: over.made ? [] : [over.on?.id ?? over.at ?? id, ...(over.also ? [over.also] : [])],
     createdIds: [],
   });
-  const undo = over.undo === false ? null : { tool: over.tool ?? "fake_set", data: change as unknown as JsonValue, summary: `set ${id} back`, fidelity: "full" as const, ...(over.ttlHours === undefined ? {} : { ttlHours: over.ttlHours }) };
+  const undo = over.undo === false ? null : { tool: over.undoTool ?? over.tool ?? "fake_set", data: change as unknown as JsonValue, summary: `set ${id} back`, fidelity: "full" as const, ...(over.ttlHours === undefined ? {} : { ttlHours: over.ttlHours }) };
   await w.store.actions.finish(actionId, w.guild.id, { status: "done", error: null, resultSummary: "ok", undo, createdIds: over.made ? [over.made] : [], snapshot: null });
   return (await w.store.actions.get(w.guild.id, actionId))!;
 }
@@ -409,6 +412,22 @@ describe("the Undo button", () => {
       expect(said).toContain(`set two roles (action #${both.id}): ${first(one)}`);
     });
 
+    it("says what comes back when the newer one is a delete", async () => {
+      setAgentRuntime({ registry: createRegistry([setTool, { ...setTool, name: "restore_deleted" }, ...UNDO_TOOLS], { env: {} }), store: w.store });
+      risks = { "the channel": "confirm" };
+      refusals = { "who sees it": "That channel is gone." };
+      const at = w.channels.general.id;
+      const rows = [await did("who sees it", { at }), await did("the channel", { at, step: 2, undoTool: "restore_deleted" })];
+      const said = await press(w.members.mod, await doneMessage(rows), TURN);
+      const why = `set who sees it (action #${rows[0]!.id}): action #${rows[1]!.id} brings it back as it was right before the delete, with this change still in it; check it afterwards`;
+      expect(said).toContain(why);
+      expect(cardsIn()[0].embeds[0].description).toContain(`Left out: ${why}`);
+      // the Undo of a restore is a delete of what came back: that one has to go first, as before
+      const back = [await did("who sees it", { at }), await did("the channel", { at, step: 2, tool: "restore_deleted" })];
+      const report = await runUndo({ actions: back, base: await baseFor(w, w.members.mod), presserId: w.members.mod.id, store: w.store, signal: new AbortController().signal, mode: "run", instruction: "undo" });
+      expect(report.skipped[0]!.reason).toBe(`That channel is gone; a newer step here (action #${back[1]!.id}) touches the same thing, so this may change once that one is undone`);
+    });
+
     it("leaves it at changed since when the newer action isn't one of these, or is on something else", async () => {
       risks = { b: "confirm" };
       const on = w.members.member;
@@ -667,6 +686,16 @@ describe("undo_recent", () => {
     expect(text).not.toContain("other");
     const plan = await w.store.plans.get(w.guild.id, buttonIds(cardsIn()[0])[0]!.split(":").at(-1)!);
     expect(plan).toMatchObject({ requesterId: w.members.admin.id, steps: [{ undoOf: rows[3]!.id }, { undoOf: rows[0]!.id }] });
+  });
+
+  it("shows people what the tools add, on the card alone", async () => {
+    details = { a: "ℹ️ It was the log channel.", b: "ℹ️ Nobody got it back.\nℹ️ It was the join log." };
+    for (const [i, id] of ["a", "b", "c"].entries()) await did(id, { step: i + 1 });
+    const { step } = await run(w.members.mod, { scope: "turn" });
+    expect(step!.outcome).toMatchObject({ ok: true, cardLine: `${details.b}\n${details.a}` });
+    expect(step!.outcome!.summary).not.toMatch(/log|Nobody/);
+    await did("d");
+    expect((await run(w.members.mod, {})).step!.outcome).not.toHaveProperty("cardLine");
   });
 
   it("tells Claude what was undone and what stays without the words typed for it; the card shows them", async () => {

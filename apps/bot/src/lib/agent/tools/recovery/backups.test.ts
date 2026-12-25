@@ -1,13 +1,14 @@
 import { ChannelType } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { markQuarantined } from "../../../role-guard.js";
 import { capture, hashOf, packed, storeBackup, type Backup } from "../../recovery/capture.js";
 import { leftOutOf } from "../../recovery/shapes.js";
 import { recoveryStore, type BackupKind } from "../../recovery/store.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
-import { bits } from "../../testing/fakes.js";
+import { bits, contextFor } from "../../testing/fakes.js";
 import { channelRecord, emptyBackup } from "../../testing/recovery-contract.js";
 import { recoveryWorld, type RecoveryWorld } from "../../testing/recovery-store.js";
-import { approvalCard } from "../../ui/cards.js";
+import { approvalCard, resultCard } from "../../ui/cards.js";
 import { addEmoji } from "../content/testing/harness.js";
 
 vi.mock("../../../assistant/image.js", async (original) => ({ ...(await original<object>()), downloadImage: vi.fn(async () => ({ bytes: Buffer.from("png"), type: "image/png" })) }));
@@ -170,6 +171,14 @@ describe("comparing", () => {
       expect(ran.outcome!.data).toMatchObject({ not_compared: ["who has which role wasn't compared: it isn't in both"] });
       expect(lines(ran)).not.toContain("member");
     }
+  });
+
+  it("says when someone deleted their data from it", async () => {
+    w.home.addChannel({ name: "club", overwrites: [{ id: w.members.vip.id, type: "member", allow: ["ViewChannel"] }] });
+    await daily();
+    await w.recovery.forgetMember(w.guild.id, w.members.vip.id);
+    const ran = await w.run("server_backups", look(), w.members.owner);
+    expect(ran.outcome!.data).toMatchObject({ not_compared: ["someone deleted their data from this backup, so access or a role of one person that looks new may be old"] });
   });
 
   it("says when there is no backup, or none with that number", async () => {
@@ -474,6 +483,62 @@ describe("a restore after a raid", () => {
   });
 });
 
+describe("what has to be set again after a restore", () => {
+  it("comes first and by channel, never among the small differences, and each on its own line of the card", async () => {
+    const logs = ["logMessageChannelId", "logMemberChannelId", "logJoinChannelId", "modmailChannelId", "logVoiceChannelId"];
+    const rooms = logs.map((key, i) => {
+      const room = w.home.addChannel({ name: `log-${i}`, overwrites: [{ id: w.members.vip.id, type: "member", allow: ["ViewChannel"] }] });
+      (w.settings.features as any)[key] = room.id;
+      return room;
+    });
+    await daily();
+    await wreck(rooms.map((one) => one.id));
+    w.home.removeMember(w.members.vip.id);
+    fast();
+    const step = await soon(w.prepare("backup", restore(), w.members.owner));
+    const ran = await soon(w.approve(step));
+    const text = ran.outcome!.cardLine!.split("\n");
+    const now = rooms.map((one) => `<#${channelNamed(one.name)[0].id}>`);
+    expect(text.slice(0, 5)).toEqual([
+      `ℹ️ ${now[0]}: It was the message log. Choose it again on the dashboard if you want that.`,
+      `ℹ️ ${now[1]}: It was the member log. Choose it again on the dashboard if you want that.`,
+      `ℹ️ ${now[2]}: It was the join log. Choose it again on the dashboard if you want that.`,
+      `ℹ️ ${now[3]}: It was the modmail channel. Set it again with /modmail set if you want that.`,
+      `ℹ️ ${now[4]}: It was the voice log. Choose it again on the dashboard if you want that.`,
+    ]);
+    expect(text[5]).toMatch(/^New: /);
+    expect(text.slice(6)).toEqual([...now.slice(0, 3).map((ref) => expect.stringMatching(new RegExp(`^ℹ️ ${ref}: 1 permission .* isn't put back\\.$`))), "and 2 more small differences"]);
+    const { description } = resultCard({ id: "x", requesterId: w.members.owner.id, steps: [{ ...step, step: 1 }] } as never, { title: "Done", results: [{ step: 1, ok: true, line: ran.line, actionId: 1, detail: ran.outcome!.cardLine } as never], undoable: false }).embed.data;
+    for (const line of text) expect(description!.split("\n")).toContain(`   ↳ ${line}`);
+  });
+
+  it("a channel ZARU's AI stayed out of is on the card before Approve, and first in the result", async () => {
+    const quiet = w.home.addChannel({ name: "Quiet", type: ChannelType.GuildCategory });
+    const inside = w.home.addChannel({ name: "inside", parentId: quiet.id });
+    const log = w.home.addChannel({ name: "a-log" });
+    (w.settings.features as any).logMessageChannelId = log.id;
+    await w.aiSettings({ aiFreeChannelIds: [quiet.id, log.id] });
+    await daily();
+    await wreck([inside.id, quiet.id, log.id]);
+    fast();
+    const step = await soon(w.prepare("backup", restore(), w.members.owner));
+    expect(card(step)).toContain("ZARU's AI stayed out of 3 of these; it may read there until they are added again in `/ai channels`.");
+    // it stands before what else changes: a full card has room for the first lines only
+    await (w.channels.general as any).edit({ topic: "new" });
+    const { warnings } = (await soon(w.prepare("backup", restore({ what: "both" }), w.members.owner))).prepared;
+    expect(warnings!.slice(1, 3)).toEqual([expect.stringContaining("stayed out of 3 of these"), expect.stringContaining(`<#${w.channels.general.id}>`)]);
+    const ran = await soon(w.approve(step));
+    const [room, here] = [channelNamed("Quiet")[0].id, channelNamed("a-log")[0].id];
+    const lines = ran.outcome!.cardLine!.split("\n");
+    expect(lines.slice(0, 2)).toEqual([
+      `ℹ️ <#${room}>: ZARU's AI stayed out of the old one. It may read and answer in <#${room}> and its channels until someone adds that in /ai channels.`,
+      `ℹ️ <#${here}>: ZARU's AI stayed out of the old one. It may read and answer in <#${here}> until someone adds that in /ai channels.`,
+    ]);
+    expect(lines[2]).toContain("It was the message log.");
+    expect((ran.outcome!.data as { notes: string[] }).notes.slice(0, 3)).toEqual(lines.slice(0, 3));
+  });
+});
+
 describe("what is left out of a restore", () => {
   it("what someone had ZARU delete stays gone, until it is named", async () => {
     const [a, b] = ["wanted-gone", "raided"].map((name) => w.home.addChannel({ name }));
@@ -587,6 +652,85 @@ describe("putting changed things back", () => {
     await a.setRateLimitPerUser(10);
     expect(await soon(w.approve(step))).toMatchObject({ ok: true, line: expect.stringContaining("put 1 change back") });
     expect([a, b].map((one) => w.guild.channels.cache.get(one.id) as any).map((one) => one.rateLimitPerUser)).toEqual([10, 5]);
+  });
+
+  describe("the Undo of a change", () => {
+    /** an admin with these permissions who counts as the server owner for the AI */
+    const coOwner = async () => {
+      const keeper = w.home.addRole({ name: "Keeper", position: 7, perms: ["ManageChannels", "ManageRoles", "ManageGuild", "ViewChannel"] });
+      w.home.mapRank(keeper.id, "admin");
+      const helper = w.home.addMember({ username: "helper", roles: [keeper.id] });
+      await w.aiSettings({ coOwnerIds: [helper.id] });
+      return { keeper, helper };
+    };
+
+    it("asks for the permission the edit itself needs", async () => {
+      const { keeper, helper } = await coOwner();
+      await daily();
+      await w.roles.vip.edit({ name: "Raiders" });
+      fast();
+      const ran = await soon(w.run("backup", restore({ what: "changed" }), helper));
+      expect(ran.outcome!.summary).toContain("put 1 change back");
+      w.home.setPerms(keeper.id, ["ManageChannels", "ManageGuild", "ViewChannel"]);
+      expect(await soon(w.undoRefusal(ran, helper))).toBe("I left everything as it is: You need **Manage Roles** for that.");
+      expect(w.guild.roles.cache.get(w.roles.vip.id)!.name).toBe("VIP");
+    });
+
+    it("goes by /safety for that edit, on the card and when it runs", async () => {
+      const { helper } = await coOwner();
+      const memes = w.home.addChannel({ name: "memes", topic: "old" }) as any;
+      await daily();
+      await memes.edit({ topic: "gone" });
+      fast();
+      const ran = await soon(w.run("backup", restore({ what: "changed" }), helper));
+      const step = await soon(w.prepareUndo(ran, helper));
+      w.home.override("slowmode", "deny", { userId: helper.id });
+      expect(await soon(w.undoRefusal(ran, helper))).toMatch(/^I left everything as it is: .*\/slowmode/);
+      const late = await contextFor(w, helper, { undoOf: ran.row!.id });
+      expect(await soon(step.tool.undo!(step.prepared, late))).toMatchObject({ ok: false, summary: expect.stringContaining("/slowmode") });
+      expect(memes.topic).toBe("old");
+    });
+
+    it("leaves someone's own access closed while they are quarantined, and says so", async () => {
+      const [quiet, loud] = ["quiet", "loud"].map((name) => w.home.addChannel({ name, topic: "old" })) as any[];
+      await daily();
+      await quiet.permissionOverwrites.edit(w.members.vip.id, { AddReactions: true });
+      await loud.permissionOverwrites.edit(w.members.vip.id, { AddReactions: true });
+      await loud.permissionOverwrites.edit(w.roles.member.id, { AddReactions: true });
+      await loud.edit({ topic: "gone" });
+      fast();
+      const ran = await soon(w.run("backup", restore({ what: "changed" }), w.members.owner));
+      const theirs = () => [quiet, loud].map((one) => one.permissionOverwrites.cache.get(w.members.vip.id)?.allow.bitfield ?? 0n);
+      expect(theirs()).toEqual([0n, 0n]);
+      markQuarantined(w.guild.id, w.members.vip.id, true);
+      try {
+        const undone = await soon(w.undo(ran, w.members.owner));
+        expect(undone.prepared.warnings).toEqual([
+          `ℹ️ <@${w.members.vip.id}> is quarantined, so nothing opens for them before their release.`,
+          `ℹ️ <@${w.members.vip.id}> is quarantined, so their own permissions in <#${loud.id}> stay as they are; a release doesn't bring those back.`,
+        ]);
+        expect(theirs()).toEqual([0n, 0n]);
+        expect(loud.permissionOverwrites.cache.get(w.roles.member.id).allow.bitfield.toString()).toBe(bits("AddReactions"));
+        expect(loud.topic).toBe("gone");
+      } finally {
+        markQuarantined(w.guild.id, w.members.vip.id, false);
+      }
+    });
+  });
+
+  it("someone who deleted their data from the backup keeps the access they have", async () => {
+    const [club, den] = ["club", "den"].map((name) => w.home.addChannel({ name, overwrites: [{ id: w.members.vip.id, type: "member", allow: ["ViewChannel"] }, { id: w.members.member.id, type: "member", deny: ["AddReactions"] }] })) as any[];
+    await daily();
+    await w.recovery.forgetMember(w.guild.id, w.members.vip.id);
+    fast();
+    const keeps = (channel: { id: string }) => `<@${w.members.vip.id}> keeps what they have in <#${channel.id}>: this backup can't say whether it is new`;
+    expect(await soon(w.refusal("backup", restore({ what: "changed" }), w.members.owner))).toContain(keeps(club));
+    await club.permissionOverwrites.edit(w.members.member.id, { AddReactions: null });
+    const step = await soon(w.prepare("backup", restore({ what: "changed", only: ["club"] }), w.members.owner));
+    expect(card(step)).toContain(keeps(club));
+    expect(await soon(w.approve(step))).toMatchObject({ ok: true });
+    expect(club.permissionOverwrites.cache.get(w.members.member.id).deny.bitfield.toString()).toBe(bits("AddReactions"));
+    for (const one of [club, den]) expect(one.permissionOverwrites.cache.get(w.members.vip.id).allow.bitfield.toString()).toBe(bits("ViewChannel"));
   });
 
   it("both does the two in one card, and lists what it only shows", async () => {

@@ -3,7 +3,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { ActionRowBuilder, type ButtonBuilder, type Guild } from "discord.js";
 import { and, eq, ne } from "drizzle-orm";
-import type { GuildSettings } from "@knox/config";
+import { modeAllows, type GuildSettings } from "@knox/config";
 import { dailyRuns } from "@knox/db";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
@@ -11,6 +11,7 @@ import { streamChannelId } from "../../log-target.js";
 import { guildJobBusy } from "../batch.js";
 import { ToolRefusal } from "../errors.js";
 import { agentEnabledFor, guildAiPolicy } from "../flags.js";
+import { loadGovernance } from "../governance/policy-cache.js";
 import { agentRuntime } from "../runtime.js";
 import { deletesSince, restoredIds } from "../tools/recovery/backups.js";
 import { joinAnd, plural } from "../tools/members/shared.js";
@@ -52,6 +53,9 @@ async function dailyBackup(client: KnoxClient, guild: Guild): Promise<void> {
   if (!agentEnabledFor("agent") || !guildAiPolicy(guild).agent) return;
   const { settings } = await client.guildConfig.get(guild.id);
   if (!settings.moduleFlags.admin) return;
+  const governance = await loadGovernance(client, guild.id);
+  if (!governance) throw new Error("this server's AI settings can't be read right now");
+  if (!modeAllows(governance.policy.mode, "staffActions")) return;
   // while Discord is down for a server its channels are missing here, and in the middle of a restore some still are
   if (guild.available === false) throw new Error("Discord doesn't show this server right now");
   if (guildJobBusy(guild.id)) throw new Error("a long job is running in this server");
@@ -114,7 +118,7 @@ async function tellStaff(guild: Guild, settings: GuildSettings, before: BackupRo
   const channel = channelId ? await guild.channels.fetch(channelId).catch(() => null) : null;
   try {
     if (!channel?.isTextBased()) throw new Error("no mod log");
-    await channel.send({ content: `${line} The button shows an admin what would come back; nothing runs before it is approved.`, components: [new ActionRowBuilder<ButtonBuilder>().addComponents(previewButton(before.id))], allowedMentions: NO_PINGS });
+    await channel.send({ content: `${line} The button shows the server's owner what would come back, or an admin when it is only a few things; nothing runs before it is approved.`, components: [new ActionRowBuilder<ButtonBuilder>().addComponents(previewButton(before.id))], allowedMentions: NO_PINGS });
   } catch (err) {
     // the log channel may be one of those that are gone. A button only works in the server, so the owner gets the words
     logger.debug({ err, guildId: guild.id }, "the note about a big loss goes to the owner");

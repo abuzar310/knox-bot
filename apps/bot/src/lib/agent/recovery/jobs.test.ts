@@ -81,13 +81,18 @@ describe("the daily backup", () => {
     expect(notes()).toEqual([]);
   });
 
-  it("isn't made with AI_BACKUPS=off, without the Admin module, with the staff agent off, or in another server", async () => {
+  it("isn't made with AI_BACKUPS=off, without the Admin module, with the staff agent off, in another server, or where /ai mode allows no staff work", async () => {
     vi.stubEnv("AI_BACKUPS", " Off ");
     await run();
     vi.stubEnv("AI_BACKUPS", "on");
     w.settings.moduleFlags.admin = false;
     await run();
     w.settings.moduleFlags.admin = true;
+    for (const mode of ["off", "answers"]) {
+      await w.aiSettings({ mode });
+      await run();
+    }
+    await w.aiSettings({});
     vi.stubEnv("AI_AGENT", "members");
     await run();
     vi.stubEnv("AI_AGENT", "on");
@@ -97,6 +102,15 @@ describe("the daily backup", () => {
     expect(await kept()).toEqual([]);
     expect(days.size).toBe(0);
     expect([undefined, "", "on", "1", "maybe", "off", "0", "FALSE"].map((value) => backupsOff({ AI_BACKUPS: value }))).toEqual([false, false, false, false, false, true, true, true]);
+  });
+
+  it("is made with /ai mode staff, and waits while the server's AI settings can't be read", async () => {
+    await w.aiSettings({ somethingNew: true });
+    await expect(run()).rejects.toThrow("1 server got no daily backup");
+    expect([await kept(), days.size]).toEqual([[], 0]);
+    await w.aiSettings({ mode: "staff" });
+    await run();
+    expect(await kept()).toHaveLength(1);
   });
 
   it("waits until the bot has been up for ten minutes", async () => {
@@ -193,7 +207,7 @@ describe("a big loss", () => {
     expect((await recoveryStore()!.backups.get(w.guild.id, good!.id))!.row.keepUntil!.getTime()).toBeGreaterThan(Date.now() + 29 * DAY);
     const [note, ...more] = notes();
     expect(more).toEqual([]);
-    expect(note.content).toBe(`🧯 12 channels and 5 roles from my backup of <t:${Math.floor(good!.createdAt.getTime() / 1_000)}:f> (#${good!.id}) are gone, and nobody had ZARU delete them. I'm keeping #${good!.id} for 30 days. The button shows an admin what would come back; nothing runs before it is approved.`);
+    expect(note.content).toBe(`🧯 12 channels and 5 roles from my backup of <t:${Math.floor(good!.createdAt.getTime() / 1_000)}:f> (#${good!.id}) are gone, and nobody had ZARU delete them. I'm keeping #${good!.id} for 30 days. The button shows the server's owner what would come back, or an admin when it is only a few things; nothing runs before it is approved.`);
     expect(note.components[0].components).toMatchObject([{ custom_id: `knox:ai:bk:${good!.id}`, label: "Preview restore" }]);
     expect(note.allowed_mentions).toMatchObject({ parse: [] });
     later();

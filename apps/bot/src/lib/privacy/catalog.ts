@@ -7,7 +7,7 @@ export type BoxId = "notes" | "questions" | "reminders" | "highlights" | "birthd
 /** the boxes of the form, in its order. label and hint: what Discord shows, at most 100 characters each */
 export const BOXES: ReadonlyArray<{ id: BoxId; label: string; hint: string }> = [
   { id: "notes", label: "What ZARU remembers about me", hint: "All your notes, and older questions they were told in" },
-  { id: "questions", label: "My AI questions and answers", hint: "Also the language and length you chose. Daily limits stay as they are" },
+  { id: "questions", label: "My AI questions and answers", hint: "Also your roles in server backups, and the language and length you chose. Daily limits stay" },
   { id: "reminders", label: "My reminders", hint: "All of them" },
   { id: "highlights", label: "My highlight words", hint: "All of them" },
   { id: "birthday", label: "My birthday and AFK note", hint: "Both" },

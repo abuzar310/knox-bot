@@ -27,7 +27,7 @@ export const privacyCommand: KnoxCommand = {
     const { user, guildId } = interaction;
     try {
       const { panel, serverMenu } = await panels();
-      const menu = guildId ? { only: guildId } : await serverMenu(client, user.id);
+      const menu = guildId ? { only: guildId } : await serverMenu(client, user.id, areas);
       await interaction.editReply("only" in menu ? await panel(client, { guildId: menu.only, userId: user.id, areas, switches: !!guildId }) : menu);
     } catch (err) {
       logger.error({ err, guildId }, "/privacy could not be shown");

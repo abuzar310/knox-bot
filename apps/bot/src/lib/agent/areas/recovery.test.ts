@@ -48,7 +48,7 @@ describe("one person's data", () => {
     expect(await lines()).toEqual([]);
     counted.now = { backups: 3, records: 1, blocks: 2 };
     expect(await lines()).toEqual([
-      "which roles you had, and channels opened or closed for you, in 3 backups of this server: up to 90 days",
+      "which roles you had, and channels opened or closed for you, in 3 backups of this server: up to 90 days. The box for questions and answers deletes it; the next daily backup lists the roles you have then",
       "the same in 1 record of deleted channels and roles: up to 90 days",
       "what stays when you delete your data: 2 blocks against you in channels, inside those backups and records, so that nobody gets back into a channel that way",
     ]);

@@ -33,6 +33,8 @@ export const channelShape = z.object({
   nsfw: z.boolean(),
   /** delete records only: the settings that pointed at it */
   settings: z.array(z.string()).optional(),
+  /** delete records only: what ZARU did by itself in it as a help channel */
+  help: z.enum(["watch", "answer"]).optional(),
   userLimit: z.number().optional(),
   bitrate: z.number().optional(),
   region: z.string().nullable().optional(),

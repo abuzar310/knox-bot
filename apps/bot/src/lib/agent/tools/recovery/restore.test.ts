@@ -3,11 +3,14 @@ import { tempRoles } from "@knox/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { downloadImage } from "../../../assistant/image.js";
 import { markQuarantined, setQuarantineRole } from "../../../role-guard.js";
+import { setKbRuntime } from "../../kb/runtime.js";
+import { createMemoryKb } from "../../kb/testing/memory-kb.js";
 import { capture, hashOf, packed, storeBackup, type Backup } from "../../recovery/capture.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
-import { ZARU_PERMS, bits, type OverwriteSpec } from "../../testing/fakes.js";
+import { ZARU_PERMS, baseFor, bits, type OverwriteSpec } from "../../testing/fakes.js";
 import { channelRecord, emptyBackup } from "../../testing/recovery-contract.js";
 import { recoveryWorld, type RecoveryWorld } from "../../testing/recovery-store.js";
+import { runUndo } from "../../ui/undo-runner.js";
 import { addEmoji } from "../content/testing/harness.js";
 import { PLANTED } from "../members/testing/world.js";
 
@@ -107,6 +110,60 @@ describe("a deleted channel", () => {
     const ran = await w.run("restore_deleted", item("old-room"), w.members.admin);
     w.home.addMessage(newest().id, { authorId: w.members.vip.id, content: "hi" });
     expect(await w.undoRefusal(ran, w.members.admin)).toMatch(/<#\d+>/);
+    expect(w.guild.channels.cache.has(newest().id)).toBe(true);
+  });
+
+  it("a help channel is named with what sets it again", async () => {
+    const old = room();
+    const kb = createMemoryKb();
+    setKbRuntime({ store: kb, queuePhrasings: () => undefined });
+    try {
+      await kb.settings.save(w.guild.id, { helpChannels: [{ id: old.id, mode: "answer", since: new Date().toISOString(), askedAt: null }], starterTopics: true, helperRoleId: null, staffChannelId: null }, "1");
+      const gone = await w.run("delete_channel", { channel: `<#${old.id}>` }, w.members.admin);
+      expect(gone.row!.snapshot).toMatchObject({ help: "answer" });
+      const undone = await w.undo(gone, w.members.admin);
+      expect(undone.outcome!.cardLine).toBe("ℹ️ It was a help channel (answer). Set it again with /kb channel.");
+      // one whose settings can't be read is deleted all the same
+      vi.spyOn(kb.settings, "get").mockRejectedValue(new Error("no connection"));
+      const again = await w.run("delete_channel", { channel: `<#${newest().id}>` }, w.members.admin);
+      expect(again).toMatchObject({ ok: true });
+      expect(again.row!.snapshot).not.toHaveProperty("help");
+    } finally {
+      setKbRuntime(null);
+    }
+  });
+
+  it("one ZARU's AI stayed out of says before and after that it may read there", async () => {
+    const old = room();
+    await w.aiSettings({ aiFreeChannelIds: [old.id] });
+    await w.run("delete_channel", { channel: `<#${old.id}>` }, w.members.admin);
+    const step = await w.prepare("restore_deleted", item("old-room"), w.members.admin);
+    expect(cards(step)).toContain("ℹ️ ZARU's AI stayed out of it; it may read and answer there until the new one is added in `/ai channels`.");
+    const ran = await w.approve(step);
+    expect(ran.outcome!.cardLine!.split("\n")[0]).toBe(`ℹ️ ZARU's AI stayed out of the old one. It may read and answer in <#${newest().id}> until someone adds that in /ai channels.`);
+    // back in a category that is on the list, it stays out
+    const next = w.home.addChannel({ name: "next", parentId: w.channels.category.id });
+    await w.aiSettings({ aiFreeChannelIds: [w.channels.category.id] });
+    await w.run("delete_channel", { channel: `<#${next.id}>` }, w.members.admin);
+    expect(cards(await w.prepare("restore_deleted", item("next"), w.members.admin))).not.toContain("AI");
+  });
+
+  it("one opened and then deleted comes back open, and the Undo of both says so", async () => {
+    const hidden = w.home.addChannel({ name: "hidden", overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.zaru.id, allow: ["ViewChannel"] }] });
+    const opened = await w.run("set_channel_access", { channel: `<#${hidden.id}>`, who: "everyone", allow: ["view"], deny: [], reset: [] }, w.members.owner);
+    const gone = await w.run("delete_channel", { channel: `<#${hidden.id}>` }, w.members.owner);
+    const report = await runUndo({ actions: [opened.row!, gone.row!], base: await baseFor(w, w.members.owner), presserId: w.members.owner.id, store: w.store, signal: new AbortController().signal, mode: "card", instruction: "undo" });
+    expect(report.skipped).toMatchObject([{ action: { id: opened.row!.id }, reason: `action #${gone.row!.id} brings it back as it was right before the delete, with this change still in it; check it afterwards` }]);
+  });
+
+  it("the Undo of a restore needs what deleting it by hand needs", async () => {
+    const old = room();
+    await w.run("delete_channel", { channel: `<#${old.id}>` }, w.members.admin);
+    const ran = await w.run("restore_deleted", item("old-room"), w.members.admin);
+    const keeper = w.home.addRole({ name: "Keeper", position: 7, perms: ["ManageRoles", "ViewChannel"] });
+    w.home.mapRank(keeper.id, "admin");
+    w.home.setRoles(w.members.admin.id, [keeper.id]);
+    expect(await w.undoRefusal(ran, w.members.admin)).toBe("You need **Manage Channels** for that.");
     expect(w.guild.channels.cache.has(newest().id)).toBe(true);
   });
 
@@ -236,6 +293,18 @@ describe("a deleted role", () => {
     const undone = await w.undo(ran, w.members.admin);
     expect(undone).toMatchObject({ ok: true });
     expect(w.guild.roles.cache.has(role.id)).toBe(false);
+  });
+
+  it("its Undo needs Manage Roles, also from someone who counts as the server owner for the AI", async () => {
+    const keeper = w.home.addRole({ name: "Keeper", position: 7, perms: ["ManageRoles", "ManageChannels", "ViewChannel"] });
+    w.home.mapRank(keeper.id, "admin");
+    const helper = w.home.addMember({ username: "helper", roles: [keeper.id] });
+    await w.aiSettings({ coOwnerIds: [helper.id] });
+    record(roleRecord());
+    const ran = await w.run("restore_deleted", item("Fans"), helper);
+    expect(ran).toMatchObject({ ok: true, undoable: true });
+    w.home.setPerms(keeper.id, ["ManageChannels", "ViewChannel"]);
+    expect(await w.undoRefusal(ran, helper)).toBe("You need **Manage Roles** for that.");
   });
 
   it("the Undo leaves the role once someone else has it or it was changed", async () => {
@@ -442,6 +511,14 @@ describe("from a backup", () => {
     const step = await w.prepare("restore_deleted", item("Lost Ones"), w.members.admin);
     expect(step.prepared).toMatchObject({ risk: "confirm", input: { people: [w.members.vip.id] } });
     expect(cards(step)).toContain("1 member had it on <t:");
+  });
+
+  it("comes from any backup that is kept, however many newer ones there are", async () => {
+    const old = channelRecord({ name: "long-gone" });
+    await backup({ channels: [old as never] });
+    for (let i = 0; i < 6; i++) await backup({ server: { ...emptyBackup().server, name: `Day ${i}` } });
+    await w.run("restore_deleted", item("long-gone"), w.members.admin);
+    expect(newest().name).toBe("long-gone");
   });
 
   it("a backup that doesn't know who had a role says so", async () => {

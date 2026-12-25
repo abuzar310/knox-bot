@@ -400,6 +400,21 @@ describe("running and finished cards", () => {
   });
 });
 
+describe("what a tool adds for people", () => {
+  const detailOf = (detail: string) => {
+    const { embed } = resultCard(plan([step(1, {})]), { title: "Done", results: [{ step: 1, ok: true, line: "✅ did thing 1", actionId: 1, detail }], undoable: false });
+    return linesOf(embed).filter((line) => line.startsWith("   ↳ "));
+  };
+
+  it("has a line of the card for each of its lines, and counts what doesn't fit", () => {
+    expect(detailOf("ℹ️ <#1>: one\nℹ️ <#2>: two")).toEqual(["   ↳ ℹ️ <#1>: one", "   ↳ ℹ️ <#2>: two"]);
+    const long = detailOf(Array.from({ length: 60 }, (_, i) => `note ${i} ${"x".repeat(100)}`).join("\n"));
+    const shown = long.length - 1;
+    expect(long[0]).toBe(`   ↳ note 0 ${"x".repeat(100)}`);
+    expect(long.at(-1)).toBe(`   ↳ (and ${60 - shown} more notes)`);
+  });
+});
+
 describe("a full result card", () => {
   it("fills Discord's 4,096 characters to the last one, and never passes them", () => {
     const steps = Array.from({ length: 9 }, (_, i) => step(i + 1, {}));

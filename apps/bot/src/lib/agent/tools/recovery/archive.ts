@@ -11,13 +11,14 @@ import { commandFamily, isStaffRole, requireChannelPerms, requireHoldsPerms, req
 import { stepEffect } from "../../policy.js";
 import { p, toolSchema } from "../../registry.js";
 import { resolveChannel, targetOf } from "../../resolve.js";
+import { helpModeOf } from "../../kb/runtime.js";
 import { pathsTo } from "../../recovery/repoint.js";
 import { requireNoNewerAction, snapshotOverwrites, type OverwriteSnapshot } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, Prepared, TargetRef, ToolContext, ToolOutcome, UndoPlan, VelocityCharge } from "../../types.js";
 import { requireServerPerms } from "../content/shared.js";
-import { named, newestBy, overwriteUndo, overwritesDiff, prepareOverwriteUndo, restoreEffect, undoOverwrites, type OverwriteUndo } from "../members/access.js";
+import { named, newestBy, overwriteUndo, overwritesDiff, prepareOverwriteUndo, restoreEffect, undoOverwrites, withoutQuarantined, type OverwriteUndo } from "../members/access.js";
 import { CATEGORY_MAX } from "../members/channels.js";
-import { MODES, areaStillHere, charge, cleanReason, dangerComingBack, editedEntry, freshMember, inSafeOrder, isServerOwner, joinAnd, keepZaruIn, permissionsAfter, plural, refuseLogChannel, refuseOpenTicket, rowsOf, sameEntry, settled, stillAs, undoData, undoneRow, withReason, writeEntries, type AreaChannel } from "../members/shared.js";
+import { MODES, areaStillHere, charge, cleanReason, dangerComingBack, editedEntry, freshMember, inSafeOrder, isServerOwner, joinAnd, keepZaruIn, permissionsAfter, plural, refuseLeavingAiFree, refuseLogChannel, refuseOpenTicket, rowsOf, sameEntry, settled, stillAs, undoData, undoneRow, withReason, writeEntries, type AreaChannel } from "../members/shared.js";
 
 const P = PermissionFlagsBits;
 const ARCHIVE = /^archive(?: \d+)?$/i;
@@ -74,8 +75,10 @@ async function usesOf(ctx: ToolContext, channel: AreaChannel): Promise<string[]>
   };
   try {
     own.push(...(await rows(feedSubscriptions, "posts a feed there")), ...(await rows(scheduledPosts, "has a scheduled post for it")), ...(await rows(stickyMessages, "keeps a sticky note there")));
+    const help = await helpModeOf(guild.id, channel.id);
+    if (help) own.push(help === "answer" ? "answers questions there" : "watches it as a help channel");
   } catch (err) {
-    ctx.log.warn({ err, channelId: channel.id }, "could not look up what ZARU posts in a channel");
+    ctx.log.warn({ err, channelId: channel.id }, "could not look up what ZARU does in a channel");
     own.push("may post there: I couldn't check");
   }
   return [...(own.length ? [`ZARU ${joinAnd(own.slice(0, 5))}.`] : []), ...(guild.systemChannelId === channel.id ? ["Discord posts who joined there."] : []), ...(guild.afkChannelId === channel.id ? ["It's the server's AFK channel."] : [])];
@@ -137,6 +140,7 @@ async function prepareArchive(ctx: ToolContext, channel: AreaChannel, reason: st
   const hidden = !channel.permissionsFor(guild.roles.everyone).has(P.ViewChannel);
   if (isArchive(parent) && hidden) throw new ToolRefusal("invalid", `<#${channel.id}> is already archived.`);
   const place = isArchive(parent) ? { to: parent.id } : archiveFor(ctx);
+  refuseLeavingAiFree(ctx, channel, "to" in place ? place.to : null, "archive");
   if ("make" in place) requireServerPerms(ctx, ["ManageChannels", "ManageRoles"]);
   const { entries, stay, lose } = await closing(ctx, channel);
   entries.push(...keepZaruIn(ctx, channel, entries).filter((mine) => !entries.some((one) => one.id === mine.id)));
@@ -166,26 +170,32 @@ async function ownArchive(ctx: ToolContext, channel: AreaChannel): Promise<MoveU
   return plan;
 }
 
-/** the category it was in, or the top level when that one is gone, full or out of reach */
-function oldPlace(ctx: ToolContext, id: string | null): { to: string | null; note: string[] } {
+/** the category it was in, or the top level when that one is gone, full or out of reach. One that is AI-free only through its category doesn't go there */
+function oldPlace(ctx: ToolContext, channel: AreaChannel, id: string | null): { to: string | null; note: string[] } {
   if (id === null) return { to: null, note: [] };
   const category = ctx.guild.channels.cache.get(id);
   const fits = category?.type === ChannelType.GuildCategory && category.children.cache.size < CATEGORY_MAX && category.permissionsFor(ctx.me).has(P.ViewChannel | P.ManageChannels);
-  return fits ? { to: id, note: [] } : { to: null, note: [category ? "its old category is full or closed to ZARU, so it goes to the top level" : "its old category is gone, so it goes to the top level"] };
+  if (fits) return { to: id, note: [] };
+  refuseLeavingAiFree(ctx, channel, null, "move");
+  return { to: null, note: [category ? "its old category is full or closed to ZARU, so it goes to the top level" : "its old category is gone, so it goes to the top level"] };
 }
 
+const asWarnings = (note: readonly string[]): string[] => note.map((line) => `ℹ️ ${line[0]!.toUpperCase()}${line.slice(1)}.`);
+
 async function prepareReturn(ctx: ToolContext, channel: AreaChannel, reason: string): Promise<Prepared<ArchiveStep>> {
-  const { before, from } = await ownArchive(ctx, channel);
+  const { before: recorded, from } = await ownArchive(ctx, channel);
+  const { entries: before, notes: kept } = withoutQuarantined(ctx, channel, recorded);
   const danger = dangerComingBack(ctx, channel, before);
   if (danger.length) requireHoldsPerms(ctx, danger, channel);
   inSafeOrder(ctx, channel, before);
-  const { to, note } = oldPlace(ctx, from);
+  const { to, note: placed } = oldPlace(ctx, channel, from);
+  const note = [...placed, ...kept];
   return {
     input: { channel: channel.id, archived: false, reason, entries: before, to, make: null, others: note },
     summary: withReason(`take <#${channel.id}> out of the archive, exactly as it was before`, reason),
     risk: "low",
     targets: [targetOf(channel)],
-    ...(note.length ? { warnings: note.map((line) => `ℹ️ ${line[0]!.toUpperCase()}${line.slice(1)}.`) } : {}),
+    ...(note.length ? { warnings: asWarnings(note) } : {}),
     effect: await restoreEffect(ctx, channel, before),
     ...(danger.length ? { velocity: [charge("grant")] } : {}),
   };
@@ -253,6 +263,8 @@ async function prepareUndo(data: JsonValue, ctx: ToolContext): Promise<Prepared>
   const plan = undoData(moveUndo, data) as MoveUndo;
   const channel = areaStillHere(ctx, plan.channel);
   await requireChannelPerms(ctx, channel, ["ManageChannels"], "bot");
+  // without View Channel: the archive itself may have hidden it from them
+  if (!ctx.member.permissionsIn(channel).has(P.ManageChannels)) throw new ToolRefusal("asker_permission", `You need **Manage Channels** in <#${channel.id}> for that.`);
   if (channel.parentId !== plan.to) throw new ToolRefusal("drift", `Changed since: someone moved <#${channel.id}>.`);
   let step: Prepared;
   if (changedAny(plan)) step = await prepareOverwriteUndo(accessPart(plan), ctx);
@@ -263,13 +275,13 @@ async function prepareUndo(data: JsonValue, ctx: ToolContext): Promise<Prepared>
     step = { input: data, summary: "", risk: "low", targets: [targetOf(channel)], effect: stepEffect({ restores: true }) };
   }
   const empty = plan.mode === "archive" ? madeForIt(ctx, plan) : null;
-  const { note } = oldPlace(ctx, plan.from);
+  const warnings = [...asWarnings(oldPlace(ctx, channel, plan.from).note), ...(step.warnings ?? [])];
   return {
     ...step,
     input: data,
     summary: plan.mode === "archive" ? `take <#${channel.id}> out of the archive, exactly as it was${empty ? `, and delete the empty category <#${empty.id}>` : ""}` : `archive <#${channel.id}> again`,
     targets: [...step.targets, ...(empty ? [targetOf(empty) as TargetRef] : [])],
-    ...(note.length ? { warnings: note.map((line) => `ℹ️ ${line[0]!.toUpperCase()}${line.slice(1)}.`) } : {}),
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -277,7 +289,7 @@ async function undo(prepared: Prepared, ctx: ToolContext): Promise<ToolOutcome> 
   const plan = undoData(moveUndo, prepared.input) as MoveUndo;
   const channel = areaStillHere(ctx, plan.channel);
   const reason = auditReason(ctx.auditReason, "undo");
-  const { to, note } = oldPlace(ctx, plan.from);
+  const { to, note } = oldPlace(ctx, channel, plan.from);
   const access = async (): Promise<ToolOutcome> => (changedAny(plan) ? undoOverwrites({ ...prepared, input: accessPart(plan) }, ctx) : { ok: true, summary: `put <#${channel.id}> back` });
   // out of the archive: moved first and opened last. Into it: closed first
   const closes = plan.mode === "unarchive";

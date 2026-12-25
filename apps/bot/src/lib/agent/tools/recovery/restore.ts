@@ -17,7 +17,7 @@ import { discordCode, isFresh, targetOf } from "../../resolve.js";
 import { quoted } from "../../sanitize.js";
 import { allShapes, unpacked } from "../../recovery/capture.js";
 import { aliveAs, checkShape, linksFor, rebuildShape, type Links, type RoleAccess } from "../../recovery/rebuild.js";
-import { recordedPowers, repoint } from "../../recovery/repoint.js";
+import { aiFreeAmong, recordedHelp, recordedPowers, repoint } from "../../recovery/repoint.js";
 import { audienceCouldSee, couldSee, isPowerful, kindWord, leftOutRecord, requireShapeGrantable, shapeOf, staffMark, type LeftOut, type RoleShape, type Shape, type ShapeKind } from "../../recovery/shapes.js";
 import { needStore } from "../../recovery/store.js";
 import { requireNoNewerAction, sameJson } from "../../undo-kit.js";
@@ -29,7 +29,6 @@ import { MODES, charge, fingerprint, isServerOwner, joinAnd, mentions, plural, r
 
 const DAYS = 90;
 const LOOK_AT = 200;
-const BACKUPS_LOOKED_AT = 5;
 const CANDIDATES_MAX = 10;
 /** the server owner may hand a role with powers back to this many people, each one named */
 const POWER_PEOPLE_MAX = 25;
@@ -151,7 +150,7 @@ async function find(ctx: ToolContext, what: (typeof KINDS)[number], item: string
   const hit = await only(await stillGone(matching(deleted)));
   if (hit) return hit;
   // deleted by hand, or by someone who wrecked the server
-  for (const row of (await store.backups.list(ctx.guild.id)).slice(0, BACKUPS_LOOKED_AT)) {
+  for (const row of await store.backups.list(ctx.guild.id)) {
     const backup = await store.backups.get(ctx.guild.id, row.id);
     const content = backup && (await unpacked(backup.data).catch(() => null));
     if (!content) continue;
@@ -321,6 +320,7 @@ async function prepareOne(ctx: ToolContext, found: Found, only?: readonly string
   const members = people.ids.flatMap((id) => ctx.guild.members.cache.get(id) ?? []);
   const named = audienceCouldSee(ctx, shape, ctx.channel, links);
   const rule = shape.what === "automod_rule";
+  const aiFree = await aiFreeAmong(ctx, [shape], links);
   const powers = check.grants || staff;
   return {
     input: { kind: shape.what, old: shape.id, action: found.action, backup: found.backup, people: people.ids, unnamed: named ? 0 : 1 },
@@ -333,6 +333,7 @@ async function prepareOne(ctx: ToolContext, found: Found, only?: readonly string
     warnings: [
       ...(staff ? staffLines(shape, check.channels ?? [], people.ids).map(info) : []),
       ...(named ? [`ℹ️ It was called ${quoted(shape.name, 60)}.`] : []),
+      ...(aiFree ? [info(`ZARU's AI stayed out of it; it may read and answer there until the new one is added in \`/ai channels\``)] : []),
       ...(found.action === null && people.ids.length ? [`ℹ️ ${plural(people.ids.length, "member")} had it on ${stamp(found.at)}.`] : []),
       ...(shape.what === "role" && found.noPeople ? [info(`backup #${found.backup} doesn't say who had it, so nobody gets it back`)] : []),
       ...(people.more ? [info(`only the first ${people.ids.length} of ${people.ids.length + people.more} people get it back: it has powers`)] : []),
@@ -348,7 +349,7 @@ export type MadeAgain = { kind: ShapeKind; id: string; as: JsonValue; people: st
 
 export const roleNow = (role: Role): JsonObject => ({ name: role.name, permissions: role.permissions.bitfield.toString(), color: role.colors.primaryColor, hoist: role.hoist, mentionable: role.mentionable });
 
-export type Back = { id: string; ref: string; notes: string[]; undo: MadeAgain; given: number; /** a role with powers */ powers: boolean; stored: boolean; leftOut: LeftOut[] };
+export type Back = { id: string; ref: string; /** what somebody has to do or set again now */ todo: string[]; /** what came back differently */ notes: string[]; undo: MadeAgain; given: number; /** a role with powers */ powers: boolean; stored: boolean; leftOut: LeftOut[] };
 
 export const refTo = (kind: ShapeKind, id: string, ctx: ToolContext): string => (kind === "channel" ? `<#${id}>` : kind === "role" ? `<@&${id}>` : kind === "emoji" ? (ctx.guild.emojis.cache.get(id)?.toString() ?? "the emoji") : `the ${kindWord({ what: kind })} (id ${id})`);
 
@@ -357,21 +358,23 @@ export async function bringBack(ctx: ToolContext, shape: Shape, links: Links, pe
   const made = await rebuildShape(ctx, shape, links);
   const id = made.newId;
   const notes = made.notes.map(info);
-  if (!made.stored) notes.push(info(`I couldn't note down that ${refTo(shape.what, id, ctx)} stands for the old one. Undo this before you ask for it again, or there will be two`));
+  const todo: string[] = [];
+  if (!made.stored) todo.push(info(`I couldn't note down that ${refTo(shape.what, id, ctx)} stands for the old one. Undo this before you ask for it again, or there will be two`));
   let as: JsonValue = shape.name;
   let given: string[] = [];
   let powers = false;
   try {
     const chain = await needStore().forwards.chain(ctx.guild.id, id).catch(() => [shape.id]);
-    if (shape.what === "channel" || shape.what === "role") notes.push(...(await repoint(ctx, shape.what, { from: chain, to: id })).map(info));
+    if (shape.what === "channel" || shape.what === "role") todo.push(...(await repoint(ctx, shape.what, { from: chain, to: id, ...(shape.what === "channel" ? { category: shape.category } : {}) })).map(info));
     if (shape.what === "channel") {
+      todo.push(...recordedHelp(shape).map(info));
       const channel = ctx.guild.channels.cache.get(id);
       if (channel && !channel.isThread()) as = (await createdChannelUndo("restore_deleted", channel)).data;
     }
     if (shape.what === "role") {
       const role = roleStillHere(ctx, id);
       as = roleNow(role);
-      notes.push(...recordedPowers(ctx, shape).map(info));
+      todo.push(...recordedPowers(ctx, shape).map(info));
       powers = hasPowers(ctx, shape, chain, made.channels);
       const back = await giveBack(ctx, role, shape, people, powers);
       given = back.done;
@@ -379,9 +382,9 @@ export async function bringBack(ctx: ToolContext, shape: Shape, links: Links, pe
     }
   } catch (err) {
     ctx.log.error({ err, kind: shape.what, id }, "something that came back isn't complete");
-    notes.push("ℹ️ Something went wrong after it was made, so it may not be complete.");
+    todo.push("ℹ️ Something went wrong after it was made, so it may not be complete.");
   }
-  return { id, ref: refTo(shape.what, id, ctx), notes: [...new Set(notes)], undo: { kind: shape.what, id, as, people: given }, given: given.length, powers, stored: made.stored, leftOut: made.leftOut ?? [] };
+  return { id, ref: refTo(shape.what, id, ctx), todo: [...new Set(todo)], notes: [...new Set(notes)], undo: { kind: shape.what, id, as, people: given }, given: given.length, powers, stored: made.stored, leftOut: made.leftOut ?? [] };
 }
 
 async function runOne(prepared: Prepared<Bound>, ctx: ToolContext): Promise<ToolOutcome> {
@@ -389,12 +392,13 @@ async function runOne(prepared: Prepared<Bound>, ctx: ToolContext): Promise<Tool
   const { shape, at } = await load(ctx, kind, old, { action, backup });
   const back = await bringBack(ctx, shape, await linksFor(ctx, [shape], { since: at }), people);
   const word = kindWord(shape);
+  const notes = [...back.todo, ...back.notes];
   return {
     ok: true,
     summary: `brought back ${kind === "emoji" ? "the emoji " : ""}${back.ref}${back.given ? ` and gave it to ${plural(back.given, "member")}` : ""}${kind === "channel" && word !== "category" ? "; its messages are gone" : ""}`,
-    data: { old_id: old, new_id: back.id, ...(back.notes.length ? { notes: back.notes } : {}) },
+    data: { old_id: old, new_id: back.id, ...(notes.length ? { notes } : {}) },
     sensitive: false,
-    ...(back.notes.length ? { cardLine: back.notes.join("\n") } : {}),
+    ...(notes.length ? { cardLine: notes.join("\n") } : {}),
     created: [{ kind: madeKind(shape), name: shape.name, id: back.id }],
     ...(back.leftOut.length ? { snapshot: leftOutRecord(back.leftOut) } : {}),
     undo: { tool: "restore_deleted", data: { do: "remove_again", old, ...back.undo } as unknown as JsonValue, summary: `delete ${back.ref} again if nobody has used it`, fidelity: "partial" },
@@ -429,6 +433,7 @@ async function prepareBringBack(ctx: ToolContext, kind: ShapeKind, id: string): 
 /** what a restore made goes again while nobody has used it and it is as ZARU made it. `ours`: the channels ZARU put into a category it brought back */
 export async function requireUnused(ctx: ToolContext, row: ActionRow, made: MadeAgain, ours: readonly string[] = []): Promise<TargetRef[]> {
   const { guild } = ctx;
+  if (made.kind === "channel" || made.kind === "role") requireServerPerms(ctx, [made.kind === "channel" ? "ManageChannels" : "ManageRoles"]);
   if (made.kind === "channel") return (await prepareCreatedChannelUndo(made.as, ctx, ours)).targets;
   await requireNoNewerAction(ctx, row, [made.id]);
   if (made.kind === "role") {
