@@ -33,6 +33,8 @@ describe("validateToolDefinition", () => {
     ["a bad name", { name: "Bad Name" }, /name/],
     ["an empty description", { description: " " }, /description is empty/],
     ["an unknown permission", { botPerms: ["FlyPlanes" as never] }, /not a Discord permission/],
+    ["strict with a list", { strict: true, inputSchema: toolSchema({ id: p.strs("x") }) }, /strict tool has at most 6 arguments and no lists/],
+    ["strict with many arguments", { strict: true, inputSchema: toolSchema(Object.fromEntries([..."abcdefg"].map((name) => [name, p.str("x")]))) }, /strict tool has at most 6 arguments/],
     ["bound ids without recheck", { bindsIds: true }, /recheck/],
     ["prepareUndo without undo", { prepareUndo: async () => ({ input: null, summary: "", risk: "low", targets: [] }) }, /come together/],
     ["a server-changing tool for members", { modes: ["agent", "answer"] }, /self_only/],
@@ -91,7 +93,7 @@ describe("createRegistry", () => {
     expect(names("agent", "admin")).toEqual(["admin_poke", "fake_poke", "look_up"]);
   });
 
-  it("never asks for more than 20 strict tools, and keeps the important ones", () => {
+  it("asks for few strict tools, and keeps the important ones", () => {
     const many = Array.from({ length: 30 }, (_, i) => lookup(`tool_${String(i).padStart(2, "0")}`, { strict: true }));
     const registry = createRegistry([...many, fakeTool({ name: "ban_user", strict: true })], { env });
     const strict = strictToolNames(registry.toolset("agent", "owner", WEB, FLAGS));

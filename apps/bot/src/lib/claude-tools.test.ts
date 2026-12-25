@@ -358,13 +358,15 @@ describe("a 400 about an optional part", () => {
   it("drops fallbacks, then strict, on a turn's first request, and says which flags it sent", async () => {
     sdk.answer = (params) => {
       if (params.fallbacks) return fakeStream(badRequest("fallbacks: not available"));
-      if (params.tools.some((t: any) => t.strict)) return fakeStream(badRequest("Schema is too complex to compile"));
+      if (params.tools.some((t: any) => t.strict)) return fakeStream(badRequest("The compiled grammar is too large, which would cause performance issues. Simplify your tool schemas or reduce the number of strict tools."));
       return fakeStream(says("ok"));
     };
     const res = await claudeToolRequest(request());
     expect(sdk.calls).toHaveLength(3);
     expect(res.flags).toEqual({ strict: false, web: true, fallbacks: false });
     expect(currentApiFlags("agent")).toEqual({ strict: false, web: true, fallbacks: false });
+    // a member's answer has few tools, which may well fit
+    expect(currentApiFlags("answer").strict).toBe(true);
     // the caller's snapshot is not changed under it
     expect(request().flags).toEqual({ strict: true, web: true, fallbacks: true });
   });

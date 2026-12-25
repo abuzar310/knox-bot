@@ -349,7 +349,6 @@ const setRolePermissions: AgentTool<z.infer<typeof permsInput>, { role: string; 
     "Add or remove permissions on a role (permission words). Adding any permission, or taking permissions from a role several members hold, goes on the approval card with who gains or loses what and how many members hold the role; taking permissions from @everyone runs at once. To make a role with powers for someone, give them the role first (member_role), then add the permissions.",
   inputSchema: toolSchema({ role: p.str(`${ROLE_REF}, or "everyone"`), add: p.strs("Permission words to add; an empty list for none"), remove: p.strs("Permission words to remove; an empty list for none") }),
   input: permsInput,
-  strict: true,
   modes: MODES,
   minRank: "admin",
   askerPerms: ["ManageRoles"],

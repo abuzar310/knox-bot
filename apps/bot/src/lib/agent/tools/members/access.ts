@@ -441,7 +441,6 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
     reset: p.strs("Permission words to set back to inherit; an empty list for none"),
   }),
   input: accessInput,
-  strict: true,
   modes: MODES,
   minRank: "admin",
   askerPerms: [],

@@ -207,7 +207,6 @@ const massRole: AgentTool<MassInput, Bound> = {
     limit: p.int("1 to 500: the most members to change; 500 unless the asker gave a number"),
   }),
   input: massInput,
-  strict: true,
   modes: MODES,
   minRank: "admin",
   askerPerms: ["ManageRoles"],

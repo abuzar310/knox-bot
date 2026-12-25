@@ -28,25 +28,28 @@ import {
 
 type Env = Record<string, string | undefined>;
 
-/** the per-request strict budget the API allows (design.md §2.0) */
-export const STRICT_BUDGET = 20;
+/**
+ * How many tools of one request ask for strict decoding. The API allows 20 on these models, but it also refuses a request
+ * whose strict schemas compile to too much together, and doesn't say how much that is. ZARU checks every input itself, so
+ * only the steps that hit someone or can't be put back need it
+ */
+export const STRICT_BUDGET = 8;
+/** a strict tool has few arguments and no lists: they may come in any order, so each one more about doubles what is compiled */
+export const STRICT_MAX_ARGUMENTS = 6;
 
 /** which tools keep strict decoding first when a toolset has more strict tools than the budget allows */
 export const STRICT_PRIORITY: readonly string[] = [
   "ban_user",
   "kick_member",
   "timeout_member",
-  "remove_timeout",
-  "warn_member",
   "purge_messages",
   "member_role",
-  "mass_role",
-  "voice_action",
-  "lock_channel",
-  "set_channel_access",
-  "set_role_permissions",
   "delete_channel",
   "delete_role",
+  "voice_action",
+  "remove_timeout",
+  "warn_member",
+  "lock_channel",
   "edit_channel",
   "create_channel",
   "send_message",
@@ -281,6 +284,10 @@ export function validateToolDefinition(tool: AnyAgentTool): string[] {
   if (t.bindsIds && typeof t.recheck !== "function") problems.push("bindsIds needs recheck(): the ids it binds must be re-validated at Approve");
   if ((typeof t.prepareUndo === "function") !== (typeof t.undo === "function")) problems.push("prepareUndo() and undo() come together");
   if (t.strict !== undefined && typeof t.strict !== "boolean") problems.push("strict must be a boolean");
+  if (t.strict === true) {
+    const args = Object.values((t.inputSchema as Partial<ToolInputSchema> | undefined)?.properties ?? {});
+    if (args.length > STRICT_MAX_ARGUMENTS || args.some((arg) => arg?.type === "array")) problems.push(`a strict tool has at most ${STRICT_MAX_ARGUMENTS} arguments and no lists`);
+  }
   // members' toolsets hold no server-changing tools: the only writes answer mode may have are the asker's own (§4.7)
   if (Array.isArray(t.modes) && t.modes.includes("answer") && t.risk !== "read" && t.targetRule !== "self_only") {
     problems.push("a tool answer mode can use may only write the asker's own data (targetRule self_only)");

@@ -20,8 +20,8 @@ const NAMES = [
   ..."set_channel_access make_private sync_channel_permissions create_thread create_role edit_role set_role_permissions delete_role".split(" "),
 ];
 const STRICT = [
-  ..."warn_member timeout_member remove_timeout kick_member ban_user voice_action purge_messages member_role mass_role create_channel edit_channel".split(" "),
-  ..."delete_channel lock_channel set_channel_access set_role_permissions delete_role".split(" "),
+  ..."warn_member timeout_member remove_timeout kick_member ban_user voice_action purge_messages member_role create_channel edit_channel".split(" "),
+  ..."delete_channel lock_channel delete_role".split(" "),
 ];
 const ADMIN = "set_nickname member_role mass_role create_channel delete_channel clone_channel set_channel_access sync_channel_permissions create_role edit_role set_role_permissions delete_role".split(" ");
 const CONFIRM = "timeout_member remove_timeout kick_member ban_user unban_user purge_messages delete_message quarantine_member release_member mass_role delete_channel sync_channel_permissions delete_role".split(" ");

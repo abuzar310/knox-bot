@@ -123,9 +123,9 @@ describe("what a request carries", () => {
       [
         ["answer", "member", 8_000, 2],
         ["answer", "owner", 8_000, 2],
-        ["agent", "mod", 16_000, 14],
-        ["agent", "admin", 22_000, 20],
-        ["agent", "owner", 22_000, 20],
+        ["agent", "mod", 16_000, 8],
+        ["agent", "admin", 22_000, 8],
+        ["agent", "owner", 22_000, 8],
       ] as const
     ).map(([mode, rank, budget, strict]) => {
       const set = toolset(mode, rank);

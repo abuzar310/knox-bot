@@ -805,14 +805,14 @@ const OFF = /^(off|false|0|no|disabled?|none)$/i;
 const ON = /^(on|true|1|yes|enabled?)$/i;
 
 /** set once the API answered 400 to that part in this process; new turns then start without it */
-let strictRefused = false;
+const strictRefused = new Set<ToolJob>(); // per job: each has tools of its own, and a member's few fit where all of a moderator's don't
 let webRefused = false;
 
 /** the flags a new turn should snapshot: strict, web and fallbacks unless switched off or refused before */
 export function currentApiFlags(job: ToolJob): ApiFlags {
   const model = modelFor(job);
   return {
-    strict: !strictRefused && !OFF.test(process.env.AI_STRICT_TOOLS?.trim() ?? ""),
+    strict: !strictRefused.has(job) && !OFF.test(process.env.AI_STRICT_TOOLS?.trim() ?? ""),
     web: !webRefused && !OFF.test(process.env.AI_WEB?.trim() ?? ""),
     fallbacks: offersFallbacks(model) && !fallbacksRefused.has(model),
   };
@@ -858,7 +858,7 @@ function toolPrefix(req: ClaudeToolRequest, flags: ApiFlags): { tools: Anthropic
   return { tools, system };
 }
 
-const STRICT_400 = /schema.*(complex|compil)|\bstrict\b/i;
+const STRICT_400 = /schema.*(complex|compil)|compiled grammar|\bstrict\b/i;
 
 /** the optional part a 400 is about, when this request sent it */
 function refusedPart(err: unknown, sent: ApiFlags): keyof ApiFlags | null {
@@ -870,14 +870,14 @@ function refusedPart(err: unknown, sent: ApiFlags): keyof ApiFlags | null {
 }
 
 /** later turns of this process start without that part; logged once */
-function rememberRefused(part: keyof ApiFlags, job: ClaudeJob, model: string, err: unknown) {
+function rememberRefused(part: keyof ApiFlags, job: ToolJob, model: string, err: unknown) {
   const line = { job, model, err: err instanceof Error ? err.message : String(err) };
   if (part === "fallbacks") {
     if (!fallbacksRefused.has(model)) logger.warn(line, "Claude refused the server-side fallback option for this model; its declined requests now come back as refusals");
     fallbacksRefused.add(model);
   } else if (part === "strict") {
-    if (!strictRefused) logger.warn(line, "Claude refused the strict tool schemas; tool inputs are checked only by ZARU from now on");
-    strictRefused = true;
+    if (!strictRefused.has(job)) logger.warn(line, "Claude refused the strict tool schemas; tool inputs are checked only by ZARU from now on");
+    strictRefused.add(job);
   } else {
     if (!webRefused) logger.warn(line, "Claude refused the web tools (switched off for this Anthropic organization?); ZARU answers without web search from now on");
     webRefused = true;
