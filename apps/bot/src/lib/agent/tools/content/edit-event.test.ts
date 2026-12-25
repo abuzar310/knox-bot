@@ -12,11 +12,14 @@ vi.mock("./index.js", async (original) => {
 });
 
 const HOUR = 3_600_000;
-const inHours = (hours: number) => new Date(Math.floor(Date.now() / 1000) * 1000 + hours * HOUR).toISOString();
+/** one time for a whole test, or its hours would move on by a second in the middle */
+let now: number;
+const inHours = (hours: number) => new Date(now + hours * HOUR).toISOString();
 
 let w: ContentWorld;
 let tables: Tables;
 beforeEach(() => {
+  now = Math.floor(Date.now() / 1000) * 1000;
   w = contentWorld();
   tables = memoryTables(w);
   w.home.setPerms(w.roles.admin.id, ["ManageGuild", "ManageEvents"]);
