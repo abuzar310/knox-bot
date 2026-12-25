@@ -406,7 +406,9 @@ for (const real of [false, true]) {
         await takeBack(w, row!);
         expect(await w.store.actions.get(w.guild.id, row!.id)).toMatchObject({ undoState: "done" });
         expect(await guarded(w)).toEqual(before);
-      } else if (tool !== UNDOES && !prepared.irreversible) expect(outcome!.summary).toContain("can't undo");
+      }
+      // a copy of the server changes nothing in it, and goes by itself after its days
+      else if (tool !== UNDOES && !outcome!.summary.startsWith("saved backup") && !prepared.irreversible) expect(outcome!.summary).toContain("can't undo");
     }, 20_000);
   });
 }
@@ -486,6 +488,24 @@ const HELD: Record<string, Proof[]> = {
     ["only what ZARU posted for the asker or someone of a lower rank", "tools/content/message-edit.test.ts", "the asker's, one made for somebody of a lower rank, and every one for the owner"],
     ["nothing else of ZARU's", "tools/content/message-edit.test.ts", "no answers, cards, polls, sticky notes, log posts, posts nobody asked for, or other people's"],
     ["the old text goes to the mod log", "tools/content/message-edit.test.ts", "both texts go to the mod log before the edit, where its readers can open the channel"],
+  ],
+  // the Undo of a delete and a restore, and [Archive instead]
+  restore_deleted: [
+    ["the settings follow the new id", "tools/recovery/restore.test.ts", "comes back with its name, topic, place and permissions, and ZARU's settings follow it"],
+    ["says what can't come back", "tools/recovery/restore.test.ts", "the Undo of the delete shows a card with what comes back and what doesn't"],
+    ["a role comes back for its people", "tools/recovery/restore.test.ts", "comes back for its people after a card that says how many, and its Undo takes it away again"],
+    ["a staff role is the server owner's", "tools/recovery/restore.test.ts", "a role with powers: the asker must hold them, it is a card, and only the server owner hands it back"],
+    ["once, not twice", "tools/recovery/restore.test.ts", "two people at once make one channel"],
+    ["the picture of an emoji", "tools/recovery/restore.test.ts", "an emoji comes back from the picture kept before its delete, and its Undo deletes it again"],
+  ],
+  archive_channel: [
+    ["staff keep it, members lose it", "tools/recovery/archive.test.ts", "runs at once: hidden from members, staff keep it, moved under a hidden category it makes"],
+    ["Undo puts it back", "tools/recovery/archive.test.ts", "Undo puts it back exactly, and takes the empty category it made away"],
+  ],
+  backup: [
+    ["brings back what is gone, once", "tools/recovery/backups.test.ts", "names exactly what is gone, brings all of it back once, and finds nothing the second time"],
+    ["a whole server is the server owner's", "tools/recovery/backups.test.ts", "only the server owner brings back a whole server; an admin's three a minute are the same as by hand"],
+    ["asks again for the rest after a Stop", "tools/recovery/backups.test.ts", "after a Stop, asking again also gives the people their roles, and its Undo takes them away again"],
   ],
   edit_event: [
     ["a name is other people's text", "tools/content/edit-event.test.ts", "an event's name reaches the model in no result"],

@@ -68,7 +68,9 @@ export type WebRefusal = z.infer<typeof webRefusalSchema>;
 /** every tool that leaves a step in the ledger, as the page's filter shows it */
 export const LEDGER_TOOL_WORDS: Readonly<Record<string, string>> = {
   adjust_economy: "Change coins or levels",
+  archive_channel: "Archive a channel",
   auto_response: "Automatic replies",
+  backup: "Backups",
   ban_user: "Ban",
   block_words: "Blocked words",
   clone_channel: "Copy a channel",
@@ -106,6 +108,7 @@ export const LEDGER_TOOL_WORDS: Readonly<Record<string, string>> = {
   quarantine_member: "Quarantine",
   release_member: "End a quarantine",
   remove_timeout: "End a timeout",
+  restore_deleted: "Bring back something deleted",
   schedule_post: "Scheduled posts",
   security_action: "Raid mode and lockdown",
   send_embed: "Post an embed",
@@ -137,7 +140,7 @@ export const LEDGER_TOOL_WORDS: Readonly<Record<string, string>> = {
 const LOOKUPS = [
   "audit_log", "change_card", "channel_info", "check_link", "find_command", "contact_staff", "get_settings", "knowledge_list", "list_cases", "list_channels", "list_events",
   "list_managed", "list_members", "list_roles", "list_server_items", "member_info", "my_status", "permissions_view", "read_messages",
-  "recent_actions", "role_info", "search_messages", "server_faq", "server_overview", "server_stats", "staff_list", "voice_overview",
+  "recent_actions", "role_info", "search_messages", "server_backups", "server_faq", "server_overview", "server_stats", "staff_list", "voice_overview",
   "web_fetch", "web_search", "who_can_see",
 ];
 const KNOWN: ReadonlySet<string> = new Set([...Object.keys(LEDGER_TOOL_WORDS), ...LOOKUPS]);

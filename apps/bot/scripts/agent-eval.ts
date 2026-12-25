@@ -303,8 +303,11 @@ const realCommands = () =>
 async function buildWorld(one: Case) {
   const { ZARU_PERMS, createWorld, nextId } = await import("../src/lib/agent/testing/fakes.js");
   const { useMemoryKb } = await import("../src/lib/agent/kb/testing/memory-kb.js");
+  const { setRecoveryStore } = await import("../src/lib/agent/recovery/store.js");
+  const { createMemoryRecovery } = await import("../src/lib/agent/testing/recovery-store.js");
   const w = createWorld();
   const { home, guild, roles, channels, members, settings, store } = w;
+  setRecoveryStore(createMemoryRecovery({ actions: store.actions }));
   // saving a setting tells the other processes through the database's pool; there are none here
   Object.assign(w.client, { pool: () => Promise.resolve([]) });
   for (const command of await realCommands()) w.client.commands.set(command.data.name, command);
