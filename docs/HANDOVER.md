@@ -12,7 +12,7 @@ ZARU went from a bot with a basic AI to a Claude-powered bot with about 170 bug 
 - **Tests:** the bot's suite grew from 331 to more than 3,500.
 - **Commands:** 83 slash commands. New are `/ask`, `/ai`, `/kb` and `/privacy`.
 - **AI tools:** 94 things ZARU's AI can look up or do. The first version had 79.
-- **Practice with the real Claude:** 168 single questions and 40 long talks. The results are in [`ai-brain/README.md`](./ai-brain/README.md).
+- **Practice with the real Claude:** 268 single questions and 53 long talks. The results are in [`ai-brain/README.md`](./ai-brain/README.md).
 - **Research:** about 140 other Discord bots, 29 open-source AI Discord projects, 18 YouTube video transcripts and 33 Reddit threads plus posts on X.
 - **Design:** the new brain was reviewed by 2 critics (53 fixes applied) and updated with 27 more improvements from the extra research.
 
