@@ -17,6 +17,7 @@ import { targetOf } from "../../resolve.js";
 import { oneLine, quoted } from "../../sanitize.js";
 import { COUNTED, allShapes, capture, roleFrom, storeBackup, unpacked, type Backup } from "../../recovery/capture.js";
 import { compare, entryChanges, tell, type Compared } from "../../recovery/compare.js";
+import { AI_STAYED_OUT, aiFreeAmong } from "../../recovery/repoint.js";
 import { aliveAs, checkShape, linksFor, onServer, type Check, type Links, type RoleAccess } from "../../recovery/rebuild.js";
 import { audienceCouldSee, channelShapeOf, couldSee, kindWord, leftOutRecord, permissionsNow, requireShapeGrantable, type ChannelShape, type RoleShape, type Shape, type ShapeKind, type Sight } from "../../recovery/shapes.js";
 import { needStore, overLimit, type BackupKind, type BackupRow } from "../../recovery/store.js";
@@ -126,7 +127,7 @@ async function listBackups(ctx: ToolContext): Promise<ToolOutcome> {
   });
 }
 
-const WITHOUT: Record<Backup["without"][number], string> = { automod: "AutoMod rules weren't compared: ZARU couldn't read them", holders: "who has which role wasn't compared: it isn't in both" };
+const WITHOUT: Record<Backup["without"][number], string> = { automod: "AutoMod rules weren't compared: ZARU couldn't read them", holders: "who has which role wasn't compared: it isn't in both", forgot: "someone deleted their data from this backup, so access or a role of one person that looks new may be old" };
 
 async function compareBackup(ctx: ToolContext, { backup, with: other }: { backup: string; with: string }): Promise<ToolOutcome> {
   const then = await openBackup(ctx, backup);
@@ -342,6 +343,14 @@ async function prepareLike(ctx: ToolContext, name: string, input: JsonObject): P
   return { tool, prepared: await tool.prepare(parsed.data, ctx) };
 }
 
+/** its Undo, for whoever may use that tool now */
+async function prepareUndoLike(ctx: ToolContext, name: string, data: JsonValue): Promise<{ tool: AnyAgentTool; prepared: Prepared }> {
+  const tool = MEMBER_TOOLS.find((one) => one.name === name);
+  if (!tool?.prepareUndo) throw new ToolRefusal("unsupported", "One of the changes can't be undone.");
+  gateTool(tool, ctx, contextConfig(ctx)?.overrides ?? []);
+  return { tool, prepared: await tool.prepareUndo(data, ctx) };
+}
+
 /** what the card said about a change: what it writes, and what it gives */
 const seenOf = (writes: JsonValue, gains: string | undefined): string => `${fingerprint([JSON.stringify(writes)])}:${gains ?? ""}`;
 /** the same write, that gives nothing the card didn't say */
@@ -350,8 +359,8 @@ function sameAsSeen(seen: string, now: string): boolean {
   return writes === writesNow && (!gainsNow || gainsNow === gains);
 }
 
-/** a channel's permissions as the backup has them: each entry passes the check of set_channel_access, and all are looked at as one change */
-async function accessEdit(ctx: ToolContext, shape: ChannelShape, links: Links): Promise<Edit | null> {
+/** a channel's permissions as the backup has them: each entry passes the check of set_channel_access, and all are looked at as one change. `forgot`: someone deleted their data from the backup */
+async function accessEdit(ctx: ToolContext, shape: ChannelShape, links: Links, forgot: boolean): Promise<Edit | null> {
   const { guild } = ctx;
   const channel = guild.channels.cache.get(links.of(shape.id));
   if (!channel || channel.isThread()) return null;
@@ -361,6 +370,12 @@ async function accessEdit(ctx: ToolContext, shape: ChannelShape, links: Links): 
   let refusal: ToolRefusal | null = null;
   for (const one of entryChanges(shape.overwrites, channelShapeOf(channel).overwrites, links.of, (id) => guild.roles.cache.has(id))) {
     const [allow, deny, allows, denies] = [one.then.allow, one.then.deny, one.now.allow, one.now.deny].map(BigInt) as [bigint, bigint, bigint, bigint];
+    if (forgot && one.type === "member" && allow === 0n && allows !== 0n) {
+      const line = `<@${one.id}> keeps what they have in <#${channel.id}>: this backup can't say whether it is new`;
+      refusal ??= new ToolRefusal("unsupported", line);
+      notes.push(line);
+      continue;
+    }
     const input = { channel: channel.id, who: one.id === guild.id ? "everyone" : one.id, allow: permissionKeysOf(allow & ~allows), deny: permissionKeysOf(deny & ~denies), reset: permissionKeysOf((allows | denies) & ~(allow | deny)) };
     try {
       const { prepared } = await prepareLike(ctx, "set_channel_access", input);
@@ -394,8 +409,8 @@ async function accessEdit(ctx: ToolContext, shape: ChannelShape, links: Links): 
   };
 }
 
-async function checkEdit(ctx: ToolContext, { shape, key }: EditWish, links: Links): Promise<Edit | null> {
-  if (shape.what === "channel" && key === "permissions") return accessEdit(ctx, shape, links);
+async function checkEdit(ctx: ToolContext, { shape, key }: EditWish, links: Links, { without }: Backup): Promise<Edit | null> {
+  if (shape.what === "channel" && key === "permissions") return accessEdit(ctx, shape, links, without.includes("forgot"));
   const call = editCall(ctx, shape, key, links);
   if (!call) return null;
   const { tool, prepared } = await prepareLike(ctx, call.tool, call.input);
@@ -542,7 +557,7 @@ async function lookAt(ctx: ToolContext, { things, edits, back, people }: Wishes,
   const charges: VelocityCharge[] = [];
   for (const wish of edits) {
     try {
-      const edit = await checkEdit(own, wish, links);
+      const edit = await checkEdit(own, wish, links, recorded);
       if (!edit) continue;
       if (wish.seen !== undefined && !sameAsSeen(wish.seen, edit.seen)) {
         out.drifted++;
@@ -638,7 +653,7 @@ function boundOf(look: Look, row: BackupRow, unnamed: number): Restore {
   };
 }
 
-function step(ctx: ToolContext, look: Look, row: BackupRow, links: Links, extra: readonly string[]): Prepared<Restore> {
+function step(ctx: ToolContext, look: Look, row: BackupRow, links: Links, extra: readonly string[], aiFree = 0): Prepared<Restore> {
   const people = peopleOf(look);
   const members = people.flatMap((id) => ctx.guild.members.cache.get(id) ?? []);
   const { line, unnamed } = look.things.length ? namesLine(ctx, look.things.map((one) => one.shape), links) : { line: "", unnamed: 0 };
@@ -655,6 +670,8 @@ function step(ctx: ToolContext, look: Look, row: BackupRow, links: Links, extra:
       ...(line ? [line] : []),
       ...[...look.people.values()].flatMap((one) => one.staff),
       ...(look.noRoom.length ? [`There is no room here to name everyone who gets ${joinAnd(look.noRoom.slice(0, 4))}${look.noRoom.length > 4 ? ` and ${look.noRoom.length - 4} more` : ""} back, so nobody does yet; ask again for that`] : []),
+      // before what a full card counts only
+      ...(aiFree ? [`ZARU's AI stayed out of ${aiFree} of these; it may read there until ${aiFree === 1 ? "it is" : "they are"} added again in \`/ai channels\``] : []),
       ...(look.edits.length ? [editsLine(ctx, look.edits, links)] : []),
       ...(people.length ? [`${plural(people.length, "member")} ${people.length === 1 ? "gets" : "get"} ${look.people.size === 1 ? "a role" : "roles"} back: who had ${look.people.size === 1 ? "it" : "them"} on ${stamp(row.createdAt)}`] : []),
       ...(look.loose.length ? [`${plural(look.loose.length, "channel")} without a category ${look.loose.length === 1 ? "goes back into the one it was" : "go back into the one they were"} in`] : []),
@@ -770,6 +787,7 @@ async function prepareRestore(ctx: ToolContext, input: { backup: string; what: (
   const all = [...inOrder(gone.filter((one) => !isPicture(one.shape))), ...pictures.slice(0, PICTURES_MAX)].slice(0, THINGS_MAX);
   const look = await lookAt(ctx, { things: all, edits: edits.slice(0, EDITS_MAX), back }, opened);
   const waiting = gone.length - all.length + Math.max(0, edits.length - EDITS_MAX);
+  const aiFree = await aiFreeAmong(ctx, look.things.map((one) => one.shape), links);
   const extra = [
     ...(await withoutPeople(ctx, opened, look.things.map((one) => one.shape))),
     ...(waiting ? [`that is the first ${look.things.length + look.edits.length} of ${look.things.length + look.edits.length + waiting}; ask again for the rest`] : []),
@@ -785,8 +803,8 @@ async function prepareRestore(ctx: ToolContext, input: { backup: string; what: (
     const older = kept ? ` I keep #${kept.id} of ${stamp(kept.createdAt)} for longer, because a lot was gone after it: ask for that one by its number.` : "";
     throw new ToolRefusal(look.left.size ? "unsupported" : "not_found", `${nothing}: ${why.length ? why.map((line) => line.replace(/\.$/, "")).join("; ") : input.what === "changed" ? "nothing is changed" : input.what === "missing" ? "nothing is gone" : "nothing is gone or changed"}.${older}`);
   }
-  const made = step(ctx, look, row, links, extra);
-  return fitsCard(made) || ![...look.people.values()].some((one) => one.staff.length) ? made : step(ctx, withoutStaff(look), row, links, extra);
+  const made = step(ctx, look, row, links, extra, aiFree);
+  return fitsCard(made) || ![...look.people.values()].some((one) => one.staff.length) ? made : step(ctx, withoutStaff(look), row, links, extra, aiFree);
 }
 
 /** the wishes a card stands for, from the backup it came from */
@@ -867,6 +885,8 @@ async function runRestore(bound: Restore, ctx: ToolContext): Promise<ToolOutcome
   const made: Array<Back & { shape: Shape }> = [];
   const changed: Array<UndoPlan | undefined> = [];
   const notes = (await withoutPeople(ctx, opened, things.map((one) => one.shape))).map(info);
+  /** what somebody has to set again; it never drowns among the small differences */
+  const todo: string[] = [];
   let into: string[] = [];
   const given = new Set<string>();
   /** roles that were there already and went to people: their Undo takes them away again */
@@ -912,7 +932,9 @@ async function runRestore(bound: Restore, ctx: ToolContext): Promise<ToolOutcome
     try {
       const back = await bringBack(ctx, shape, links, []);
       made.push({ shape, ...back });
-      notes.push(...back.notes);
+      const named = (note: string): string => note.replace(/^ℹ️ /, `ℹ️ ${back.ref}: `);
+      todo.push(...back.todo.map(named));
+      notes.push(...back.notes.map(named));
       // the next restore knows only what was noted down, so nothing more is made
       over ||= !back.stored;
     } catch (err) {
@@ -928,7 +950,7 @@ async function runRestore(bound: Restore, ctx: ToolContext): Promise<ToolOutcome
   await each(kind((shape) => shape.what === "channel" && !isCategory(shape)), make);
   const own = ownIds(ctx);
   await each(edits, async (wish) => {
-    const edit = await checkEdit(own, wish, links);
+    const edit = await checkEdit(own, wish, links, content);
     if (!edit) return;
     if (!sameAsSeen(wish.seen, edit.seen)) throw new ToolRefusal("drift", "Something would give more access than the card showed, or changed while I was at it, so I left it.");
     changed.push(await edit.run());
@@ -972,7 +994,10 @@ async function runRestore(bound: Restore, ctx: ToolContext): Promise<ToolOutcome
     ...(into.length ? [`put ${plural(into.length, "channel")} back into ${into.length === 1 ? "its" : "their"} category`] : []),
     ...(given.size ? [`gave ${plural(given.size, "member")} ${given.size === 1 ? "a role" : "their roles"} back`] : []),
   ];
-  const lines = once(notes);
+  const small = once(notes);
+  // where the AI may read now comes before everything else
+  const again = [true, false].flatMap((first) => todo.filter((line) => line.includes(AI_STAYED_OUT) === first));
+  const lines = [...again, ...small];
   const refs = made.map((one) => refTo(one.shape.what, one.undo.id, ctx));
   return {
     ok: true,
@@ -983,7 +1008,7 @@ async function runRestore(bound: Restore, ctx: ToolContext): Promise<ToolOutcome
       ...(lines.length ? { notes: lines.slice(0, 20) } : {}),
     },
     sensitive: false,
-    cardLine: [...(refs.length ? [`New: ${mentioned(refs)}`] : []), ...shortList(lines, "small differences")].join("\n"),
+    cardLine: [...again, ...(refs.length ? [`New: ${mentioned(refs)}`] : []), ...shortList(small, "small differences")].join("\n"),
     created: made.map((one) => ({ kind: madeKind(one.shape), name: one.shape.name, id: one.undo.id })),
     ...(made.some((one) => one.leftOut.length) ? { snapshot: leftOutRecord(made.flatMap((one) => one.leftOut)) } : {}),
     undo: undoOf(row, before.row, made, into, [...handedOut, ...changed.flatMap((one) => one ?? [])]),
@@ -1066,11 +1091,11 @@ async function prepareRestoreUndo(data: JsonValue, ctx: ToolContext): Promise<Pr
   const back: Prepared[] = [];
   for (const change of plan.changes) {
     try {
-      const tool = MEMBER_TOOLS.find((one) => one.name === change.tool);
-      if (!tool?.prepareUndo) throw new ToolRefusal("unsupported", "One of the changes can't be undone.");
-      const step = await tool.prepareUndo(change.data, own);
-      back.push(step);
-      changes.push({ ...change, gains: step.effect?.gains ?? "" });
+      const { prepared } = await prepareUndoLike(own, change.tool, change.data);
+      back.push(prepared);
+      // who stays out of a channel; an old topic isn't for everyone who reads this card
+      if (change.tool === "set_channel_access") stays.push(...(prepared.warnings ?? []).map((line) => line.replace(/^ℹ️ /, "")));
+      changes.push({ ...change, gains: prepared.effect?.gains ?? "" });
     } catch (err) {
       stays.push(refused(err));
     }
@@ -1110,8 +1135,7 @@ async function undoRestore(prepared: Prepared, ctx: ToolContext): Promise<ToolOu
   const first = await run(
     // the last change first
     [...plan.changes].reverse().map(({ tool, data, gains }) => async () => {
-      const one = MEMBER_TOOLS.find((each) => each.name === tool)!;
-      const step = await one.prepareUndo!(data, own);
+      const { tool: one, prepared: step } = await prepareUndoLike(own, tool, data);
       if (step.effect?.gains && step.effect.gains !== gains) throw new ToolRefusal("drift", "One of them would give more access than you saw, so I left it.");
       await one.undo!(step, own);
     }),

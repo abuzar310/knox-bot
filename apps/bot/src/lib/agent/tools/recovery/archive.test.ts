@@ -1,7 +1,11 @@
 import { ChannelType, type NonThreadGuildBasedChannel } from "discord.js";
 import { feedSubscriptions } from "@knox/db";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { markQuarantined } from "../../../role-guard.js";
+import { setKbRuntime } from "../../kb/runtime.js";
+import { createMemoryKb } from "../../kb/testing/memory-kb.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { createdRegistry } from "../../step.js";
 import { bits, type OverwriteSpec } from "../../testing/fakes.js";
 import { recoveryWorld, type RecoveryWorld } from "../../testing/recovery-store.js";
 
@@ -89,6 +93,48 @@ describe("archiving", () => {
     expect(await w.refusal("archive_channel", archive(old), w.members.admin)).toContain("already archived");
   });
 
+  it("so does a help channel", async () => {
+    const [answers, watched] = [room(), room([], { name: "older" })];
+    const kb = createMemoryKb();
+    setKbRuntime({ store: kb, queuePhrasings: () => undefined });
+    try {
+      const since = new Date().toISOString();
+      await kb.settings.save(w.guild.id, { helpChannels: [{ id: answers.id, mode: "answer", since, askedAt: null }, { id: watched.id, mode: "watch", since, askedAt: null }], starterTopics: true, helperRoleId: null, staffChannelId: null }, "1");
+      for (const [channel, line] of [[answers, "ZARU answers questions there."], [watched, "ZARU watches it as a help channel."]] as const) {
+        expect((await w.prepare("archive_channel", archive(channel), w.members.admin)).prepared).toMatchObject({ risk: "confirm", warnings: [line] });
+      }
+      vi.spyOn(kb.settings, "get").mockRejectedValue(new Error("no connection"));
+      expect((await w.prepare("archive_channel", archive(answers), w.members.admin)).prepared).toMatchObject({ risk: "confirm", warnings: ["ZARU may post there: I couldn't check."] });
+    } finally {
+      setKbRuntime(null);
+    }
+  });
+
+  it("one that is AI-free through its category is refused until it is on the list itself", async () => {
+    const old = room();
+    await w.aiSettings({ aiFreeChannelIds: [w.channels.category.id] });
+    expect(await w.refusal("archive_channel", archive(old), w.members.admin)).toBe(`ZARU's AI stays out of <#${old.id}> because of its category. Add the channel itself in \`/ai channels\` first, then archive it.`);
+    await w.aiSettings({ aiFreeChannelIds: [w.channels.category.id, old.id] });
+    expect(await w.run("archive_channel", archive(old), w.members.admin)).toMatchObject({ ok: true });
+    // the next one goes under an Archive category that is on the list too
+    const next = room([], { name: "older" });
+    await w.aiSettings({ aiFreeChannelIds: [w.channels.category.id, category().id] });
+    expect((await w.prepare("archive_channel", archive(next), w.members.admin)).prepared.risk).toBe("low");
+  });
+
+  it("the same goes for moving it to another category by hand", async () => {
+    const [old, other] = [room(), w.home.addChannel({ name: "Other", type: ChannelType.GuildCategory })];
+    const to = (value: string) => ({ channel: ch(old), setting: "category", value });
+    await w.aiSettings({ aiFreeChannelIds: [w.channels.category.id] });
+    for (const value of [other.id, "none"]) expect(await w.refusal("edit_channel", to(value), w.members.admin)).toBe(`ZARU's AI stays out of <#${old.id}> because of its category. Add the channel itself in \`/ai channels\` first, then move it.`);
+    // also into a category that the same answer is about to make
+    const created = createdRegistry();
+    created.set("category", "Fresh", "pending");
+    expect(await w.refusal("edit_channel", to("Fresh"), w.members.admin, { created })).toContain("first, then move it.");
+    await w.aiSettings({ aiFreeChannelIds: [w.channels.category.id, other.id] });
+    expect(await w.run("edit_channel", to(other.id), w.members.admin)).toMatchObject({ ok: true });
+  });
+
   it("is an admin's, and a rule against /lock covers it", async () => {
     const old = room();
     await expect(w.prepare("archive_channel", archive(old), w.members.mod)).rejects.toThrow();
@@ -166,6 +212,48 @@ describe("back out of the archive", () => {
     expect(await w.refusal("archive_channel", archive(old, false), w.members.admin)).toContain("I don't have the old permissions");
   });
 
+  it("the Undo needs Manage Channels too, as archiving does", async () => {
+    const ran = await w.run("archive_channel", archive(room()), w.members.admin);
+    const keeper = w.home.addRole({ name: "Keeper", position: 7, perms: ["ManageRoles", "ViewChannel"] });
+    w.home.mapRank(keeper.id, "admin");
+    w.home.setRoles(w.members.admin.id, [keeper.id]);
+    expect(await w.undoRefusal(ran, w.members.admin)).toMatch(/^You need \*\*Manage Channels\*\* in <#\d+> for that\.$/);
+  });
+
+  describe("with someone in it who is quarantined by now", () => {
+    afterEach(() => markQuarantined(w.guild.id, w.members.vip.id, false));
+    const line = (channel: { id: string }) => `<@${w.members.vip.id}> is quarantined, so their own permissions in <#${channel.id}> stay as they are; a release doesn't bring those back`;
+    const archived = async () => {
+      const old = room([{ id: w.members.vip.id, type: "member", allow: ["ViewChannel", "SendMessages"] }]);
+      const ran = await w.run("archive_channel", archive(old), w.members.admin);
+      expect(ran.ok).toBe(true);
+      const closed = entriesOf(old).find(([id]) => id === w.members.vip.id);
+      markQuarantined(w.guild.id, w.members.vip.id, true);
+      return { old, ran, closed };
+    };
+
+    it("archived=false opens it for everyone else, and says so", async () => {
+      const { old, closed } = await archived();
+      const step = await w.prepare("archive_channel", archive(old, false), w.members.admin);
+      expect(step.prepared.warnings).toEqual([`ℹ️ ${line(old)}.`]);
+      const back = await w.approve(step);
+      expect(back).toMatchObject({ ok: true });
+      expect(back.outcome!.summary).toContain(line(old));
+      expect(entriesOf(old).find(([id]) => id === w.members.vip.id)).toEqual(closed);
+      expect(sees(old, w.members.member)).toBe(true);
+    });
+
+    it("so does the Undo, beside what it says about the category", async () => {
+      const { old, ran, closed } = await archived();
+      await w.guild.channels.delete(w.channels.category.id);
+      const undone = await w.undo(ran, w.members.admin);
+      expect(undone.prepared.warnings).toEqual(["ℹ️ Its old category is gone, so it goes to the top level.", `ℹ️ ${line(old)}.`]);
+      expect(undone.outcome!.summary).toContain(line(old));
+      expect(entriesOf(old).find(([id]) => id === w.members.vip.id)).toEqual(closed);
+      expect(sees(old, w.members.member)).toBe(true);
+    });
+  });
+
   it("goes to the top level when its category is gone, and says so", async () => {
     const place = w.home.addChannel({ name: "Events", type: ChannelType.GuildCategory });
     const old = room([], { parentId: place.id });
@@ -173,6 +261,24 @@ describe("back out of the archive", () => {
     await w.run("delete_channel", { channel: place.id }, w.members.admin);
     const ran = await w.run("archive_channel", archive(old, false), w.members.admin);
     expect(ran.outcome!.summary).toContain("its old category is gone, so it goes to the top level");
+    expect(old.parentId).toBeNull();
+  });
+
+  it("stays under an AI-free Archive category while its old one is gone, until it is on the list itself", async () => {
+    const place = w.home.addChannel({ name: "Events", type: ChannelType.GuildCategory });
+    await w.run("archive_channel", archive(room()), w.members.admin);
+    await w.aiSettings({ aiFreeChannelIds: [place.id, category().id] });
+    const old = room([], { name: "older", parentId: place.id });
+    const ran = await w.run("archive_channel", archive(old), w.members.admin);
+    // back into its own category is as it was
+    expect((await w.prepare("archive_channel", archive(old, false), w.members.admin)).prepared.warnings).toBeUndefined();
+    await w.guild.channels.delete(place.id);
+    const line = `ZARU's AI stays out of <#${old.id}> because of its category. Add the channel itself in \`/ai channels\` first, then move it.`;
+    expect(await w.refusal("archive_channel", archive(old, false), w.members.admin)).toBe(line);
+    expect(await w.undoRefusal(ran, w.members.admin)).toBe(line);
+    expect([old.parentId, sees(old, w.members.member)]).toEqual([category().id, false]);
+    await w.aiSettings({ aiFreeChannelIds: [old.id, category().id] });
+    expect(await w.undo(ran, w.members.admin)).toMatchObject({ ok: true });
     expect(old.parentId).toBeNull();
   });
 

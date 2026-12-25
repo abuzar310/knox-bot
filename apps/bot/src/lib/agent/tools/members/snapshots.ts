@@ -8,6 +8,7 @@ import type { GuildSettings } from "@knox/config";
 import { tempRoles } from "@knox/db";
 import { contextConfig } from "../../gate.js";
 import { fetchAllMembers } from "../../batch.js";
+import { helpModeOf } from "../../kb/runtime.js";
 import { channelShapeOf, roleShapeOf, type RoleShape } from "../../recovery/shapes.js";
 import type { JsonObject, ToolContext } from "../../types.js";
 import type { AreaChannel } from "./shared.js";
@@ -30,8 +31,9 @@ export function settingsKeysFor(settings: GuildSettings, id: string): string[] {
 }
 
 /** everything needed to make the channel again, except its messages */
-export function channelSnapshot(ctx: ToolContext, channel: AreaChannel): JsonObject {
-  return { ...channelShapeOf(channel), settings: settingsKeysFor(ctx.settings, channel.id) } as unknown as JsonObject;
+export async function channelSnapshot(ctx: ToolContext, channel: AreaChannel): Promise<JsonObject> {
+  const help = await helpModeOf(ctx.guild.id, channel.id).catch((err: unknown) => void ctx.log.warn({ err, channelId: channel.id }, "could not read whether a channel is a help channel"));
+  return { ...channelShapeOf(channel), settings: settingsKeysFor(ctx.settings, channel.id), ...(help ? { help } : {}) } as unknown as JsonObject;
 }
 
 /** who has the role only for a while, and until when; undefined when that can't be read */

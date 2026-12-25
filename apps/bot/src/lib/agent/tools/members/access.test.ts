@@ -338,6 +338,18 @@ describe("set_channel_access", () => {
     }
   });
 
+  it("the Undo of what was taken from someone waits for their release from quarantine", async () => {
+    const { member, admin } = w.members;
+    const ran = await w.run("set_channel_access", access(`<@${member.id}>`, { deny: ["send"] }), admin);
+    markQuarantined(w.guild.id, member.id, true);
+    try {
+      expect(await w.undoRefusal(ran, admin)).toBe(`<@${member.id}> is quarantined, so nothing opens for them before their release.`);
+    } finally {
+      markQuarantined(w.guild.id, member.id, false);
+    }
+    expect(await w.undo(ran, admin)).toMatchObject({ ok: true });
+  });
+
   it("opens nothing for a quarantined member, but may take from them", async () => {
     const { member, admin } = w.members;
     markQuarantined(w.guild.id, member.id, true);

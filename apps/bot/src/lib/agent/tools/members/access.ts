@@ -117,6 +117,21 @@ function stillOurs(channel: AreaChannel, plan: OverwriteUndo): OverwriteSnapshot
   return plan.before.filter((entry, i) => expected.has(entry.id) && sameEntry(live[i]!, expected.get(entry.id)!) && !sameEntry(live[i]!, entry));
 }
 
+/** recorded entries without the ones that would open something for someone in quarantine, and a line for each of those: their release doesn't put them back */
+export function withoutQuarantined(ctx: ToolContext, channel: AreaChannel, entries: readonly OverwriteSnapshot[]): { entries: OverwriteSnapshot[]; held: string[]; notes: string[] } {
+  const opens = (entry: OverwriteSnapshot): boolean => {
+    const { allowed, lifted } = given(channel, entry);
+    return (allowed | lifted) !== 0n;
+  };
+  const held = entries.filter((entry) => entry.type === "member" && isQuarantined(ctx.guild.id, entry.id) && opens(entry)).map((entry) => entry.id);
+  return {
+    entries: entries.filter((entry) => !held.includes(entry.id)),
+    held,
+    notes: held.map((id) => `<@${id}> is quarantined, so their own permissions in <#${channel.id}> stay as they are; a release doesn't bring those back`),
+  };
+}
+const quarantinedLine = (id: string): string => `<@${id}> is quarantined, so nothing opens for them before their release.`;
+
 export async function prepareOverwriteUndo(data: JsonValue, ctx: ToolContext): Promise<Prepared> {
   const plan = undoData(overwriteUndo, data) as OverwriteUndo;
   const row = await undoneRow(ctx);
@@ -129,7 +144,8 @@ export async function prepareOverwriteUndo(data: JsonValue, ctx: ToolContext): P
     if (member) requireMemberTarget(ctx, member, { rule: "affect", protectedApplies: false });
   }
   await requireNoNewerAction(ctx, row, [channel.id]);
-  const intact = stillOurs(channel, plan);
+  const { entries: intact, held, notes } = withoutQuarantined(ctx, channel, stillOurs(channel, plan));
+  if (!intact.length && held.length) throw new ToolRefusal("protected", quarantinedLine(held[0]!));
   if (!intact.length) throw new ToolRefusal("drift", `Changed since: the permissions of <#${channel.id}> aren't what ZARU set.`);
   const danger = dangerComingBack(ctx, channel, intact);
   requireMayRestore(ctx, channel, intact, danger);
@@ -139,6 +155,7 @@ export async function prepareOverwriteUndo(data: JsonValue, ctx: ToolContext): P
     summary: `put the permissions of <#${channel.id}> back as they were`,
     risk: "low",
     targets: [targetOf(channel)],
+    ...(notes.length ? { warnings: notes.map((line) => `ℹ️ ${line}.`) } : {}),
     effect: await restoreEffect(ctx, channel, intact),
     ...(danger.length ? { velocity: [charge("grant")] } : {}),
   };
@@ -147,6 +164,9 @@ export async function prepareOverwriteUndo(data: JsonValue, ctx: ToolContext): P
 export async function undoOverwrites(prepared: Prepared, ctx: ToolContext): Promise<ToolOutcome> {
   const plan = undoData(overwriteUndo, prepared.input) as OverwriteUndo;
   const channel = areaStillHere(ctx, plan.channel);
+  const free = withoutQuarantined(ctx, channel, plan.before);
+  if (free.held.length && !free.entries.length) throw new ToolRefusal("protected", quarantinedLine(free.held[0]!));
+  plan.before = free.entries;
   const ours = inSafeOrder(ctx, channel, stillOurs(channel, plan));
   const before = [...ours, ...plan.before.filter((e) => !ours.includes(e))];
   const live = new Map(snapshotOverwrites(channel, before.map((e) => e.id)).map((e) => [e.id, e]));
@@ -161,7 +181,7 @@ export async function undoOverwrites(prepared: Prepared, ctx: ToolContext): Prom
   if (!restored && skipped.length) return { ok: false, summary: "someone changed those permissions since" };
   const roles = skipped.filter((id) => id !== ctx.guild.id && ctx.guild.roles.cache.has(id));
   const left = [...(skipped.includes(ctx.guild.id) ? ["@everyone"] : []), ...roles.map((id) => `<@&${id}>`), ...skipped.filter((id) => id !== ctx.guild.id && !roles.includes(id)).map((id) => `<@${id}>`)];
-  return { ok: true, summary: `put the permissions of <#${channel.id}> back${left.length ? `, except for ${joinAnd(left)}: changed by someone since` : ""}` };
+  return { ok: true, summary: [`put the permissions of <#${channel.id}> back${left.length ? `, except for ${joinAnd(left)}: changed by someone since` : ""}`, ...free.notes].join("; ") };
 }
 
 // ───────────────────────────────────────────────────────────── lock_channel
@@ -456,7 +476,7 @@ const setChannelAccess: AgentTool<z.infer<typeof accessInput>, AccessStep> = {
     if (sameEntry(entry, snapshotOverwrites(channel, [who.id])[0]!)) throw new ToolRefusal("invalid", "Those permissions are already set that way.");
     const more = given(channel, entry);
     if (isRole && (more.allowed | more.lifted) !== 0n) refuseOpeningQuarantine(ctx, who.id);
-    if (!isRole && (more.allowed | more.lifted) !== 0n && isQuarantined(ctx.guild.id, who.id)) throw new ToolRefusal("protected", `<@${who.id}> is quarantined, so nothing opens for them before their release.`);
+    if (!isRole && (more.allowed | more.lifted) !== 0n && isQuarantined(ctx.guild.id, who.id)) throw new ToolRefusal("protected", quarantinedLine(who.id));
     const entries = [entry, ...keepZaruIn(ctx, channel, [entry])];
     inSafeOrder(ctx, channel, entries);
     const diff = await overwritesDiff(ctx, channel, [entry]);

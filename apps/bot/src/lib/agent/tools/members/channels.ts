@@ -18,7 +18,7 @@ import type { AgentTool, CreatedKind, StepEffect, TargetRef, ToolContext } from 
 import { permissionList } from "./access.js";
 import { createdChannelUndo, prepareCreatedChannelUndo, undoCreatedChannel } from "./created.js";
 import { channelSnapshot, settingsKeysFor } from "./snapshots.js";
-import { CHANNEL_REF, MODES, ROLE_REF, areaStillHere, channelStillHere, charge, editedEntry, legacy, plural, refuseLogChannel, refuseOpenTicket, requireAdmin, roleOrPending, undoData, undoneRow, writeEntries } from "./shared.js";
+import { CHANNEL_REF, MODES, ROLE_REF, areaStillHere, channelStillHere, charge, editedEntry, legacy, plural, refuseLeavingAiFree, refuseLogChannel, refuseOpenTicket, requireAdmin, roleOrPending, undoData, undoneRow, writeEntries } from "./shared.js";
 
 const NAME_MAX = 100;
 export const CHANNELS_MAX = 500;
@@ -462,6 +462,7 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     if (before === undefined) throw new ToolRefusal("invalid", `<#${channel.id}> is a ${channelKind(channel)} channel; it has no ${WORDS[setting]}${VOICE_SETTINGS.includes(setting) ? " (only voice channels do)" : ""}.`);
     const into = setting === "category" && !NO_CATEGORY.test(input.value.trim()) ? await categoryOrPending(ctx, input.value) : null;
     if (into && "pending" in into) {
+      refuseLeavingAiFree(ctx, channel, null, "move");
       // prepared again, with every check, once the card has made it
       return {
         input: { channel: channel.id, setting, value: null, before, apart: false },
@@ -474,6 +475,7 @@ const editChannel: AgentTool<z.infer<typeof editInput>, Edit> = {
     const value = await parseSetting(ctx, channel, setting, input.value);
     if (value === before) throw new ToolRefusal("invalid", `Nothing to change: the ${WORDS[setting]} of <#${channel.id}> is already that.`);
     requireTextRoom(channel.id, setting);
+    if (setting === "category") refuseLeavingAiFree(ctx, channel, value === "none" ? null : String(value), "move");
     const targets = [targetOf(channel)];
     let apart = false;
     if (setting === "category" && value !== "none") {
@@ -590,7 +592,7 @@ const deleteChannel: AgentTool<z.infer<typeof oneChannel>, { channel: string }> 
     };
   },
   async execute({ input }, ctx) {
-    const snapshot = channelSnapshot(ctx, areaStillHere(ctx, input.channel));
+    const snapshot = await channelSnapshot(ctx, areaStillHere(ctx, input.channel));
     const { line } = await legacy(ctx, { type: "delete_channel", args: { channel: input.channel } });
     return { ok: true, summary: `deleted the ${snapshot.kind === "category" ? "category" : "channel"} (id ${input.channel})`, cardLine: line, snapshot, undo: bringBackPlan("channel", input.channel) };
   },

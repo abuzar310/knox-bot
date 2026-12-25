@@ -138,9 +138,27 @@ async function serversOf(db: KnoxDb, userId: string): Promise<string[]> {
   return [...rows].flatMap((row) => row.guild_id ?? []);
 }
 
+/** the other servers whose backups or records of deletes name them: that stands inside the data, so the areas of the AI look. One that can't be read is in the menu too */
+async function backupsNaming(db: KnoxDb, userId: string, known: readonly string[], areas: PersonalAreas): Promise<string[]> {
+  const rows = await db.execute<{ guild_id: string }>(sql`select guild_id from ai_backups union select guild_id from ai_actions where snapshot is not null`);
+  const found: string[] = [];
+  for (const { guild_id: guildId } of rows) {
+    if (known.includes(guildId)) continue;
+    try {
+      const lines = await Promise.all((await areas()).map(({ personal }) => personal.lines(db, guildId, userId)));
+      if (!lines.flat().length) continue;
+    } catch (err) {
+      logger.warn({ err, guildId }, "what the AI keeps about a member could not be read");
+    }
+    found.push(guildId);
+  }
+  return found;
+}
+
 /** which server, before anything can be read or deleted; with one server that is the answer already */
-export async function serverMenu(client: KnoxClient, userId: string): Promise<View | { only: string }> {
-  const ids = await serversOf(client.db, userId);
+export async function serverMenu(client: KnoxClient, userId: string, areas: PersonalAreas): Promise<View | { only: string }> {
+  const known = await serversOf(client.db, userId);
+  const ids = [...known, ...(await backupsNaming(client.db, userId, known, areas))];
   if (!ids.length) return view("ZARU and your data", ["ZARU has nothing stored about you."]);
   if (ids.length === 1) return { only: ids[0]! };
   const named = ids.map((id) => ({ id, name: serverName(client, id) })).sort((a, b) => a.name.localeCompare(b.name));

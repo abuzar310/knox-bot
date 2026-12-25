@@ -29,7 +29,8 @@ const TAINTED_ALARM = "it switches off or moves an alarm, and I read other peopl
 const INSTRUCTION_MAX = 500;
 
 export type UndoReport = {
-  undone: Array<{ action: ActionRow; line: string }>;
+  /** `detail`: what its tool adds for people */
+  undone: Array<{ action: ActionRow; line: string; detail?: string }>;
   skipped: Array<{ action: ActionRow; reason: string }>;
   /** what else belongs in the answer and on the card: "there may be older ones" */
   notes: string[];
@@ -54,10 +55,10 @@ function whyOf({ line, summary }: ExecutedStep): string {
 }
 
 /** core takes the Undo itself, once nothing else speaks against it, and gives it back when it fails */
-async function reverseNow(action: ActionRow, prep: Prepared, presserId: string, cleared: RiskClass): Promise<{ line: string } | { reason: string }> {
+async function reverseNow(action: ActionRow, prep: Prepared, presserId: string, cleared: RiskClass): Promise<{ line: string; detail?: string } | { reason: string }> {
   const { data } = action.undo!;
   const { executed, outcome, riskRose } = await executeStep({ tool: prep.tool, rawInput: data, prepared: prep.prepared, ctx: prep.ctx, requesterId: presserId, queuedRisk: cleared, undo: { actionId: action.id, data, claim: true } });
-  if (executed.ok) return { line: outcome?.summary ?? executed.summary };
+  if (executed.ok) return { line: outcome?.summary ?? executed.summary, detail: outcome?.cardLine };
   return { reason: riskRose ? NEEDS_CARD : whyOf(executed) };
 }
 
@@ -73,6 +74,8 @@ export function orUndoFirst(reason: string, action: ActionRow, newer: readonly A
   const covers = (row: ActionRow): boolean => ids.length > 0 && ids.every((id) => row.targetIds.includes(id) || row.progressIds.includes(id));
   const first = newer.find((row) => (named ? row.id === Number(named) : covers(row)));
   if (!first || !canUndoNow(action)) return reason;
+  // what a delete took comes back under a new id, so this one has nothing left to act on
+  if (first.undo?.tool === "restore_deleted" && first.tool !== "restore_deleted") return `action #${first.id} brings it back as it was right before the delete, with this change still in it; check it afterwards`;
   const newerStep = `a newer step here (action #${first.id}) touches the same thing`;
   if (/^Changed since\b/.test(reason)) return `${newerStep} and must be undone first; ask again after that`;
   return `${reason.replace(/\.$/, "")}; ${newerStep}, so this may change once that one is undone`;
@@ -254,7 +257,7 @@ export async function runUndo(input: {
       continue;
     }
     const result = await reverseNow(action, prep, presserId, cleared);
-    if ("line" in result) report.undone.push({ action, line: result.line });
+    if ("line" in result) report.undone.push({ action, ...result });
     else report.skipped.push({ action, reason: result.reason });
   }
   if (queued.length) await postUndoCard(queued, report, { base, presserId, store, instruction: input.instruction, tainted: input.tainted ?? false });

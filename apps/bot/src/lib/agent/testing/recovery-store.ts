@@ -2,6 +2,8 @@
 // are copied in and out), and the world the recovery tools run in. Tests only.
 import { createHash } from "node:crypto";
 import type { GuildMember } from "discord.js";
+import { aiPolicies } from "@knox/db";
+import { forgetGovernance, loadGovernance } from "../governance/policy-cache.js";
 import { backupWithout, hashOf, packed, recordWithout, unpacked } from "../recovery/capture.js";
 import { forgetRefusedBlocks } from "../recovery/rebuild.js";
 import { BACKUPS_KEPT, BLOBS_MAX, follow, overLimit, setRecoveryStore, type BackupRow, type Forward, type RecoveryStore } from "../recovery/store.js";
@@ -132,7 +134,11 @@ export function createMemoryRecovery(opts: { actions?: Pick<AgentStore["actions"
 
 const TOOLS: readonly AnyAgentTool[] = [...MEMBER_TOOLS, ...CONTENT_TOOLS, ...RECOVERY_TOOLS];
 
-export type RecoveryWorld = ToolWorld & { recovery: MemoryRecovery };
+export type RecoveryWorld = ToolWorld & {
+  recovery: MemoryRecovery;
+  /** the server's settings for ZARU's AI, as /ai saves them */
+  aiSettings(policy: object): Promise<void>;
+};
 
 /** the member tools' world with the recovery tools and an emoji's delete in it, and the records of deletes */
 export function recoveryWorld(opts: { mfa?: boolean } = {}): RecoveryWorld {
@@ -185,5 +191,11 @@ export function recoveryWorld(opts: { mfa?: boolean } = {}): RecoveryWorld {
     },
   };
   // in place: the world's own helpers call each other through it
-  return Object.assign(w, more, { recovery });
+  const aiSettings = async (policy: object): Promise<void> => {
+    w.tables.rows(aiPolicies).length = 0;
+    w.tables.add(aiPolicies, { guildId: w.guild.id, policy, ownerId: w.guild.ownerId, updatedBy: w.guild.ownerId });
+    forgetGovernance(w.client, w.guild.id);
+    await loadGovernance(w.client, w.guild.id);
+  };
+  return Object.assign(w, more, { recovery, aiSettings });
 }

@@ -157,11 +157,17 @@ describe("without one person", () => {
     { id: "1", type: "role" as const, allow: "1024", deny: "0" },
   ];
 
-  it("they are in no list of a backup; what only let them in goes, and a block against them stays", () => {
+  it("they are in no list of a backup; what only let them in goes, and a block against them stays", async () => {
     const backup = emptyBackup({ channels: [channelRecord({ overwrites })], holders: [["5", ["1", "2"]], ["6", ["1"]]], holderEnds: [["5", "1", "x"], ["5", "2", "x"]] });
     expect(backupWithout(backup, "1")).toMatchObject({ channels: [{ overwrites: [overwrites[1], overwrites[2]] }], holders: [["5", ["2"]]], holderEnds: [["5", "2", "x"]] });
     expect(backupWithout(backup, "2")).toMatchObject({ channels: [{ overwrites: [overwrites[0], { ...overwrites[1], allow: "0" }, overwrites[2]] }], holders: [["5", ["1"]], ["6", ["1"]]] });
     expect(backupWithout(backup, "3")).toBeNull();
+    // it says that something was taken out, and reads like any other
+    const without = backupWithout(backup, "1")!;
+    expect(without.without).toEqual([...backup.without, "forgot"]);
+    expect(await unpacked(await packed(without))).toEqual(without);
+    expect(backupWithout(without, "1")).toBeNull();
+    expect(backupWithout(without, "2")!.without).toEqual(without.without);
     expect([blocksAgainst(backup.channels, "1"), blocksAgainst(backup.channels, "2")]).toEqual([0, 1]);
   });
 

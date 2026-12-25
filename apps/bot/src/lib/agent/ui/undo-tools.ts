@@ -272,7 +272,8 @@ const undoRecent: AgentTool<Input, Bound> = {
       await markUndone(ctx.guild, ctx.store, report.undone.map((u) => u.action), ctx.member.id);
     }
     const personal = report.undone.length > 0 && !report.card && [...report.undone, ...report.skipped].every(({ action }) => isPersonal(action.tool));
-    return { ok: report.undone.length > 0 || report.card !== null, personal, summary: cut(reportLines(report, UNDONE_ROOM, withoutTyped).join(" ") || NOTHING, 1_800), sensitive: false };
+    const details = report.undone.flatMap(({ detail }) => detail ?? []);
+    return { ok: report.undone.length > 0 || report.card !== null, personal, summary: cut(reportLines(report, UNDONE_ROOM, withoutTyped).join(" ") || NOTHING, 1_800), ...(details.length ? { cardLine: details.join("\n") } : {}), sensitive: false };
   },
 };
 

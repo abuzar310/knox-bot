@@ -25,7 +25,7 @@ export const recovery: AgentArea = {
     async lines(db, guildId, userId) {
       const { backups, records, blocks } = await (await database()).countMember(db, guildId, userId);
       return [
-        ...(backups ? [`which roles you had, and channels opened or closed for you, in ${times(backups, "backup")} of this server: up to 90 days`] : []),
+        ...(backups ? [`which roles you had, and channels opened or closed for you, in ${times(backups, "backup")} of this server: up to 90 days. The box for questions and answers deletes it; the next daily backup lists the roles you have then`] : []),
         ...(records ? [`the same in ${times(records, "record")} of deleted channels and roles: up to 90 days`] : []),
         ...(blocks ? [`what stays when you delete your data: ${times(blocks, "block")} against you in channels, inside those backups and records, so that nobody gets back into a channel that way`] : []),
       ];

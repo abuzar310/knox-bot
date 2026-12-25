@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { guildSettingsSchema, type GuildSettings } from "@knox/config";
-import { aiPolicies, applicationForms, auditLogs, bumpReminders, feedSubscriptions, giveaways, guildIncomeRoles, kbSettings, levelRewards, quarantineConfig, reactionPanels, scheduledPosts, shopItems, stickyMessages, stickyRoles, tempRoles } from "@knox/db";
+import { aiPolicies, applicationForms, auditLogs, bumpReminders, feedSubscriptions, giveaways, guildIncomeRoles, kbEntries, kbSettings, levelRewards, quarantineConfig, reactionPanels, scheduledPosts, shopItems, stickyMessages, stickyRoles, tempRoles } from "@knox/db";
 
 vi.mock("../../../config/save-settings.js", async (original) => ({ ...(await original<object>()), persistGuildSettings: (await import("../tools/content/testing/settings.js")).saveInPlace }));
 
@@ -8,8 +8,8 @@ import { setQuarantineRole } from "../../role-guard.js";
 import { clearAgentRuntimeForTests } from "../runtime.js";
 import { contextFor } from "../testing/fakes.js";
 import { recoveryWorld, type RecoveryWorld } from "../testing/recovery-store.js";
-import { pathsTo, recordedPowers, repoint, type Pointing } from "./repoint.js";
-import { roleShapeOf } from "./shapes.js";
+import { aiFreeAmong, pathsTo, recordedHelp, recordedPowers, repoint, type Pointing } from "./repoint.js";
+import { channelShapeOf, roleShapeOf } from "./shapes.js";
 
 const OLD = "700000000000000031";
 const OLDER = "700000000000000030";
@@ -81,8 +81,10 @@ describe("ZARU's settings", () => {
     // each has its own words, with what sets it again
     expect(notes).toHaveLength(STAYS.length);
     expect(new Set(notes).size).toBe(STAYS.length);
-    expect(notes).toContain("It was the log channel. Set it again with `/setup logs` if you want that.");
+    expect(notes).toContain("It was the log channel. Set it again with /setup logs if you want that.");
     expect(notes.filter((note) => !/ again\b/.test(note))).toEqual([]);
+    // the card shows them as they are typed
+    expect(notes.filter((note) => /[*`]/.test(note))).toEqual([]);
   });
 
   it("a role moves everywhere when ZARU may hand it out", async () => {
@@ -195,33 +197,95 @@ describe("ZARU's tables", () => {
 });
 
 describe("what only a person sets again", () => {
-  it("a rank, a command rule, the quarantine role, a role menu and the AI's settings are named and never written", async () => {
+  const saved = (over: object) => ({ guildId: w.guild.id, kind: "saved", question: "Where?", body: "Here", audience: "public", authorId: "1", savedBy: "1", ...over });
+
+  it("a rank, a command rule, the quarantine role, a role menu, the AI's settings and a saved answer are named and never written", async () => {
     w.home.mapRank(OLD, "dj");
     w.home.setConfig({ overrides: [{ commandName: "ban", allowType: "role", allowId: OLD }] } as never);
     setQuarantineRole(w.guild.id, OLD);
     w.tables.add(quarantineConfig, { guildId: w.guild.id, roleId: OLD });
     w.tables.add(reactionPanels, { guildId: w.guild.id, messageId: "1", channelId: OTHER, mapping: [{ roleId: OLD, label: "Red" }] });
-    w.tables.add(aiPolicies, { guildId: w.guild.id, policy: { trusted: [OLD] }, updatedBy: "1" });
+    await w.aiSettings({ mfaTrustedRoleIds: [OLD] });
+    w.tables.add(kbEntries, saved({ body: `Ask <@&${OLD}>` }));
     w.tables.add(kbSettings, { guildId: w.guild.id, helperRoleId: OLD, updatedBy: "1" });
-    const before = structuredClone([quarantineConfig, reactionPanels, aiPolicies, kbSettings].map((table) => w.tables.rows(table)));
+    const tables = [quarantineConfig, reactionPanels, aiPolicies, kbSettings, kbEntries];
+    const before = structuredClone(tables.map((table) => w.tables.rows(table)));
     const { permissionRows, overrides } = structuredClone(w.client.guildConfig.peek(w.guild.id)!);
 
     const notes = await tell("role", w.roles.member.id);
     expect(notes).toEqual([
-      "It was mapped to ZARU rank **dj**. Set that again with `/set-rank-role`.",
-      "1 command rule still names the old role: `/ban`. Set it again with `/safety access`.",
-      "It was the quarantine role. Run `/quarantine setup` again.",
+      "It was trusted for moderation through the AI; the server's owner sets that again with /ai trust.",
+      "It was mapped to ZARU rank dj. Set that again with /set-rank-role.",
+      "1 command rule still names the old role: /ban. Set it again with /safety access.",
+      "It was the quarantine role. Run /quarantine setup again.",
       "1 role menu still offers the old role. Post it again.",
-      "ZARU's own AI settings still name the old one. Someone who may change them sets that again.",
-      "The help desk's settings still name the old role. Set that again with `/kb settings`.",
+      "The help desk's settings still name the old role. Set that again with /kb settings.",
+      expect.stringMatching(/^1 saved answer still links to the old one: #\d+\. Change it with \/kb edit\.$/),
     ]);
-    expect([quarantineConfig, reactionPanels, aiPolicies, kbSettings].map((table) => w.tables.rows(table))).toEqual(before);
+    expect(tables.map((table) => w.tables.rows(table))).toEqual(before);
     expect(w.client.guildConfig.peek(w.guild.id)).toMatchObject({ permissionRows, overrides });
+  });
+
+  it("an AI-free channel is told first, with where the AI may read now; a category with its channels", async () => {
+    const { general, category } = w.channels;
+    const line = (id: string, more = "") => `ZARU's AI stayed out of the old one. It may read and answer in <#${id}>${more} until someone adds that in /ai channels.`;
+    w.home.setConfig({ settings: filled("channel", OLD) } as never);
+    await w.aiSettings({ aiFreeChannelIds: [OLDER], noFollowUpChannelIds: [OLD] });
+    const notes = await tell("channel", general.id);
+    expect(notes.slice(0, 2)).toEqual([line(general.id), "Plain replies to ZARU got no answer there; set that again with /ai channels."]);
+    expect(notes).toHaveLength(2 + STAYS.length);
+    expect((await tell("channel", category.id))[0]).toBe(line(category.id, " and its channels"));
+    expect(first(aiPolicies).policy).toEqual({ aiFreeChannelIds: [OLDER], noFollowUpChannelIds: [OLD] });
+    // one that is on the list by now, itself or through its category, stays AI-free
+    const room = w.home.addChannel({ name: "room", parentId: category.id });
+    await w.aiSettings({ aiFreeChannelIds: [OLD, category.id] });
+    expect(await tell("channel", room.id)).not.toContain(line(room.id));
+    // it was AI-free through its category, and has none now
+    await w.aiSettings({ aiFreeChannelIds: [OTHER] });
+    const top = w.home.addChannel({ name: "top" });
+    expect((await tell("channel", top.id, { category: OTHER }))[0]).toBe(line(top.id));
+    expect((await tell("channel", room.id, { category: OTHER }))[0]).not.toBe(line(room.id));
+  });
+
+  it("counts what comes back where the AI may read", async () => {
+    const ctx = await contextFor(w, w.members.admin);
+    const at = (id: string, category: string | null = null) => ({ ...channelShapeOf(w.channels.general), id, category });
+    const links = { of: (id: string) => id };
+    const count = (...shapes: ReturnType<typeof at>[]) => aiFreeAmong(ctx, shapes, links);
+    await w.aiSettings({ aiFreeChannelIds: [OLD, w.channels.category.id] });
+    expect(await count(at(OLD), at(OTHER, OLD), at(OLDER))).toBe(2);
+    // back in a category that is on the list
+    expect(await count(at(OLD, w.channels.category.id))).toBe(0);
+    await w.aiSettings({});
+    expect(await count(at(OLD))).toBe(0);
+  });
+
+  it("says so when the AI's settings can't be read", async () => {
+    await w.aiSettings({ somethingNew: [OLD] });
+    expect(await tell("channel", w.channels.general.id)).toEqual(["I couldn't read ZARU's own AI settings. If they name the old one, someone who may change them sets that again."]);
+  });
+
+  it("a help channel and the staff channel of the help desk have their own words", async () => {
+    w.tables.add(kbSettings, { guildId: w.guild.id, helpChannels: [{ id: OLD, mode: "answer", since: new Date().toISOString(), askedAt: null }], staffChannelId: OLDER, updatedBy: "1" });
+    const [help, desk] = ["It was a help channel (answer). Set it again with /kb channel.", "The help desk's settings still name the old channel. Set that again with /kb settings."];
+    expect(await tell("channel", w.channels.general.id)).toEqual([help, desk]);
+    // its record says the same once the setting is gone
+    expect(recordedHelp({ ...channelShapeOf(w.channels.general), help: "answer" })).toEqual([help]);
+    expect(recordedHelp(channelShapeOf(w.channels.general))).toEqual([]);
+  });
+
+  it("names at most five saved answers that link to it, and no page of a channel", async () => {
+    const link = `Read <#${OLD}>`;
+    for (let i = 0; i < 7; i++) w.tables.add(kbEntries, saved(i % 2 ? { body: link } : { question: link }));
+    w.tables.add(kbEntries, saved({ kind: "page", body: link }));
+    w.tables.add(kbEntries, saved({ guildId: OTHER, body: link }));
+    w.tables.add(kbEntries, saved({}));
+    expect(await tell("channel", w.channels.general.id)).toEqual([expect.stringMatching(/^7 saved answers still link to the old one: (?:#\d+, ){4}#\d+ and 2 more\. Change them with \/kb edit\.$/)]);
   });
 
   it("the record of a role names the rank and rules it had, unless they are set again by now", async () => {
     const ctx = await contextFor(w, w.members.admin);
     const shape = { ...roleShapeOf(w.roles.vip), id: OLD, ranks: ["dj", "mod"], commandRules: [{ command: "ban", effect: "allow" }] } as never;
-    expect(recordedPowers(ctx, shape)).toEqual(["It was mapped to ZARU rank **dj**. Set that again with `/set-rank-role`.", "It had 1 command rule: `/ban`. Set it again with `/safety access`."]);
+    expect(recordedPowers(ctx, shape)).toEqual(["It was mapped to ZARU rank dj. Set that again with /set-rank-role.", "It had 1 command rule: /ban. Set it again with /safety access."]);
   });
 });

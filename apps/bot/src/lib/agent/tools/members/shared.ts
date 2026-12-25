@@ -14,6 +14,7 @@ import { quarantineRoleOf } from "../../../role-guard.js";
 import { accessDataOf, memberPermissionsIn, rolesPermissionsIn, type AccessData, type AccessEdit } from "../../access-diff.js";
 import { ToolRefusal } from "../../errors.js";
 import { DANGEROUS_PERMS, contextConfig, grantsDanger } from "../../gate.js";
+import { onList, policyFor } from "../../governance/policy-cache.js";
 import { bitsOf } from "../../perm-words.js";
 import { logChannelReached } from "../../policy.js";
 import { discordCode, isFresh, resolveRole } from "../../resolve.js";
@@ -85,6 +86,14 @@ export function refuseLogChannel(ctx: ToolContext, channel: GuildBasedChannel): 
   if (!hit) return;
   const what = hit === channel.id ? `<#${hit}> is a channel ZARU logs to` : `that would change <#${hit}>, a channel ZARU logs to`;
   throw new ToolRefusal("protected", `${what[0]!.toUpperCase()}${what.slice(1)}, so the AI leaves it alone. Point that log somewhere else first.`);
+}
+
+/** a channel that is AI-free only through its category stays with one that is; `to`: null for the top level or a new category */
+export function refuseLeavingAiFree(ctx: ToolContext, channel: GuildBasedChannel, to: string | null, verb: "archive" | "move"): void {
+  const governance = contextConfig(ctx)?.governance;
+  const free = governance ? policyFor(ctx.guild, governance).aiFreeChannelIds : [];
+  if (free.includes(channel.id) || (to !== null && free.includes(to)) || !onList(free, ctx.guild, channel.id)) return;
+  throw new ToolRefusal("protected", `ZARU's AI stays out of <#${channel.id}> because of its category. Add the channel itself in \`/ai channels\` first, then ${verb} it.`);
 }
 
 /** an open ticket is closed with its own command, which writes the transcript and tells the opener */

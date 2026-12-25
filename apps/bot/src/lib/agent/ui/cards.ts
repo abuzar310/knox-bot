@@ -145,8 +145,8 @@ function quotedText(what: string, text: string, max: number): string[] {
   return [`${SUB}${head}`, ...quoted];
 }
 
-function subLines(lines: readonly string[], shown: number, line: number, what: string): string[] {
-  const out = lines.slice(0, shown).map((text) => `${SUB}${cutLine(codeLine(text), line)}`);
+function subLines(lines: readonly string[], shown: number, line: number, what: string, render = codeLine): string[] {
+  const out = lines.slice(0, shown).map((text) => `${SUB}${cutLine(render(text), line)}`);
   if (lines.length > shown) out.push(`${SUB}(and ${lines.length - shown} more ${what})`);
   return out;
 }
@@ -379,7 +379,7 @@ export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: s
 
 // ───────────────────────────────────────────────────────────── the card while it runs, and after
 
-/** one step's result on a card, with what its tool adds for people */
+/** one step's result on a card, with what its tool adds for people: a line for each of its lines */
 export type StepView = StepResult & { detail?: string | null };
 
 function resultLines(plan: PlanRecord, results: ReadonlyMap<number, StepView>, waiting: (step: PlannedStep) => string): (level: number) => string[] {
@@ -391,7 +391,7 @@ function resultLines(plan: PlanRecord, results: ReadonlyMap<number, StepView>, w
       const lines = [`${step.step}. ${cutLine(safeLine(result.line), d.summary)}`];
       if (result.ok) {
         lines.push(...subLines(step.prepared.effect?.access ?? [], d.access, d.line, "access changes"));
-        if (result.detail) lines.push(`${SUB}${cutLine(safeLine(result.detail), d.line)}`);
+        if (result.detail) lines.push(...subLines(result.detail.split("\n"), d.warnings, d.line, "notes", safeLine));
       }
       return lines.join("\n");
     });

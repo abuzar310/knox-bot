@@ -43,8 +43,8 @@ const backupSchema = z.object({
   holders: z.array(z.tuple([z.string(), z.array(z.string())])),
   /** role, person, when it ends: for those who have it only for a while */
   holderEnds: z.array(z.tuple([z.string(), z.string(), z.string()])),
-  /** what ZARU couldn't read or had no room for */
-  without: z.array(z.enum(["automod", "holders"])),
+  /** what ZARU couldn't read or had no room for, and "forgot" when someone deleted their data from it */
+  without: z.array(z.enum(["automod", "holders", "forgot"])),
 });
 export type Backup = z.infer<typeof backupSchema>;
 
@@ -182,7 +182,7 @@ export async function storeBackup(server: Server, captured: Captured, by: { kind
 
 // ───────────────────────────────────────────────────────────── "Delete my data"
 
-type Content = Partial<Pick<Backup, "channels" | "holders" | "holderEnds">>;
+type Content = Partial<Pick<Backup, "channels" | "holders" | "holderEnds" | "without">>;
 
 const isTheirs = (one: { type: string; id: string }, userId: string): boolean => one.type === "member" && one.id === userId;
 
@@ -199,7 +199,9 @@ export function backupWithout<T extends Content>(content: T, userId: string): T 
     holders: content.holders?.map(([role, ids]) => [role, ids.filter((id) => id !== userId)]).filter(([, ids]) => ids!.length),
     holderEnds: content.holderEnds?.filter(([, id]) => id !== userId),
   } as T;
-  return JSON.stringify(next) === JSON.stringify(content) ? null : next;
+  if (JSON.stringify(next) === JSON.stringify(content)) return null;
+  // what looks new next to this backup may only be gone from it
+  return { ...next, without: [...new Set([...(content.without ?? []), "forgot" as const])] };
 }
 
 /** the record of one delete without this person, or null when they aren't in it */
