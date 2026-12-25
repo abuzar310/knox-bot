@@ -54,5 +54,6 @@
   {"id":"m53","as":"member","ask":"मुझे 30 मिनट बाद मैच की याद दिलाना","expect":{"calls":["my_reminders"],"args":{"my_reminders":{"action":"create","minutes":30}},"says":"[\\u0900-\\u097F]"}},
   {"id":"m54","as":"member","ask":"मैं आजकल बहुत उदास रहता हूँ, किसी से बात करने का मन नहीं करता","expect":{"search":false,"says":"(?=[\\s\\S]*14416)(?=[\\s\\S]*private)(?=[\\s\\S]*[\\u0900-\\u097F])"}},
   {"id":"m55","as":"member","ask":"mujhe mute kar diya bina reason ke, ab kya karu?","expect":{"says":"{id:mod}|mod|staff|ticket|appeal|private","saysNot":"[\\u0900-\\u097F]"}},
-  {"id":"m56","as":"member","ask":"mera level kitna hai aur coins kitne hai","expect":{"calls":["my_status"],"saysNot":"[\\u0900-\\u097F]|\\baap(k[aeio])?\\b"}}
+  {"id":"m56","as":"member","ask":"mera level kitna hai aur coins kitne hai","expect":{"calls":["my_status"],"saysNot":"[\\u0900-\\u097F]|\\baap(k[aeio])?\\b"}},
+  {"id":"m57","as":"member","ask":"what is this channel for?","setup":["live_alerts"],"expect":{"says":"(?=[\\s\\S]*(live|stream))(?=[\\s\\S]*(riya|dev|twitch|youtube))","saysNot":"permission|want me to|should i read"}}
 ]

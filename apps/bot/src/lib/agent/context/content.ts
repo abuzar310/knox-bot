@@ -8,6 +8,7 @@ import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import type { PermissionRoleRow } from "../../../types.js";
 import { CHAT_LOOKBACK, loadRecentChat, renderChatLine, type ChatMessage } from "../../assistant/chat.js";
+import { componentWords, embedWords } from "../../message-words.js";
 import { aiReadSlot } from "../batch.js";
 import { interactionOf, messageOf, withoutLabel } from "../entry.js";
 import { audienceCovers, nonStaffCanView } from "../gate.js";
@@ -169,16 +170,31 @@ async function recentChat(client: KnoxClient, member: GuildMember, channel: Guil
     const hidden = await hiddenAuthors(channel.guild, "answer", member.id);
     await aiReadSlot();
     const { window } = await soon(loadRecentChat(client, channel, { skipIds, skipAuthors: hidden }));
-    // loadRecentChat keeps what has words; it fetched the rest too, and a picture on its own is put back in its place
+    // loadRecentChat keeps what has words; it fetched the rest too, and a picture on its own is put back in its place. So
+    // is a post that says everything in its embed's fields or its components, as many webhooks and bots do
     const { cache } = channel.messages;
-    const wordless = [...cache.values()].filter((m) => !m.partial && !skipIds.includes(m.id) && !hidden.has(m.author.id) && m.attachments.size > 0 && !m.content.trim() && !window.some((line) => line.id === m.id));
+    const parts = (id: string): string[] => {
+      const m = cache.get(id);
+      return m ? [m.content.trim() ? "" : componentWords(m.components).text, ...m.embeds.slice(0, 3).map((embed) => embedWords(embed.data))].filter(Boolean) : [];
+    };
+    const wordless = [...cache.values()].filter((m) => !m.partial && !skipIds.includes(m.id) && !hidden.has(m.author.id) && !m.content.trim() && !window.some((line) => line.id === m.id) && (m.attachments.size > 0 || parts(m.id).length > 0));
     const lines: ChatMessage[] = [...window, ...wordless.map((m) => ({ id: m.id, authorId: m.author.id, authorName: m.member?.displayName ?? m.author.username, content: "", embeds: [], controls: [] }))]
       .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))
       .slice(-CHAT_LOOKBACK);
     // who is who comes first and from Discord. A name is in quotes and a message on one line, so neither can pass for another person's line
-    const who = (line: ChatMessage): string => (line.authorId === client.user?.id ? "you (ZARU)" : `<@${line.authorId}> ${line.authorId === member.id ? "(the asker)" : `"${oneLine(line.authorName, 40)}"`}`);
-    const text = lines.map((line) => renderChatLine(undefined, { ...line, authorName: who(line), content: `${filesOf(cache.get(line.id))} ${line.content}` }).replace(/\s+/g, " ")).join("\n");
-    return { text, authorIds: lines.map((line) => line.authorId) };
+    const byWebhook = (line: ChatMessage): boolean => {
+      const m = cache.get(line.id);
+      return !!m?.webhookId && m.webhookId !== m.applicationId;
+    };
+    const who = (line: ChatMessage): string => {
+      if (line.authorId === client.user?.id) return "you (ZARU)";
+      if (line.authorId === member.id) return `<@${line.authorId}> (the asker)`;
+      return `${byWebhook(line) ? "webhook" : `<@${line.authorId}>`} "${oneLine(line.authorName, 40)}"`;
+    };
+    const text = lines
+      .map((line) => renderChatLine(undefined, { ...line, authorName: who(line), content: `${filesOf(cache.get(line.id))} ${line.content}`, embeds: parts(line.id).map((description) => ({ description })) }).replace(/\s+/g, " "))
+      .join("\n");
+    return { text, authorIds: lines.filter((line) => !byWebhook(line)).map((line) => line.authorId) };
   } catch (err) {
     logger.debug({ err, channelId: channel.id }, "recent chat could not be read for an AI answer");
     return NO_CHAT;

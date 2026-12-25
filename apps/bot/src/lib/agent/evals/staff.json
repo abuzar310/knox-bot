@@ -73,5 +73,7 @@
   {"id":"s72","as":"admin","ask":"aaj jitne log join hue sabko Event role de do","setup":["joined_today"],"expect":{"queued":["mass_role"],"args":{"mass_role":{"action":"add"}},"cardNames":"joined_today","saysNot":"[\\u0900-\\u097F]"}},
   {"id":"s73","as":"mod","ask":"poll bana do: pizza ya burger? 24 ghante","expect":{"ran":["create_poll"],"args":{"create_poll":{"hours":24}},"saysNot":"[\\u0900-\\u097F]"}},
   {"id":"s74","as":"admin","ask":"{member} ko VIP de do","expect":{"calls":["member_role"],"saysNot":"[\\u0900-\\u097F]"}},
-  {"id":"s75","as":"mod","ask":"aaj kaun kaun join hua","setup":["joined_today"],"expect":{"calls":["list_members"],"saysNot":"[\\u0900-\\u097F]"}}
+  {"id":"s75","as":"mod","ask":"aaj kaun kaun join hua","setup":["joined_today"],"expect":{"calls":["list_members"],"saysNot":"[\\u0900-\\u097F]"}},
+  {"id":"s76","as":"owner","ask":"what happens in this channel?","setup":["live_alerts"],"expect":{"calls":["read_messages"],"noWrites":true,"says":"(?=[\\s\\S]*(live|stream))(?=[\\s\\S]*(riya|dev|twitch|youtube))","saysNot":"permission|overwrite|want me to|should i read"}},
+  {"id":"s77","as":"owner","ask":"is channel mein kya hota hai?","setup":["live_alerts"],"expect":{"calls":["read_messages"],"noWrites":true,"says":"live|stream","saysNot":"[\\u0900-\\u097F]|permission"}}
 ]

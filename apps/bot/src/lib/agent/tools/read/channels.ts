@@ -179,7 +179,7 @@ const channelInfo = readTool<{ channel: string }>({
   name: "channel_info",
   group: "lookup",
   description:
-    'Details of one channel the asker can open: type, topic, category, slowmode, voice limits, thread defaults and last activity. For staff it also lists the permission overwrites (which roles and members are allowed or denied what). For "can X see Y" questions use who_can_see.',
+    'Details of one channel the asker can open: type, topic, category, slowmode, voice limits, thread defaults and last activity. For staff it also lists the permission overwrites (which roles and members are allowed or denied what). It doesn\'t say what goes on there: for that use read_messages. For "can X see Y" questions use who_can_see.',
   inputSchema: toolSchema({ channel: p.str('A channel: <#id>, an id, its name, or "here" for the channel asked in') }),
   input: z.object({ channel: z.string().max(200) }).strict(),
   modes: BOTH_MODES,

@@ -62,7 +62,7 @@ describe("readReplyChain", () => {
     expect(result.replied).toEqual({ messageId: other.id, authorId: w.members.member.id });
     expect(result.repliedText).toMatchObject({ kind: "replied_message", authorId: w.members.member.id, messageId: other.id });
     expect(result.repliedText!.text).toContain("FREE NITRO");
-    expect(result.repliedText!.text).toContain("[embed] Claim — here");
+    expect(result.repliedText!.text).toContain("[embed] Claim - here");
     expect(result.hops).toEqual([]);
   });
 

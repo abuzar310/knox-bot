@@ -4,6 +4,7 @@
 // an answer and have a moderator approve it by replying.
 import { MessageReferenceType, MessageType, type Attachment, type GuildTextBasedChannel, type Message } from "discord.js";
 import { logger } from "../../../logger.js";
+import { componentWords, embedWords } from "../../message-words.js";
 import { aiReadSlot } from "../batch.js";
 import { withoutLabel } from "../entry.js";
 import { NOT_SHARED, aiStaysOut, hiddenAuthors } from "../reach.js";
@@ -75,10 +76,10 @@ const isCard = (message: Message): boolean =>
 
 /** what a reader sees in the message: its text, what its embeds, poll and forwarded messages say, and what is attached */
 function visibleText(message: Message, max: number): string {
-  const parts = [message.content.trim()];
+  const parts = [message.content.trim() || componentWords(message.components).text];
   for (const embed of message.embeds.slice(0, 5)) {
-    const said = [embed.author?.name, embed.title, embed.description, ...embed.fields.slice(0, 10).map((f) => `${f.name}: ${f.value}`), embed.footer?.text].filter((s): s is string => !!s?.trim());
-    if (said.length) parts.push(`[embed] ${said.join(" — ").slice(0, 1_000)}`);
+    const said = embedWords(embed.data);
+    if (said) parts.push(`[embed] ${said.slice(0, 1_000)}`);
   }
   if (message.poll) parts.push(`[poll] ${message.poll.question.text ?? ""}: ${[...message.poll.answers.values()].map((a) => a.text).filter(Boolean).join(" / ")}`.slice(0, 1_000));
   for (const snapshot of message.messageSnapshots?.values() ?? []) if (snapshot.content) parts.push(`[forwarded] ${snapshot.content.slice(0, 1_000)}`);

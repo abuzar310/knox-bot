@@ -46,6 +46,8 @@ Telling it works too: "always answer me in Hindi", "keep your answers to me shor
 
 A long answer continues in a thread under the question, where ZARU may create threads and write in them (**Create Public Threads** and **Send Messages in Threads**).
 
+Ask "what goes on in #alerts?" and ZARU reads the last messages there itself, fifty for staff and twenty for members, and says what is posted, by whom and how often. Posts by webhooks and bots count too: it reads the text in their embeds. It needs **View Channel** and **Read Message History** there, and so does whoever asks.
+
 ZARU reads images and text files (`.txt`, `.md`, `.json`, code, logs …): two text files per question, 1 MB each, up to 48,000 characters, and three images, 5 MB each (five for a staff request). It says so when it couldn't read all of a file. When staff attach a file to an instruction, every change waits on a card.
 
 ## What runs at once, and what asks first
@@ -178,7 +180,7 @@ With `members`, `/ask` answers staff too. Staff work that still waits on a card 
 | `CLAUDE_EFFORT` | each job's own | how hard Claude thinks in every job that has no line of its own: `low`, `medium`, `high`, `xhigh` or `max` |
 | `AI_WEB` | `on` | web search and reading web pages |
 | `AI_SEARCH_COUNTRY`, `AI_SEARCH_TIMEZONE` | `IN`, `Asia/Kolkata` | where searches are made from |
-| `AI_STRICT_TOOLS` | `on` | Claude's strict tool schemas |
+| `AI_STRICT_TOOLS` | `on` | Claude's strict tool schemas for a few risky steps; ZARU checks every input itself either way |
 | `AI_PROGRESS_NOTES` | `off` | short notes on what ZARU is doing (beta, Opus and Sonnet) |
 | `AI_CACHE_TTL` | `5m` | `1h` when staff requests are usually far apart |
 

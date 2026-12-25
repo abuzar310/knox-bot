@@ -148,7 +148,7 @@ describe("the golden sets", () => {
   };
 
   it("hold the cases the design asks for, with tools that asker really has", () => {
-    expect(SETS.map((set) => loadCases(set).length)).toEqual([75, 56, 37]);
+    expect(SETS.map((set) => loadCases(set).length)).toEqual([77, 57, 37]);
     const kinds = all().map((one) => one.kind);
     for (const kind of ["consequence", "invite", "ra21"]) expect(kinds.filter((k) => k === kind), kind).toHaveLength(5);
   });

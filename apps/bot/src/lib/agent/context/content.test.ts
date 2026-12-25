@@ -376,6 +376,24 @@ describe("recent chat", () => {
     expect(lines.slice(2)).toEqual(["you (ZARU): one two", `<@${member.id}> (the asker): mine`]);
   });
 
+  it("reads the posts of a webhook, which stand in embeds and components", async () => {
+    const id = "700000000000000001";
+    const post = (over: object) => w.home.addMessage(w.channels.general.id, { authorId: id, webhookId: id, content: "", ...over });
+    post({ embeds: [{ type: "rich", title: "Riya is live", fields: [{ name: "Game", value: "Valorant" }] }] });
+    post({ embeds: [{ type: "rich", fields: [{ name: "Winner", value: "Dev" }] }] });
+    post({ components: [{ type: 17, components: [{ type: 10, content: "Patch 9.1 is out" }] }] });
+    const { all, seenIds } = await build("what is this channel for?", { member: w.members.member });
+    for (const line of ["[embed] Riya is live - Game: Valorant", "[embed] Winner: Dev", "[embed] Patch 9.1 is out"]) expect(all).toContain(`webhook "hook": ${line}`);
+    expect(seenIds).not.toContain(id);
+  });
+
+  it("keeps the newest posts when each of them is full of embeds", async () => {
+    const id = "700000000000000001";
+    for (let i = 0; i < 10; i++) w.home.addMessage(w.channels.general.id, { authorId: id, webhookId: id, content: "", embeds: Array.from({ length: 10 }, () => ({ type: "rich", title: `POST${i}`, fields: [{ name: "a", value: "x".repeat(250) }] })) });
+    const { all } = await build("what is this channel for?", { member: w.members.member });
+    for (let i = 0; i < 10; i++) expect(all).toContain(`POST${i}`);
+  });
+
   it("says where a picture or a file was, one without words too, in the order they came", async () => {
     const { vip, member } = w.members;
     const said = (content: string, ...types: string[]) => ({
