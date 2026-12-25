@@ -15,7 +15,7 @@ import { changeCard } from "./change-card.js";
 import { SET_LANGUAGE } from "./context/language.js";
 import { ToolRefusal } from "./errors.js";
 import { AGENT_LIMITS } from "./flags.js";
-import { echoable, isPageEcho, plainToolNames, runTurn } from "./loop.js";
+import { echoable, isPageEcho, plainToolNames, runTurn, withoutWrittenCalls } from "./loop.js";
 import { stepEffect } from "./policy.js";
 import { createRegistry, readTool } from "./registry.js";
 import { resolveMember, targetOf } from "./resolve.js";
@@ -668,9 +668,38 @@ describe("endings", () => {
   });
 
   it("has something to say when Claude ends without a word", async () => {
-    expect((await turn([message([])])).result).toMatchObject({ status: "failed", why: "no text" });
+    const none = await turn([message([]), message([text(" ")])]);
+    expect(none.result).toMatchObject({ status: "failed", why: "no text" });
+    expect(none.claude.requests).toHaveLength(2);
+    const then = await turn([message([thinking("hm")]), says("Here it is.")]);
+    expect(then.result).toMatchObject({ status: "answered", text: "Here it is." });
+    // the asker's message, then the note: a message without words can't be sent back
+    expect(then.claude.requests[1]!.messages.map((m) => m.role)).toEqual(["user", "user"]);
     const done = await turn([calls(toolUse("fake_poke", { id: "a" })), message([])]);
     expect(done.result).toMatchObject({ status: "answered", text: "Done." });
+  });
+});
+
+describe("a call that Claude writes out as text", () => {
+  const written = 'Press the button below.\n\n<invoke name="fake_poke">\n<parameter name="about">x</parameter>\n</invoke>';
+
+  it("is asked for once more, and the call that then comes runs", async () => {
+    const { result, claude } = await turn([says(written), calls(toolUse("fake_poke", { id: "a" })), says("Poked.")]);
+    expect(result).toMatchObject({ status: "answered", text: "Poked." });
+    expect(result.executed).toHaveLength(1);
+    const [first, note] = claude.requests[1]!.messages.slice(-2);
+    expect(first!.role).toBe("assistant");
+    expect(note).toMatchObject({ role: "user", content: expect.stringMatching(/^From ZARU's code, not from the asker: a tool call stands in that answer as plain text/) });
+  });
+
+  it("is never posted, and one that isn't ZARU's stays", async () => {
+    const { result, claude } = await turn([says(written), says(written)]);
+    expect(claude.requests).toHaveLength(2);
+    expect(result).toMatchObject({ status: "answered", text: "Press the button below.", executed: [] });
+    const other = 'Write <invoke name="my_tool"></invoke> there.';
+    expect((await turn([says(other)])).result.text).toBe(other);
+    expect(withoutWrittenCalls('A\n<function_calls>\n<invoke name="look">\n</invoke>\n</function_calls>\nB', ["look"])).toBe("A\n\nB");
+    expect(withoutWrittenCalls('A <invoke name="look"><parameter name="q">cut o', ["look"])).toBe("A");
   });
 });
 

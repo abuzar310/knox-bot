@@ -123,6 +123,14 @@ function textOf(content: readonly Block[]): string {
   return text;
 }
 
+const WRITTEN_CALL = /(?:<(?:antml:)?function_calls>\s*)?<(?:antml:)?invoke name="([\w-]+)"\s*>[\s\S]*?(?:<\/(?:antml:)?invoke>(?:\s*<\/(?:antml:)?function_calls>)?|$)/g;
+
+/** without a call of ZARU's own tools that Claude wrote out as text instead of making it: it did nothing, and nobody should read it */
+export function withoutWrittenCalls(text: string, names: readonly string[]): string {
+  if (!text.includes("invoke name=")) return text;
+  return text.replace(WRITTEN_CALL, (all, name: string) => (names.includes(name) ? "" : all)).trim();
+}
+
 /** the names of ZARU's own tools as plain words: "`staff_list`" means nothing to who reads the answer. Code and links stay as they are */
 export function plainToolNames(text: string, names: readonly string[]): string {
   const own = names.filter((name) => name.includes("_") && text.includes(name));
@@ -343,6 +351,7 @@ class Turn {
     const { limits } = this.spec;
     let maxTokens = limits.maxTokens;
     let cutRetried = false;
+    let askedAgain = false;
     let pauses = 0;
 
     for (;;) {
@@ -381,8 +390,17 @@ class Turn {
           this.messages.push({ role: "assistant", content });
           continue;
         case "end_turn":
-        case "stop_sequence":
-          return this.answered(message);
+        case "stop_sequence": {
+          const missing = askedAgain ? null : this.whatIsMissing(textOf(message.content).trim());
+          if (!missing) return this.answered(message);
+          askedAgain = true;
+          this.ui(() => this.spec.ui.demoteText());
+          // a message without words, or with nothing but thoughts, can't be sent back
+          const kept = (content as readonly Block[]).filter((b) => b.type !== "text" || b.text.trim());
+          if (kept.some((b) => !b.type.endsWith("thinking"))) this.messages.push({ role: "assistant", content: kept as typeof content });
+          this.messages.push({ role: "user", content: `From ZARU's code, not from the asker: ${missing} Don't mention this note.` });
+          continue;
+        }
         case "max_tokens":
         case "model_context_window_exceeded": {
           const text = textOf(message.content).trim();
@@ -960,10 +978,24 @@ class Turn {
     }
   }
 
+  /** why this can't be the answer yet, once in a turn and while there is room for one more request */
+  private whatIsMissing(text: string): string | null {
+    if (this.usage.requests >= this.spec.limits.maxRequests) return null;
+    if (withoutWrittenCalls(text, this.toolNames()) !== text) return "a tool call stands in that answer as plain text, so nothing happened. If what the asker wants needs that tool, call it; then write the whole answer again without that text.";
+    // after a step that ran or waits, the result or the card says enough
+    if (!text && !this.queued.length && !this.executed.length) return "you wrote no answer. Write it now.";
+    return null;
+  }
+
+  private toolNames(): string[] {
+    return this.spec.toolset.api.flatMap((tool) => ("name" in tool ? [tool.name] : []));
+  }
+
   /** a name the asker wrote themselves is a word of theirs */
   private plain(text: string): string {
     const asked = this.base.instruction;
-    return plainToolNames(text, this.spec.toolset.api.flatMap((tool) => ("name" in tool && !asked.includes(tool.name) ? [tool.name] : [])));
+    const names = this.toolNames();
+    return plainToolNames(withoutWrittenCalls(text, names), names.filter((name) => !asked.includes(name)));
   }
 
   private async answered(message: Message): Promise<Ending> {
