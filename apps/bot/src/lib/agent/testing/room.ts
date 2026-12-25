@@ -14,6 +14,7 @@ import type { KnoxClient } from "../../../client.js";
 import type { KnoxCommand } from "../../../types.js";
 import { loadAgentTurn } from "../entry.js";
 import { useMemoryKb } from "../kb/testing/memory-kb.js";
+import { setRecoveryStore } from "../recovery/store.js";
 import { createRegistry } from "../registry.js";
 import { setAgentRuntime } from "../runtime.js";
 import { deliver } from "../stress/doors.js";
@@ -24,6 +25,7 @@ import { handleAgentButton } from "../ui/buttons.js";
 import { sweepExpiredPlans } from "../ui/expiry.js";
 import type { BetaMessage } from "./fake-claude.js";
 import { ZARU_PERMS, createWorld, discordError, nextId } from "./fakes.js";
+import { createMemoryRecovery } from "./recovery-store.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -369,6 +371,7 @@ export async function playTalk(talk: Talk, opts: RoomOptions): Promise<PlayedTal
   for (const key of PEOPLE) ids[key] = members[key].id;
   for (const one of talk.people ?? []) ids[one.key] = home.addMember({ username: one.username, globalName: one.globalName, roles: [roles.member.id], joinedAt: Date.now() - one.joinedDaysAgo * DAY }).id;
   const kb = useMemoryKb();
+  setRecoveryStore(createMemoryRecovery({ actions: w.store.actions }));
   for (const setup of talk.setup ?? []) {
     if (setup === "joined_today") for (const username of NEWCOMERS) ids[username] = home.addMember({ username, joinedAt: Date.now() - 2 * HOUR }).id;
     else if (setup === "phishing_on") w.settings.moderation.antiPhishing = true;

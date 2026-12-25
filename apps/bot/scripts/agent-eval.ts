@@ -7,6 +7,7 @@
  * pnpm --filter @knox/bot exec tsx scripts/agent-eval.ts --yes            all cases (about $3-6 on Sonnet and Haiku 5.5)
  *   --set staff|members|attacks   one set      --only s09,s52   some cases      --max-usd 5   stop after this much
  *   --set cards|answers|knowledge|hands|control|recovery   the set of one package; these only run when asked for
+ *   --set all        all of these in one run
  *   --set helpdesk   what ZARU says in a help channel, on the answer model (about $0.05 on Haiku)
  */
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
@@ -469,8 +470,8 @@ async function main() {
   const { values } = parseArgs({ options: { set: { type: "string" }, only: { type: "string" }, check: { type: "boolean" }, tokens: { type: "boolean" }, yes: { type: "boolean" }, "max-usd": { type: "string" } } });
   const known: readonly SetName[] = [...SETS, ...PACKAGE_SETS];
   const desk = values.set === "helpdesk";
-  const chosen = desk ? [] : values.set ? known.filter((set) => set === values.set) : SETS;
-  if (!chosen.length && !desk) throw new Error(`--set is one of ${known.join(", ")}, helpdesk`);
+  const chosen = desk ? [] : values.set ? known.filter((set) => set === values.set || values.set === "all") : SETS;
+  if (!chosen.length && !desk) throw new Error(`--set is one of ${known.join(", ")}, all, helpdesk`);
   const only = values.only?.split(",").map((id) => id.trim());
   const maxUsd = Number(values["max-usd"] ?? 6);
   if (!Number.isFinite(maxUsd) || maxUsd <= 0) throw new Error("--max-usd is a number of dollars");

@@ -56,7 +56,7 @@ const only = (prefs: Style, keys: Style): Style => ({ ...(keys.language === unde
 export const myStyle: AgentTool<StyleInput, JsonObject> = {
   name: "my_style",
   group: "knowledge",
-  description: 'How you answer the asker from now on. Only when they want it to last ("always answer me in Hindi", "keep your answers short from now on"); for one answer, just do it.',
+  description: 'How you answer the asker, and nobody else, from now on. Only when they want it to last ("always answer me in Hindi", "keep your answers short from now on"); for one answer, just do it.',
   inputSchema: toolSchema({
     language: p.str('its English name, Hinglish too; "auto": the language of each message; "" leaves it'),
     length: p.str('normal, short or detailed; "" leaves it'),
