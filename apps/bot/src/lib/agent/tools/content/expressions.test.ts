@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { downloadImage } from "../../../assistant/image.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
+import { recoveryStore, setRecoveryStore } from "../../recovery/store.js";
 import { ZARU_PERMS } from "../../testing/fakes.js";
+import { createMemoryRecovery } from "../../testing/recovery-store.js";
 import { addEmoji, contentWorld, perform, picture, press, refusal, step, takeBack, type ContentWorld } from "./testing/harness.js";
 
 vi.mock("../../../assistant/image.js", async (original) => ({ ...(await original<object>()), downloadImage: vi.fn(async () => ({ bytes: Buffer.from("png"), type: "image/png" })) }));
@@ -13,6 +15,7 @@ vi.mock("../../../safe-url.js", async (original) => {
 let w: ContentWorld;
 beforeEach(() => {
   w = contentWorld();
+  setRecoveryStore(createMemoryRecovery({ actions: w.store.actions }));
   vi.mocked(downloadImage).mockClear();
 });
 afterEach(clearAgentRuntimeForTests);
@@ -62,12 +65,24 @@ describe("emoji", () => {
     }
   });
 
-  it("deletes the named one after a card, with no Undo", async () => {
+  it("deletes the named one after a card, with its picture kept first, and an Undo", async () => {
     const id = addEmoji(w, "old_one");
     const done = await perform(w, "emoji", w.members.admin, remove(":old_one:"));
-    expect(done.prepared).toMatchObject({ risk: "confirm", effect: { destroys: true }, irreversible: expect.any(String), targets: [{ kind: "emoji", id }] });
+    expect(done.prepared).toMatchObject({ risk: "confirm", effect: { destroys: true }, warnings: [expect.stringContaining("only its name")], targets: [{ kind: "emoji", id }] });
     expect(w.rest.find("DELETE", new RegExp(`/emojis/${id}$`))!.reason).toMatch(/^ZARU AI · /);
-    expect(done.outcome!.undo).toBeUndefined();
+    expect(done.outcome!.undo).toMatchObject({ tool: "restore_deleted", data: { do: "bring_back", kind: "emoji", id }, fidelity: "partial" });
+    const { blob } = done.row!.snapshot as { blob: string };
+    expect(done.row!.snapshot).toMatchObject({ what: "emoji", id, name: "old_one" });
+    expect((await recoveryStore()!.blobs.get(w.guild.id, blob))!.bytes.toString()).toBe("png");
+  });
+
+  it("leaves an emoji whose picture it can't keep", async () => {
+    const id = addEmoji(w, "old_one");
+    vi.mocked(downloadImage).mockResolvedValue(null as never);
+    const done = await perform(w, "emoji", w.members.admin, remove("old_one"));
+    vi.mocked(downloadImage).mockResolvedValue({ bytes: Buffer.from("png"), type: "image/png" } as never);
+    expect(done.executed).toMatchObject({ ok: false, undoable: false, line: expect.stringContaining("I couldn't save a copy of that emoji first, so I left it") });
+    expect(w.rest.find("DELETE", new RegExp(`/emojis/${id}$`))).toBeUndefined();
   });
 
   it("asks which one when two share a name, and never touches an integration's", async () => {

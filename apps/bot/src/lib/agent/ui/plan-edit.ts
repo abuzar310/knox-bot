@@ -33,7 +33,7 @@ import { checkPlanVelocity } from "../velocity.js";
 import { CANCELLED, DROPPED, NO_PINGS, REPLACED, approvalCard, bindCard, cardColor, closeCard, closedCard, cutLine, editFormId, editMessage, findMessage, isChangeable, isUndoPlan, ownTexts, rowsOf, safeLine, tell, withPlanCard } from "./cards.js";
 import { AI_OFF, CARD_GONE } from "./plan-runner.js";
 
-const STILL_WAITS = "Your card still waits.";
+export const STILL_WAITS = "Your card still waits.";
 const NOT_SAVED = `I couldn't save the change. ${STILL_WAITS}`;
 const NOT_POSTED = `I couldn't post the new card in this channel. ${STILL_WAITS}`;
 const NOT_SHOWN = `I couldn't show you the text on the new card in private. ${STILL_WAITS}`;
@@ -154,10 +154,10 @@ export function editForm(plan: PlanRecord, guild: Guild): ModalBuilder {
   return form.addLabelComponents(new LabelBuilder().setLabel("Or say what to change (optional)").setTextInputComponent(words));
 }
 
-/** why this person can't change this card from here, or null */
-function whyNot(plan: PlanRecord | null, userId: string, messageId: string | undefined, guild: Guild): string | null {
+/** why this person can't use a waiting card's own buttons from here, or null; `verb`: what the button does */
+export function whyNotHere(plan: PlanRecord | null, userId: string, messageId: string | undefined, guild: Guild, verb: string): string | null {
   if (!plan) return CARD_GONE;
-  if (plan.requesterId !== userId) return `Only <@${plan.requesterId}> can change this.`;
+  if (plan.requesterId !== userId) return `Only <@${plan.requesterId}> can ${verb}.`;
   if (plan.cardMessageId && plan.cardMessageId !== messageId) return NOT_ITS_CARD;
   if (plan.status !== "pending") {
     // it never ran, so what it shows is over; a card that ran shows its own result
@@ -165,7 +165,13 @@ function whyNot(plan: PlanRecord | null, userId: string, messageId: string | und
     if (line) void closeCard(guild, plan, line).catch(() => undefined);
     return CARD_GONE;
   }
-  if (!plan.cardMessageId) return NOT_READY;
+  return plan.cardMessageId ? null : NOT_READY;
+}
+
+/** why this person can't change this card from here, or null */
+function whyNot(plan: PlanRecord | null, userId: string, messageId: string | undefined, guild: Guild): string | null {
+  const why = whyNotHere(plan, userId, messageId, guild, "change this");
+  if (why || !plan) return why;
   if (isUndoPlan(plan)) return "This card takes back what I did, so there is nothing to change on it.";
   return isChangeable(plan) ? null : ONE_STEP;
 }

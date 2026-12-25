@@ -17,12 +17,15 @@ const createdChannel = z
 
 const sorted = (list: readonly OverwriteSnapshot[]) => [...list].sort((a, b) => (a.id < b.id ? -1 : 1));
 
+/** what makes a channel the one ZARU made: its Undo compares this */
+export const createdState = (channel: NonThreadGuildBasedChannel): JsonValue => ({ id: channel.id, name: channel.name, parent: channel.parentId, overwrites: sorted(snapshotOverwrites(channel)) }) as unknown as JsonValue;
+
 /** what ZARU made, as Discord has it now: the permissions it was given a moment ago may not be in ZARU's own list yet */
 export async function createdChannelUndo(tool: string, made: NonThreadGuildBasedChannel): Promise<UndoPlan> {
   const channel = ((await made.guild.channels.fetch(made.id, { force: true }).catch(() => null)) ?? made) as NonThreadGuildBasedChannel;
   return {
     tool,
-    data: { id: channel.id, name: channel.name, parent: channel.parentId, overwrites: sorted(snapshotOverwrites(channel)) } as unknown as JsonValue,
+    data: createdState(channel),
     summary: `delete <#${channel.id}> again if nobody has used it`,
     fidelity: "full",
   };
@@ -53,8 +56,9 @@ async function hasArchivedThreads(ctx: ToolContext, channel: Extract<GuildBasedC
   }
 }
 
-async function usedBy(ctx: ToolContext, channel: GuildBasedChannel): Promise<string | null> {
-  if ("children" in channel) return channel.children.cache.size ? "it has channels in it now" : null;
+/** `ours`: the channels ZARU itself put into a category it brought back */
+async function usedBy(ctx: ToolContext, channel: GuildBasedChannel, ours: readonly string[]): Promise<string | null> {
+  if ("children" in channel) return channel.children.cache.some((child) => !ours.includes(child.id)) ? "it has channels in it now" : null;
   if (channel.isVoiceBased() && channel.members.size) return "people are in it";
   if ("threads" in channel && (channel.threads.cache.size || (await hasArchivedThreads(ctx, channel)))) return "it has threads now";
   if (!channel.isTextBased()) return null;
@@ -63,7 +67,7 @@ async function usedBy(ctx: ToolContext, channel: GuildBasedChannel): Promise<str
   return usedMessages(ctx, await channel.messages.fetch({ limit: LOOK_BACK }));
 }
 
-export async function prepareCreatedChannelUndo(data: JsonValue, ctx: ToolContext): Promise<Prepared> {
+export async function prepareCreatedChannelUndo(data: JsonValue, ctx: ToolContext, ours: readonly string[] = []): Promise<Prepared> {
   const plan = undoData(createdChannel, data);
   const row = await undoneRow(ctx);
   const channel = areaStillHere(ctx, plan.id);
@@ -73,7 +77,7 @@ export async function prepareCreatedChannelUndo(data: JsonValue, ctx: ToolContex
   }
   // a channel made for a role its maker doesn't have is hidden from them, and still theirs to take back
   await requireChannelPerms(ctx, channel, ["ManageChannels"], row.requesterId === ctx.member.id ? "bot" : "both");
-  const used = await usedBy(ctx, channel);
+  const used = await usedBy(ctx, channel, ours);
   if (used) throw new ToolRefusal("drift", `I left <#${channel.id}> alone: ${used}.`);
   await requireNoNewerAction(ctx, row, [channel.id]);
   return {

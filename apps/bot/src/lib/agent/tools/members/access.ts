@@ -63,23 +63,23 @@ const entryShape = z.union([
   z.object({ id: z.string(), type: z.enum(["role", "member"]), allow: z.string(), deny: z.string() }).strict(),
 ]);
 
-async function overwritesDiff(ctx: ToolContext, channel: AreaChannel, entries: readonly OverwriteSnapshot[]): Promise<AccessDiff> {
+export async function overwritesDiff(ctx: ToolContext, channel: AreaChannel, entries: readonly OverwriteSnapshot[]): Promise<AccessDiff> {
   await refreshRoleCounts(ctx.guild);
   return accessDiff(ctx.guild, { kind: "overwrites", channelId: channel.id, edits: entries.map(asEdit) }, rowsOf(ctx));
 }
 
 /** putting recorded overwrites back: only a dangerous permission coming back is a grant, the rest was there before */
-async function restoreEffect(ctx: ToolContext, channel: AreaChannel, entries: readonly OverwriteSnapshot[]): Promise<StepEffect> {
+export async function restoreEffect(ctx: ToolContext, channel: AreaChannel, entries: readonly OverwriteSnapshot[]): Promise<StepEffect> {
   const diff = await overwritesDiff(ctx, channel, entries);
   return stepEffect({ lowers: diff.lowers || diff.grants, raises: diff.raises, restores: true, grants: dangerComingBack(ctx, channel, entries).length > 0, access: diff.lines, gains: diff.gains });
 }
 
 /** the steps that change who can use a channel; a new topic or slowmode leaves a lock or a closed channel as it was */
-const CHANGES_ACCESS: ReadonlySet<string> = new Set(["lock_channel", "set_channel_access", "make_private", "sync_channel_permissions"]);
+const CHANGES_ACCESS: ReadonlySet<string> = new Set(["lock_channel", "set_channel_access", "make_private", "sync_channel_permissions", "archive_channel"]);
 const LOOK_BACK = 500;
 
 /** the newest step ZARU did to who can use this channel, when it was this tool and nobody undid it */
-async function newestBy(ctx: ToolContext, channelId: string, tool: string): Promise<ActionRow | null> {
+export async function newestBy(ctx: ToolContext, channelId: string, tool: string): Promise<ActionRow | null> {
   let row = await ctx.store.actions.newerTouching(ctx.guild.id, 0, [channelId]).catch(() => null);
   if (row && !CHANGES_ACCESS.has(row.tool)) {
     const rows = await ctx.store.actions.recent(ctx.guild.id, { limit: LOOK_BACK }).catch(() => []);
@@ -91,8 +91,8 @@ async function newestBy(ctx: ToolContext, channelId: string, tool: string): Prom
 
 // ───────────────────────────────────────────────────────────── the Undo every overwrite step shares
 
-const overwriteUndo = z.object({ channel: z.string(), before: z.array(entryShape), after: z.array(entryShape), mode: z.string(), lock: z.unknown().optional() }).strict();
-type OverwriteUndo = { channel: string; before: OverwriteSnapshot[]; after: OverwriteSnapshot[]; mode: string; lock?: unknown };
+export const overwriteUndo = z.object({ channel: z.string(), before: z.array(entryShape), after: z.array(entryShape), mode: z.string(), lock: z.unknown().optional() }).strict();
+export type OverwriteUndo = { channel: string; before: OverwriteSnapshot[]; after: OverwriteSnapshot[]; mode: string; lock?: unknown };
 
 /** `lock` is the /lock record as it should be after the Undo: null for none, left out when the step didn't touch it */
 function overwritePlan(tool: string, summary: string, data: OverwriteUndo): UndoPlan {
@@ -117,7 +117,7 @@ function stillOurs(channel: AreaChannel, plan: OverwriteUndo): OverwriteSnapshot
   return plan.before.filter((entry, i) => expected.has(entry.id) && sameEntry(live[i]!, expected.get(entry.id)!) && !sameEntry(live[i]!, entry));
 }
 
-async function prepareOverwriteUndo(data: JsonValue, ctx: ToolContext): Promise<Prepared> {
+export async function prepareOverwriteUndo(data: JsonValue, ctx: ToolContext): Promise<Prepared> {
   const plan = undoData(overwriteUndo, data) as OverwriteUndo;
   const row = await undoneRow(ctx);
   const channel = areaStillHere(ctx, plan.channel);
@@ -125,7 +125,7 @@ async function prepareOverwriteUndo(data: JsonValue, ctx: ToolContext): Promise<
   await requireChannelPerms(ctx, channel, ["ManageRoles"], "bot");
   for (const entry of plan.before) {
     // someone may have been promoted since: the same rule as for the step itself
-    const member = entry.type === "member" && entry.id !== ctx.me.id && row.tool === "set_channel_access" ? ctx.guild.members.cache.get(entry.id) : undefined;
+    const member = entry.type === "member" && entry.id !== ctx.me.id && (row.tool === "set_channel_access" || row.tool === "backup") ? ctx.guild.members.cache.get(entry.id) : undefined;
     if (member) requireMemberTarget(ctx, member, { rule: "affect", protectedApplies: false });
   }
   await requireNoNewerAction(ctx, row, [channel.id]);
@@ -144,7 +144,7 @@ async function prepareOverwriteUndo(data: JsonValue, ctx: ToolContext): Promise<
   };
 }
 
-async function undoOverwrites(prepared: Prepared, ctx: ToolContext): Promise<ToolOutcome> {
+export async function undoOverwrites(prepared: Prepared, ctx: ToolContext): Promise<ToolOutcome> {
   const plan = undoData(overwriteUndo, prepared.input) as OverwriteUndo;
   const channel = areaStillHere(ctx, plan.channel);
   const ours = inSafeOrder(ctx, channel, stillOurs(channel, plan));
@@ -397,11 +397,14 @@ export function requireNoOverlap(...lists: ReadonlyArray<readonly PermissionKey[
 }
 
 /** Discord lets ZARU set only permissions it has on the server or in the category, unless its own entry in the channel has Manage Roles; that one is for administrators */
-function requireZaruMaySet(ctx: ToolContext, channel: AreaChannel, keys: readonly PermissionKey[]): void {
+export function zaruMaySet(ctx: ToolContext, channel: AreaChannel, key: PermissionKey): boolean {
   const { me } = ctx;
   const entrusted = channel.permissionOverwrites.cache.some((ow) => (ow.id === me.id || me.roles.cache.has(ow.id)) && ow.allow.has("ManageRoles"));
-  if (entrusted || me.permissions.has("Administrator")) return;
-  const missing = keys.filter((key) => key === "ManageRoles" || !(me.permissions.has(key) || channel.parent?.permissionsFor(me).has(key)));
+  if (entrusted || me.permissions.has("Administrator")) return true;
+  return key !== "ManageRoles" && (me.permissions.has(key) || !!channel.parent?.permissionsFor(me).has(key));
+}
+export function requireZaruMaySet(ctx: ToolContext, channel: AreaChannel, keys: readonly PermissionKey[]): void {
+  const missing = keys.filter((key) => !zaruMaySet(ctx, channel, key));
   if (missing.length) throw new ToolRefusal("bot_permission", `Discord doesn't let ZARU change ${permissionList(missing)} there: ${missing.includes("ManageRoles") ? "that takes Administrator" : "ZARU's role needs it on the server first"}.`);
 }
 
@@ -524,7 +527,7 @@ const seenThrough = (ctx: ToolContext, channel: AreaChannel, roleId: string): st
   [...channel.permissionOverwrites.cache.values()]
     .filter((ow) => ow.allow.has("ViewChannel") && ow.id !== ctx.guild.id && ow.id !== roleId && ow.id !== ctx.me.id && !ctx.me.roles.cache.has(ow.id))
     .map((ow) => (ow.type === OverwriteType.Member ? `<@${ow.id}>` : `<@&${ow.id}>`));
-const named = (list: readonly string[], max = 5): string => (list.length > max ? `${list.slice(0, max).join(", ")} and ${list.length - max} more` : joinAnd(list));
+export const named = (list: readonly string[], max = 5): string => (list.length > max ? `${list.slice(0, max).join(", ")} and ${list.length - max} more` : joinAnd(list));
 
 /** channels in a category that keep permissions of their own and stay visible to more people than the role; only ones the asker can see */
 function staysVisible(ctx: ToolContext, channel: AreaChannel, roleId: string): string[] {

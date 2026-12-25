@@ -268,6 +268,11 @@ export const showButtonId = (turnId: string): string => `${AI_BUTTON_PREFIX}show
 export const editButtonId = (planId: string): string => `${AI_BUTTON_PREFIX}edit:${planId}`;
 export const editFormId = (planId: string): string => `${AI_BUTTON_PREFIX}em:${planId}`;
 
+/** [Archive instead] and [Which ones?] on a waiting card, and [Preview restore] under the note about a big loss (ui/pressed.ts) */
+export const archiveButtonId = (planId: string): string => `${AI_BUTTON_PREFIX}arch:${planId}`;
+export const namesButtonId = (planId: string): string => `${AI_BUTTON_PREFIX}names:${planId}`;
+export const previewButtonId = (backupId: number): string => `${AI_BUTTON_PREFIX}bk:${backupId}`;
+
 const button = (customId: string, label: string, style: ButtonStyle): ButtonBuilder => new ButtonBuilder().setCustomId(customId).setLabel(label).setStyle(style);
 
 /** a card that takes earlier actions back is made from the ledger: there is nothing to change on it, only to approve or cancel */
@@ -275,13 +280,21 @@ export const isUndoPlan = (plan: Pick<PlanRecord, "steps">): boolean => plan.ste
 /** steps can be left out of this one: with a single step, [Cancel] or a reply says the same */
 export const isChangeable = (plan: Pick<PlanRecord, "steps">): boolean => plan.steps.length > 1 && !isUndoPlan(plan);
 
+/** hiding a channel does what most deletes are for, and loses nothing. A category has no messages to keep */
+export const canArchive = (plan: Pick<PlanRecord, "steps">): boolean => plan.steps.length === 1 && plan.steps[0]!.tool === "delete_channel" && !isUndoPlan(plan) && plan.steps[0]!.prepared.targets[0]?.kind === "channel";
+/** the card counts names that not everyone who reads it may know */
+export const leavesNamesOut = (plan: Pick<PlanRecord, "steps">): boolean => plan.steps.some(({ prepared: { input } }) => input !== null && typeof input === "object" && !Array.isArray(input) && Number(input.unnamed) > 0);
+
 export const approveButtons = (plan: Pick<PlanRecord, "id" | "steps">): ButtonBuilder[] => [
   button(planButtonId("ok", plan.id), "Approve", ButtonStyle.Danger),
   ...(isChangeable(plan) ? [button(editButtonId(plan.id), "Change...", ButtonStyle.Secondary)] : []),
+  ...(canArchive(plan) ? [button(archiveButtonId(plan.id), "Archive instead", ButtonStyle.Primary)] : []),
+  ...(leavesNamesOut(plan) ? [button(namesButtonId(plan.id), "Which ones?", ButtonStyle.Secondary)] : []),
   button(planButtonId("no", plan.id), "Cancel", ButtonStyle.Secondary),
 ];
 export const stopButton = (kind: "t" | "p", id: string): ButtonBuilder => button(stopButtonId(kind, id), "Stop", ButtonStyle.Secondary);
 export const undoButton = (kind: "a" | "p" | "t", id: string | number): ButtonBuilder => button(undoButtonId(kind, id), kind === "p" ? "Undo all" : "Undo", ButtonStyle.Secondary);
+export const previewButton = (backupId: number): ButtonBuilder => button(previewButtonId(backupId), "Preview restore", ButtonStyle.Primary);
 export const showButton = (turnId: string): ButtonBuilder => button(showButtonId(turnId), "Show me", ButtonStyle.Primary);
 /** opens the server's normal ticket form for whoever presses it; with another id, what that id's handler opens */
 export const ticketButton = (id: string = TICKET_OPEN_ID): ButtonBuilder => button(id, "Talk to staff", ButtonStyle.Secondary).setEmoji("🎫");
@@ -547,7 +560,7 @@ export function withPlanCard(message: Message, planId: string, card: { embed: Em
     return card.embed;
   });
   if (!placed) embeds.unshift(card.embed);
-  const own = new Set([planButtonId("ok", planId), editButtonId(planId), planButtonId("no", planId), stopButtonId("p", planId), undoButtonId("p", planId)]);
+  const own = new Set([planButtonId("ok", planId), editButtonId(planId), planButtonId("no", planId), archiveButtonId(planId), namesButtonId(planId), stopButtonId("p", planId), undoButtonId("p", planId)]);
   return { embeds, components: rowsOf([...card.buttons, ...buttonsOf(message).filter((b) => !own.has(customIdOf(b)))]), allowedMentions: NO_PINGS };
 }
 

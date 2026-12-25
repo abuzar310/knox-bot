@@ -466,8 +466,20 @@ export function createFakeDiscord(opts: { botId?: string } = {}): FakeDiscord {
     }
   });
   def("PATCH", /^\/guilds\/(\d+)$/, (c, m) => ({ ...(serverOf(m[1]!) as any).rawGuild(), ...c.body }));
-  def("GET", /^\/guilds\/(\d+)\/auto-moderation\/rules$/, () => []);
-  def("POST", /^\/guilds\/(\d+)\/auto-moderation\/rules$/, (c, m) => ({ id: nextId(), guild_id: m[1], creator_id: botId, trigger_metadata: {}, actions: [], exempt_roles: [], exempt_channels: [], enabled: true, ...c.body }));
+  // emojis, stickers and AutoMod rules: what was made here can be read and deleted
+  const extras = new Map<string, Raw>();
+  const extra = (id: string, code: number, what: string): Raw => extras.get(id) ?? raise(code, `Unknown ${what}`);
+  const make = (raw: Raw): Raw => (extras.set(raw.id, raw), raw);
+  def("GET", /^\/guilds\/(\d+)\/auto-moderation\/rules$/, (_c, m) => [...extras.values()].filter((raw) => raw.guild_id === m[1] && raw.trigger_type));
+  def("GET", /^\/guilds\/\d+\/auto-moderation\/rules\/(\d+)$/, (_c, m) => extra(m[1]!, 10066, "Auto Moderation Rule"));
+  def("POST", /^\/guilds\/(\d+)\/auto-moderation\/rules$/, (c, m) => make({ id: nextId(), guild_id: m[1], creator_id: botId, trigger_metadata: {}, actions: [], exempt_roles: [], exempt_channels: [], enabled: true, ...plainJson(c.body) }));
+  def("DELETE", /^\/guilds\/\d+\/auto-moderation\/rules\/(\d+)$/, (_c, m) => void (extra(m[1]!, 10066, "Auto Moderation Rule"), extras.delete(m[1]!)));
+  def("POST", /^\/guilds\/(\d+)\/emojis$/, (c) => make({ id: nextId(), name: c.body.name, roles: c.body.roles ?? [], user: users.get(botId), require_colons: true, managed: false, animated: false, available: true }));
+  def("POST", /^\/guilds\/(\d+)\/stickers$/, (c, m) => make({ id: nextId(), guild_id: m[1], name: c.body.name, tags: c.body.tags, description: c.body.description ?? "", type: 2, format_type: 1, available: true, user: users.get(botId) }));
+  def("DELETE", /^\/guilds\/(\d+)\/(emojis|stickers)\/(\d+)$/, (_c, m) => {
+    extras.delete(m[3]!);
+    if (!serverOf(m[1]!).guild[m[2] as "emojis" | "stickers"].cache.delete(m[3]!)) raise(m[2] === "emojis" ? 10014 : 10060, "Unknown picture");
+  });
   def("GET", /^\/guilds\/(\d+)\/channels$/, (_c, m) => [...serverOf(m[1]!).raw.channels.values()].filter((r) => !r.thread_metadata && sees(serverOf(m[1]!), r)));
   def("POST", /^\/guilds\/(\d+)\/channels$/, (c, m) => {
     const server = serverOf(m[1]!);

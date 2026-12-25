@@ -11,6 +11,7 @@ import { permissionKeysOf } from "../../perm-words.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { channelKind, pendingTarget, resolveChannel, targetOf } from "../../resolve.js";
+import { bringBackPlan } from "../../recovery/shapes.js";
 import { label, quoted } from "../../sanitize.js";
 import { driftFields, fieldUndo, requireNoNewerAction, snapshotOverwrites, type FieldUndoData, type OverwriteSnapshot } from "../../undo-kit.js";
 import type { AgentTool, CreatedKind, StepEffect, TargetRef, ToolContext } from "../../types.js";
@@ -20,11 +21,11 @@ import { channelSnapshot, settingsKeysFor } from "./snapshots.js";
 import { CHANNEL_REF, MODES, ROLE_REF, areaStillHere, channelStillHere, charge, editedEntry, legacy, plural, refuseLogChannel, refuseOpenTicket, requireAdmin, roleOrPending, undoData, undoneRow, writeEntries } from "./shared.js";
 
 const NAME_MAX = 100;
-const CHANNELS_MAX = 500;
+export const CHANNELS_MAX = 500;
 const TOPIC_MAX = 1_024;
 const FORUM_TOPIC_MAX = 4_096;
 const SLOWMODE_MAX = 21_600;
-const CATEGORY_MAX = 50;
+export const CATEGORY_MAX = 50;
 
 export function channelName(ctx: ToolContext, raw: string): string {
   const name = raw.replace(/\s+/g, " ").trim().replace(/^#/, "");
@@ -35,6 +36,12 @@ export function channelName(ctx: ToolContext, raw: string): string {
 
 function requireRoom(ctx: ToolContext): void {
   if (ctx.guild.channels.cache.filter((c) => !c.isThread()).size >= CHANNELS_MAX) throw new ToolRefusal("limit", `This server already has ${CHANNELS_MAX} channels, Discord's limit.`);
+}
+
+/** the kinds of channel Discord only has in Community servers */
+export function requireCommunityFor(ctx: ToolContext, kind: string): void {
+  if (!["announcement", "forum", "stage", "media"].includes(kind) || ctx.guild.features.includes("COMMUNITY")) return;
+  throw new ToolRefusal("unsupported", `Discord only allows ${kind} channels in servers with Community switched on (Server Settings, Enable Community).`);
 }
 
 // ───────────────────────────────────────────────────────────── create_channel
@@ -111,9 +118,7 @@ const createChannel: AgentTool<z.infer<typeof createInput>, Create> = {
     if (topic && !TOPIC_KINDS.includes(kind)) throw new ToolRefusal("invalid", `A ${kind} ${kind === "category" ? "" : "channel "}has no topic; leave it empty.`.replace("  ", " "));
     if (topic.length > (kind === "forum" ? FORUM_TOPIC_MAX : TOPIC_MAX)) throw new ToolRefusal("invalid", `That topic is too long; ${kind === "forum" ? FORUM_TOPIC_MAX : TOPIC_MAX} characters at most.`);
     if (topic) checkPostText(ctx, topic);
-    if ((kind === "announcement" || kind === "forum" || kind === "stage") && !ctx.guild.features.includes("COMMUNITY")) {
-      throw new ToolRefusal("unsupported", `Discord only allows ${kind} channels in servers with Community switched on (Server Settings, Enable Community).`);
-    }
+    requireCommunityFor(ctx, kind);
     if (kind === "category" && input.category.trim()) throw new ToolRefusal("invalid", "A category can't go inside another category.");
     const targets: TargetRef[] = [];
     const category = input.category.trim() ? await categoryOrPending(ctx, input.category) : null;
@@ -551,7 +556,7 @@ const deleteChannel: AgentTool<z.infer<typeof oneChannel>, { channel: string }> 
   name: "delete_channel",
   group: "channels",
   description:
-    "Delete a channel or an empty category. Never the channel this conversation is in, and never a channel ZARU logs to (point that log somewhere else first). Its messages are gone for good and Undo can't bring it back. Goes on the approval card.",
+    "Delete a channel or an empty category. Never the channel this conversation is in, and never a channel ZARU logs to (point that log somewhere else first). Its messages are gone for good; Undo brings back the channel, not its messages. Goes on the approval card.",
   inputSchema: toolSchema({ channel: p.str("A mention like <#123>, a channel id or the exact name") }),
   input: oneChannel,
   strict: true,
@@ -578,7 +583,7 @@ const deleteChannel: AgentTool<z.infer<typeof oneChannel>, { channel: string }> 
       summary: `delete the ${channelKind(channel) === "category" ? "category" : `${channelKind(channel)} channel`} <#${channel.id}>`,
       risk: "confirm",
       targets: [targetOf(channel)],
-      irreversible: channelKind(channel) === "category" ? "a deleted category can't be brought back" : "its messages are gone for good",
+      ...(channelKind(channel) === "category" ? {} : { irreversible: "its messages are gone for good" }),
       ...(used.length ? { warnings: [`ZARU uses it for ${used.slice(0, 5).join(", ")}${used.length > 5 ? ` and ${used.length - 5} more settings` : ""}.`] } : {}),
       effect: stepEffect({ destroys: true }),
       velocity: [charge("channel"), charge("channel_delete")],
@@ -587,7 +592,7 @@ const deleteChannel: AgentTool<z.infer<typeof oneChannel>, { channel: string }> 
   async execute({ input }, ctx) {
     const snapshot = channelSnapshot(ctx, areaStillHere(ctx, input.channel));
     const { line } = await legacy(ctx, { type: "delete_channel", args: { channel: input.channel } });
-    return { ok: true, summary: `deleted the ${snapshot.kind === "category" ? "category" : "channel"} (id ${input.channel})`, cardLine: line, snapshot };
+    return { ok: true, summary: `deleted the ${snapshot.kind === "category" ? "category" : "channel"} (id ${input.channel})`, cardLine: line, snapshot, undo: bringBackPlan("channel", input.channel) };
   },
 };
 

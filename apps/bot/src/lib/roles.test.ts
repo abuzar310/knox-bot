@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { PermissionFlagsBits, type Role } from "discord.js";
-import { roleGrantProblem } from "./roles.js";
+import { PermissionFlagsBits, PermissionsBitField, type Role } from "discord.js";
+import { hasStaffPower, roleGrantProblem } from "./roles.js";
 
 function role(bits: bigint[], opts: { id?: string; managed?: boolean; editable?: boolean } = {}) {
   const held = bits.reduce((a, b) => a | b, 0n);
@@ -9,7 +9,7 @@ function role(bits: bigint[], opts: { id?: string; managed?: boolean; editable?:
     guild: { id: "g1" },
     managed: opts.managed ?? false,
     editable: opts.editable ?? true,
-    permissions: { has: (bit: bigint) => (held & bit) === bit },
+    permissions: new PermissionsBitField(held),
   } as unknown as Role;
 }
 
@@ -42,5 +42,13 @@ describe("roleGrantProblem", () => {
     expect(roleGrantProblem(role([], { id: "g1" }))).toMatch(/@everyone/);
     expect(roleGrantProblem(role([], { managed: true }))).toMatch(/integration/);
     expect(roleGrantProblem(role([], { editable: false }))).toMatch(/above/);
+  });
+});
+
+describe("hasStaffPower", () => {
+  it("says the same for the bits of a role that isn't there", () => {
+    const P = PermissionFlagsBits;
+    expect(hasStaffPower(P.ViewChannel | P.SendMessages | P.Connect)).toBe(false);
+    for (const bit of [P.Administrator, P.ManageMessages, P.ModerateMembers, P.BypassSlowmode]) expect(hasStaffPower(P.ViewChannel | bit)).toBe(true);
   });
 });

@@ -157,7 +157,7 @@ describe("set_role_permissions", () => {
     w.home.setRoles(w.me.id, [w.roles.zaru.id, extra.id]);
     expect(await w.refusal("set_role_permissions", perms(extra, { remove: ["manage_events"] }), w.members.admin)).toContain("ZARU gets Manage Events from this role");
     expect((await w.prepare("set_role_permissions", perms(extra, { remove: ["attach"] }), w.members.admin)).prepared.risk).toBe("low");
-    expect((await w.prepare("delete_role", { role: ref(extra) }, w.members.admin)).prepared.warnings).toEqual([expect.stringContaining("ZARU itself gets Manage Events")]);
+    expect((await w.prepare("delete_role", { role: ref(extra) }, w.members.admin)).prepared.warnings).toEqual([expect.stringContaining("ZARU itself gets Manage Events"), expect.stringContaining("new id")]);
   });
 
   it("a powerful permission coming back through Undo waits for a card, and drift refuses it", async () => {
@@ -203,11 +203,12 @@ describe("delete_role", () => {
     (w.settings.features as any).muteRoleId = w.roles.vip.id;
     w.home.override("ban", "allow", { roleId: w.roles.vip.id });
     const step = await w.prepare("delete_role", { role: ref(w.roles.vip) }, w.members.admin);
-    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { destroys: true, access: ["held by about 1 member"] }, irreversible: expect.any(String) });
+    expect(step.prepared).toMatchObject({ risk: "confirm", effect: { destroys: true, access: ["held by about 1 member"] } });
+    expect(step.prepared.irreversible).toBeUndefined();
     expect(step.prepared.velocity!.map((v) => v.kind)).toEqual(["role", "role_delete"]);
     expect(step.prepared.warnings![0]).toContain("features.muteRoleId");
     const ran = await w.approve(step);
-    expect(ran).toMatchObject({ ok: true, undoable: false });
+    expect(ran).toMatchObject({ ok: true, undoable: true, row: { undo: { tool: "restore_deleted", data: { do: "bring_back", kind: "role", id: w.roles.vip.id } } } });
     expect(ran.outcome!.snapshot).toMatchObject({
       what: "role", id: w.roles.vip.id, name: "VIP", permissions: "0", holderCount: 1, holders: [w.members.vip.id],
       overwrites: [{ channel: w.channels.general.id, allow: bits("AttachFiles"), deny: "0" }],

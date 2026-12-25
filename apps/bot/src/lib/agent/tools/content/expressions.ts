@@ -1,5 +1,5 @@
-// emoji (design.md §2.6): add one from the asker's picture or a public link, or delete one. Adding needs Create
-// Expressions, deleting Manage Expressions, for the asker and for ZARU.
+// emoji (design.md §2.6): add one from the asker's picture or a public link, or delete one, after its picture is kept, so
+// that Undo can bring it back. Adding needs Create Expressions, deleting Manage Expressions, for the asker and for ZARU.
 import type { GuildEmoji } from "discord.js";
 import { z } from "zod";
 import { MAX_EMOJI_BYTES } from "../../../assistant/image.js";
@@ -9,6 +9,8 @@ import { assetFromTurn } from "../../assets.js";
 import { ToolRefusal } from "../../errors.js";
 import { checkPostText, missingPermsLine } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
+import { saveEmoji } from "../../recovery/blobs.js";
+import { bringBackPlan, emojiShapeOf } from "../../recovery/shapes.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
 import { discordCode, requireSeen } from "../../resolve.js";
 import { label } from "../../sanitize.js";
@@ -62,7 +64,7 @@ async function pictureOf(ctx: ToolContext, raw: string): Promise<{ image: string
 export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
   name: "emoji",
   group: "expressions",
-  description: "Add an emoji from the asker's attached image or a link, or delete one. Deleting goes on the approval card and can't be undone yet.",
+  description: "Add an emoji from the asker's attached image or a link, or delete one. Deleting goes on the approval card; Undo brings it back.",
   inputSchema: toolSchema({
     action: p.str("add a new one, or delete one", ["add", "delete"]),
     name: p.str("add: its name, 2 to 32 letters, numbers or underscores. delete: the emoji itself or its name"),
@@ -88,7 +90,7 @@ export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
         summary: `delete the emoji ${found.toString()}`,
         risk: "confirm",
         targets: [emojiTarget(found)],
-        irreversible: "ZARU can't bring a deleted emoji back yet.",
+        warnings: ["ℹ️ If you undo this, messages that used it keep showing only its name."],
         effect: stepEffect({ destroys: true }),
       };
     }
@@ -108,8 +110,13 @@ export const emoji: AgentTool<EmojiInput, EmojiPlan> = {
   },
   async execute({ input }, ctx): Promise<ToolOutcome> {
     if (input.action === "delete") {
+      const live = ctx.guild.emojis.cache.get(input.emojiId);
+      if (!live) throw new ToolRefusal("drift", "That emoji is already gone.");
+      const blob = await saveEmoji(ctx, live);
+      if (!blob) throw new ToolRefusal("unsupported", "I couldn't save a copy of that emoji first, so I left it. Try again, or delete it in Server Settings.");
+      const snapshot = emojiShapeOf(live, blob);
       await ctx.guild.emojis.delete(input.emojiId, ctx.auditReason);
-      return { ok: true, summary: "deleted that emoji", sensitive: false };
+      return { ok: true, summary: "deleted that emoji", sensitive: false, snapshot, undo: bringBackPlan("emoji", input.emojiId) };
     }
     const { attachment } = await assetFromTurn(ctx, input.image, MAX_EMOJI_BYTES, EMOJI_TYPES);
     let made: GuildEmoji;
