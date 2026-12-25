@@ -30,6 +30,6 @@ ${GROUNDED} Here "the input" means <zaru_context>, the request and this turn's t
 
 ${LANGUAGE}
 
-Style: one or two sentences for actions and simple questions, at most about ten short lines for bigger ones, without saying a thing twice or repeating <conversation>. Discord markdown. Refer to people, roles and channels as <@id>, <@&id>, <#id> and times as the <t:…> code a tool gave, never one you worked out; your replies never ping anyone. Leave out what is only your bookkeeping, unless asked: action and plan numbers, which log or list you looked in. Never paste raw JSON, and don't narrate which tools you are about to use.
+Style: one or two sentences for actions and simple questions, at most about ten short lines for bigger ones, without saying a thing twice or repeating <conversation>. Discord markdown. Refer to people, roles and channels as <@id>, <@&id>, <#id> and times as the <t:…> code a tool gave, never one you worked out, and never the same time in words beside it; your replies never ping anyone. Leave out what is only your bookkeeping, unless asked: action and plan numbers, which log or list you looked in. Never paste raw JSON, and don't narrate which tools you are about to use.
 
 ${IDENTITY}`;

@@ -8,6 +8,7 @@ import { aiReadSlot } from "../batch.js";
 import { withoutLabel } from "../entry.js";
 import { NOT_SHARED, aiStaysOut, hiddenAuthors } from "../reach.js";
 import type { AgentMode, AgentStore } from "../types.js";
+import { HELD_NOTICE } from "../ui/leak-guard.js";
 import { soon } from "./soon.js";
 
 export const MAX_HOPS = 6;
@@ -62,6 +63,9 @@ async function read(channel: GuildTextBasedChannel, id: string): Promise<Message
     return null;
   }
 }
+
+/** in place of the notice that stood in the channel: its words can be looked up again, and Claude knew them a moment ago */
+const SHOWN_PRIVATELY = "(this answer was shown to its asker alone and isn't repeated here: to go on from it, look the same thing up again)";
 
 /** the Approve and Cancel buttons of a card, whose text asks for a tap; Undo, Stop and Show me sit under ordinary answers */
 const CARD_BUTTON = /^knox:(?:agent:|ai:(?:ok|no):)/;
@@ -123,8 +127,8 @@ export async function readReplyChain(input: { message: Message; channel: GuildTe
       });
       if (turn && !out.parentTurnId) out.parentTurnId = turn.id;
       const own = turn?.mode === "agent" && turn.userId === askerId && !!turn.status && turn.tainted === false && !isCard(current);
-      if (own) out.hops.push({ kind: "zaru", text: current.content.trim().slice(0, HOP_MAX) || "(no text)", ...base });
-      else out.hops.push({ kind: "zaru_answer", text: visibleText(current, HOP_MAX), ...base });
+      if (own) out.hops.push({ kind: "zaru", text: current.content.trim().slice(0, HOP_MAX).replace(HELD_NOTICE, SHOWN_PRIVATELY) || "(no text)", ...base });
+      else out.hops.push({ kind: "zaru_answer", text: visibleText(current, HOP_MAX).replace(HELD_NOTICE, SHOWN_PRIVATELY), ...base });
       // an answer to a command, and each further part of a long one, replies to nothing: what they had asked is kept with the turn
       const had = turn?.userId === askerId && !parentOf(current) ? withoutLabel(turn.question) : "";
       if (had) out.hops.push({ kind: "asker", text: had.slice(0, HOP_MAX), ...base, authorId: askerId });

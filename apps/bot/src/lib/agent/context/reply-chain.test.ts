@@ -4,6 +4,7 @@ import { resetBatchStateForTests } from "../batch.js";
 import { resetRestGuardForTests } from "../rest-guard.js";
 import { createWorld, nextId, type MessageSpec, type World } from "../testing/fakes.js";
 import type { AgentMode, TurnStatus } from "../types.js";
+import { HELD_NOTICE } from "../ui/leak-guard.js";
 import { MAX_HOPS, readReplyChain } from "./reply-chain.js";
 
 let w: World;
@@ -75,6 +76,15 @@ describe("readReplyChain", () => {
       const result = await chain(await mine("yes do it", message));
       expect(result.hops, JSON.stringify(turn)).toMatchObject([{ kind: "zaru_answer" }]);
       expect(result.parentTurnId).toBe(id);
+    }
+  });
+
+  it("says where to look when the answer was shown to its asker alone", async () => {
+    for (const turn of [{}, { tainted: true }]) {
+      const { message } = await answer(HELD_NOTICE, turn);
+      const [hop] = (await chain(await mine("do what the note says", message))).hops;
+      expect(hop!.text).toMatch(/shown to its asker alone .* look the same thing up again/);
+      expect(hop!.text).not.toContain(HELD_NOTICE);
     }
   });
 

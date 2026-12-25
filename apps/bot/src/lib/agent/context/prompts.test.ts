@@ -107,7 +107,7 @@ describe("systemFor", () => {
 
   it("answers from saved entries with their links, and lets staff change them with their own tool", () => {
     expect(text("answer")).toContain("answer from that entry: give the links listed for it exactly as they are, and end with its source link if it has one");
-    expect(text("answer")).toContain("say you don't have that saved, and don't guess");
+    expect(text("answer")).toContain("say you have nothing to share about that, and don't guess");
     expect(text("agent")).toContain("use knowledge; look its entries up with knowledge_list first");
   });
 

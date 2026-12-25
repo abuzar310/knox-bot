@@ -65,7 +65,7 @@ describe("contact_staff", () => {
   it("only leaves a note that there is a way, and says when there is none", async () => {
     const ctx = await contextFor(w, member, { turnId: "t1" });
     const outcome = await contactStaff.execute({ input: { about: "appeal" }, summary: "", risk: "read", targets: [] }, ctx);
-    expect(outcome).toMatchObject({ summary: "A Talk to staff button will be under your answer.", sensitive: false });
+    expect(outcome).toMatchObject({ summary: expect.stringMatching(/^A Talk to staff button will be under your answer\./), sensitive: false });
     expect(notesOf("t1")).toEqual(expect.objectContaining({ contact: "appeal" }));
     expect(ticketChannels()).toEqual([]);
     w.settings.features.ticketCategoryId = null;

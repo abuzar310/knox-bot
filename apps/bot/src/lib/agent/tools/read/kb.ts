@@ -573,6 +573,6 @@ export const contactStaff = readTool<{ about: ContactAbout }>({
     const route = await routeOf(ctx.client, ctx.guild, ctx.settings, ctx.member.user);
     if (!route) return found({ summary: "There is no ticket or modmail here. Name the staff instead (staff_list).", open: true });
     noteForTurn(ctx.turnId, { contact: about });
-    return found({ summary: "A Talk to staff button will be under your answer.", open: true });
+    return found({ summary: "A Talk to staff button will be under your answer. It opens a form that already holds their question, and staff see it once they send it. Now write that answer.", open: true });
   },
 });
