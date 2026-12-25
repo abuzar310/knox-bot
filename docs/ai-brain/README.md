@@ -18,6 +18,7 @@ Risky actions go on a one-tap confirm card first. Every action is logged, and ge
 - **`claude-api.md`** and **`agent-loop-recipe.ts`**: the Claude API rules for the tool loop on `@anthropic-ai/sdk` 1.20.0. The recipe type-checks against the installed SDK.
 - **`research/`**: the research behind the design. `features.md` ranks the features, `discord-surface.md` lists everything a Discord bot can control, `map-features.md` maps every ZARU command and setting, and `reach-github.md`, `reach-youtube.md` and `reach-community.md` hold the Agent Reach sweeps of GitHub, YouTube and Reddit/X.
 - **`wave2/`**: the design, plan and drafts of wave 2.
+- **`wave3/`**: two drafts for the next wave (nothing of it is built), with the order and the names that changed since.
 - **`workflows/`**: the research and design workflow scripts that produced all this, so any step can be re-run.
 
 ## State on 2026-12-24

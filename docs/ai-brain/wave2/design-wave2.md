@@ -6,7 +6,7 @@ This file joins the area drafts into one design. It settles names, tables, tools
 - **Wave-1 rules still hold:** `docs/ai-brain/design.md` §1 (contract, gate, loop), §2.0 (tool rules), §4 (safety), §7 (the owner's answers).
 - **The build plan** is `plan.json` next to this file.
 - **Checked against** the repo at `e795fb3` (wave 1 at `e995a12` plus its small fixes). Every builder starts from the newest commit.
-- **What is in this folder:** this file, `plan.json`, and in `drafts/` the ten drafts that this wave uses, with the reference scripts of `knowledge` and the sample pages of `dashboard`. The drafts `menus-catchup` and `operations` belong to wave 3 and are not here. Where a draft says `design.md`, it means `docs/ai-brain/design.md`.
+- **What is in this folder:** this file, `plan.json`, and in `drafts/` the ten drafts that this wave uses, with the reference scripts of `knowledge` and the sample pages of `dashboard`. The drafts `menus-catchup` and `operations` belong to wave 3 and are in [`../wave3/`](../wave3/). Where a draft says `design.md`, it means `docs/ai-brain/design.md`.
 - **The repo is public.** These papers say what the code of this wave does. They hold no server ids and no names of servers or people; the names in examples are made up.
 
 ---
