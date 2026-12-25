@@ -559,6 +559,22 @@ describe("sync_channel_permissions", () => {
     expect(await w.refusalCode("sync_channel_permissions", { channel: ch(room) }, person)).toBe("asker_permission");
   });
 
+  it("opens nothing for someone in quarantine whom the category names, also when that came after the card", async () => {
+    const { member, admin } = w.members;
+    w.home.setOverwrites(w.channels.category.id, [{ id: member.id, type: "member", allow: ["ViewChannel"] }]);
+    const room = w.home.addChannel({ name: "room", parentId: w.channels.category.id, overwrites: hidden({ id: w.roles.vip.id, allow: ["ViewChannel"] }) });
+    const step = await w.prepare("sync_channel_permissions", { channel: ch(room) }, admin);
+    markQuarantined(w.guild.id, member.id, true);
+    try {
+      expect(await w.refusal("sync_channel_permissions", { channel: ch(room) }, admin)).toBe(`<@${member.id}> is quarantined, so nothing opens for them before their release.`);
+      expect((await w.approve(step)).ok).toBe(false);
+      expect(ow(room, member.id)).toBeNull();
+    } finally {
+      markQuarantined(w.guild.id, member.id, false);
+    }
+    expect((await w.run("sync_channel_permissions", { channel: ch(room) }, admin)).ok).toBe(true);
+  });
+
   it("refuses a channel in no category, one that already follows, a log channel, and locking ZARU out", async () => {
     expect(await w.refusalCode("sync_channel_permissions", { channel: ch(w.channels.staff) }, w.members.admin)).toBe("invalid");
     expect(await w.refusalCode("sync_channel_permissions", { channel: ch(w.channels.general) }, w.members.admin)).toBe("invalid");

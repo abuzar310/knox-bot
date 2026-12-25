@@ -680,6 +680,12 @@ function syncEntries(channel: AreaChannel, parent: AreaChannel): { before: Overw
   return { before: snapshotOverwrites(channel, ids), after: snapshotOverwrites(parent, ids) };
 }
 
+/** a category can hold an entry of its own for a person: it opens nothing for them while they are in quarantine */
+function requireNoneQuarantined(ctx: ToolContext, channel: AreaChannel, entries: readonly OverwriteSnapshot[]): void {
+  const { held } = withoutQuarantined(ctx, channel, entries);
+  if (held.length) throw new ToolRefusal("protected", quarantinedLine(held[0]!));
+}
+
 const syncPermissions: AgentTool<z.infer<typeof syncInput>, { channel: string; category: string }> = {
   name: "sync_channel_permissions",
   group: "channels",
@@ -704,6 +710,7 @@ const syncPermissions: AgentTool<z.infer<typeof syncInput>, { channel: string; c
     const { after } = syncEntries(channel, channel.parent);
     const lost = zaruLoses(ctx, channel, after);
     if (lost.length) throw new ToolRefusal("bot_permission", `ZARU would lose ${permissionList(lost)} in <#${channel.id}> that way and couldn't put it back; give ZARU's role access to the category first.`);
+    requireNoneQuarantined(ctx, channel, after);
     const others = forOthers(ctx, after);
     const gives = others.map((entry) => given(channel, entry)).reduce((sum, { allowed, lifted }) => sum | allowed | lifted, 0n);
     requireHoldsPerms(ctx, gives, channel);
@@ -727,6 +734,7 @@ const syncPermissions: AgentTool<z.infer<typeof syncInput>, { channel: string; c
     // both as they are on Discord now: the category's are what gets written, the channel's own are what Undo puts back
     await requireUnchanged(ctx, channel);
     await requireUnchanged(ctx, parent);
+    requireNoneQuarantined(ctx, channel, after);
     const { line } = await legacy(ctx, { type: "sync_permissions", args: { channel: channel.id } });
     await untilSeen(() => stillAs(channel, after));
     return {
