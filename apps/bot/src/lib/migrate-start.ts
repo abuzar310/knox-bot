@@ -34,3 +34,19 @@ export async function migrateAtStart(apply: () => Promise<void>, waits: readonly
     }
   }
 }
+
+/** how long the start waits for the migrations before it goes on without them */
+const START_WAITS_MS = 8_000;
+
+/** resolves when the migrations are done, have failed or take too long; the log says which, also when the end comes after the start */
+export async function waitForMigrations(migrated: Promise<void>, waitMs = START_WAITS_MS): Promise<void> {
+  const ended = migrated.then(
+    () => logger.info("database migrations applied"),
+    (err: unknown) => logger.error({ err }, "database migrate failed"),
+  );
+  let timer: NodeJS.Timeout | undefined;
+  const slow = new Promise<"slow">((resolve) => (timer = setTimeout(() => resolve("slow"), waitMs)));
+  const first = await Promise.race([ended, slow]);
+  clearTimeout(timer);
+  if (first === "slow") logger.warn({ waitedMs: waitMs }, "the database migrations take longer: the start goes on, and a line follows when they are done");
+}

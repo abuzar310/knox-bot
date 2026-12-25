@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const log = vi.hoisted(() => ({ info: vi.fn(), error: vi.fn() }));
+const log = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock("../logger.js", () => ({ logger: log }));
 
-import { migrateAtStart } from "./migrate-start.js";
+import { migrateAtStart, waitForMigrations } from "./migrate-start.js";
 
 const failure = (code: string | undefined, cause?: unknown) => Object.assign(new Error(code ?? "no code"), { code, cause });
 
@@ -50,6 +50,39 @@ describe("the migrations at the start", () => {
     const done = expect(migrateAtStart(async () => Promise.reject(failures.shift()))).rejects.toThrow("42P07");
     await vi.runAllTimersAsync();
     await done;
+    expect(log.error).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the start", () => {
+  const later = (ms: number, err?: unknown) => new Promise<void>((resolve, reject) => setTimeout(() => (err ? reject(err) : resolve()), ms));
+  const lines = () => [log.info, log.warn, log.error].map((one) => one.mock.calls.map((call) => call.at(-1)));
+
+  it("waits for the migrations and says that they are applied", async () => {
+    const done = waitForMigrations(later(3_000));
+    await vi.advanceTimersByTimeAsync(3_000);
+    await done;
+    expect(lines()).toEqual([["database migrations applied"], [], []]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("goes on after 8 s without calling it a failure, and says when they are applied after all", async () => {
+    const done = waitForMigrations(later(14_000));
+    await vi.advanceTimersByTimeAsync(8_000);
+    await done;
+    expect(lines()).toEqual([[], [expect.stringContaining("take longer")], []]);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(lines()).toEqual([["database migrations applied"], [expect.stringContaining("take longer")], []]);
+  });
+
+  it("goes on when they fail, early or late", async () => {
+    const early = waitForMigrations(later(10, new Error("no")));
+    await vi.advanceTimersByTimeAsync(10);
+    await early;
+    expect(lines()).toEqual([[], [], ["database migrate failed"]]);
+    const late = waitForMigrations(later(9_000, new Error("no")));
+    await vi.advanceTimersByTimeAsync(9_000);
+    await late;
     expect(log.error).toHaveBeenCalledTimes(2);
   });
 });

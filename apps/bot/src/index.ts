@@ -21,7 +21,7 @@ import { startJobs } from "./jobs.js";
 import { publishApplicationProfile, applyBotDisplayName } from "./lib/about.js";
 import { cutGatewaySocket, dropGatewaySession, replaceGatewayShard } from "./lib/gateway-recover.js";
 import { createGatewayWatch } from "./lib/gateway-watch.js";
-import { migrateAtStart } from "./lib/migrate-start.js";
+import { migrateAtStart, waitForMigrations } from "./lib/migrate-start.js";
 import { catchUpRecentPrefix, noteLiveMessage } from "./lib/prefix-message.js";
 import { routeZaruSentence } from "./lib/prefix-zaru.js";
 import { stopRunningTurns } from "./lib/agent/entry.js";
@@ -127,17 +127,7 @@ client.on(Events.ShardResume, (shardId) => {
   logger.info({ shardId }, "shard resume");
 });
 const migrated = migrateAtStart(() => applyMigrations(env.DATABASE_URL));
-try {
-  await Promise.race([
-    migrated,
-    new Promise((_, reject) => {
-      setTimeout(() => reject(new Error("migrate timeout")), 8_000);
-    }),
-  ]);
-  logger.info("database migrations applied");
-} catch (error) {
-  logger.error({ err: error }, "database migrate failed");
-}
+await waitForMigrations(migrated);
 const { db, pool } = createDb(env.DATABASE_URL);
 client.db = db;
 client.pool = pool;
