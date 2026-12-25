@@ -69,11 +69,22 @@ Every step is checked against the asker's own rank, Discord permissions, role po
 
 ZARU can also correct a post it made for staff: "fix the typo in the message you just posted". That has Undo, and the old and the new text go to the mod log. A post made for someone of equal or higher rank stays as it is, and so does newer text that someone put there after the card was made.
 
-Undo is offered for 24 hours; deleted channels, roles and emojis can't be brought back yet, and the card says so first.
+Undo is offered for 24 hours. A deleted channel, role or emoji comes back too, with its settings, permissions and people, but with a new id and without its messages; the card says so first. After those 24 hours, ask ZARU to bring it back.
 
 ZARU works best with anti-nuke on: it then counts what staff do through the AI in the same way as what they do by hand. See `/antiraid`.
 
 **Servers that require 2FA for moderation:** Discord doesn't tell ZARU who has 2FA switched on, so there only the server's owner moderates through the AI. Pick the roles you trust in `/ai trust` to let them do it too.
+
+## Archive, bring back, backups
+
+Only admins can do this.
+
+- **Archive in place of deleting:** "archive #old-event" hides a channel from members under the category Archive. Staff who see it keep it, and nothing in it is gone. "put #old-event back" opens it again. A card that would delete a channel has the button **[Archive instead]**.
+- **Bring something back:** "bring back #memes" works for channels, categories, roles, emojis, stickers and AutoMod rules that were deleted through ZARU in the last 90 days, or that are in a backup. Messages never come back. ZARU's settings follow to the new channel or role. ZARU ranks, `/safety` rules, the quarantine role and log channels don't: ZARU names them, and you set them again.
+- **Backups:** once a day ZARU saves the server's roles, channels, permissions, emojis, stickers, AutoMod rules and who has which role. "make a backup" saves one now, "what changed since yesterday?" compares, and "put everything back" shows a card with what is missing. A restore never deletes anything newer. If it was stopped, or there were more than 1,000 people to give roles to, ask again for the rest.
+- **After a raid:** when many channels or roles are gone at once, ZARU keeps the last good backup for 30 days and writes to the log channel, with the button **[Preview restore]**. Nothing runs before an admin has approved the card.
+
+A role with a ZARU rank and a protected role are brought back only for the server's owner. A role that can moderate comes back without its people when another admin asks. The limits per minute and hour hold for admins here too, so bringing back a whole server is the owner's.
 
 ## Saved answers and help channels
 
@@ -207,6 +218,7 @@ Two limits are fixed: 60 answers an hour for one member, and 1,500 a day in one 
 | --- | --- | --- |
 | `AI_CONFIRM_TTL_MIN` | `10` | minutes a card waits |
 | `AI_UNDO_HOURS` | `24` | hours Undo is offered |
+| `AI_BACKUPS` | `on` | the daily backup of each server where the AI does staff work; `off` stops only the daily ones |
 | `AI_MFA_TRUSTED_ROLE_IDS` | none | roles that may moderate through the AI in a server that requires 2FA, until `/ai trust` is saved there |
 | `AI_POLICY_OWNER_IDS` | none | accounts that count as the server's owner for `/ai`, in the servers of `AI_HOME_GUILDS` only |
 | `AI_LINK_ALLOWLIST` | none | domains ZARU may link to without having opened the page, and staff may link to in a DM that ZARU sends for them |
@@ -242,6 +254,9 @@ To go back, put `AI_AGENT=off` in `.env` and restart. Cards and Undo buttons tha
 | which messages are ZARU's answers | 7 days |
 | approval cards | 30 days |
 | changes made for staff, with what is needed to undo them | 90 days |
+| backups of a server: roles, channels, permissions, emojis, stickers, AutoMod rules, and which member ids have which role; no messages and no names of members | daily ones 14 days (at most 7), ones somebody asked for 90 days (at most 10), the copy before a restore 7 days (at most 5). The last good one is kept for 30 days after many things were gone at once |
+| pictures of emojis and stickers, for bringing them back | 90 days after they were last saved, or as long as a backup needs them |
+| which new channel or role stands for a deleted one | 400 days |
 | counters for the hourly limits | 2 days |
 | pauses after too many heavy changes, once they are lifted | 90 days |
 | the language and length a member chose for their answers, and their two switches in `/privacy` | until they go back to automatic |

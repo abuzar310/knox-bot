@@ -11,7 +11,7 @@ ZARU went from a bot with a basic AI to a Claude-powered bot with about 170 bug 
 - **Commits:** about 160 on the branch, changing about 700 files.
 - **Tests:** the bot's suite grew from 331 to more than 3,500.
 - **Commands:** 83 slash commands. New are `/ask`, `/ai`, `/kb` and `/privacy`.
-- **AI tools:** 90 things ZARU's AI can look up or do. The first version had 79.
+- **AI tools:** 94 things ZARU's AI can look up or do. The first version had 79.
 - **Practice with the real Claude:** 168 single questions and 40 long talks. The results are in [`ai-brain/README.md`](./ai-brain/README.md).
 - **Research:** about 140 other Discord bots, 29 open-source AI Discord projects, 18 YouTube video transcripts and 33 Reddit threads plus posts on X.
 - **Design:** the new brain was reviewed by 2 critics (53 fixes applied) and updated with 27 more improvements from the extra research.
@@ -72,13 +72,12 @@ ZARU went from a bot with a basic AI to a Claude-powered bot with about 170 bug 
 | Help channels | ZARU watches a channel first, and answers there once an admin says so | `/kb channel channel:#help` |
 | Talk to staff | a button that turns a member's words into a ticket or modmail | press **[Talk to staff]** |
 | More hands for staff | many people on one card, DMs from the staff, voice, cases, threads, forum posts, events | `zaru, ban everyone who joined in the last 10 minutes` |
+| Recovery | deleted channels, roles and emojis come back, a channel can be archived in place of deleting it, and a backup is made every day | `zaru, bring back #memes` |
 | Control | who may use the AI, where, and what it costs | `/ai mode set:staff`, `/ai usage` |
 | Privacy | every member sees and deletes what ZARU keeps about them | `/privacy` |
 | Dashboard | the page **AI** shows what ZARU did, for whom and why. It only shows | open a server, then **AI** |
 
 Everything about these is in [`ai-agent.md`](./ai-agent.md): how to use them, the settings, the limits and the privacy note.
-
-Planned next: recovery.
 
 ## What is running on the owner's PC now
 
@@ -133,8 +132,7 @@ Then restart the bot. It adds the new database tables and the new slash commands
    - Make a new Claude API key in the Anthropic Console and delete the old one, because the old one was pasted in chats.
    - Set a monthly spend limit there.
    - Decide when to merge this branch into `main`.
-4. **Recovery** is planned as the next part of the AI.
-5. **Wave 3** (design §5):
+4. **Wave 3** (design §5):
    - first: right-click menus, `/catchup` to read what you missed, reports by members, and a second person who agrees to very big steps;
    - then: smarter moderation, an incident commander, jobs on a schedule, and the remaining modules in plain words.
 
@@ -147,7 +145,7 @@ To practise with the real Claude again: `pnpm --filter @knox/bot exec tsx script
 - **Anti-trick rule:** in a staff turn where ZARU read other people's messages, a web page or an image, changes wait for one tap.
 - **Other servers:** they get member answers only, capped at $0.25/day.
 - **Local search:** web search uses India and Kolkata time.
-- **Deletions:** a card that deletes a channel, role or emoji says first that it can't be undone.
+- **Deletions:** a card that deletes a channel, role or emoji says first what can't come back. Undo makes the thing again with a new id; the messages stay gone.
 - **Design questions:** the full list of questions and answers is in §7 of `docs/ai-brain/design.md`, and for the second wave in §13 of `docs/ai-brain/wave2/design-wave2.md`.
 
 **Set like this in the second wave, until the owner wants it different:**
@@ -158,6 +156,7 @@ To practise with the real Claude again: `pnpm --filter @knox/bot exec tsx script
 - **Costs:** admins see them with `/ai usage`, never in a channel.
 - **Co-owners:** nobody, until the owner adds them with `/ai trust`.
 - **Saved answers:** only admins add or change them.
+- **Backups:** one a day, for servers where the AI does staff work. They hold the server's setup and which member ids have which role, no messages. `AI_BACKUPS=off` stops them.
 
 ## Private notes (encrypted)
 

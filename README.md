@@ -153,13 +153,14 @@ Anyone can ask ZARU anything with `/ask`, `zaru, …` or an @mention, and go on 
 | Saved answers | `/kb add`, or `zaru, remember for the members: movie night is on Friday` |
 | Help channels | `/kb channel channel:#help`: ZARU only watches at first. It answers there once an admin presses **[Start answering]** |
 | What people asked | `/kb report` lists the questions of the last week, also those without an answer |
+| Bring something back | `zaru, bring back #memes`, or **[Undo]** after a delete. Messages stay gone |
+| Hide in place of deleting | `zaru, archive #old-event`, or **[Archive instead]** on the card of a delete |
+| Backups | ZARU saves the server's setup once a day. `zaru, what changed since yesterday?` compares, `zaru, put everything back` shows a card first |
 | The AI's switch | `/ai mode set:staff` keeps it to staff, `/ai mode set:off` turns it off. `/ai status` says what is on |
 | Channels without AI | `/ai channels` |
 | People you trust (owner) | `/ai trust` names co-owners for the AI |
 | What it costs | `/ai usage` shows today, 7 days and 30 days |
 | On the dashboard | the page **AI** shows what ZARU did, for whom and why |
-
-Planned next: recovery.
 
 **To update a running ZARU:** the bot first, then the website. The steps are in [`docs/HANDOVER.md`](./docs/HANDOVER.md#how-to-update).
 
