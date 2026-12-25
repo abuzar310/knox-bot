@@ -146,6 +146,11 @@ export const modmailCommand: KnoxCommand = {
       await interaction.editReply("I couldn't open a thread (check the modmail channel and my permissions).");
       return;
     }
+    // they DMed in the meantime, and that conversation is the one to use
+    if (opened.reused) {
+      await interaction.editReply(`There's already an open conversation with ${user.username}: <#${opened.thread.id}>.`);
+      return;
+    }
     const first = interaction.options.getString("message")?.trim();
     const delivered = await user
       .send({

@@ -1,0 +1,561 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root {
+  --knox-bg: #0b0f0c;
+  --knox-bg-elevated: #121816;
+  --knox-accent: #e8ff47;
+  --knox-text: #f3f6ef;
+  --knox-muted: #9aa396;
+  --knox-border: #243028;
+  --knox-danger: #ff6b6b;
+  --font-display: "Segoe UI", "Helvetica Neue", sans-serif;
+  --font-body: "Segoe UI", "Helvetica Neue", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background:
+    radial-gradient(1200px 600px at 10% -10%, #1a2a18 0%, transparent 55%),
+    radial-gradient(900px 500px at 90% 0%, #243018 0%, transparent 50%),
+    var(--knox-bg);
+  color: var(--knox-text);
+  font-family: var(--font-body);
+}
+
+a {
+  color: var(--knox-accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+main {
+  width: min(1040px, calc(100% - 2rem));
+  margin: 0 auto;
+  padding: 2.5rem 0 4rem;
+}
+
+.brand {
+  font-family: var(--font-display);
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--knox-accent);
+  font-size: 1rem;
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.brand-mark img {
+  display: block;
+  border-radius: 7px;
+  background: #0b0f0c;
+}
+
+h1 {
+  font-size: clamp(2rem, 4vw, 3rem);
+  line-height: 1.1;
+  margin: 0.4rem 0 0.75rem;
+}
+
+.muted {
+  color: var(--knox-muted);
+}
+
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.92em;
+  color: var(--knox-accent);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border: 1px solid var(--knox-accent);
+  background: var(--knox-accent);
+  color: #10140f;
+  font-weight: 700;
+  padding: 0.75rem 1.15rem;
+  cursor: pointer;
+  border-radius: 999px;
+  text-decoration: none;
+}
+
+.btn.secondary {
+  background: transparent;
+  color: var(--knox-accent);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.panel {
+  background: color-mix(in srgb, var(--knox-bg-elevated) 92%, black);
+  border: 1px solid var(--knox-border);
+  padding: 1.25rem;
+  margin-top: 1.25rem;
+}
+
+.grid {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.guild-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--knox-border);
+  background: #0e1411;
+  color: var(--knox-text);
+}
+
+.guild-link:hover {
+  border-color: var(--knox-accent);
+  text-decoration: none;
+}
+
+label {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.9rem;
+  color: var(--knox-muted);
+}
+
+input[type="text"],
+input[type="search"],
+input[type="number"],
+input[type="color"],
+select {
+  background: #0a0f0c;
+  border: 1px solid var(--knox-border);
+  color: var(--knox-text);
+  padding: 0.65rem 0.75rem;
+  border-radius: 2px;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: flex-end;
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 0;
+  border-bottom: 1px solid var(--knox-border);
+}
+
+/* what a save said: shown under the form that sent it */
+.form-error {
+  margin: 0.5rem 0 0;
+  color: var(--knox-danger);
+}
+
+.form-saved {
+  margin: 0.5rem 0 0;
+  color: var(--knox-muted);
+}
+
+.nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  margin-bottom: 1.5rem;
+}
+
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  border-bottom: 1px solid var(--knox-border);
+  background: color-mix(in srgb, var(--knox-bg) 88%, transparent);
+  backdrop-filter: blur(12px);
+}
+
+.site-header-inner,
+.site-footer-inner,
+.marketing {
+  width: min(1120px, calc(100% - 2rem));
+  margin: 0 auto;
+}
+
+.site-header-inner {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  min-height: 4.25rem;
+}
+
+.site-logo {
+  color: inherit;
+  text-decoration: none;
+}
+
+.site-logo:hover {
+  text-decoration: none;
+}
+
+.site-nav {
+  display: flex;
+  gap: 1.1rem;
+  margin-right: auto;
+}
+
+.site-nav a {
+  color: var(--knox-text);
+  font-weight: 600;
+}
+
+.site-actions {
+  display: flex;
+  gap: 0.6rem;
+}
+
+.marketing {
+  padding: 2.5rem 0 4rem;
+}
+
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(260px, 0.8fr);
+  gap: 2rem;
+  align-items: center;
+  padding: 1.5rem 0 3rem;
+}
+
+.eyebrow {
+  margin: 0 0 0.6rem;
+  color: var(--knox-accent);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-size: 0.78rem;
+}
+
+.lede {
+  color: var(--knox-muted);
+  font-size: 1.08rem;
+  max-width: 38rem;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+  margin-top: 1.4rem;
+}
+
+.hero-card {
+  background: #101612;
+  border: 1px solid var(--knox-border);
+  border-radius: 16px;
+  padding: 1.1rem 1.15rem;
+}
+
+.hero-card-title {
+  margin: 0 0 0.6rem;
+  font-weight: 700;
+}
+
+.hero-card ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.hero-card li {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.7rem 0;
+  border-top: 1px solid var(--knox-border);
+}
+
+.hero-card li span {
+  color: var(--knox-muted);
+}
+
+.marketing h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1.7rem;
+}
+
+.feature-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.85rem;
+  margin-top: 1.25rem;
+}
+
+.feature-card {
+  background: var(--knox-bg-elevated);
+  border: 1px solid var(--knox-border);
+  border-radius: 14px;
+  padding: 1.1rem 1.15rem 1.2rem;
+}
+
+.feature-card h3,
+.steps h3 {
+  margin: 0 0 0.4rem;
+  font-size: 1.05rem;
+}
+
+.feature-card p,
+.steps p {
+  margin: 0;
+  color: var(--knox-muted);
+  line-height: 1.45;
+}
+
+.steps {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.85rem;
+  margin: 1.25rem 0 0;
+  padding: 0;
+}
+
+.steps li {
+  border: 1px solid var(--knox-border);
+  border-radius: 14px;
+  padding: 1.1rem 1.15rem;
+  background: #101612;
+}
+
+.steps span {
+  display: block;
+  margin-bottom: 0.55rem;
+  color: var(--knox-accent);
+  font-weight: 800;
+}
+
+.marketing section + section {
+  margin-top: 3rem;
+}
+
+.cta-band {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 1.4rem 1.5rem;
+  border-radius: 16px;
+  border: 1px solid var(--knox-border);
+  background: linear-gradient(120deg, #172016, #101612);
+}
+
+.cta-band h2 {
+  margin-bottom: 0.25rem;
+}
+
+.site-footer {
+  border-top: 1px solid var(--knox-border);
+  padding: 1.4rem 0 2rem;
+}
+
+.site-footer-inner {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: center;
+}
+
+.site-footer p {
+  margin: 0;
+  color: var(--knox-muted);
+}
+
+.site-footer nav {
+  display: flex;
+  gap: 1rem;
+}
+
+@media (max-width: 900px) {
+  .hero,
+  .feature-grid,
+  .steps,
+  .cta-band,
+  .site-header-inner,
+  .site-footer-inner {
+    grid-template-columns: 1fr;
+    display: grid;
+  }
+
+  .site-nav {
+    display: none;
+  }
+
+  .site-header-inner,
+  .site-footer-inner,
+  .cta-band {
+    display: flex;
+    flex-wrap: wrap;
+  }
+}
+/* AI pages. Appended to apps/web/src/app/globals.css; no existing rule changes. */
+textarea {
+  background: #0a0f0c;
+  border: 1px solid var(--knox-border);
+  color: var(--knox-text);
+  padding: 0.65rem 0.75rem;
+  border-radius: 2px;
+  font: inherit;
+  min-height: 7rem;
+  resize: vertical;
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  margin: 1.25rem 0 0;
+  border-bottom: 1px solid var(--knox-border);
+}
+
+.tabs a {
+  padding: 0.6rem 0;
+  color: var(--knox-muted);
+  border-bottom: 2px solid transparent;
+}
+
+.tabs a[aria-current="page"] {
+  color: var(--knox-text);
+  border-bottom-color: var(--knox-accent);
+}
+
+.ai-item {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.ai-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+}
+
+.ai-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ai-steps > li {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr) auto;
+  gap: 0.25rem 1rem;
+  align-items: center;
+  padding: 0.55rem 0;
+  border-top: 1px solid var(--knox-border);
+  overflow-wrap: anywhere;
+}
+
+.ai-state {
+  color: var(--knox-muted);
+}
+
+.ai-state.bad {
+  color: var(--knox-danger);
+}
+
+.btn.small {
+  padding: 0.35rem 0.85rem;
+  font-size: 0.85rem;
+}
+
+.ai-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.75rem;
+  margin-top: 1.25rem;
+}
+
+.ai-stats .panel {
+  margin: 0;
+}
+
+.ai-stats strong {
+  display: block;
+  font-size: 1.6rem;
+}
+
+.ai-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.ai-table th,
+.ai-table td {
+  text-align: left;
+  padding: 0.5rem 0.75rem 0.5rem 0;
+  border-top: 1px solid var(--knox-border);
+}
+
+.ai-table thead th {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.ai-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-bar {
+  display: inline-block;
+  height: 8px;
+  max-width: 100%;
+  border-radius: 0 4px 4px 0;
+  background: var(--knox-muted);
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--knox-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .ai-steps > li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .ai-steps > li > .ai-text {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+</style><main><div class="nav"><a href="#">← Servers</a><a href="#">Overview</a><a href="#">AI</a><a href="#">Tickets</a><a href="#">Economy</a><a href="#">Moderation</a><a href="#">Logs</a><a href="#">Welcome</a><a href="#">Setup</a><a href="#">Automod</a><a href="#">Activity</a><a href="#">Music</a><a href="#">Alerts</a><a href="#">Permissions</a><a href="#">All commands</a></div><p class="brand">ZARU Bot</p><h1>AI</h1><p class="muted">What ZARU's AI did in this server. ZARU is online.</p><nav class="tabs" aria-label="AI pages"><a href="#" aria-current=page>Timeline</a><a href="#">Knowledge</a><a href="#">Usage</a><a href="#">Rules</a></nav>
+<section class="panel grid"><strong>Waiting for a tap in Discord</strong><div class="ai-head"><span>@mina · 3 steps in #staff · ends in 6 minutes</span><a href="#">Open the card in Discord</a></div></section>
+<section class="panel grid"><strong>Paused by ZARU's safety limits</strong><div class="ai-head"><span>@leo · since 13:52 · 11 bans in a minute</span><button class="btn secondary small">Lift the pause</button></div></section>
+<form class="row" style="margin-top:1.25rem"><label>Who<select><option>Everyone</option></select></label><label>What<select><option>Everything</option></select></label><label>Since<select><option>7 days</option></select></label><button class="btn secondary">Show</button></form>
+<article class="panel ai-item"><div class="ai-head"><span><strong>@mina</strong> in #staff</span><span class="muted">today 14:05 · <a href="#">Open in Discord</a></span></div><ol class="ai-steps"><li><span class="ai-state">✓ Done</span><span class="ai-text">created the channel #event-hosts</span><span><button class="btn secondary small">Undo</button></span></li><li><span class="ai-state">✓ Done</span><span class="ai-text">gave Send Messages in #event-hosts to @Event Host</span><span><button class="btn secondary small">Undo</button></span></li><li><span class="ai-state bad">✗ Failed</span><span class="ai-text">give @Event Host to @riya: ZARU's role is below it</span><span></span></li></ol><div><button class="btn secondary small">Undo all 2</button></div></article>
+<article class="panel ai-item"><div class="ai-head"><span><strong>@leo</strong> in #mod-chat</span><span class="muted">today 13:51 · <a href="#">Open in Discord</a></span></div><ol class="ai-steps"><li><span class="ai-state">↩ Undone</span><span class="ai-text">timed out @spammer for 1 hour<br><span class="muted">undone by @mina at 13:58</span></span><span></span></li><li><span class="ai-state">Kept</span><span class="ai-text">deleted 40 messages in #general<br><span class="muted">Discord can’t bring these back</span></span><span></span></li></ol></article>
+<p class="muted"><a href="#">Older</a></p></main></html>

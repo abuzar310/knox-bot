@@ -320,7 +320,7 @@ export const reactionRoleCommand: KnoxCommand = {
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
     .addSubcommand((s) =>
       s.setName("panel").setDescription("Post a new panel").addStringOption((o) =>
-        o.setName("title").setRequired(true).setDescription("Panel title"),
+        o.setName("title").setRequired(true).setDescription("Panel title").setMaxLength(256),
       ),
     )
     .addSubcommand((s) =>
@@ -328,7 +328,7 @@ export const reactionRoleCommand: KnoxCommand = {
         .setName("add")
         .setDescription("Add a role button to the latest panel")
         .addRoleOption((o) => o.setName("role").setRequired(true).setDescription("Role"))
-        .addStringOption((o) => o.setName("label").setRequired(true).setDescription("Button label")),
+        .addStringOption((o) => o.setName("label").setRequired(true).setDescription("Button label").setMaxLength(80)),
     )
     .addSubcommand((s) =>
       s
@@ -385,30 +385,38 @@ export const reactionRoleCommand: KnoxCommand = {
       await interaction.reply({ content: "A panel holds at most 25 buttons. Post a new panel with `/reactionrole panel`.", ephemeral: true });
       return;
     }
+    // find the panel's message before saving: when it (or its channel) is gone, nothing is changed
+    const channel = await interaction.guild.channels.fetch(latest.channelId).catch(() => null);
+    const msg = channel?.isTextBased() && !channel.isDMBased() ? await channel.messages.fetch(latest.messageId).catch(() => null) : null;
+    if (!msg) {
+      await interaction.reply({ content: "The latest panel's message is gone (deleted, or its channel was). Post a new one with `/reactionrole panel`.", ephemeral: true });
+      return;
+    }
     const mapping = removing
       ? latest.mapping.filter((m) => m.roleId !== role.id)
       : [...latest.mapping.filter((m) => m.roleId !== role.id), { roleId: role.id, label }];
     await ctx.client.db.update(reactionPanels).set({ mapping }).where(eq(reactionPanels.id, latest.id));
-    const channel = await interaction.guild.channels.fetch(latest.channelId);
-    if (channel?.isTextBased() && !channel.isDMBased()) {
-      const msg = await channel.messages.fetch(latest.messageId).catch(() => null);
-      if (msg) {
-        const rows: ActionRowBuilder<ButtonBuilder>[] = [];
-        for (let i = 0; i < mapping.length; i += 5) {
-          const row = new ActionRowBuilder<ButtonBuilder>();
-          for (const item of mapping.slice(i, i + 5)) {
-            row.addComponents(
-              new ButtonBuilder()
-                .setCustomId(`knox:rr:${latest.id}:${item.roleId}`)
-                .setLabel(item.label)
-                .setStyle(ButtonStyle.Secondary),
-            );
-          }
-          rows.push(row);
-        }
-        await msg.edit({ components: rows.slice(0, 5) });
+    const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+    for (let i = 0; i < mapping.length; i += 5) {
+      const row = new ActionRowBuilder<ButtonBuilder>();
+      for (const item of mapping.slice(i, i + 5)) {
+        row.addComponents(
+          new ButtonBuilder()
+            .setCustomId(`knox:rr:${latest.id}:${item.roleId}`)
+            .setLabel(item.label)
+            .setStyle(ButtonStyle.Secondary),
+        );
       }
+      rows.push(row);
     }
-    await interaction.reply({ content: removing ? `Removed ${role} from the panel.` : `Added ${role} to the panel.`, ephemeral: true });
+    const edited = await msg.edit({ components: rows.slice(0, 5) }).then(
+      () => true,
+      () => false,
+    );
+    const done = removing ? `Removed ${role} from the panel.` : `Added ${role} to the panel.`;
+    await interaction.reply({
+      content: edited ? done : `${done} I couldn't update the panel's buttons, though; check that I can still see and edit it.`,
+      ephemeral: true,
+    });
   },
 };

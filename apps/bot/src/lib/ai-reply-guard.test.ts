@@ -112,6 +112,17 @@ describe("makeAiBudget", () => {
   });
 });
 
+describe("makeAiBudget on a clock that was set back", () => {
+  it("counts the hour from there", () => {
+    let at = now;
+    const budget = makeAiBudget({ perMemberPerHour: 1, perServerPerDay: 9 }, () => at);
+    expect(budget.take("g", "a")).toEqual({ ok: true });
+    expect(budget.take("g", "a")).toMatchObject({ ok: false, why: "member" });
+    at -= 2 * 3_600_000;
+    expect(budget.take("g", "a")).toEqual({ ok: true });
+  });
+});
+
 describe("budgetNotice", () => {
   it("says it once, with the time, and is quiet afterwards", () => {
     const retryAt = now + 600_000;
@@ -120,5 +131,21 @@ describe("budgetNotice", () => {
     expect(budgetNotice({ ok: false, why: "member", retryAt, firstRefusal: false })).toBeNull();
     expect(budgetNotice({ ok: false, why: "member", retryAt, firstRefusal: false }, true)).toContain("Ask me again");
     expect(budgetNotice({ ok: true })).toBeNull();
+  });
+});
+
+describe("a look at the budget", () => {
+  it("counts nothing, and says until when it is full", () => {
+    let at = now;
+    const budget = makeAiBudget({ perMemberPerHour: 2, perServerPerDay: 3 }, () => at);
+    for (let i = 0; i < 9; i++) expect(budget.look("g", "a")).toBeNull();
+    budget.take("g", "a");
+    budget.take("g", "a");
+    expect(budget.look("g", "a")).toEqual({ why: "member", retryAt: now + HOUR });
+    expect(budget.look("g", "b")).toBeNull();
+    budget.take("g", "b");
+    expect(budget.look("g", "c")).toMatchObject({ why: "server" });
+    at += 25 * HOUR;
+    expect(budget.look("g", "a")).toBeNull();
   });
 });

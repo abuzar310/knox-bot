@@ -1,0 +1,137 @@
+/* AI pages. Appended to apps/web/src/app/globals.css; no existing rule changes. */
+textarea {
+  background: #0a0f0c;
+  border: 1px solid var(--knox-border);
+  color: var(--knox-text);
+  padding: 0.65rem 0.75rem;
+  border-radius: 2px;
+  font: inherit;
+  min-height: 7rem;
+  resize: vertical;
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  margin: 1.25rem 0 0;
+  border-bottom: 1px solid var(--knox-border);
+}
+
+.tabs a {
+  padding: 0.6rem 0;
+  color: var(--knox-muted);
+  border-bottom: 2px solid transparent;
+}
+
+.tabs a[aria-current="page"] {
+  color: var(--knox-text);
+  border-bottom-color: var(--knox-accent);
+}
+
+.ai-item {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.ai-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+}
+
+.ai-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ai-steps > li {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr) auto;
+  gap: 0.25rem 1rem;
+  align-items: center;
+  padding: 0.55rem 0;
+  border-top: 1px solid var(--knox-border);
+  overflow-wrap: anywhere;
+}
+
+.ai-state {
+  color: var(--knox-muted);
+}
+
+.ai-state.bad {
+  color: var(--knox-danger);
+}
+
+.btn.small {
+  padding: 0.35rem 0.85rem;
+  font-size: 0.85rem;
+}
+
+.ai-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.75rem;
+  margin-top: 1.25rem;
+}
+
+.ai-stats .panel {
+  margin: 0;
+}
+
+.ai-stats strong {
+  display: block;
+  font-size: 1.6rem;
+}
+
+.ai-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.ai-table th,
+.ai-table td {
+  text-align: left;
+  padding: 0.5rem 0.75rem 0.5rem 0;
+  border-top: 1px solid var(--knox-border);
+}
+
+.ai-table thead th {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.ai-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-bar {
+  display: inline-block;
+  height: 8px;
+  max-width: 100%;
+  border-radius: 0 4px 4px 0;
+  background: var(--knox-muted);
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--knox-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .ai-steps > li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .ai-steps > li > .ai-text {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}

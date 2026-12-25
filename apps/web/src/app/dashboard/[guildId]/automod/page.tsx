@@ -2,9 +2,11 @@ import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds, getGuildSettings } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { removeAutomodRuleAction, saveAutomodRuleAction } from "../actions";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
+import { SaveAccessNote } from "@/components/save-access-note";
 
 const KINDS = ["spam", "invites", "links", "caps", "emoji", "mentions", "words", "duplicates", "attachments"] as const;
 const ACTIONS = ["delete", "warn", "timeout", "kick", "ban"] as const;
@@ -13,11 +15,13 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   const rules = (await getGuildSettings(guildId)).moderation.automodRules;
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -27,10 +31,11 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
       </p>
       <h1>Automod rules</h1>
       <p className="muted">Each rule is one detector and one punishment. Staff with Manage Messages are skipped. Caps uses the threshold as a percent.</p>
+      <SaveAccessNote access={access} />
       <ul>
         {rules.map((rule) => (
           <li key={rule.id}>
-            <form action={removeAutomodRuleAction}>
+            <ActionForm action="removeAutomodRuleAction" locked={locked}>
               <input type="hidden" name="guildId" value={guildId} />
               <input type="hidden" name="id" value={rule.id} />
               <span>
@@ -38,11 +43,11 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
                 {rule.kind === "words" && rule.words.length ? ` (${rule.words.join(", ")})` : ` at ${rule.threshold}`}
               </span>
               <button type="submit">Remove</button>
-            </form>
+            </ActionForm>
           </li>
         ))}
       </ul>
-      <form action={saveAutomodRuleAction} className="panel grid">
+      <ActionForm action="saveAutomodRuleAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Detector
@@ -73,7 +78,7 @@ export default async function AutomodRulesPage({ params }: { params: Promise<{ g
           <input type="text" name="ignoredChannelIds" defaultValue="" />
         </label>
         <button type="submit">Add rule</button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

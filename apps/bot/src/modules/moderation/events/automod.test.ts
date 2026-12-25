@@ -3,25 +3,36 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { guildSettingsSchema } from "@knox/config";
 
 vi.mock("../lib/cases.js", () => ({ createCase: vi.fn(async () => ({ caseNumber: 1 })) }));
-vi.mock("../lib/modlog.js", () => ({ sendModLog: vi.fn(async () => undefined), logLine: vi.fn(async () => undefined), protectedBlock: () => false }));
+vi.mock("../lib/modlog.js", () => ({ sendModLog: vi.fn(async () => undefined), logLine: vi.fn(async () => undefined), protectedBlock: vi.fn(() => null) }));
 vi.mock("../../../lib/ai-moderation.js", () => ({ classifyMessage: vi.fn(async () => null) }));
 vi.mock("../../../lib/safety/phish-list.js", () => ({ findPhishingHost: () => null, refreshPhishList: async () => undefined }));
+vi.mock("../../community/lib/ticket-open.js", () => ({ mayQuote: vi.fn(async () => true) }));
 vi.mock("../../../logger.js", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
 
-import { logLine } from "../lib/modlog.js";
-import { automodEditEvent, automodEvent } from "./automod.js";
+import { classifyMessage } from "../../../lib/ai-moderation.js";
+import { mayQuote } from "../../community/lib/ticket-open.js";
+import { createCase } from "../lib/cases.js";
+import { logLine, protectedBlock } from "../lib/modlog.js";
+import { automodEditEvent, automodEvent, sweepAutomodState } from "./automod.js";
 
 const HOUR = 3_600_000;
 const base = guildSettingsSchema.parse({});
 let userNo = 0;
 
-type Over = { content?: string; ageHours?: number; staff?: boolean; days?: number; editedAgoMs?: number | null; deleteError?: { code: number }; mentions?: number; rules?: unknown[] };
+type Over = { content?: string; ageHours?: number; staff?: boolean; days?: number; editedAgoMs?: number | null; deleteError?: { code: number }; mentions?: number; rules?: unknown[]; kickFails?: boolean };
 
 /** a message as the filter reads it; every test gets a member of its own, so one test's notice does not quiet the next */
 function fake(over: Over = {}) {
   const userId = `user-${++userNo}`;
   const settings = { ...base, moderation: { ...base.moderation, antiPhishing: false, newAccountLinkDays: over.days ?? 3, automodRules: over.rules ?? [] } };
-  const member = { permissions: { has: () => over.staff ?? false }, roles: { cache: new Map() }, timeout: vi.fn(async () => undefined) };
+  const member = {
+    permissions: { has: () => over.staff ?? false },
+    roles: { cache: new Map() },
+    timeout: vi.fn(async () => undefined),
+    kick: vi.fn(async () => {
+      if (over.kickFails) throw new Error("Missing Permissions");
+    }),
+  };
   const send = vi.fn(async (_payload: unknown) => ({ delete: vi.fn(async () => undefined) }));
   const message = {
     id: `message-${userNo}`,
@@ -48,7 +59,10 @@ function fake(over: Over = {}) {
 const post = (made: ReturnType<typeof fake>) => automodEvent.execute(made.message as never);
 const edit = (before: { content: string | null; partial: boolean }, after: unknown) => automodEditEvent.execute(before, after);
 
-beforeEach(() => vi.mocked(logLine).mockClear());
+beforeEach(() => {
+  vi.mocked(logLine).mockClear();
+  vi.mocked(createCase).mockClear();
+});
 
 describe("a link from a new account", () => {
   it("is deleted with one word to the member and one line in the log, and no timeout", async () => {
@@ -190,5 +204,72 @@ describe("an edited message", () => {
     await edit({ content: "hi", partial: false }, memberless);
     expect(made.message.guild.members.fetch).toHaveBeenCalledTimes(1);
     expect(made.message.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe("a server's own rule", () => {
+  const kickRule = { id: "k", enabled: true, kind: "words", action: "kick", timeoutMinutes: 10, threshold: 1, windowSec: 7, words: ["forbidden"], ignoredChannelIds: [], ignoredRoleIds: [] };
+
+  it("deletes the message and writes a case when the kick happens", async () => {
+    const made = fake({ content: "this is forbidden", ageHours: 9000, rules: [kickRule] });
+    await post(made);
+    expect(made.message.delete).toHaveBeenCalledTimes(1);
+    expect(made.member.kick).toHaveBeenCalledTimes(1);
+    expect(createCase).toHaveBeenCalledTimes(1);
+  });
+
+  it("still deletes the message when the kick fails, and writes no case for it", async () => {
+    const made = fake({ content: "this is forbidden", ageHours: 9000, rules: [kickRule], kickFails: true });
+    await post(made);
+    expect(made.message.delete).toHaveBeenCalledTimes(1);
+    expect(createCase).not.toHaveBeenCalled();
+    expect(vi.mocked(logLine).mock.calls[0]![2]).toBe("Automod could not act");
+  });
+});
+
+describe("a member with a protected role", () => {
+  it("loses the invite but is not timed out, and no case is written", async () => {
+    vi.mocked(protectedBlock).mockReturnValueOnce("They have a protected role.");
+    const made = fake({ content: "join discord.gg/abc123", ageHours: 9000 });
+    await post(made);
+    expect(made.message.delete).toHaveBeenCalledTimes(1);
+    expect(made.member.timeout).not.toHaveBeenCalled();
+    expect(createCase).not.toHaveBeenCalled();
+  });
+});
+
+describe("the counters", () => {
+  it("are dropped by the sweep once their window has passed", async () => {
+    const made = fake({ content: "hello", ageHours: 9000 });
+    for (let i = 0; i < 5; i++) await post(made);
+    // without the sweep the sixth message would be the flood; with the old count gone it starts again at one
+    sweepAutomodState(Date.now() + 60_000);
+    await post(made);
+    expect(made.member.timeout).not.toHaveBeenCalled();
+  });
+});
+
+describe("the words of a message", () => {
+  const settingsOf = async (made: ReturnType<typeof fake>) => (await made.message.client.guildConfig.get()).settings;
+
+  it("stand in the mod log where they may be copied to it", async () => {
+    const made = fake();
+    await post(made);
+    expect(mayQuote).toHaveBeenCalledWith(made.message, await settingsOf(made));
+    expect(logLine).toHaveBeenCalledTimes(1);
+  });
+
+  it("stay out of it otherwise, and the link is removed all the same", async () => {
+    vi.mocked(mayQuote).mockResolvedValue(false);
+    const link = fake();
+    await post(link);
+    expect(link.message.delete).toHaveBeenCalledTimes(1);
+    const flagged = fake({ content: "a sentence to look at", days: 0 });
+    (await settingsOf(flagged)).moderation.aiModeration = true;
+    vi.mocked(classifyMessage).mockResolvedValueOnce({ action: "flag", category: "harassment", score: 0.6 } as never);
+    await post(flagged);
+    expect(classifyMessage).toHaveBeenCalledTimes(1);
+    expect(logLine).not.toHaveBeenCalled();
+    vi.mocked(mayQuote).mockResolvedValue(true);
   });
 });

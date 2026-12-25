@@ -1,4 +1,4 @@
-import { count, desc, eq, and, sql } from "drizzle-orm";
+import { count, desc, eq, and, isNotNull, ne, sql } from "drizzle-orm";
 import { inviteJoins, type KnoxDb } from "@knox/db";
 
 export async function recordJoin(
@@ -44,7 +44,8 @@ export async function topInviters(db: KnoxDb, guildId: string, limit = 10) {
       n: sql<number>`count(*)::int`,
     })
     .from(inviteJoins)
-    .where(eq(inviteJoins.guildId, guildId))
+    // unknown inviters and the vanity URL aren't people, so they mustn't take leaderboard places
+    .where(and(eq(inviteJoins.guildId, guildId), isNotNull(inviteJoins.inviterId), ne(inviteJoins.inviterId, "vanity")))
     .groupBy(inviteJoins.inviterId)
     .orderBy(desc(sql`count(*)`))
     .limit(limit);

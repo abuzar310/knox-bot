@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { PermissionFlagsBits } from "discord.js";
 import { hasMinRank } from "@knox/shared";
-import { canRunCommand, describeAsker, guessRankFromRoleName, resolveKnoxRank } from "./resolve.js";
+import {
+  SETTINGS_LOADING_REASON,
+  canRunCommand,
+  describeAsker,
+  guessRankFromRoleName,
+  markConfigUnknown,
+  overrideDecision,
+  resolveKnoxRank,
+} from "./resolve.js";
+import type { CommandOverrideRow } from "../types.js";
 import type { KnoxCommand } from "../types.js";
 import { DEFAULT_MODULE_FLAGS } from "@knox/shared";
 
@@ -200,5 +209,77 @@ describe("canRunCommand", () => {
 
   it("uses rank ladder", () => {
     expect(hasMinRank("admin", "mod")).toBe(true);
+  });
+});
+
+describe("overrideDecision", () => {
+  const rule = (allowType: "user" | "role", allowId: string, effect: "allow" | "deny"): CommandOverrideRow => ({
+    commandName: "ping",
+    allowType,
+    allowId,
+    effect,
+  });
+  const member = fakeMember({ id: "2", ownerId: "1", roleIds: ["r1", "r2"] });
+
+  it("lets a rule for the person beat a rule for their role, whatever the row order", () => {
+    const userDeny = rule("user", "2", "deny");
+    const roleAllow = rule("role", "r1", "allow");
+    expect(overrideDecision(member, "ping", [userDeny, roleAllow])).toBe("deny");
+    expect(overrideDecision(member, "ping", [roleAllow, userDeny])).toBe("deny");
+    const userAllow = rule("user", "2", "allow");
+    const roleDeny = rule("role", "r1", "deny");
+    expect(overrideDecision(member, "ping", [roleDeny, userAllow])).toBe("allow");
+    expect(overrideDecision(member, "ping", [userAllow, roleDeny])).toBe("allow");
+  });
+
+  it("lets deny beat allow at the same level", () => {
+    expect(overrideDecision(member, "ping", [rule("role", "r1", "deny"), rule("role", "r2", "allow")])).toBe("deny");
+    expect(overrideDecision(member, "ping", [rule("role", "r2", "allow"), rule("role", "r1", "deny")])).toBe("deny");
+    expect(overrideDecision(member, "ping", [rule("user", "2", "allow"), rule("user", "2", "deny")])).toBe("deny");
+  });
+
+  it("ignores other commands and other people", () => {
+    expect(overrideDecision(member, "ping", [{ ...rule("user", "2", "deny"), commandName: "ban" }, rule("role", "r9", "deny")])).toBeNull();
+  });
+});
+
+describe("while settings are still loading", () => {
+  const settings = { locale: "en", embedColor: "#E8FF47", logChannelId: null, moduleFlags: { ...DEFAULT_MODULE_FLAGS } };
+
+  it("guesses no rank from role names or Discord powers", () => {
+    const member = fakeMember({
+      id: "9",
+      ownerId: "1",
+      roleIds: ["r-mod"],
+      roles: [{ id: "r-mod", name: "Moderator" }],
+      kick: true,
+    });
+    expect(resolveKnoxRank(member, markConfigUnknown([]))).toBe("member");
+    expect(resolveKnoxRank(fakeMember({ id: "3", ownerId: "1", roleIds: [], administrator: true }), markConfigUnknown([]))).toBe("admin");
+    expect(resolveKnoxRank(fakeMember({ id: "1", ownerId: "1", roleIds: [] }), markConfigUnknown([]))).toBe("owner");
+  });
+
+  it("asks everyone to try again instead of running on guesses", () => {
+    for (const id of ["1", "2"]) {
+      const result = canRunCommand({
+        member: fakeMember({ id, ownerId: "1", roleIds: [] }),
+        command: { ...baseCommand, requiredRank: "member" },
+        settings,
+        permissionRows: markConfigUnknown([]),
+        overrides: markConfigUnknown([]),
+      });
+      expect(result).toEqual({ ok: false, reason: SETTINGS_LOADING_REASON });
+    }
+  });
+
+  it("still answers in DMs, where there are no server settings", () => {
+    const result = canRunCommand({
+      member: null,
+      command: { ...baseCommand, guildOnly: false, requiredRank: "member" },
+      settings: null,
+      permissionRows: [],
+      overrides: [],
+    });
+    expect(result.ok).toBe(true);
   });
 });

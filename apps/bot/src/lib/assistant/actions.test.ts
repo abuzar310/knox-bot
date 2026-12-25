@@ -1,3 +1,4 @@
+import { PermissionFlagsBits } from "discord.js";
 import { describe, expect, it } from "vitest";
 import { MODULE_IDS } from "@knox/shared";
 import { guildSettingsSchema } from "@knox/config";
@@ -5,6 +6,12 @@ import { ACTION_TYPES, PERMISSION_FOR, RANK_FOR, actionAllowedForRank, describeA
 import { applySetting, applyText, applyToggle, toggleState, zaruSummary } from "./settings-map.js";
 import { isoWithOffset, plannerInput } from "./run.js";
 import { extractInstruction } from "../../modules/admin/events/assistant.js";
+
+describe("the permissions Discord split off", () => {
+  it("are the ones asked for", () => {
+    expect([PERMISSION_FOR.pin_last, PERMISSION_FOR.create_event, PERMISSION_FOR.create_emoji]).toEqual([PermissionFlagsBits.PinMessages, PermissionFlagsBits.CreateEvents, PermissionFlagsBits.CreateGuildExpressions]);
+  });
+});
 
 describe("assistant plans", () => {
   it("has a permission and a description for every action", () => {

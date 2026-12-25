@@ -5,6 +5,7 @@ import { knoxEmbed } from "../../../interactions/embed.js";
 import { persistGuildSettings } from "../../../config/save-settings.js";
 import { phishListSize } from "../../../lib/safety/phish-list.js";
 import { aiProvider } from "../../../lib/ai-moderation.js";
+import { antiNukeChangeRefusal } from "../lib/antinuke-kit.js";
 
 export const antiraidCommand: KnoxCommand = {
   moduleId: "moderation",
@@ -116,9 +117,15 @@ export const antiraidCommand: KnoxCommand = {
       const untrust = interaction.options.getUser("untrust");
       if (trust && !next.antiNukeWhitelist.includes(trust.id)) next.antiNukeWhitelist = [...next.antiNukeWhitelist, trust.id].slice(0, 50);
       if (untrust) next.antiNukeWhitelist = next.antiNukeWhitelist.filter((id) => id !== untrust.id);
+      // anti-nuke guards against a rogue admin, so an admin can make it stricter but only the owner can weaken it
+      const refusal = antiNukeChangeRefusal(mod, next, { isOwner: interaction.user.id === guild.ownerId });
+      if (refusal) {
+        await interaction.reply({ content: refusal, ephemeral: true });
+        return;
+      }
       const verb = next.antiNukeAction === "ban" ? "ban them" : next.antiNukeAction === "kick" ? "kick them" : "strip all their roles";
       said = next.antiNuke
-        ? `Anti-nuke is on. If anyone other than you${next.antiNukeWhitelist.length ? ` and ${next.antiNukeWhitelist.length} trusted account(s)` : ""} deletes ~4 channels or roles, bans ~5 people, or makes ~3 webhooks within a minute, ZARU will ${verb} and ping you. Note: ZARU can only stop people whose top role is below its own, so keep its role near the top.`
+        ? `Anti-nuke is on. If anyone other than the server owner${next.antiNukeWhitelist.length ? ` and ${next.antiNukeWhitelist.length} trusted account(s)` : ""} deletes ~4 channels or roles, bans ~5 people, or makes ~3 webhooks within a minute, ZARU will ${verb} and tell the owner. Note: ZARU can only stop people whose top role is below its own, so keep its role near the top.`
         : "Anti-nuke is off.";
     } else {
       next.antiPhishing = interaction.options.getBoolean("enabled", true);
@@ -128,5 +135,12 @@ export const antiraidCommand: KnoxCommand = {
     }
     await persistGuildSettings(ctx.client, guild.id, { ...cached.settings, moderation: next });
     await interaction.reply({ content: said, ephemeral: true });
+    // the owner hears of every anti-nuke change someone else makes
+    if (sub === "antinuke" && interaction.user.id !== guild.ownerId) {
+      const owner = await guild.fetchOwner().catch(() => null);
+      await owner
+        ?.send({ content: `**${guild.name}**: ${interaction.user.tag} (<@${interaction.user.id}>) changed anti-nuke. ${said}`.slice(0, 2000), allowedMentions: { parse: [] } })
+        .catch(() => undefined);
+    }
   },
 };

@@ -40,10 +40,27 @@ export function isFillerTrack(track?: { requestedBy?: string } | null) {
   return track?.requestedBy === "24/7" || track?.requestedBy === "autoplay";
 }
 
+/**
+ * Round-robin by requester: a new request goes into the next "round" for that person (their 1st song in round 0,
+ * their 2nd in round 1, …), before the first song of a later round, and never ahead of their own earlier songs.
+ * One request of several songs (a playlist) stays together.
+ */
 export function fairInsert<T extends { requestedBy?: string }>(queue: T[], tracks: T[]) {
   if (!tracks.length) return;
   const who = tracks[0]?.requestedBy || "";
-  const firstOther = queue.findIndex((item) => (item.requestedBy || "") !== who);
-  const index = firstOther === -1 ? queue.length : firstOther + 1;
+  const seen = new Map<string, number>();
+  const rounds = queue.map((item) => {
+    const key = item.requestedBy || "";
+    const round = seen.get(key) ?? 0;
+    seen.set(key, round + 1);
+    return round;
+  });
+  const mine = seen.get(who) ?? 0;
+  let lastOwn = -1;
+  queue.forEach((item, i) => {
+    if ((item.requestedBy || "") === who) lastOwn = i;
+  });
+  const later = rounds.findIndex((round) => round > mine);
+  const index = Math.max(later === -1 ? queue.length : later, lastOwn + 1);
   queue.splice(index, 0, ...tracks);
 }

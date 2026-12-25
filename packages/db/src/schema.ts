@@ -8,11 +8,17 @@ import {
   boolean,
   integer,
   bigint,
+  doublePrecision,
   uniqueIndex,
   index,
   primaryKey,
+  customType,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
+
+/** drizzle has neither type; postgres.js sends and reads bytea as a Buffer and tsvector as text */
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => "bytea" });
+const tsvector = customType<{ data: string }>({ dataType: () => "tsvector" });
 
 export const knoxRankEnum = pgEnum("knox_rank", [
   "owner",
@@ -491,6 +497,8 @@ export const tickets = pgTable("tickets", {
   reason: text("reason"),
   open: boolean("open").default(true).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  /** staff | admins: who sees it from opening to the log */
+  audience: text("audience").default("staff").notNull(),
 });
 
 export const giveaways = pgTable("giveaways", {
@@ -1010,4 +1018,492 @@ export const animals = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index("animals_owner").on(table.guildId, table.userId)],
+);
+
+// ───────────────────────────────────────────────────────────── ZARU's AI brain (docs/ai-brain/design.md §1.10)
+// Only the bot's agent store reads and writes these seven tables. Every row belongs to one server and goes with it.
+// JSON columns are loosely typed here; the store casts them to the bot's own types.
+
+/** one AI turn: who asked what where, how it ended and what it cost; kept 30 days */
+export const aiTurns = pgTable(
+  "ai_turns",
+  {
+    id: text("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    channelId: text("channel_id").notNull(),
+    userId: text("user_id").notNull(),
+    /** agent (staff) | answer (everyone else) */
+    mode: text("mode").notNull(),
+    entry: text("entry").notNull(),
+    parentTurnId: text("parent_turn_id"),
+    /** first 300 characters of the asker's words */
+    question: text("question").notNull(),
+    /** null while the turn runs, like every column down to ms */
+    status: text("status"),
+    /** first 500 characters of the posted answer */
+    answer: text("answer"),
+    model: text("model"),
+    requests: integer("requests"),
+    /** names of the tools it used */
+    tools: jsonb("tools").$type<string[]>(),
+    webSearches: integer("web_searches"),
+    costUsd: doublePrecision("cost_usd"),
+    /** it read text written by someone other than the asker */
+    tainted: boolean("tainted"),
+    sensitive: boolean("sensitive"),
+    planId: text("plan_id"),
+    ms: integer("ms"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("ai_turns_user").on(table.guildId, table.userId, table.createdAt),
+    index("ai_turns_guild").on(table.guildId, table.createdAt),
+  ],
+);
+
+/** the messages that carry a turn's answer, so a reply to one continues the conversation; kept 7 days */
+export const aiTurnMessages = pgTable(
+  "ai_turn_messages",
+  {
+    messageId: text("message_id").primaryKey(),
+    turnId: text("turn_id")
+      .notNull()
+      .references(() => aiTurns.id, { onDelete: "cascade" }),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    channelId: text("channel_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("ai_turn_messages_turn").on(table.turnId)],
+);
+
+/** steps waiting for the asker's tap on a confirm card; kept 30 days */
+export const aiPlans = pgTable(
+  "ai_plans",
+  {
+    id: text("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    channelId: text("channel_id").notNull(),
+    requesterId: text("requester_id").notNull(),
+    turnId: text("turn_id").notNull(),
+    /** the asker's words, at most 500 characters */
+    instruction: text("instruction").notNull(),
+    steps: jsonb("steps").$type<unknown[]>().notNull(),
+    tainted: boolean("tainted").notNull(),
+    taintSources: jsonb("taint_sources").$type<string[]>().default([]).notNull(),
+    /** pending | running | done | failed | cancelled | expired */
+    status: text("status").default("pending").notNull(),
+    cardChannelId: text("card_channel_id"),
+    /** only a tap on this message can approve the plan */
+    cardMessageId: text("card_message_id"),
+    /** when the asker wrote, in Unix milliseconds */
+    askedAt: bigint("asked_at", { mode: "number" }).notNull(),
+    attachments: jsonb("attachments").$type<unknown[]>().default([]).notNull(),
+    /** public | private */
+    replyVisibility: text("reply_visibility").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    decidedBy: text("decided_by"),
+    decidedAt: timestamp("decided_at", { withTimezone: true }),
+    results: jsonb("results").$type<unknown[]>().default([]).notNull(),
+  },
+  (table) => [index("ai_plans_due").on(table.status, table.expiresAt), index("ai_plans_guild").on(table.guildId, table.createdAt)],
+);
+
+/** the ledger: every step ZARU ran, refused or undid for someone, with what its Undo needs; kept 90 days */
+export const aiActions = pgTable(
+  "ai_actions",
+  {
+    id: serial("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    channelId: text("channel_id").notNull(),
+    turnId: text("turn_id"),
+    planId: text("plan_id"),
+    step: integer("step").notNull(),
+    tool: text("tool").notNull(),
+    requesterId: text("requester_id").notNull(),
+    approverId: text("approver_id"),
+    /** redacted: ids and short snippets only */
+    input: jsonb("input").$type<unknown>(),
+    summary: text("summary").notNull(),
+    /** read | low | confirm */
+    risk: text("risk").notNull(),
+    /** running | done | failed | refused | undo */
+    status: text("status").notNull(),
+    error: text("error"),
+    resultSummary: text("result_summary"),
+    undo: jsonb("undo").$type<unknown>(),
+    /** none | available | running | done | failed | expired */
+    undoState: text("undo_state").default("none").notNull(),
+    undoExpiresAt: timestamp("undo_expires_at", { withTimezone: true }),
+    undoneBy: text("undone_by"),
+    undoneAt: timestamp("undone_at", { withTimezone: true }),
+    undoNote: text("undo_note"),
+    /** the row this one reversed */
+    undoesActionId: integer("undoes_action_id"),
+    targetIds: text("target_ids").array().default([]).notNull(),
+    createdIds: text("created_ids").array().default([]).notNull(),
+    /** mass steps: the ids done so far */
+    progressIds: jsonb("progress_ids").$type<string[]>().default([]).notNull(),
+    /** what a delete removed, captured just before it (at most 256 KB); null for every other step */
+    snapshot: jsonb("snapshot").$type<unknown>(),
+    auditReason: text("audit_reason").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("ai_actions_guild").on(table.guildId, table.createdAt),
+    index("ai_actions_requester").on(table.guildId, table.requesterId, table.createdAt),
+    index("ai_actions_plan").on(table.planId),
+    index("ai_actions_turn").on(table.turnId),
+    index("ai_actions_target_ids").using("gin", table.targetIds),
+    index("ai_actions_created_ids").using("gin", table.createdIds),
+  ],
+);
+
+/** facts ZARU was asked to remember, about one member or the server; kept until forgotten */
+export const aiMemories = pgTable(
+  "ai_memories",
+  {
+    id: serial("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    /** self | server */
+    scope: text("scope").notNull(),
+    /** the member a "self" fact is about; null for server facts */
+    subjectId: text("subject_id"),
+    /** at most 300 characters */
+    text: text("text").notNull(),
+    authorId: text("author_id").notNull(),
+    /** public | staff: who may be told a server fact */
+    audience: text("audience").default("staff").notNull(),
+    originTainted: boolean("origin_tainted").default(false).notNull(),
+    sourceMessageId: text("source_message_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+  },
+  (table) => [index("ai_memories_subject").on(table.guildId, table.scope, table.subjectId)],
+);
+
+/** how many members, messages, channels and so on each person's AI steps touched, for the speed limits; kept 2 days */
+export const aiVelocity = pgTable(
+  "ai_velocity",
+  {
+    id: serial("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    requesterId: text("requester_id").notNull(),
+    kind: text("kind").notNull(),
+    established: integer("established").notNull(),
+    fresh: integer("fresh").notNull(),
+    actionId: integer("action_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("ai_velocity_requester").on(table.guildId, table.requesterId, table.createdAt)],
+);
+
+/** people whose AI steps are stopped after a burst until the server owner lifts it; lifted ones are kept 90 days */
+export const aiHolds = pgTable(
+  "ai_holds",
+  {
+    id: serial("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull(),
+    reason: text("reason").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    liftedBy: text("lifted_by"),
+    liftedAt: timestamp("lifted_at", { withTimezone: true }),
+  },
+  (table) => [index("ai_holds_user").on(table.guildId, table.userId)],
+);
+
+// ───────────────────────────────────────────────────────────── the second wave of ZARU's AI (docs/ai-brain/wave2/design-wave2.md §4)
+// How long each row stays is in the bot's lib/agent/retention.ts. JSON columns are loosely typed here as above.
+
+/** one member's own AI switches and answer style in one server; no row = the defaults. Kept until they delete it */
+export const aiMemberPrefs = pgTable(
+  "ai_member_prefs",
+  {
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull(),
+    /** false: ZARU keeps no notes about them */
+    memory: boolean("memory").default(true).notNull(),
+    /** false: their messages are left out of what the AI reads for other people's answers */
+    readable: boolean("readable").default(true).notNull(),
+    /** a language code; null = the language of each message */
+    language: text("language"),
+    /** short | detailed; null = normal */
+    answerLength: text("answer_length"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.guildId, table.userId] })],
+);
+
+/** something opened or pressed on the dashboard's AI pages; the bot checks the person live and answers. Kept 1 day */
+export const aiWebRequests = pgTable(
+  "ai_web_requests",
+  {
+    /** "web" + 12 base36 characters; also the turn id of what it runs */
+    id: text("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    /** from the Discord login, never from the page's own input */
+    userId: text("user_id").notNull(),
+    /** look | undo | lift | knowledge */
+    kind: text("kind").notNull(),
+    /** at most 8 KB */
+    payload: jsonb("payload").$type<unknown>().notNull(),
+    /** pending | running | done | refused | failed; pending past expires_at = nobody took it */
+    status: text("status").default("pending").notNull(),
+    /** at most 200 KB */
+    result: jsonb("result").$type<unknown>(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("ai_web_requests_due").on(table.status, table.expiresAt),
+    index("ai_web_requests_person").on(table.guildId, table.userId, table.createdAt),
+  ],
+);
+
+/** the knowledge base: answers and facts admins saved, and indexed messages; kept until removed */
+export const kbEntries = pgTable(
+  "kb_entries",
+  {
+    id: serial("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    /** saved | page (an indexed message) */
+    kind: text("kind").notNull(),
+    /** at most 200 characters; empty for a fact. A page: its first line, at most 100 */
+    question: text("question").default("").notNull(),
+    /** saved: at most 1,800 characters; page: at most 4,000 */
+    body: text("body").notNull(),
+    /** "also asked as": at most 12 of 100 characters, for the search only, never shown to members */
+    phrasings: text("phrasings").array().default([]).notNull(),
+    /** null: the phrasings are still to be written */
+    phrasedAt: timestamp("phrased_at", { withTimezone: true }),
+    /** written by the bot, which folds the words itself */
+    search: tsvector("search").default(sql`''::tsvector`).notNull(),
+    /** lower than the bot's own number: index it again */
+    foldVersion: integer("fold_version").default(0).notNull(),
+    /** public | staff. For a page the readers of its channel count instead */
+    audience: text("audience").notNull(),
+    /** who wrote the text, and who saved it */
+    authorId: text("author_id").notNull(),
+    savedBy: text("saved_by").notNull(),
+    /** saved in a turn that had read other people's words, or through a form filled in with them */
+    originTainted: boolean("origin_tainted").default(false).notNull(),
+    sourceChannelId: text("source_channel_id"),
+    sourceMessageId: text("source_message_id"),
+    /** when the source message was edited or deleted after a copy of it was saved */
+    sourceChangedAt: timestamp("source_changed_at", { withTimezone: true }),
+    /** null = for good; no search uses the entry after this */
+    validUntil: timestamp("valid_until", { withTimezone: true }),
+    /** staff were told that it ends soon; empty again when valid_until changes */
+    remindedAt: timestamp("reminded_at", { withTimezone: true }),
+    uses: integer("uses").default(0).notNull(),
+    helped: integer("helped").default(0).notNull(),
+    notHelped: integer("not_helped").default(0).notNull(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("kb_entries_guild").on(table.guildId, table.kind, table.audience),
+    index("kb_entries_search").using("gin", table.search),
+    // a message is indexed once, but several saved entries may come from it
+    uniqueIndex("kb_entries_page").on(table.guildId, table.sourceMessageId).where(sql`kind = 'page'`),
+    index("kb_entries_source").on(table.guildId, table.sourceMessageId).where(sql`kind = 'saved' AND source_message_id IS NOT NULL`),
+    index("kb_entries_ends").on(table.validUntil).where(sql`valid_until IS NOT NULL`),
+  ],
+);
+
+/** questions about the server that members asked, for "what could nobody answer"; kept 30 days */
+export const kbQuestions = pgTable(
+  "kb_questions",
+  {
+    id: serial("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    channelId: text("channel_id").notNull(),
+    /** message, member and words stay empty after a slash command: there is no message the member could delete */
+    messageId: text("message_id"),
+    userId: text("user_id"),
+    turnId: text("turn_id"),
+    /** at most 300 characters */
+    question: text("question"),
+    /** at most 120 characters of plain English; empty when no AI looked at the question */
+    gist: text("gist").default("").notNull(),
+    /** answered | quoted | unanswered | to_staff */
+    outcome: text("outcome").notNull(),
+    /** false: ZARU only watched, and posted nothing */
+    posted: boolean("posted").notNull(),
+    /** the always-human topic it matched */
+    topic: text("topic"),
+    /** the entries the answer came from */
+    entryIds: integer("entry_ids").array().default([]).notNull(),
+    replyMessageId: text("reply_message_id"),
+    /** the first person who replied, and the staff reply that can be saved as an answer */
+    firstReplyAt: timestamp("first_reply_at", { withTimezone: true }),
+    staffReplyId: text("staff_reply_id"),
+    staffReplyBy: text("staff_reply_by"),
+    handoffAt: timestamp("handoff_at", { withTimezone: true }),
+    /** the ticket's channel or the mod mail's thread */
+    handoffRef: text("handoff_ref"),
+    helped: boolean("helped"),
+    /** the entry that was saved for it */
+    closedByEntry: integer("closed_by_entry"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("kb_questions_turn").on(table.turnId),
+    index("kb_questions_guild").on(table.guildId, table.createdAt),
+    index("kb_questions_user").on(table.guildId, table.userId, table.createdAt),
+    index("kb_questions_message").on(table.guildId, table.messageId),
+  ],
+);
+
+/** a server's help channels and what goes with them; no row = nothing is set */
+export const kbSettings = pgTable("kb_settings", {
+  guildId: text("guild_id")
+    .primaryKey()
+    .references(() => guilds.id, { onDelete: "cascade" }),
+  /** [{ id, mode, since, askedAt }]: when it was set, and when staff were asked whether ZARU should start answering */
+  helpChannels: jsonb("help_channels").$type<unknown[]>().default([]).notNull(),
+  /** the ready-made list of topics that always go to a person */
+  starterTopics: boolean("starter_topics").default(true).notNull(),
+  helperRoleId: text("helper_role_id"),
+  staffChannelId: text("staff_channel_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedBy: text("updated_by").notNull(),
+});
+
+/** a server's AI settings; no row = the defaults */
+export const aiPolicies = pgTable("ai_policies", {
+  guildId: text("guild_id")
+    .primaryKey()
+    .references(() => guilds.id, { onDelete: "cascade" }),
+  /** only what differs from the defaults */
+  policy: jsonb("policy").$type<Record<string, unknown>>().notNull(),
+  /** goes up with every save; a save names the one it read */
+  version: integer("version").default(1).notNull(),
+  /** the last version the bot wrote to the mod log */
+  loggedVersion: integer("logged_version").default(0).notNull(),
+  /** who had the crown when the co-owners and 2FA-trusted roles were last saved; null = never saved */
+  ownerId: text("owner_id"),
+  /** the new owner who already got the DM that those two are paused */
+  ownerTold: text("owner_told"),
+  updatedBy: text("updated_by").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** what the AI cost: running totals per UTC day, server, job, model and payer. Never who asked, never any text. Kept 400 days */
+export const aiUsage = pgTable(
+  "ai_usage",
+  {
+    id: serial("id").primaryKey(),
+    /** UTC, YYYY-MM-DD, by the bot's clock (like the spend file) */
+    day: text("day").notNull(),
+    /** "" = a call that belongs to no server. No foreign key: one unknown server must not make a whole save fail */
+    guildId: text("guild_id").notNull(),
+    job: text("job").notNull(),
+    model: text("model").notNull(),
+    /** always "host" for now */
+    payer: text("payer").default("host").notNull(),
+    calls: integer("calls").default(0).notNull(),
+    inputTokens: bigint("input_tokens", { mode: "number" }).default(0).notNull(),
+    cacheReadTokens: bigint("cache_read_tokens", { mode: "number" }).default(0).notNull(),
+    cacheWriteTokens: bigint("cache_write_tokens", { mode: "number" }).default(0).notNull(),
+    outputTokens: bigint("output_tokens", { mode: "number" }).default(0).notNull(),
+    webSearches: integer("web_searches").default(0).notNull(),
+    costUsd: doublePrecision("cost_usd").default(0).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("ai_usage_key").on(table.day, table.guildId, table.job, table.model, table.payer),
+    index("ai_usage_guild").on(table.guildId, table.day),
+  ],
+);
+
+/** pictures of emojis and stickers, so a deleted one can come back; kept 90 days, longer while a backup lists them */
+export const aiBlobs = pgTable(
+  "ai_blobs",
+  {
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    /** SHA-256 of the bytes */
+    id: text("id").notNull(),
+    mime: text("mime").notNull(),
+    size: integer("size").notNull(),
+    data: bytea("data").notNull(),
+    /** saving the same picture again renews it */
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.guildId, table.id] })],
+);
+
+/** what a server looked like: structure and who had which role, never messages; kept 7, 14 or 90 days by kind */
+export const aiBackups = pgTable(
+  "ai_backups",
+  {
+    id: serial("id").primaryKey(),
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    /** daily | manual | before_restore */
+    kind: text("kind").notNull(),
+    /** null for the daily one */
+    createdBy: text("created_by"),
+    note: text("note"),
+    counts: jsonb("counts").$type<Record<string, number>>().notNull(),
+    /** SHA-256 of the content without its time: an unchanged server isn't stored twice */
+    hash: text("hash").notNull(),
+    size: integer("size").notNull(),
+    /** gzipped JSON */
+    data: bytea("data").notNull(),
+    /** the ai_blobs it needs */
+    blobIds: text("blob_ids").array().default([]).notNull(),
+    /** not removed before this */
+    keepUntil: timestamp("keep_until", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("ai_backups_guild").on(table.guildId, table.createdAt)],
+);
+
+/** a thing that was rebuilt has a new id: old → new; kept 400 days */
+export const aiForwards = pgTable(
+  "ai_forwards",
+  {
+    guildId: text("guild_id")
+      .notNull()
+      .references(() => guilds.id, { onDelete: "cascade" }),
+    oldId: text("old_id").notNull(),
+    newId: text("new_id").notNull(),
+    kind: text("kind").notNull(),
+    /** the ledger row that made it */
+    actionId: integer("action_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.guildId, table.oldId] })],
 );

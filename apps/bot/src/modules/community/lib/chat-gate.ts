@@ -43,6 +43,19 @@ async function discord<T>(token: string, method: string, path: string, body?: un
   throw new Error(`${method} ${path} stayed rate limited`);
 }
 
+/** every member of the server: Discord hands them out 1,000 at a time, ordered by user id */
+async function allMembers(token: string, guildId: string): Promise<ApiMember[]> {
+  const all: ApiMember[] = [];
+  let after = "0";
+  for (;;) {
+    const page = await discord<ApiMember[]>(token, "GET", `/guilds/${guildId}/members?limit=1000&after=${after}`);
+    all.push(...page);
+    const last = page[page.length - 1]?.user?.id;
+    if (page.length < 1000 || !last) return all;
+    after = last;
+  }
+}
+
 function withOverwrite(list: Overwrite[], id: string, allow: bigint, deny: bigint): Overwrite[] {
   return [...list.filter((entry) => entry.id !== id), { id, type: 0, allow: allow.toString(), deny: deny.toString() }];
 }
@@ -70,7 +83,7 @@ export async function installChatGate(token: string, guildId: string, memberRole
     await sleep(400);
   }
 
-  const members = await discord<ApiMember[]>(token, "GET", `/guilds/${guildId}/members?limit=1000`);
+  const members = await allMembers(token, guildId);
   let granted = 0;
   for (const member of members) {
     if (!member.user || member.user.bot || member.roles.includes(pass.id)) continue;

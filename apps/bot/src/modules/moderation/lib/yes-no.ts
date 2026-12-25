@@ -11,14 +11,22 @@ import { knoxEmbed } from "../../../interactions/embed.js";
 
 export const MOD_YESNO_PREFIX = "knox:modyn:";
 
+/** the Yes/No card itself, for a job that must leave it alone (a purge in the same channel) */
+export type YesNoCard = { id: string; channelId: string };
+
 type Pending = {
   userId: string;
   expires: number;
-  run: () => Promise<Pick<InteractionReplyOptions, "content" | "embeds">>;
+  run: (card: YesNoCard) => Promise<Pick<InteractionReplyOptions, "content" | "embeds">>;
 };
 
 const pending = new Map<string, Pending>();
 const TTL_MS = 2 * 60_000;
+
+/** questions nobody answered are dropped once they expire, so the map does not grow for the life of the process */
+function dropExpired(now: number) {
+  for (const [id, job] of pending) if (job.expires < now) pending.delete(id);
+}
 
 /** show Yes / No before an irreversible kick, ban, mute, purge, etc. */
 export async function askYesNo(
@@ -28,6 +36,7 @@ export async function askYesNo(
   color?: string,
 ) {
   const id = randomUUID().slice(0, 8);
+  dropExpired(Date.now());
   pending.set(id, { userId: interaction.user.id, expires: Date.now() + TTL_MS, run });
   await interaction.reply({
     embeds: [
@@ -64,14 +73,12 @@ export async function handleModYesNo(interaction: ButtonInteraction) {
     return;
   }
   await interaction.deferUpdate();
+  let reply: Pick<InteractionReplyOptions, "content" | "embeds">;
   try {
-    const result = await job.run();
-    await interaction.editReply({ ...result, components: [] });
+    reply = await job.run({ id: interaction.message.id, channelId: interaction.message.channelId });
   } catch (err) {
-    await interaction.editReply({
-      content: err instanceof Error ? err.message : "That failed.",
-      embeds: [],
-      components: [],
-    });
+    reply = { content: err instanceof Error ? err.message : "That failed.", embeds: [] };
   }
+  // the card can be gone by now (deleted by hand, or with its channel): then the answer comes as a private message
+  await interaction.editReply({ ...reply, components: [] }).catch(() => interaction.followUp({ ...reply, ephemeral: true }).catch(() => undefined));
 }

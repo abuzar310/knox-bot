@@ -1,9 +1,72 @@
-import { ActivityType, Client, Collection, GatewayIntentBits, Partials } from "discord.js";
+import { ActivityType, Client, Collection, Events, GatewayIntentBits, Partials } from "discord.js";
 import type { KnoxDb, KnoxPool } from "@knox/db";
 import type { KnoxCommand, KnoxModule } from "./types.js";
 import { GuildConfigCache } from "./config/guild-cache.js";
 import type { MusicManager } from "./lib/music-session.js";
 import { emptyStatsBuffer } from "./lib/stats.js";
+
+const HOUR_MS = 60 * 60_000;
+/** longer than any cooldown or window these maps are read with (the longest, chat money, is at most a day) */
+const STALE_MS = 25 * HOUR_MS;
+
+type SweptMaps = Pick<
+  KnoxClient,
+  | "gambleCooldown"
+  | "chatMoneyCooldown"
+  | "highlightCooldown"
+  | "autoResponseCooldown"
+  | "confessCooldown"
+  | "assistantCooldown"
+  | "nukePunished"
+  | "modmailNudged"
+  | "lastSeen"
+  | "modmailChoice"
+  | "nukeActions"
+  | "joinTimes"
+  | "assistantPending"
+  | "assistantHistory"
+  | "serverBrain"
+>;
+
+/**
+ * drops entries nothing will read again: cooldowns long over, expired plans, old activity. Without this the maps keep
+ * one entry for every member who ever gambled, chatted or was highlighted, a slow leak on a PC that runs for weeks.
+ */
+export function sweepStaleMaps(maps: SweptMaps, now = Date.now()) {
+  const old = (at: number) => now - at > STALE_MS;
+  for (const map of [
+    maps.gambleCooldown,
+    maps.chatMoneyCooldown,
+    maps.highlightCooldown,
+    maps.autoResponseCooldown,
+    maps.confessCooldown,
+    maps.assistantCooldown,
+    maps.nukePunished,
+    maps.modmailNudged,
+  ]) {
+    for (const [key, at] of map) if (old(at)) map.delete(key);
+  }
+  for (const map of [maps.lastSeen, maps.modmailChoice]) {
+    for (const [key, entry] of map) if (old(entry.at)) map.delete(key);
+  }
+  for (const map of [maps.nukeActions, maps.joinTimes]) {
+    for (const [key, times] of map) if (times.every(old)) map.delete(key);
+  }
+  for (const [key, plan] of maps.assistantPending) if (plan.expires < now) maps.assistantPending.delete(key);
+  for (const [key, list] of maps.assistantHistory) if (list.every((h) => old(h.at))) maps.assistantHistory.delete(key);
+  // the report buttons use a scan for an hour (community/lib/server-report.ts); a whole-server snapshot is big
+  for (const [key, brain] of maps.serverBrain) if (now - brain.at > HOUR_MS) maps.serverBrain.delete(key);
+}
+
+/**
+ * Discord sends a server anew after a start, a new session or an outage of it, and what happened before that may be
+ * missing. After a mere resume it sends the missed events instead, so the time stays.
+ */
+export function trackMembersSince(client: Pick<KnoxClient, "on" | "membersSince">): void {
+  const note = (guild: { id: string }) => void client.membersSince.set(guild.id, Date.now());
+  client.on(Events.GuildAvailable, note);
+  client.on(Events.GuildCreate, note);
+}
 
 export class KnoxClient extends Client {
   commands = new Collection<string, KnoxCommand>();
@@ -20,6 +83,8 @@ export class KnoxClient extends Client {
   afk = new Map<string, Set<string>>();
   /** guild:user keys the join gate decided to turn away, so the welcome and invite credit are skipped */
   gatedJoins = new Set<string>();
+  /** since when ZARU has had this server's events without a gap: every join after it is in the member cache (see trackMembersSince) */
+  membersSince = new Map<string, number>();
   /** recent join times per guild, for raid detection */
   joinTimes = new Map<string, number[]>();
   /** sticky notes per channel (lib/engagement.ts), loaded once at start */
@@ -82,8 +147,11 @@ export class KnoxClient extends Client {
         GatewayIntentBits.GuildScheduledEvents,
         // audit-log entries (who deleted a channel, banned, made a webhook) power anti-nuke and the server log
         GatewayIntentBits.GuildModeration,
+        // without it the emoji and sticker lists stay as they were at login
+        GatewayIntentBits.GuildExpressions,
       ],
-      partials: [Partials.GuildMember, Partials.Message, Partials.Channel, Partials.Reaction],
+      // User: a reaction taken back by someone ZARU hasn't seen since it started is dropped without it
+      partials: [Partials.User, Partials.GuildMember, Partials.Message, Partials.Channel, Partials.Reaction],
       // nothing the bot repeats (tags, AFK reasons, reminders) can ping @everyone, a role or a user unless a
       // message says so explicitly with its own allowedMentions
       allowedMentions: { parse: [], repliedUser: false },
@@ -95,5 +163,10 @@ export class KnoxClient extends Client {
     });
     // message, voice, and member handlers across modules exceed the default of 10
     this.setMaxListeners(30);
+  }
+
+  /** see sweepStaleMaps; index.ts runs it every few minutes */
+  sweepStale(now = Date.now()) {
+    sweepStaleMaps(this, now);
   }
 }

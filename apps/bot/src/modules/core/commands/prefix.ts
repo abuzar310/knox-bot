@@ -57,8 +57,11 @@ export const prefixCommand: KnoxCommand = {
       icon: interaction.guild.icon,
       ownerId: interaction.guild.ownerId,
     });
-    settings.features.commandPrefix = next;
-    await persistGuildSettings(ctx.client, interaction.guild.id, settings);
+    // a copy: `settings` is the cached object other handlers are reading right now
+    await persistGuildSettings(ctx.client, interaction.guild.id, {
+      ...settings,
+      features: { ...settings.features, commandPrefix: next },
+    });
     await interaction.reply({
       content: `Prefix is now \`${next}\`. Try \`${next}help\` or \`/help\`.`,
     });

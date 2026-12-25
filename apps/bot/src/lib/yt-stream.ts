@@ -30,6 +30,24 @@ function flagsToArgs(flags: Record<string, unknown>) {
 
 let installing: Promise<void> | null = null;
 
+/** the smallest yt-dlp is about 3 MB: anything under this is a download that broke off, or a web page */
+const MIN_BYTES = 1_000_000;
+const looksWhole = (file: string) => fs.existsSync(file) && fs.statSync(file).size >= MIN_BYTES;
+
+/** a finished download takes its place in one step; where Windows refuses the rename, as a copy */
+function putInPlace(part: string, dest: string) {
+  try {
+    fs.renameSync(part, dest);
+  } catch {
+    try {
+      fs.copyFileSync(part, dest);
+    } catch (error) {
+      fs.rmSync(dest, { force: true });
+      throw error;
+    }
+  }
+}
+
 function downloadUrls() {
   if (process.platform === "win32") {
     return ["https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"];
@@ -42,7 +60,7 @@ function downloadUrls() {
 
 /**
  * yt-dlp publishes SHA2-256SUMS next to every release: a downloaded binary must match its line, or it is
- * deleted. If the sums file itself can't be fetched, the download is kept with a warning (it was over https).
+ * not used. If the sums file itself can't be fetched, the download is kept with a warning (it was over https).
  */
 async function verifyChecksum(url: string, dest: string) {
   const asset = path.basename(new URL(url).pathname);
@@ -68,10 +86,7 @@ async function verifyChecksum(url: string, dest: string) {
     return;
   }
   const actual = crypto.createHash("sha256").update(fs.readFileSync(dest)).digest("hex");
-  if (actual !== expected.toLowerCase()) {
-    fs.rmSync(dest, { force: true });
-    throw new Error(`yt-dlp checksum mismatch for ${asset}`);
-  }
+  if (actual !== expected.toLowerCase()) throw new Error(`yt-dlp checksum mismatch for ${asset}`);
   logger.info({ asset }, "yt-dlp checksum verified");
 }
 
@@ -91,26 +106,30 @@ async function fetchToFile(url: string, dest: string) {
   fs.writeFileSync(dest, buf);
 }
 
-async function installYtDlp() {
-  const dest = binaryPath;
-  if (fs.existsSync(dest) && fs.statSync(dest).size > 1000) {
+async function download(url: string, dest: string) {
+  try {
+    await curlToFile(url, dest);
+  } catch {
+    await fetchToFile(url, dest);
+  }
+}
+
+/** downloads beside `dest` and moves the file there once it is whole and checked: one that breaks off never counts as installed */
+export async function installYtDlp(dest = binaryPath, get = download, check = verifyChecksum) {
+  if (looksWhole(dest)) {
     logger.info({ bytes: fs.statSync(dest).size }, "yt-dlp binary ready");
     return;
   }
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   logger.info("downloading yt-dlp binary");
+  const part = `${dest}.part`;
   let lastError: unknown;
   for (const url of downloadUrls()) {
     try {
-      try {
-        await curlToFile(url, dest);
-      } catch {
-        await fetchToFile(url, dest);
-      }
-      if (!fs.existsSync(dest) || fs.statSync(dest).size < 1000) {
-        throw new Error("yt-dlp download was empty");
-      }
-      await verifyChecksum(url, dest);
+      await get(url, part);
+      if (!looksWhole(part)) throw new Error("yt-dlp download was cut short");
+      await check(url, part);
+      putInPlace(part, dest);
       try {
         fs.chmodSync(dest, 0o755);
       } catch {
@@ -121,6 +140,8 @@ async function installYtDlp() {
     } catch (error) {
       lastError = error;
       logger.warn({ err: error, url }, "yt-dlp download attempt failed");
+    } finally {
+      fs.rmSync(part, { force: true });
     }
   }
   throw lastError instanceof Error ? lastError : new Error("yt-dlp download failed");
@@ -169,6 +190,16 @@ export function ytDlpOptions(extra: Record<string, unknown> = {}, youtube = true
   return options;
 }
 
+/** the arguments for one yt-dlp run; "--" ends the options, so a link that starts with "-" can never be read as one */
+export function ytDlpArgs(url: string, flags: string[], youtube = true) {
+  return [...(youtube ? youtubeJsArgs() : []), ...flags, "--", url];
+}
+
+/** taskkill for one run's process tree: yt-dlp.exe is a launcher with a child, and other servers' downloads must live */
+export function windowsKillArgs(pid: number) {
+  return ["/PID", String(pid), "/T", "/F"];
+}
+
 export async function runYtDlp(
   url: string,
   extra: Record<string, unknown> = {},
@@ -178,22 +209,34 @@ export async function runYtDlp(
   await ensureYtDlp();
   // ponytail: youtube-dl-exec uses cmd.exe on Windows, so paths with spaces
   // (D:\zaru verce\...) and Hindi titles get split into extra commands.
+  const windows = process.platform === "win32";
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const flags = flagsToArgs(ytDlpOptions(extra, youtube));
-    const args = [...(youtube ? youtubeJsArgs() : []), ...flags, url];
-    const { stdout } = await execFileAsync(binaryPath, args, {
-      timeout: timeoutMs,
+    const run = execFileAsync(binaryPath, ytDlpArgs(url, flags, youtube), {
+      // on Windows Node's own timeout kills only the launcher and leaves the real download running, so the tree is
+      // killed by pid below instead
+      timeout: windows ? 0 : timeoutMs,
       windowsHide: true,
       maxBuffer: 20 * 1024 * 1024,
     });
+    const pid = run.child.pid;
+    if (windows && pid) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        execFile("taskkill", windowsKillArgs(pid), { windowsHide: true }, () => undefined);
+      }, timeoutMs);
+    }
+    const { stdout } = await run;
     const text = String(stdout ?? "").trim();
     return text.startsWith("{") ? JSON.parse(text) : stdout;
   } catch (error) {
     const err = error as { killed?: boolean; stderr?: string; stdout?: string; message?: string };
-    if (err.killed && process.platform === "win32") {
-      execFile("taskkill", ["/IM", "yt-dlp.exe", "/F"], () => undefined);
-    }
+    if (timedOut || err.killed) throw new Error(`yt-dlp timeout after ${Math.round(timeoutMs / 1000)}s`);
     throw new Error((err.stderr || err.stdout || err.message || "yt-dlp failed").toString().slice(-2000));
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

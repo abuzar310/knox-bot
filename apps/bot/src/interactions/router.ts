@@ -1,13 +1,14 @@
 import { Events, type Interaction } from "discord.js";
 import { hasMinRank } from "@knox/shared";
 import type { KnoxClient } from "../client.js";
-import { resolveKnoxRank } from "../permissions/resolve.js";
+import { moduleOffMessage, resolveKnoxRank } from "../permissions/resolve.js";
 import { logger } from "../logger.js";
 import { executeChatCommand } from "./command-dispatch.js";
 import { TEMPLATE_APPLY_ID, installBlueprint, resultEmbed } from "../modules/community/lib/server-template-ui.js";
 import { takePendingTemplate } from "../modules/community/lib/server-template-pending.js";
 import { knoxEmbed } from "./embed.js";
-import { handleKnoxButton } from "./components.js";
+import { PRIVACY_PREFIX } from "../lib/privacy/ids.js";
+import { AI_PREFIX, handleAiPress, handleKnoxButton, handlePrivacyPress } from "./components.js";
 import { handleMusicButton, MUSIC_PREFIX } from "../lib/music-panel.js";
 import { handleSearchButton, SEARCH_PREFIX } from "../modules/music/commands/search.js";
 import { ABOUT_TOPIC_ID, handleAboutSelect } from "../lib/about.js";
@@ -18,28 +19,14 @@ import { MODMAIL_PICK_ID } from "../modules/community/lib/modmail.js";
 import { handleModmailPick } from "../modules/community/events/modmail.js";
 import { TICKET_TOPIC_ID, openTicketModal } from "../modules/community/lib/ticket-open.js";
 import { ROLE_MENU_ID, applyRoleMenu } from "../modules/community/lib/role-menu.js";
+import { guardAcks } from "./ack-guard.js";
+import { forgetIntegrationPermissions } from "./command-permissions.js";
 
 export { knoxEmbed };
 
-function patchReplyAfterDefer(interaction: Interaction) {
-  if (!interaction.isRepliable()) return;
-  const original = interaction.reply.bind(interaction);
-  // ponytail: Discord needs an ack in 3s; if we defer, later reply() must become editReply
-  Object.assign(interaction, {
-    reply(options: Parameters<typeof original>[0]) {
-      if (interaction.deferred) {
-        return interaction.editReply(
-          (typeof options === "string" ? options : { ...options, ephemeral: undefined }) as Parameters<
-            typeof interaction.editReply
-          >[0],
-        );
-      }
-      return original(options);
-    },
-  });
-}
-
 export function registerInteractionRouter(client: KnoxClient) {
+  // an admin changed who may use ZARU's commands (Server Settings → Integrations): prefix commands re-read it
+  client.on(Events.ApplicationCommandPermissionsUpdate, (data) => forgetIntegrationPermissions(data.guildId));
   client.on(Events.InteractionCreate, async (interaction: Interaction) => {
     logger.info(
       {
@@ -49,15 +36,9 @@ export function registerInteractionRouter(client: KnoxClient) {
       },
       "interaction",
     );
-    patchReplyAfterDefer(interaction);
-    const watchdog = setTimeout(() => {
-      if (!interaction.isRepliable() || interaction.replied || interaction.deferred) return;
-      if (interaction.isMessageComponent()) {
-        void interaction.deferUpdate().catch(() => undefined);
-        return;
-      }
-      void interaction.deferReply().catch(() => undefined);
-    }, 2500); // Discord drops the interaction at 3 s; defer before that if the handler is slow
+    const guard = guardAcks(interaction);
+    // Discord drops the interaction at 3 s; answer for a slow handler before that (privately, see ack-guard.ts)
+    const watchdog = setTimeout(() => guard?.autoAck(), 2500);
 
     try {
     if (interaction.isButton() && interaction.customId === TEMPLATE_APPLY_ID) {
@@ -66,9 +47,9 @@ export function registerInteractionRouter(client: KnoxClient) {
     }
 
     if (interaction.isButton() && (interaction.customId.startsWith(SEARCH_PREFIX) || interaction.customId.startsWith(MUSIC_PREFIX)) && interaction.guildId) {
-      const flags = (await client.guildConfig.get(interaction.guildId)).settings.moduleFlags;
-      if (!flags.music) {
-        await interaction.reply({ content: "The music module is off in this server.", ephemeral: true }).catch(() => undefined);
+      const gateSettings = (await client.guildConfig.get(interaction.guildId)).settings;
+      if (!gateSettings.moduleFlags.music) {
+        await interaction.reply({ content: moduleOffMessage(gateSettings, "music"), ephemeral: true }).catch(() => undefined);
         return;
       }
     }
@@ -109,6 +90,18 @@ export function registerInteractionRouter(client: KnoxClient) {
       return;
     }
 
+    if (interaction.isAnySelectMenu() && (interaction.customId.startsWith(AI_PREFIX) || interaction.customId.startsWith(PRIVACY_PREFIX))) {
+      try {
+        await (interaction.customId.startsWith(AI_PREFIX) ? handleAiPress : handlePrivacyPress)(interaction, client);
+      } catch (error) {
+        logger.error({ err: error }, "AI menu failed");
+        if (!interaction.replied && !interaction.deferred) {
+          await interaction.reply({ content: "That menu failed.", ephemeral: true }).catch(() => undefined);
+        }
+      }
+      return;
+    }
+
     if (interaction.isStringSelectMenu() && interaction.customId === ABOUT_TOPIC_ID) {
       try {
         await handleAboutSelect(interaction);
@@ -134,9 +127,9 @@ export function registerInteractionRouter(client: KnoxClient) {
     }
 
     if (interaction.isStringSelectMenu() && interaction.customId === TICKET_TOPIC_ID && interaction.guildId) {
-      const flags = (await client.guildConfig.get(interaction.guildId)).settings.moduleFlags;
-      if (!flags.community) {
-        await interaction.reply({ content: "The community module is off in this server.", ephemeral: true }).catch(() => undefined);
+      const gateSettings = (await client.guildConfig.get(interaction.guildId)).settings;
+      if (!gateSettings.moduleFlags.community) {
+        await interaction.reply({ content: moduleOffMessage(gateSettings, "community"), ephemeral: true }).catch(() => undefined);
         return;
       }
       try {
@@ -151,9 +144,9 @@ export function registerInteractionRouter(client: KnoxClient) {
     }
 
     if (interaction.isStringSelectMenu() && interaction.customId === ROLE_MENU_ID && interaction.guildId) {
-      const flags = (await client.guildConfig.get(interaction.guildId)).settings.moduleFlags;
-      if (!flags.community) {
-        await interaction.reply({ content: "The community module is off in this server.", ephemeral: true }).catch(() => undefined);
+      const gateSettings = (await client.guildConfig.get(interaction.guildId)).settings;
+      if (!gateSettings.moduleFlags.community) {
+        await interaction.reply({ content: moduleOffMessage(gateSettings, "community"), ephemeral: true }).catch(() => undefined);
         return;
       }
       try {
@@ -177,9 +170,9 @@ export function registerInteractionRouter(client: KnoxClient) {
     }
 
     if (interaction.isButton() && interaction.customId.startsWith(APP_PREFIX) && interaction.guildId) {
-      const flags = (await client.guildConfig.get(interaction.guildId)).settings.moduleFlags;
-      if (!flags.community) {
-        await interaction.reply({ content: "The community module is off in this server.", ephemeral: true }).catch(() => undefined);
+      const gateSettings = (await client.guildConfig.get(interaction.guildId)).settings;
+      if (!gateSettings.moduleFlags.community) {
+        await interaction.reply({ content: moduleOffMessage(gateSettings, "community"), ephemeral: true }).catch(() => undefined);
         return;
       }
       try {

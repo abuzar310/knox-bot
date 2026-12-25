@@ -32,11 +32,17 @@ export function asksAboutVisibility(text: string): boolean {
   return VISIBILITY.test(text);
 }
 
-/** a question about what someone can see — not an order like "hide this channel" */
+/**
+ * Words that change who sees what: "make this visible only for the Mods role", "let Member see #x", "give them
+ * access", "hide it". Those go to the planner; only a real question gets the ready-made answer.
+ */
+const VISIBILITY_ORDER =
+  /\b(hide|unhide|show|lock|unlock|create|delete|restrict|sync|make|let|allow|give|grant|deny|remove|revoke|open|close|banao|hatao|hata\s+do|band\s+kar\w*|dikhao|chhupao|chupao|de\s?do|dedo|(?:dekhne|dikhne)\s+do)\b|\bonly\s+(?:for|to)\b|\bvisible\s+(?:only\s+)?(?:to|for)\b/i;
+
+/** a question about what someone can see — not an order like "hide this channel" or "make it visible only for Mods" */
 export function isVisibilityQuestion(text: string): boolean {
   if (!asksAboutVisibility(text)) return false;
-  const order = /\b(hide|unhide|lock|unlock|create|delete|restrict|sync|banao|hatao|hata do|band kar)\b/i.test(text);
-  if (order && /\b(hide|unhide|lock|unlock|create|delete|restrict|banao|hatao)\b/i.test(text)) return false;
+  if (VISIBILITY_ORDER.test(text)) return false;
   return /\?/.test(text) || /\b(can|could|does|do|did|kya|kaun|check|dekh\w*|see|sees|seen|visible|visibility|view|access)\b/i.test(text);
 }
 
@@ -219,8 +225,12 @@ function canView(channel: GuildBasedChannel, subject: GuildMember | Role): boole
 
 export type VisibilityBrief = { facts: string; spoken: string };
 
-/** facts for the model, and a spoken answer that does not go through the model */
-export async function visibilityBrief(guild: Guild, text: string, conversation?: string): Promise<VisibilityBrief> {
+/**
+ * Facts for the model, and a spoken answer that does not go through the model. With a `viewer` (a chat reply that
+ * anyone may be reading), only categories and channels that viewer can open are named, so a member can't map out
+ * hidden staff rooms by asking.
+ */
+export async function visibilityBrief(guild: Guild, text: string, conversation?: string, viewer?: GuildMember): Promise<VisibilityBrief> {
   if (!asksAboutVisibility(text)) return { facts: "", spoken: "" };
   await guild.channels.fetch().catch(() => undefined);
   if (guild.members.cache.size < Math.min(guild.memberCount, 200)) {
@@ -232,7 +242,8 @@ export async function visibilityBrief(guild: Guild, text: string, conversation?:
 
   const roles = [...guild.roles.cache.values()].filter((role) => role.id !== guild.id && !role.managed);
   const members = [...guild.members.cache.values()].filter((member) => !member.user.bot);
-  const categories = [...guild.channels.cache.values()].filter((channel) => channel.type === ChannelType.GuildCategory);
+  const opens = (channel: GuildBasedChannel) => !viewer || canView(channel, viewer) === true;
+  const categories = [...guild.channels.cache.values()].filter((channel) => channel.type === ChannelType.GuildCategory && opens(channel));
   const picked = matchSubjects({
     text,
     conversation,
@@ -261,21 +272,9 @@ export async function visibilityBrief(guild: Guild, text: string, conversation?:
     }
   }
   if (!subjects.length) {
-    const names = categories.map((category) => category.name).slice(0, 20);
-    const line = names.length
-      ? `Visibility facts: no member or role in that question matched. Categories here: ${names.join(", ")}.`
-      : "";
-    const language = replyLanguage(text);
-    const spoken = !isVisibilityQuestion(text)
-      ? ""
-      : !names.length
-        ? ""
-        : language === "hi"
-          ? `किस सदस्य या रोल की बात है, समझ नहीं आया। कैटेगरी: ${names.join(", ")}।`
-          : language === "hinglish"
-            ? `Kaun sa member ya role hai, match nahi hua. Categories: ${names.join(", ")}.`
-            : `I couldn't match a member or role in that question. Categories here: ${names.join(", ")}.`;
-    return { facts: line, spoken };
+    // no ready-made answer and no list of categories: "see you tomorrow" is not a question about channels, and the
+    // list named hidden ones too. The model has the server context and answers the rest.
+    return { facts: isVisibilityQuestion(text) ? "Visibility facts: no member or role in that question matched." : "", spoken: "" };
   }
 
   const focused = categoryIds.size ? categories.filter((category) => categoryIds.has(category.id)) : categories;
@@ -284,7 +283,7 @@ export async function visibilityBrief(guild: Guild, text: string, conversation?:
     categories: focused.slice(0, 8).map((category) => ({
       name: category.name,
       visible: canView(category, subject),
-      channels: childChannels(guild, category.id).map((channel) => ({
+      channels: childChannels(guild, category.id).filter(opens).map((channel) => ({
         name: channel.name,
         kind: kindOf(channel),
         visible: canView(channel, subject),

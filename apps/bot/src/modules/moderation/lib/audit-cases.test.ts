@@ -104,4 +104,12 @@ describe("evidenceRefusal", () => {
     expect(evidenceRefusal({ moderatorId: MOD }, { userId: "333", managesServer: false, botId: BOT })).toMatch(/Only the moderator who acted/);
     expect(evidenceRefusal({ moderatorId: BOT }, { userId: MOD, managesServer: false, botId: BOT })).toMatch(/ZARU acted/);
   });
+
+  it("guards a changed reason the same way, and says so", () => {
+    expect(evidenceRefusal({ moderatorId: MOD }, { userId: MOD, managesServer: false, botId: BOT }, "change the reason on")).toBeNull();
+    expect(evidenceRefusal({ moderatorId: MOD }, { userId: "333", managesServer: false, botId: BOT }, "change the reason on")).toBe(
+      "Only the moderator who acted, or someone who manages the server, can change the reason on this case.",
+    );
+    expect(evidenceRefusal({ moderatorId: BOT }, { userId: MOD, managesServer: false, botId: BOT }, "change the reason on")).toMatch(/can change the reason on it/);
+  });
 });

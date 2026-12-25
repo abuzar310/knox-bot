@@ -10,6 +10,7 @@ import { ecoEmbed } from "../../../lib/economy-ui.js";
 import { resolveKnoxRank } from "../../../permissions/resolve.js";
 import { canGrantRole, roleIdGrantProblem } from "../../../lib/roles.js";
 import { activateRobShield, activateXpBoost, addWallet, takeWallet } from "../../../lib/xp.js";
+import { shopListPage } from "../lib/shop-list.js";
 
 const ITEM_TYPES = [
   { name: "Role (gives a role)", value: "role" },
@@ -39,7 +40,12 @@ export const shopCommand: KnoxCommand = {
   data: new SlashCommandBuilder()
     .setName("shop")
     .setDescription("Spend coins on roles and badges")
-    .addSubcommand((s) => s.setName("list").setDescription("What's for sale"))
+    .addSubcommand((s) =>
+      s
+        .setName("list")
+        .setDescription("What's for sale")
+        .addIntegerOption((o) => o.setName("page").setDescription("Page (10 items each)").setMinValue(1).setMaxValue(10)),
+    )
     .addSubcommand((s) =>
       s
         .setName("buy")
@@ -114,11 +120,9 @@ export const shopCommand: KnoxCommand = {
         await interaction.reply({ content: "The shop is empty. Staff can stock it with /shop add.", ephemeral: true });
         return;
       }
-      const lines = items.map(
-        (i) =>
-          `**${i.name}** · ${i.price} coins${i.roleId ? ` · <@&${i.roleId}>` : " · badge"}${i.stock !== null ? ` · ${i.stock} left` : ""}${i.description ? `\n> ${i.description}` : ""}`,
-      );
-      await interaction.reply({ embeds: [knoxEmbed(color).setTitle(`${guild.name} shop`).setDescription(lines.join("\n")).setFooter({ text: "/shop buy item:<name>" })] });
+      const { text, page, pages } = shopListPage(items, interaction.options.getInteger("page") ?? 1);
+      const footer = pages > 1 ? `Page ${page}/${pages} · /shop list page:${page < pages ? page + 1 : 1} · /shop buy item:<name>` : "/shop buy item:<name>";
+      await interaction.reply({ embeds: [knoxEmbed(color).setTitle(`${guild.name} shop`.slice(0, 256)).setDescription(text).setFooter({ text: footer })] });
       return;
     }
 
@@ -255,7 +259,8 @@ export const shopCommand: KnoxCommand = {
     if (role) {
       const granted = await member.roles.add(role, `Bought "${item.name}" for ${item.price} coins`).then(() => true, () => false);
       if (!granted) {
-        await addWallet(db, guild.id, interaction.user.id, item.price);
+        // a refund of coins just paid: the price is the stake, so a cash cap can't keep any of it
+        await addWallet(db, guild.id, interaction.user.id, item.price, item.price);
         if (item.stock !== null) await db.update(shopItems).set({ stock: sql`${shopItems.stock} + 1` }).where(eq(shopItems.id, item.id));
         await interaction.reply({ content: "I couldn't give you the role, so your coins were returned. Tell the staff.", ephemeral: true });
         return;

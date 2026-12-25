@@ -2,6 +2,7 @@ import type { KnoxBoundEvent, KnoxModule } from "../../types.js";
 import { setupCommand } from "./commands/setup.js";
 import { invitesCommand } from "./commands/invites.js";
 import { ticketCommand } from "./commands/ticket.js";
+import { kbCommand } from "./commands/kb.js";
 import { giveawayCommand } from "./commands/giveaway.js";
 import { suggestionCommand } from "./commands/suggestion.js";
 import {
@@ -36,6 +37,7 @@ import { selfRoleCommand } from "./commands/selfrole.js";
 import { autoPurgeCommand, delayRoleCommand, freeGamesCommand } from "./commands/housekeeping.js";
 import {
   inviteCreateEvent,
+  guildCreateInvitesEvent,
   inviteDeleteEvent,
   readyInvitesEvent,
 } from "./events/invites-sync.js";
@@ -52,6 +54,7 @@ import { eventCreatedEvent, statsMessageEvent } from "./events/stats.js";
 import { memberUpdateLog } from "./events/member-log.js";
 import { autoResponseEvent, autoResponseSweepEvent } from "./events/auto-response.js";
 import { aiChatEvent } from "./events/ai-chat.js";
+import { helpBulkDeleteEvent, helpDeleteEvent, helpMessageEvent, helpPlaceEvents, helpUpdateEvent } from "./events/help-desk.js";
 import { guildJoinPromptEvent, introduceExistingEvent } from "./events/guild-join.js";
 import { emojiRoleEvent, emojiRoleRemoveEvent, suggestionVoteEvent, suggestionVoteRemoveEvent } from "./events/emoji-roles.js";
 
@@ -96,11 +99,18 @@ const module: KnoxModule = {
     delayRoleCommand,
     autoPurgeCommand,
     freeGamesCommand,
+    kbCommand,
   ],
   events: [
     aiChatEvent,
+    helpMessageEvent,
+    helpUpdateEvent,
+    helpDeleteEvent,
+    helpBulkDeleteEvent,
+    ...helpPlaceEvents,
     readyInvitesEvent,
     inviteCreateEvent,
+    guildCreateInvitesEvent,
     inviteDeleteEvent,
     memberAddEvent,
     memberRemoveEvent,

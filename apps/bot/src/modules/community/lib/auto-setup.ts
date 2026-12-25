@@ -8,6 +8,7 @@ import {
   type GuildBasedChannel,
   type NewsChannel,
   type OverwriteResolvable,
+  type Role,
   type TextChannel,
   type User,
 } from "discord.js";
@@ -32,6 +33,21 @@ const DEFAULT_TOPICS = [
 ];
 
 type Work = { lines: string[]; warnings: string[] };
+
+// what makes a role staff. Roles the AI scan calls staff (often just by their name) must hold one of these before
+// they are let into the staff-only log and modmail channels
+const MOD_POWERS = [
+  PermissionFlagsBits.Administrator,
+  PermissionFlagsBits.ManageGuild,
+  PermissionFlagsBits.ManageMessages,
+  PermissionFlagsBits.KickMembers,
+  PermissionFlagsBits.BanMembers,
+  PermissionFlagsBits.ModerateMembers,
+];
+
+function hasModPower(role: Role) {
+  return role.id !== role.guild.id && !role.managed && MOD_POWERS.some((p) => role.permissions.has(p));
+}
 
 function staffRoleIds(guild: Guild, settingsRows: Array<{ rank: string; roleId: string }>) {
   const fromRanks = settingsRows.filter((r) => r.rank === "admin" || r.rank === "mod").map((r) => r.roleId);
@@ -68,7 +84,11 @@ export async function autoSetup(client: KnoxClient, guild: Guild, actor: User): 
     return null;
   };
   if (brain?.analysis.summary) work.lines.push(`**What I read:** ${brain.analysis.summary}`);
-  const staff = [...new Set([...staffRoleIds(guild, cached.permissionRows), ...(brain?.analysis.staffRoleIds ?? [])])].filter((id) => guild.roles.cache.has(id));
+  const scannedStaff = (brain?.analysis.staffRoleIds ?? []).filter((id) => {
+    const role = guild.roles.cache.get(id);
+    return Boolean(role && hasModPower(role));
+  });
+  const staff = [...new Set([...staffRoleIds(guild, cached.permissionRows), ...scannedStaff])].filter((id) => guild.roles.cache.has(id));
   const staffOnly: OverwriteResolvable[] = [
     { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
     { id: me.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.CreatePublicThreads, PermissionFlagsBits.SendMessagesInThreads, PermissionFlagsBits.ManageThreads] },
@@ -230,14 +250,16 @@ export async function autoSetup(client: KnoxClient, guild: Guild, actor: User): 
   );
   if (!settings.moderation.aiModeration) work.warnings.push("AI moderation stays off until the host has OPENAI_API_KEY, GEMINI_API_KEY or ANTHROPIC_API_KEY.");
 
-  settings = await persistGuildSettings(client, guild.id, settings);
+  // the scan and the creates above take a while; saving against what this run started from writes only the keys it
+  // changed, so counting, lessons or a dashboard edit made meanwhile are kept
+  settings = await persistGuildSettings(client, guild.id, settings, cached.settings);
 
   // Discord-native AutoMod rules (need Manage Server)
   if (me.permissions.has(PermissionFlagsBits.ManageGuild)) {
     const result = await setupNativeAutomod(guild, settings, cached.permissionRows, actor.tag, { wordLists: true, mentionLimit: 5, timeoutMinutes: 10, spam: true }).catch(() => null);
     if (result) work.lines.push(`Discord AutoMod: ${result.lines.join(" · ")}`);
     const words = await syncBlockedWordsRule(guild, settings, cached.permissionRows, actor.tag).catch(() => "blocked-words rule failed");
-    work.lines.push(`Blocked words (Hindi/Hinglish abuse by default, /automod words to change): `);
+    work.lines.push(`Blocked words (Hindi/Hinglish abuse by default, /automod words to change): ${words}`);
   } else {
     work.warnings.push("I don't have **Manage Server**, so Discord's native AutoMod rules weren't created and raid mode can't pause invites.");
   }

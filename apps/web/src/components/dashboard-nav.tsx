@@ -6,6 +6,8 @@ export function DashboardNav({ guildId }: { guildId: string }) {
     <div className="nav">
       <Link href="/dashboard">← Servers</Link>
       <Link href={base}>Overview</Link>
+      {/* opening it asks the bot, so it isn't loaded ahead */}
+      <Link href={`${base}/ai`} prefetch={false}>AI</Link>
       <Link href={`${base}/tickets`}>Tickets</Link>
       <Link href={`${base}/economy`}>Economy</Link>
       <Link href={`${base}/moderation`}>Moderation</Link>

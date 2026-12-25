@@ -2,6 +2,7 @@ import { Events, PermissionFlagsBits, type Message, type PartialMessage } from "
 import type { GuildSettings } from "@knox/config";
 import type { KnoxClient } from "../../../client.js";
 import type { KnoxBoundEvent, KnoxEvent } from "../../../types.js";
+import { mayQuote } from "../../community/lib/ticket-open.js";
 import { createCase } from "../lib/cases.js";
 import { sendModLog } from "../lib/modlog.js";
 import { logger } from "../../../logger.js";
@@ -21,6 +22,21 @@ const INVITE_RE =
 type SpamBucket = { count: number; firstAt: number };
 const spamMap = new Map<string, SpamBucket>();
 const ruleBuckets = new Map<string, { count: number; firstAt: number; lastText: string }>();
+
+/** the longest window a server's own rule may count over (automod rules allow up to 120 s) */
+const RULE_WINDOW_MAX_MS = 120_000;
+const FLOOD_WINDOW_MS = 7_000;
+const AI_FLAG_GAP_MS = 10 * 60_000;
+
+/**
+ * Drops counters whose window has passed. Every member who ever wrote leaves an entry in these maps, so on a bot
+ * that runs for weeks they would only grow; the job tick calls this.
+ */
+export function sweepAutomodState(now = Date.now()) {
+  for (const [key, bucket] of spamMap) if (now - bucket.firstAt > FLOOD_WINDOW_MS) spamMap.delete(key);
+  for (const [key, bucket] of ruleBuckets) if (now - bucket.firstAt > RULE_WINDOW_MAX_MS) ruleBuckets.delete(key);
+  for (const [key, at] of aiFlagNoted) if (now - at > AI_FLAG_GAP_MS) aiFlagNoted.delete(key);
+}
 
 function factsFor(message: Message, rule: AutomodRule): MessageFacts {
   const key = `${message.guildId}:${message.author.id}:${rule.id}`;
@@ -47,19 +63,26 @@ async function applyRule(client: KnoxClient, message: Message, rule: AutomodRule
   const reason = `Automod: ${rule.kind}`;
   const blocked = protectedBlock(message.member, cached.settings.features.protectedRoleIds);
   const harsh = rule.action === "timeout" || rule.action === "kick" || rule.action === "ban";
-  if (rule.action !== "kick" && rule.action !== "ban") await message.delete().catch(() => undefined);
+  // the message goes whatever the action: a kick or a ban that fails must not leave it standing
+  await message.delete().catch(() => undefined);
   if (blocked && harsh) {
     await logLine(message.guild, cached.settings, "Automod stopped", `${message.author.tag} matched ${rule.kind}, but they have a protected role.`, 0xffb347);
     return;
   }
+  // a case is only written for an action that really happened
+  let done = true;
   if (rule.action === "timeout") {
-    await message.member.timeout(rule.timeoutMinutes * 60_000, reason).catch(() => undefined);
+    done = await message.member.timeout(rule.timeoutMinutes * 60_000, reason).then(() => true, () => false);
   } else if (rule.action === "kick") {
-    await message.member.kick(reason).catch(() => undefined);
+    done = await message.member.kick(reason).then(() => true, () => false);
   } else if (rule.action === "ban") {
-    await message.member.ban({ reason, deleteMessageSeconds: 60 * 60 }).catch(() => undefined);
+    done = await message.member.ban({ reason, deleteMessageSeconds: 60 * 60 }).then(() => true, () => false);
   }
   if (rule.action === "delete") return;
+  if (!done) {
+    await logLine(message.guild, cached.settings, "Automod could not act", `${message.author.tag} matched ${rule.kind}: the message was deleted, but I couldn't ${rule.action === "timeout" ? "time them out" : rule.action} them (permissions, or their role is above mine).`, 0xffb347);
+    return;
+  }
   const modCase = await createCase(client.db, {
     guildId: message.guild.id,
     type: rule.action === "ban" ? "ban" : rule.action === "kick" ? "kick" : rule.action === "timeout" ? "mute" : "warn",
@@ -97,9 +120,12 @@ export async function punish(
 
   await message.delete().catch(() => undefined);
 
+  // a protected role is never timed out by ZARU: the message still goes, and the log says why
+  const shielded = timeout ? protectedBlock(message.member, cached.settings.features.protectedRoleIds) : null;
+
   // a case is only written when the timeout really happened; otherwise the log just records the deletion
   let timedOut = false;
-  if (timeout) {
+  if (timeout && !shielded) {
     try {
       await message.member.timeout(10 * 60_000, reason);
       timedOut = true;
@@ -121,7 +147,13 @@ export async function punish(
     : null;
 
   await sendModLog(message.guild, cached.settings, {
-    title: timedOut ? "Automod action" : "Automod: message deleted (could not time out)",
+    title: timedOut
+      ? "Automod action"
+      : shielded
+        ? "Automod: message deleted (protected role, not timed out)"
+        : timeout
+          ? "Automod: message deleted (could not time out)"
+          : "Automod: message deleted",
     caseNumber: modCase?.caseNumber ?? 0,
     action: timedOut ? "mute" : "delete",
     target: message.author,
@@ -151,7 +183,7 @@ async function countSpam(client: KnoxClient, message: Message) {
   const key = spamKey(message.guild.id, message.author.id);
   const now = Date.now();
   const bucket = spamMap.get(key);
-  if (!bucket || now - bucket.firstAt > 7_000) {
+  if (!bucket || now - bucket.firstAt > FLOOD_WINDOW_MS) {
     spamMap.set(key, { count: 1, firstAt: now });
     return;
   }
@@ -183,6 +215,7 @@ async function removeNewAccountLink(message: Message, settings: GuildSettings, d
       .catch(() => null);
     if (note) setTimeout(() => void note.delete().catch(() => undefined), NOTICE_SHOWN_MS).unref();
   }
+  if (!(await mayQuote(message as Message<true>, settings))) return;
   const made = Math.floor(message.author.createdTimestamp / 1000);
   const said = message.content.slice(0, 300).replace(/`/g, "'");
   await logLine(
@@ -234,21 +267,6 @@ async function inspect(message: Message, edited: boolean): Promise<void> {
     }
   }
 
-  if (mod.aiModeration && message.content.trim().length >= 6) {
-    const verdict = await classifyMessage(message.guild.id, message.content);
-    if (verdict?.action === "remove") {
-      await punish(client, message, `Automod: AI flagged ${verdict.category} (${Math.round(verdict.score * 100)}%)`);
-      return;
-    }
-    if (verdict?.action === "flag") {
-      const key = `${message.guild.id}:${message.author.id}`;
-      if (Date.now() - (aiFlagNoted.get(key) ?? 0) > 10 * 60_000) {
-        aiFlagNoted.set(key, Date.now());
-        await logLine(message.guild, settings, "AI flagged, left in place", `${message.author.tag} in <#${message.channelId}> · ${verdict.category} · [jump](${message.url})\n> ${message.content.slice(0, 200)}`, 0xffb347);
-      }
-    }
-  }
-
   if (mod.antiInvite && INVITE_RE.test(message.content)) {
     await punish(client, message, "Automod: invite link");
     return;
@@ -265,6 +283,24 @@ async function inspect(message: Message, edited: boolean): Promise<void> {
       `Automod: too many mentions (>${mod.maxMentions})`,
     );
     return;
+  }
+
+  // The AI verdict waits on a model, so it comes after the instant invite and mention checks (a raid's invites and
+  // mass pings are not held up by it), and before the new-account link rule, which must stay after every rule that
+  // times out.
+  if (mod.aiModeration && message.content.trim().length >= 6) {
+    const verdict = await classifyMessage(message.guild.id, message.content);
+    if (verdict?.action === "remove") {
+      await punish(client, message, `Automod: AI flagged ${verdict.category} (${Math.round(verdict.score * 100)}%)`);
+      return;
+    }
+    if (verdict?.action === "flag" && (await mayQuote(message as Message<true>, settings))) {
+      const key = `${message.guild.id}:${message.author.id}`;
+      if (Date.now() - (aiFlagNoted.get(key) ?? 0) > AI_FLAG_GAP_MS) {
+        aiFlagNoted.set(key, Date.now());
+        await logLine(message.guild, settings, "AI flagged, left in place", `${message.author.tag} in <#${message.channelId}> · ${verdict.category} · [jump](${message.url})\n> ${message.content.slice(0, 200)}`, 0xffb347);
+      }
+    }
   }
 
   // a link from an account too young to post one: deleted with a word to the member, no timeout.

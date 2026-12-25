@@ -8,6 +8,11 @@ export const OWNER_MOD_USER_IDS = new Set(["959328052519772200", "80026579104353
 /** ₪》│Owner. A role whose whole name is "owner" counts too, if this id is ever recreated. */
 export const OWNER_ROLE_ID = "1069316960392847491";
 
+/** LUCIFER HOMETOWN, ZARU's home server: the only one that has this exact role (role ids are unique across Discord) */
+export function isHomeGuild(guild: { roles: { cache: { has(id: string): boolean } } }): boolean {
+  return guild.roles.cache.has(OWNER_ROLE_ID);
+}
+
 const PRONOUN = /\b(usko|unko|use|usey|uska|unka|isko|him|her|them)\b/i;
 
 const FILLER = new Set([
@@ -106,9 +111,8 @@ export function findOwnerRoleId(roles: Iterable<RoleLike>): string | null {
 
 export function wearsOwnerRole(target: { roles: { cache: RoleCache } }): boolean {
   if (target.roles.cache.has(OWNER_ROLE_ID)) return true;
-  const values = target.roles.cache.values;
-  if (!values) return false;
-  for (const role of values()) {
+  // called on the cache itself: a Map's values() can't be taken off it
+  for (const role of target.roles.cache.values?.() ?? []) {
     if (isOwnerRole(role)) return true;
   }
   return false;

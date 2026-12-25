@@ -13,6 +13,11 @@ coverage
 apps/bot/bin/
 audio_cache/
 apps/bot/.commands-hash
+.ai-spend.json
 
 # TypeScript incremental build info
 *.tsbuildinfo
+
+# unpacked private notes (the encrypted copy is docs/private-notes.tar.gz.enc)
+private-notes/
+private-notes.tar.gz

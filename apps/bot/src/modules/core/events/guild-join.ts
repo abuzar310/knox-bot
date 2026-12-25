@@ -11,6 +11,7 @@ import {
 import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { aboutComponents, applyGuildNickname, introEmbed } from "../../../lib/about.js";
+import { agentEnabledFor } from "../../../lib/agent/flags.js";
 import { rankSetupPayload } from "../../../lib/rank-setup.js";
 import { ensureGuildSettings } from "../../../config/save-settings.js";
 import { logger } from "../../../logger.js";
@@ -79,6 +80,7 @@ export const guildJoinEvent: KnoxBoundEvent = {
 
     const inviter = (await findInviter(guild)) ?? (await guild.fetchOwner().catch(() => null))?.user ?? null;
     const intro = introEmbed(inviter, guild.name);
+    if (agentEnabledFor("answer")) intro.addFields({ name: "AI", value: "I also answer questions with AI. Admins: `/ai mode` changes that or switches it off, `/ai channels` keeps it out of a channel." });
 
     if (inviter) {
       await inviter

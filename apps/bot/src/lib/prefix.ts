@@ -52,6 +52,11 @@ type JsonOption = {
   type: number;
   required?: boolean;
   options?: JsonOption[];
+  choices?: { name: string; value: string | number }[];
+  min_value?: number;
+  max_value?: number;
+  min_length?: number;
+  max_length?: number;
 };
 
 export type ParsedPrefixArgs = {
@@ -59,6 +64,8 @@ export type ParsedPrefixArgs = {
   group: string | null;
   values: Map<string, string>;
   missing: string | null;
+  /** a value the slash command would have refused (out of range, too long), said the way to tell the member */
+  invalid?: string | null;
 };
 
 const STRING = 3;
@@ -86,13 +93,22 @@ function mentionId(token: string): string | null {
   return m[1] ?? m[2] ?? m[3] ?? m[4] ?? null;
 }
 
+/** a typed word matched to one of the option's fixed choices (by value or label, any case); null when it is none */
+function pickChoice(opt: JsonOption, v: string): string | null {
+  const low = v.toLowerCase();
+  const hit = opt.choices!.find((c) => String(c.value).toLowerCase() === low || c.name.toLowerCase() === low);
+  return hit ? String(hit.value) : null;
+}
+
 /** turn one raw token into the stored string for an option, or null when it doesn't fit the option's type */
 function coerceOption(opt: JsonOption, rawValue: string): string | null {
   const v = stripQuotes(rawValue);
   if (opt.type === USER || opt.type === MENTIONABLE || opt.type === CHANNEL || opt.type === ROLE) {
     return mentionId(v);
   }
-  if (opt.type === INTEGER || opt.type === NUMBER) {
+  if (opt.choices?.length) return pickChoice(opt, v);
+  if (opt.type === INTEGER) return /^-?\d+$/.test(v) ? v : null;
+  if (opt.type === NUMBER) {
     return /^-?\d+(\.\d+)?$/.test(v) ? v : null;
   }
   if (opt.type === BOOLEAN) {
@@ -127,9 +143,14 @@ export function parsePrefixArgs(
       subcommand = sub.name;
       i += 1;
       list = sub.options ?? [];
-    } else if (list.every((o) => o.type === SUB)) {
-      return { subcommand: null, group: groupName, values, missing: list.map((o) => o.name).join("|") };
     }
+  }
+  // still at a level of subcommands: a word that is none of them is reported with the choices. With no word at all the
+  // command decides (bare "?mix" shows the mix); getSubcommand() on the prefix path says the usage when it needs one.
+  const choicesLeft = list.filter((o) => o.type === SUB || o.type === GROUP);
+  if (choicesLeft.length) {
+    const missing = tokens[i] ? choicesLeft.map((o) => o.name).join("|") : null;
+    return { subcommand: null, group: groupName, values, missing, invalid: null };
   }
 
   // attachments come from the message itself, never typed tokens
@@ -161,8 +182,9 @@ export function parsePrefixArgs(
     const opt = posLeaf[n]!;
     const remaining = positional.slice(p);
     if (!remaining.length) break;
-    // a trailing string option swallows the rest of the line (?zaru long sentences broke on this)
-    if (opt.type === STRING && (n === posLeaf.length - 1 || posLeaf.slice(n + 1).every((o) => !o.required && o.type === STRING))) {
+    // a trailing string option swallows the rest of the line (?zaru long sentences broke on this); a fixed-choice one
+    // is a single word
+    if (opt.type === STRING && !opt.choices?.length && (n === posLeaf.length - 1 || posLeaf.slice(n + 1).every((o) => !o.required && o.type === STRING))) {
       values.set(opt.name, remaining.map(stripQuotes).join(" "));
       p = positional.length;
       continue;
@@ -177,7 +199,49 @@ export function parsePrefixArgs(
   }
 
   const missingOpt = leaf.find((o) => o.required && !values.has(o.name));
-  return { subcommand, group: groupName, values, missing: missingOpt ? missingOpt.name : null };
+  return { subcommand, group: groupName, values, missing: missingOpt ? missingOpt.name : null, invalid: outOfBounds(leaf, values) };
+}
+
+/** Discord's largest safe integer option, used when a command sets no limit of its own */
+const INT_LIMIT = Number.MAX_SAFE_INTEGER;
+
+/** the first value the slash command's own limits (min/max value, min/max length) would have refused */
+function outOfBounds(leaf: JsonOption[], values: Map<string, string>): string | null {
+  for (const opt of leaf) {
+    const raw = values.get(opt.name);
+    if (raw === undefined) continue;
+    if (opt.type === INTEGER || opt.type === NUMBER) {
+      const n = Number(raw);
+      const min = opt.min_value ?? (opt.type === INTEGER ? -INT_LIMIT : undefined);
+      const max = opt.max_value ?? (opt.type === INTEGER ? INT_LIMIT : undefined);
+      if (!Number.isFinite(n) || (min !== undefined && n < min) || (max !== undefined && n > max)) {
+        if (opt.min_value !== undefined && opt.max_value !== undefined) return `**${opt.name}** must be from ${opt.min_value} to ${opt.max_value}.`;
+        if (opt.min_value !== undefined && n < opt.min_value) return `**${opt.name}** must be at least ${opt.min_value}.`;
+        if (opt.max_value !== undefined && n > opt.max_value) return `**${opt.name}** must be at most ${opt.max_value}.`;
+        return `**${opt.name}** is too big a number.`;
+      }
+    }
+    if (opt.type === STRING) {
+      if (opt.min_length !== undefined && raw.length < opt.min_length) return `**${opt.name}** must be at least ${opt.min_length} characters.`;
+      if (opt.max_length !== undefined && raw.length > opt.max_length) return `**${opt.name}** must be at most ${opt.max_length} characters.`;
+    }
+  }
+  return null;
+}
+
+/** the option list for the subcommand (and group) the member picked */
+export function leafOptions(options: JsonOption[] | undefined, parsed: Pick<ParsedPrefixArgs, "group" | "subcommand">): JsonOption[] {
+  let list = options ?? [];
+  if (parsed.group) list = list.find((o) => o.type === GROUP && o.name === parsed.group)?.options ?? [];
+  if (parsed.subcommand) list = list.find((o) => o.type === SUB && o.name === parsed.subcommand)?.options ?? [];
+  return list.filter((o) => o.type !== SUB && o.type !== GROUP);
+}
+
+/** ids typed for user options: a slash command gets these users resolved by Discord, a prefix command must fetch them */
+export function userOptionIds(options: JsonOption[] | undefined, parsed: ParsedPrefixArgs): { name: string; id: string; mentionable: boolean }[] {
+  return leafOptions(options, parsed)
+    .filter((o) => (o.type === USER || o.type === MENTIONABLE) && parsed.values.has(o.name))
+    .map((o) => ({ name: o.name, id: parsed.values.get(o.name)!, mentionable: o.type === MENTIONABLE }));
 }
 
 export function prefixUsage(prefix: string, name: string, options?: JsonOption[]): string {

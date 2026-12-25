@@ -1,7 +1,7 @@
 // ZARU's own settings, named the way a person would say them, so "send welcome messages in #hello" or "turn off music"
 // become a change to the right field. Every key here is a real settings field; the zod parser validates the result.
 import { MODULE_IDS, type ModuleId } from "@knox/shared";
-import type { GuildSettings } from "@knox/config";
+import { guildSettingsSchema, type GuildSettings } from "@knox/config";
 
 type Section = "moderation" | "community" | "features";
 
@@ -86,12 +86,22 @@ export const TEXT_SETTINGS: Record<string, TextSetting> = {
 
 type Bag = Record<string, unknown>;
 
+let defaults: Bag | null = null;
+
+/** the value a fresh server starts with, which is what "reset" means for a text that can't be empty */
+function defaultText(def: TextSetting): string | null {
+  defaults ??= guildSettingsSchema.parse({}) as unknown as Bag;
+  const value = def.section === "top" ? defaults[def.key] : (defaults[def.section] as Bag)[def.key];
+  return typeof value === "string" ? value : null;
+}
+
 /** a settings object with one text field changed; null for an unknown name, an Error message for a bad value */
 export function applyText(settings: GuildSettings, name: string, value: string | null): GuildSettings | null | string {
   const def = TEXT_SETTINGS[normalize(name)];
   if (!def) return null;
   let v = value?.trim() ?? null;
-  if (v === null || /^(off|none|reset|default)$/i.test(v)) v = def.nullable ? null : null;
+  if (v !== null && /^(reset|default)$/i.test(v)) v = def.nullable ? null : defaultText(def);
+  else if (v !== null && /^(off|none)$/i.test(v)) v = null;
   if (v === null && !def.nullable) return `${def.label} can't be empty`;
   if (v !== null && def.color) {
     const m = v.match(/^#?([0-9a-f]{6})$/i);

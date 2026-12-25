@@ -6,11 +6,13 @@ import { DashboardNav } from "@/components/dashboard-nav";
 import {
   canManageGuild,
   ensureGuildRow,
-  fetchUserGuilds,
   getGuildSettings,
 } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { saveModerationAction } from "../actions";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
+import { LockedValue, SaveAccessNote } from "@/components/save-access-note";
+import { SavedSelect } from "@/components/saved-select";
 
 export default async function ModerationSettingsPage({
   params,
@@ -21,7 +23,7 @@ export default async function ModerationSettingsPage({
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
 
-  const userGuilds = await fetchUserGuilds(session.accessToken);
+  const userGuilds = await getUserGuilds(session.accessToken);
   const guild = userGuilds.find((g) => g.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
 
@@ -33,6 +35,8 @@ export default async function ModerationSettingsPage({
   });
   const settings = await getGuildSettings(guildId);
   const mod = settings.moderation;
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -44,8 +48,9 @@ export default async function ModerationSettingsPage({
       <p className="muted">
         Automod + case system. Set a log channel on Overview so actions are posted.
       </p>
+      <SaveAccessNote access={access} />
 
-      <form action={saveModerationAction} className="panel grid">
+      <ActionForm action="saveModerationAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <input type="hidden" name="guildName" value={guild.name} />
 
@@ -82,6 +87,7 @@ export default async function ModerationSettingsPage({
             placeholder="123,456"
             defaultValue={mod.ignoredChannelIds.join(",")}
           />
+          <LockedValue locked={locked} value={mod.ignoredChannelIds.join(", ")} />
         </label>
 
         <label className="toggle">
@@ -107,10 +113,10 @@ export default async function ModerationSettingsPage({
 
         <label>
           Join gate action
-          <select name="joinGateAction" defaultValue={mod.joinGateAction}>
+          <SavedSelect name="joinGateAction" defaultValue={mod.joinGateAction}>
             <option value="kick">Kick</option>
             <option value="ban">Ban</option>
-          </select>
+          </SavedSelect>
         </label>
 
         <label>
@@ -127,18 +133,18 @@ export default async function ModerationSettingsPage({
         </label>
         <label>
           Anti-nuke action
-          <select name="antiNukeAction" defaultValue={mod.antiNukeAction}>
+          <SavedSelect name="antiNukeAction" defaultValue={mod.antiNukeAction}>
             <option value="strip">Take their roles</option>
             <option value="kick">Kick</option>
             <option value="ban">Ban</option>
-          </select>
+          </SavedSelect>
         </label>
         {mod.raidMode ? <p className="muted">Raid mode is ON right now (ends {mod.raidModeUntil ?? "when switched off"}). Use /raidmode off in Discord to end it.</p> : null}
 
         <button className="btn" type="submit">
           Save automod
         </button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

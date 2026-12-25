@@ -3,6 +3,15 @@ import { DEFAULT_FEATURE_CONFIG, guildSettings, type KnoxDb } from "@knox/db";
 
 export type EconomyCaps = { maxWallet: number; maxBank: number };
 
+/** wallet, bank and XP are Postgres integers, which stop here; every credit is clamped to it so a win can't overflow */
+export const MAX_COINS = 2_147_483_647;
+
+/** how many more coins a balance can take under a cap (0 = no cap) and the integer limit */
+export function roomUnderCap(balance: number, cap: number): number {
+  const ceiling = cap > 0 ? Math.min(cap, MAX_COINS) : MAX_COINS;
+  return Math.max(0, ceiling - balance);
+}
+
 const cache = new Map<string, { caps: EconomyCaps; at: number }>();
 const TTL_MS = 45_000;
 

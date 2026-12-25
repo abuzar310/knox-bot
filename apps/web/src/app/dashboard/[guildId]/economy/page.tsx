@@ -6,11 +6,12 @@ import { DashboardNav } from "@/components/dashboard-nav";
 import {
   canManageGuild,
   ensureGuildRow,
-  fetchUserGuilds,
   getGuildSettings,
 } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
-import { saveEconomyAction } from "../actions";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
+import { SaveAccessNote } from "@/components/save-access-note";
 
 export default async function EconomySettingsPage({
   params,
@@ -21,7 +22,7 @@ export default async function EconomySettingsPage({
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
 
-  const userGuilds = await fetchUserGuilds(session.accessToken);
+  const userGuilds = await getUserGuilds(session.accessToken);
   const guild = userGuilds.find((g) => g.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
 
@@ -29,6 +30,8 @@ export default async function EconomySettingsPage({
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   const settings = await getGuildSettings(guildId);
   const f = settings.features;
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -41,8 +44,9 @@ export default async function EconomySettingsPage({
         UnbelievaBoat-style tuning. Members use prefix commands like <code>?work</code> and <code>?money</code>.{" "}
         <Link href="/commands">Full command list →</Link>
       </p>
+      <SaveAccessNote access={access} />
 
-      <form action={saveEconomyAction} className="panel grid">
+      <ActionForm action="saveEconomyAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <input type="hidden" name="guildName" value={guild.name} />
 
@@ -107,7 +111,7 @@ export default async function EconomySettingsPage({
         <button type="submit" className="btn">
           Save economy settings
         </button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

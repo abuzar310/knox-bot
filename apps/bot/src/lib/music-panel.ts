@@ -13,6 +13,7 @@ import { guildQueue } from "./player-queue.js";
 import { toggleFilter, type GuildMusic, type MusicLoop } from "./music-session.js";
 import type { KnoxTrack } from "./youtube.js";
 import { fetchLyrics } from "./lyrics.js";
+import { listeners, memberMayControl, memberVoiceChannel, registerSkipVote } from "./voice-gate.js";
 
 export const MUSIC_PREFIX = "knox:music:";
 
@@ -43,11 +44,19 @@ export const MusicBtn = {
   normal: "knox:music:normal",
 } as const;
 
-function filterLabel(name: string) {
-  if (name === "bassboost") return "Bass";
-  if (name === "nightcore") return "Night";
-  if (name === "vaporwave") return "Vapor";
-  return "Off";
+const FILTER_LABELS: Record<string, string> = {
+  bassboost: "Bass",
+  nightcore: "Night",
+  slowed: "Slowed",
+  vaporwave: "Vapor",
+  daycore: "Daycore",
+  "8d": "8D",
+  karaoke: "Karaoke",
+};
+
+/** every filter /filter can set has a name here; slowed, daycore, 8D and karaoke used to show as "Off" */
+export function filterLabel(name: string) {
+  return FILTER_LABELS[name] ?? "Off";
 }
 
 function loopLabel(mode: MusicLoop) {
@@ -294,6 +303,25 @@ export async function handleMusicButton(interaction: ButtonInteraction, client: 
   const member = await interaction.guild.members.fetch(interaction.user.id);
   if (!inPlayerVoice(member, session)) {
     await interaction.reply({ content: "Join the voice channel to use the panel.", ephemeral: true });
+    return;
+  }
+
+  // the buttons follow the same rules as the commands: where the server has a DJ role, changing the music is for
+  // DJs (or whoever is alone with the bot), and everyone else's Skip is a vote
+  const readOnly = id === MusicBtn.lyrics || id === MusicBtn.grab;
+  const djRefusal = readOnly ? null : await memberMayControl(client, member, { dj: true });
+  if (djRefusal && id === MusicBtn.skip) {
+    const needed = Math.max(2, Math.ceil(listeners(memberVoiceChannel(member)) / 2));
+    const vote = registerSkipVote(interaction.guild.id, session.current.url, interaction.user.id, needed);
+    if (!vote.passed) {
+      await interaction.reply({
+        content: `Vote to skip **${session.current.title}**: **${vote.count}/${vote.needed}**. Others in the channel can press Skip to vote.`,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+  } else if (djRefusal) {
+    await interaction.reply({ content: djRefusal, ephemeral: true });
     return;
   }
 

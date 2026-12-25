@@ -20,3 +20,14 @@ describe("renderAlert", () => {
     expect(renderAlert("x".repeat(3000), "rss", vars).length).toBeLessThanOrEqual(1900);
   });
 });
+
+describe("renderAlert with a message that comes out empty", () => {
+  it("falls back to the kind's default, so Discord isn't sent an empty message", () => {
+    expect(renderAlert("{role}", "rss", vars)).toBe("**MrBeast**: **New video**\nhttps://youtu.be/x");
+    expect(renderAlert("  {role}  {game} ", "youtube", vars)).toBe("**MrBeast** uploaded **New video**\nhttps://youtu.be/x");
+  });
+
+  it("keeps a custom message that has something in it", () => {
+    expect(renderAlert("{role} new!", "rss", vars)).toBe("new!");
+  });
+});

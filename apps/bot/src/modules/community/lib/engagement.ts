@@ -30,12 +30,21 @@ export type StickyEntry = { guildId: string; content: string; lastMessageId: str
 
 /** deletes the previous copy and posts the sticky note again at the bottom of the channel */
 export async function repostSticky(client: KnoxClient, channel: GuildTextBasedChannel, entry: StickyEntry) {
+  // posting a note makes it the channel's note, whoever asked (/sticky set and the assistant pass a new entry; the
+  // event timer passes the map's own). If /sticky remove, a new /sticky set or another repost changes it while this
+  // send is on its way, this copy is stale: it is taken back down instead of bringing the old note back
+  if (client.stickies.get(channel.id) !== entry) client.stickies.set(channel.id, entry);
+  const startedFrom = entry;
   if (entry.lastMessageId) await channel.messages.delete(entry.lastMessageId).catch(() => undefined);
   const cached = await client.guildConfig.get(entry.guildId);
   const sent = await channel.send({
     embeds: [knoxEmbed(cached.settings.embedColor).setDescription(entry.content).setFooter({ text: "📌 sticky note" })],
     allowedMentions: { parse: [] },
   });
+  if (client.stickies.get(channel.id) !== startedFrom) {
+    await sent.delete().catch(() => undefined);
+    return sent;
+  }
   const next: StickyEntry = { ...entry, lastMessageId: sent.id };
   client.stickies.set(channel.id, next);
   await client.db.update(stickyMessages).set({ lastMessageId: sent.id }).where(eq(stickyMessages.channelId, channel.id));

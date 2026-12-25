@@ -3,6 +3,8 @@
 // @everyone must be refused when it is configured and skipped when it is granted.
 import { PermissionFlagsBits, type Guild, type Role } from "discord.js";
 
+// every staff-only power: changing or deleting other people's things, voice moderation, and the audit log and
+// server insights. Plain member powers (posting, reacting, creating emojis or events) are fine to hand out.
 const POWER = [
   PermissionFlagsBits.Administrator,
   PermissionFlagsBits.ManageGuild,
@@ -16,14 +18,27 @@ const POWER = [
   PermissionFlagsBits.MentionEveryone,
   PermissionFlagsBits.ManageNicknames,
   PermissionFlagsBits.ManageThreads,
+  PermissionFlagsBits.ManageGuildExpressions,
+  PermissionFlagsBits.ManageEvents,
+  PermissionFlagsBits.MoveMembers,
+  PermissionFlagsBits.MuteMembers,
+  PermissionFlagsBits.DeafenMembers,
+  PermissionFlagsBits.ViewAuditLog,
+  PermissionFlagsBits.ViewGuildInsights,
+  PermissionFlagsBits.ViewCreatorMonetizationAnalytics,
+  PermissionFlagsBits.PinMessages,
+  PermissionFlagsBits.BypassSlowmode,
 ];
+
+/** whether these permission bits hold a staff-only power; also for a role that isn't there yet */
+export const hasStaffPower = (bits: bigint): boolean => POWER.some((p) => (bits & p) === p);
 
 /** why this role must not be given out automatically, or null when it is fine */
 export function roleGrantProblem(role: Role): string | null {
   if (role.id === role.guild.id) return "that is @everyone";
   if (role.managed) return "that role belongs to an integration and can't be given out";
   if (!role.editable) return "that role is above ZARU's highest role, so ZARU can't give it";
-  if (POWER.some((p) => role.permissions.has(p))) return "that role has moderator powers, so ZARU won't hand it out automatically";
+  if (hasStaffPower(role.permissions.bitfield)) return "that role has moderator powers, so ZARU won't hand it out automatically";
   return null;
 }
 

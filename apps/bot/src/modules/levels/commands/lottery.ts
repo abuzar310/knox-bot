@@ -5,8 +5,8 @@ import { lotteries, lotteryTickets } from "@knox/db";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { ecoEmbed } from "../../../lib/economy-ui.js";
-import { takeWallet } from "../../../lib/xp.js";
-import { MAX_TICKETS, nextDraw, runLotteryDraws } from "../lib/lottery.js";
+import { addWallet, takeWallet } from "../../../lib/xp.js";
+import { MAX_TICKETS, addLotteryTickets, nextDraw, runLotteryDraws } from "../lib/lottery.js";
 
 export const lotteryCommand: KnoxCommand = {
   moduleId: "levels",
@@ -92,17 +92,23 @@ export const lotteryCommand: KnoxCommand = {
 
     // buy
     const count = interaction.options.getInteger("tickets", true);
+    // a text command skips Discord's 1–MAX_TICKETS limit
+    if (!Number.isInteger(count) || count < 1 || count > MAX_TICKETS) {
+      await interaction.reply({ content: `Buy 1 to ${MAX_TICKETS} tickets at a time.`, ephemeral: true });
+      return;
+    }
     const cost = count * lottery.ticketPrice;
     if (!(await takeWallet(db, guildId, interaction.user.id, cost))) {
       await interaction.reply({ content: `You need **${cost}** coins for ${count} ticket${count === 1 ? "" : "s"}. Check /eco balance.`, ephemeral: true });
       return;
     }
-    await db
-      .insert(lotteryTickets)
-      .values({ guildId, userId: interaction.user.id, tickets: count })
-      .onConflictDoUpdate({ target: [lotteryTickets.guildId, lotteryTickets.userId], set: { tickets: sql`${lotteryTickets.tickets} + ${count}` } });
-    const [updated] = await db.update(lotteries).set({ pot: sql`${lotteries.pot} + ${cost}` }).where(eq(lotteries.guildId, guildId)).returning({ pot: lotteries.pot });
-    const [mine] = await db.select().from(lotteryTickets).where(and(eq(lotteryTickets.guildId, guildId), eq(lotteryTickets.userId, interaction.user.id))).limit(1);
+    const added = await addLotteryTickets(db, guildId, interaction.user.id, count, cost).catch(() => null);
+    if (!added) {
+      // the coins were taken a moment ago and no ticket was written: they go straight back
+      await addWallet(db, guildId, interaction.user.id, cost, cost);
+      await interaction.reply({ content: "The lottery couldn't take more tickets right now, so your coins were returned.", ephemeral: true });
+      return;
+    }
     await interaction.reply({
       embeds: [
         ecoEmbed({
@@ -111,8 +117,8 @@ export const lotteryCommand: KnoxCommand = {
           title: "🎟️ Lottery",
           desc: `Bought **${count}** ticket${count === 1 ? "" : "s"} for **${cost}** 💵.`,
           fields: [
-            { name: "Your tickets", value: `${mine?.tickets ?? count}`, inline: true },
-            { name: "Pot", value: `${updated?.pot ?? cost} 💵`, inline: true },
+            { name: "Your tickets", value: `${added.tickets}`, inline: true },
+            { name: "Pot", value: `${added.pot} 💵`, inline: true },
             { name: "Draw", value: stamp(lottery.drawAt), inline: true },
           ],
         }),

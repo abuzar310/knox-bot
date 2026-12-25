@@ -10,14 +10,34 @@ import { canGrantRole } from "./roles.js";
 
 let freeGamesCheckedAt = 0;
 
+/**
+ * Runs one job for each server on its own. A save that fails for one server (database hiccup, settings still
+ * loading) is logged and skipped; before, it threw out of the loop and every server after it missed this tick
+ * and the rest of the job tick (jobs.ts runs these inside one try).
+ */
+export async function eachGuild<G extends { id: string }>(
+  guilds: Iterable<G>,
+  job: string,
+  work: (guild: G) => Promise<void>,
+): Promise<void> {
+  for (const guild of guilds) {
+    try {
+      await work(guild);
+    } catch (err) {
+      logger.warn({ err, guildId: guild.id, job }, "job failed for one server; the others still run");
+    }
+  }
+}
+
 export async function runDelayedRoles(client: KnoxClient) {
   const now = Date.now();
-  for (const guild of client.guilds.cache.values()) {
+  await eachGuild(client.guilds.cache.values(), "delayed roles", async (guild) => {
     const cached = await client.guildConfig.get(guild.id);
     const pending = cached.settings.features.pendingDelayedRoles;
     const due = pending.filter((row) => Date.parse(row.dueAt) <= now);
-    if (!due.length) continue;
+    if (!due.length) return;
     const keep = pending.filter((row) => Date.parse(row.dueAt) > now);
+    // saved first: if the save fails the roles wait for the next tick instead of being given on every tick
     await persistGuildSettings(client, guild.id, {
       ...cached.settings,
       features: { ...cached.settings.features, pendingDelayedRoles: keep },
@@ -28,16 +48,16 @@ export async function runDelayedRoles(client: KnoxClient) {
       if (!member || !canGrantRole(role) || member.roles.cache.has(row.roleId)) continue;
       await member.roles.add(role, "Delayed role").catch(() => undefined);
     }
-  }
+  });
 }
 
 export async function runScheduledPurges(client: KnoxClient) {
   const now = Date.now();
-  for (const guild of client.guilds.cache.values()) {
+  await eachGuild(client.guilds.cache.values(), "scheduled purges", async (guild) => {
     const cached = await client.guildConfig.get(guild.id);
     const rows = cached.settings.features.scheduledPurges;
     const due = new Set(duePurges(rows, now));
-    if (!due.size) continue;
+    if (!due.size) return;
     const stamped = new Date(now).toISOString();
     await persistGuildSettings(client, guild.id, {
       ...cached.settings,
@@ -54,21 +74,21 @@ export async function runScheduledPurges(client: KnoxClient) {
       const young = messages.filter((message) => !message.pinned && now - message.createdTimestamp < 14 * 86_400_000);
       await (channel as TextChannel).bulkDelete(young, true).catch((err) => logger.debug({ err }, "scheduled purge failed"));
     }
-  }
+  });
 }
 
 export async function postSelfRoleDrafts(client: KnoxClient) {
-  for (const guild of client.guilds.cache.values()) {
+  await eachGuild(client.guilds.cache.values(), "self-role drafts", async (guild) => {
     const cached = await client.guildConfig.get(guild.id);
     const draft = cached.settings.features.selfRoleDraft;
-    if (!draft) continue;
+    if (!draft) return;
     const channel = await guild.channels.fetch(draft.channelId).catch(() => null);
     if (!channel || !channel.isTextBased() || channel.isDMBased()) {
       await persistGuildSettings(client, guild.id, {
         ...cached.settings,
         features: { ...cached.settings.features, selfRoleDraft: null },
       }).catch(() => undefined);
-      continue;
+      return;
     }
     const lines = draft.pairs.map((pair) => `${pair.emoji} <@&${pair.roleId}>`).join("\n");
     const message = await channel
@@ -77,7 +97,7 @@ export async function postSelfRoleDrafts(client: KnoxClient) {
         allowedMentions: { parse: [] },
       })
       .catch(() => null);
-    if (!message) continue;
+    if (!message) return;
     const emojiRolePanels = [
       ...cached.settings.features.emojiRolePanels,
       {
@@ -100,10 +120,10 @@ export async function postSelfRoleDrafts(client: KnoxClient) {
       });
     if (!saved) {
       await message.delete().catch(() => undefined);
-      continue;
+      return;
     }
     for (const pair of draft.pairs) await message.react(pair.emoji).catch(() => undefined);
-  }
+  });
 }
 
 export async function runFreeGames(client: KnoxClient) {
@@ -118,14 +138,14 @@ export async function runFreeGames(client: KnoxClient) {
   if (!res?.ok) return;
   const games = parseCheapSharkDeals(await res.json().catch(() => null));
   if (!games.length) return;
-  for (const guild of interested) {
+  await eachGuild(interested, "free games", async (guild) => {
     const cached = await client.guildConfig.get(guild.id);
     const channelId = cached.settings.features.freeGamesChannelId;
-    if (!channelId) continue;
+    if (!channelId) return;
     const fresh = unseenGames(games, cached.settings.features.freeGamesSeen).slice(0, 3);
-    if (!fresh.length) continue;
+    if (!fresh.length) return;
     const channel = await guild.channels.fetch(channelId).catch(() => null);
-    if (!channel || !channel.isTextBased() || channel.isDMBased()) continue;
+    if (!channel || !channel.isTextBased() || channel.isDMBased()) return;
     for (const game of fresh) {
       await channel
         .send({ content: `**${game.title}** is free.\n${game.url}`, allowedMentions: { parse: [] } })
@@ -136,5 +156,5 @@ export async function runFreeGames(client: KnoxClient) {
       ...cached.settings,
       features: { ...cached.settings.features, freeGamesSeen: seen },
     });
-  }
+  });
 }

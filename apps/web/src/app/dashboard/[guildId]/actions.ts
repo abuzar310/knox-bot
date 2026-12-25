@@ -1,51 +1,71 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { redirect, unstable_rethrow } from "next/navigation";
 import { and, count, eq } from "drizzle-orm";
+import type { GuildSettings } from "@knox/config";
 import { feedSubscriptions } from "@knox/db";
 import { auth } from "@/auth";
 import { KNOX_RANKS, MODULE_IDS, type KnoxRank, type ModuleId } from "@knox/shared";
 import {
   canManageGuild,
   ensureGuildRow,
-  fetchUserGuilds,
   updateGuildSettings,
   getGuildSettings,
+  loadGuildSettings,
   setPermissionRole,
   type DiscordGuild,
 } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
 import { MAX_DASHBOARD_FEEDS, parseFeedKind, parseFeedSource } from "@/lib/feed-source";
+import { LOGIN_EXPIRED_PATH, getSaveAccess, getUserGuilds } from "../_lib/discord";
+import { FormError, formErrorMessage, formId, formIdList, formInt, formRolePairs, formText, formWords, saveRefusal } from "../_lib/rules";
 
 const SNOWFLAKE = /^\d{17,20}$/;
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 
 /**
- * Every save must come from someone who can manage that server on Discord: the page checks this before it
- * renders, and this checks it again before anything is written, because a form can name any guild id.
+ * Every save must come from the server owner or a ZARU admin, as things stand right now: a form can name any
+ * server, and a page may have been open for hours. Each action calls this before anything else.
  */
-async function requireGuildManager(guildId: string): Promise<{ userId: string; guild: DiscordGuild }> {
+async function requireSaveAccess(guildId: string): Promise<{ userId: string; guild: DiscordGuild }> {
   const session = await auth();
-  if (!session?.user?.id || !session.accessToken) throw new Error("Unauthorized");
-  if (!SNOWFLAKE.test(guildId)) throw new Error("Bad server id");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((g) => g.id === guildId);
-  if (!guild || !canManageGuild(guild)) throw new Error("You can't manage that server");
+  // signed out, or the Discord login ran out (auth.ts ends the session with it): log in again
+  if (!session?.user?.id || !session.accessToken) redirect(LOGIN_EXPIRED_PATH);
+  if (!SNOWFLAKE.test(guildId)) throw new FormError("Bad server id");
+  const guild = (await getUserGuilds(session.accessToken, { fresh: true })).find((g) => g.id === guildId);
+  if (!guild || !canManageGuild(guild)) throw new FormError("You can't manage that server");
+  const refusal = saveRefusal(await getSaveAccess(guild, session.accessToken, { fresh: true }));
+  if (refusal) throw new FormError(refusal);
   return { userId: session.user.id, guild };
 }
 
-const snowflakeOrNull = (raw: FormDataEntryValue | null) => {
-  const v = String(raw ?? "").trim();
-  if (!v) return null;
-  if (!SNOWFLAKE.test(v)) throw new Error("That id doesn't look like a Discord id");
-  return v;
-};
+/** a number field where an empty box means 0 */
+const intOrZero = (raw: FormDataEntryValue | null, label: string, max: number) =>
+  formInt(String(raw ?? "").trim() || "0", { label, min: 0, max });
+
+/**
+ * The saved list an "add" or "remove" form changes. The whole list is written back, so one holding a value this
+ * dashboard can't read (a newer bot wrote it) is left alone: it shows as empty here, and saving would erase it.
+ */
+async function savedList<S extends "moderation" | "features", K extends string & keyof GuildSettings[S]>(
+  guildId: string,
+  section: S,
+  key: K,
+): Promise<GuildSettings[S][K]> {
+  const { settings, badKeys } = await loadGuildSettings(guildId);
+  if (badKeys.includes(section) || badKeys.includes(`${section}.${key}`)) {
+    throw new FormError("This list was saved by a newer version of ZARU, so it can't be changed here yet. Use Discord instead.");
+  }
+  return settings[section][key];
+}
 
 export async function saveOverviewAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const embedColor = String(formData.get("embedColor") ?? "#E8FF47").trim();
-  if (!HEX_COLOR.test(embedColor)) throw new Error("Colour must look like #E8FF47");
-  const logChannelId = snowflakeOrNull(formData.get("logChannelId"));
+  if (!HEX_COLOR.test(embedColor)) throw new FormError("Colour must look like #E8FF47");
+  const logChannelId = formId(formData.get("logChannelId"), "Log channel");
 
   const moduleFlags = {} as Partial<Record<ModuleId, boolean>>;
   for (const id of MODULE_IDS) {
@@ -63,12 +83,12 @@ export async function saveOverviewAction(formData: FormData) {
 
 export async function saveRankRoleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { guild } = await requireGuildManager(guildId);
+  const { guild } = await requireSaveAccess(guildId);
   const rank = String(formData.get("rank") ?? "mod") as KnoxRank;
   const roleId = String(formData.get("roleId") ?? "").trim();
   // "owner" is the server owner and nobody else; @everyone (the role whose id is the server's) is never a rank
-  if (!KNOX_RANKS.includes(rank) || rank === "owner") throw new Error("That rank can't be mapped to a role");
-  if (!SNOWFLAKE.test(roleId) || roleId === guildId) throw new Error("Pick a real role, not @everyone");
+  if (!KNOX_RANKS.includes(rank) || rank === "owner") throw new FormError("That rank can't be mapped to a role");
+  if (!SNOWFLAKE.test(roleId) || roleId === guildId) throw new FormError("Pick a real role, not @everyone");
 
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -78,21 +98,20 @@ export async function saveRankRoleAction(formData: FormData) {
 
 export async function saveModerationAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const maxMentionsRaw = Number(formData.get("maxMentions") ?? 5);
-  const maxMentions = Number.isInteger(maxMentionsRaw) && maxMentionsRaw >= 1 && maxMentionsRaw <= 50 ? maxMentionsRaw : 5;
-  const ignoredChannelIds = String(formData.get("ignoredChannelIds") ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (ignoredChannelIds.some((id) => !SNOWFLAKE.test(id))) throw new Error("Channel ids must be Discord ids, comma separated");
-  const boundedInt = (raw: FormDataEntryValue | null, max: number) => {
-    const n = Number(String(raw ?? "0").trim() || "0");
-    if (!Number.isInteger(n) || n < 0 || n > max) throw new Error(`Use a whole number between 0 and ${max}`);
-    return n;
-  };
-  const joinGateMinAccountAgeHours = boundedInt(formData.get("joinGateMinAccountAgeHours"), 8760);
-  const raidJoinsPerMinute = boundedInt(formData.get("raidJoinsPerMinute"), 500);
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const ignoredChannelIds = formIdList(formData.get("ignoredChannelIds"), { label: "Ignored channels" });
+  // 0 switches the mention limit off (the field says so); it used to be saved as 5
+  const maxMentions = intOrZero(formData.get("maxMentions"), "Max mentions", 50);
+  const joinGateMinAccountAgeHours = intOrZero(formData.get("joinGateMinAccountAgeHours"), "Minimum account age", 8760);
+  const raidJoinsPerMinute = intOrZero(formData.get("raidJoinsPerMinute"), "Raid joins per minute", 500);
+
+  // anti-nuke guards against a rogue or hacked admin, so only the server owner may switch it off (the bot's
+  // /antinuke and the assistant follow the same rule)
+  const antiNuke = formData.get("antiNuke") === "on";
+  if (!antiNuke && !guild.owner) {
+    const current = await getGuildSettings(guildId);
+    if (current.moderation.antiNuke) throw new FormError("Only the server owner can switch anti-nuke off.");
+  }
 
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -110,7 +129,7 @@ export async function saveModerationAction(formData: FormData) {
         joinGateRequireAvatar: formData.get("joinGateRequireAvatar") === "on",
         joinGateAction: formData.get("joinGateAction") === "ban" ? "ban" : "kick",
         raidJoinsPerMinute,
-        antiNuke: formData.get("antiNuke") === "on",
+        antiNuke,
         antiNukeAction: formData.get("antiNukeAction") === "ban" ? "ban" : formData.get("antiNukeAction") === "kick" ? "kick" : "strip",
       },
     },
@@ -121,12 +140,10 @@ export async function saveModerationAction(formData: FormData) {
 
 export async function saveTicketsAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const ticketCategoryId = snowflakeOrNull(formData.get("ticketCategoryId"));
-  const ticketLogChannelId = snowflakeOrNull(formData.get("ticketLogChannelId"));
-  const maxRaw = Number(formData.get("maxOpenTicketsPerUser") ?? 1);
-  const maxOpenTicketsPerUser =
-    Number.isInteger(maxRaw) && maxRaw >= 1 && maxRaw <= 5 ? maxRaw : 1;
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const ticketCategoryId = formId(formData.get("ticketCategoryId"), "Ticket category");
+  const ticketLogChannelId = formId(formData.get("ticketLogChannelId"), "Ticket log channel");
+  const maxOpenTicketsPerUser = formInt(formData.get("maxOpenTicketsPerUser"), { label: "Max open tickets", min: 1, max: 5 });
   const ticketSoftClose = formData.get("ticketSoftClose") === "on";
 
   const { db } = getDb();
@@ -148,16 +165,12 @@ export async function saveTicketsAction(formData: FormData) {
 
 export async function saveEconomyAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const intField = (name: string, max: number) => {
-    const n = Number(String(formData.get(name) ?? "0").trim() || "0");
-    if (!Number.isInteger(n) || n < 0 || n > max) throw new Error(`${name} must be 0–${max}`);
-    return n;
-  };
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const payout = (name: string, label: string) => formInt(formData.get(name), { label, min: 1, max: 1_000_000 });
   const economyEnabled = formData.get("economyEnabled") === "on";
-  const currencyName = String(formData.get("currencyName") ?? "coins").trim().slice(0, 30) || "coins";
-  const currencySymbol = String(formData.get("currencySymbol") ?? "💵").trim().slice(0, 8) || "💵";
-  const moneyLogChannelId = snowflakeOrNull(formData.get("moneyLogChannelId"));
+  const currencyName = formText(formData.get("currencyName"), { label: "Currency name", max: 30 }) || "coins";
+  const currencySymbol = formText(formData.get("currencySymbol"), { label: "Currency symbol", max: 8 }) || "💵";
+  const moneyLogChannelId = formId(formData.get("moneyLogChannelId"), "Money log channel");
 
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
@@ -169,13 +182,13 @@ export async function saveEconomyAction(formData: FormData) {
         currencyName,
         currencySymbol,
         moneyLogChannelId,
-        startBankBalance: intField("startBankBalance", 10_000_000),
-        maxWalletBalance: intField("maxWalletBalance", 1_000_000_000),
-        maxBankBalance: intField("maxBankBalance", 1_000_000_000),
-        workMin: intField("workMin", 1_000_000),
-        workMax: intField("workMax", 1_000_000),
-        dailyMin: intField("dailyMin", 1_000_000),
-        dailyMax: intField("dailyMax", 1_000_000),
+        startBankBalance: intOrZero(formData.get("startBankBalance"), "Start bank", 10_000_000),
+        maxWalletBalance: intOrZero(formData.get("maxWalletBalance"), "Max cash", 1_000_000_000),
+        maxBankBalance: intOrZero(formData.get("maxBankBalance"), "Max bank", 1_000_000_000),
+        workMin: payout("workMin", "Work min"),
+        workMax: payout("workMax", "Work max"),
+        dailyMin: payout("dailyMin", "Daily min"),
+        dailyMax: payout("dailyMax", "Daily max"),
       },
     },
     userId,
@@ -188,18 +201,18 @@ const ACTIONS = ["delete", "warn", "timeout", "kick", "ban"] as const;
 
 export async function saveLogChannelsAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   await updateGuildSettings(
     guildId,
     {
       features: {
-        logMessageChannelId: snowflakeOrNull(formData.get("logMessageChannelId")),
-        logMemberChannelId: snowflakeOrNull(formData.get("logMemberChannelId")),
-        logJoinChannelId: snowflakeOrNull(formData.get("logJoinChannelId")),
-        logServerChannelId: snowflakeOrNull(formData.get("logServerChannelId")),
-        logVoiceChannelId: snowflakeOrNull(formData.get("logVoiceChannelId")),
+        logMessageChannelId: formId(formData.get("logMessageChannelId"), "Message log channel"),
+        logMemberChannelId: formId(formData.get("logMemberChannelId"), "Member log channel"),
+        logJoinChannelId: formId(formData.get("logJoinChannelId"), "Join and leave channel"),
+        logServerChannelId: formId(formData.get("logServerChannelId"), "Server log channel"),
+        logVoiceChannelId: formId(formData.get("logVoiceChannelId"), "Voice log channel"),
         logMessages: formData.get("logMessages") === "on",
         logMembers: formData.get("logMembers") === "on",
         logVoice: formData.get("logVoice") === "on",
@@ -213,9 +226,11 @@ export async function saveLogChannelsAction(formData: FormData) {
 
 export async function saveWelcomeAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const raw = String(formData.get("welcomeBackgroundUrl") ?? "").trim();
-  if (raw && !raw.startsWith("https://")) throw new Error("Background must be an https link, or empty");
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const background = formText(formData.get("welcomeBackgroundUrl"), { label: "Background image URL", max: 500 });
+  if (background && !(background.startsWith("https://") && URL.canParse(background))) {
+    throw new FormError("Background must be an https link, or empty");
+  }
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   await updateGuildSettings(
@@ -223,15 +238,12 @@ export async function saveWelcomeAction(formData: FormData) {
     {
       community: {
         welcomeCardEnabled: formData.get("welcomeCardEnabled") === "on",
-        welcomeBackgroundUrl: raw || null,
-        welcomeCardHeading: (String(formData.get("welcomeCardHeading") ?? "WELCOME").trim() || "WELCOME").slice(0, 24),
-        welcomeCardSubtitle: String(formData.get("welcomeCardSubtitle") ?? "").trim().slice(0, 80),
+        welcomeBackgroundUrl: background || null,
+        welcomeCardHeading: formText(formData.get("welcomeCardHeading"), { label: "Card heading", max: 24 }) || "WELCOME",
+        welcomeCardSubtitle: formText(formData.get("welcomeCardSubtitle"), { label: "Subtitle", max: 80 }),
         welcomeAvatarSide: formData.get("welcomeAvatarSide") === "right" ? "right" : "left",
-        welcomeOverlay: (() => {
-          const raw = Number(formData.get("welcomeOverlay"));
-          return Number.isFinite(raw) ? Math.min(80, Math.max(0, Math.trunc(raw))) : 55;
-        })(),
-        welcomeChannelId: snowflakeOrNull(formData.get("welcomeChannelId")),
+        welcomeOverlay: formInt(formData.get("welcomeOverlay"), { label: "Photo darkness", min: 0, max: 80 }),
+        welcomeChannelId: formId(formData.get("welcomeChannelId"), "Welcome channel"),
         welcomeEnabled: formData.get("welcomeEnabled") === "on",
       },
     },
@@ -242,27 +254,19 @@ export async function saveWelcomeAction(formData: FormData) {
 
 export async function saveAutomodRuleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const kind = String(formData.get("kind") ?? "");
   const action = String(formData.get("action") ?? "delete");
-  if (!KINDS.includes(kind as (typeof KINDS)[number])) throw new Error("Unknown detector");
-  if (!ACTIONS.includes(action as (typeof ACTIONS)[number])) throw new Error("Unknown action");
-  const threshold = Number(formData.get("threshold") ?? 5);
-  if (!Number.isInteger(threshold) || threshold < 1 || threshold > 100) throw new Error("Threshold must be 1–100");
-  const words = String(formData.get("words") ?? "")
-    .split(",")
-    .map((word) => word.trim())
-    .filter((word) => word.length > 1)
-    .slice(0, 30);
-  const ignoredChannelIds = String(formData.get("ignoredChannelIds") ?? "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter(Boolean);
-  if (ignoredChannelIds.some((id) => !SNOWFLAKE.test(id))) throw new Error("Ignored channels must be Discord ids");
+  if (!KINDS.includes(kind as (typeof KINDS)[number])) throw new FormError("Unknown detector");
+  if (!ACTIONS.includes(action as (typeof ACTIONS)[number])) throw new FormError("Unknown action");
+  const threshold = formInt(formData.get("threshold"), { label: "Threshold", min: 1, max: 100 });
+  const words = formWords(formData.get("words"));
+  if (kind === "words" && !words.length) throw new FormError("Add at least one word for the words detector");
+  const ignoredChannelIds = formIdList(formData.get("ignoredChannelIds"), { label: "Ignored channels", max: 20 });
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
-  const current = await getGuildSettings(guildId);
-  if (current.moderation.automodRules.length >= 15) throw new Error("15 rules is the limit");
+  const rules = await savedList(guildId, "moderation", "automodRules");
+  if (rules.length >= 15) throw new FormError("15 rules is the limit");
   const rule = {
     id: `r${Date.now().toString(36)}`.slice(0, 24),
     enabled: true,
@@ -275,20 +279,20 @@ export async function saveAutomodRuleAction(formData: FormData) {
     ignoredChannelIds,
     ignoredRoleIds: [] as string[],
   };
-  await updateGuildSettings(guildId, { moderation: { automodRules: [...current.moderation.automodRules, rule].slice(0, 15) } }, userId);
+  await updateGuildSettings(guildId, { moderation: { automodRules: [...rules, rule] } }, userId);
   revalidatePath(`/dashboard/${guildId}/automod`);
 }
 
 export async function removeAutomodRuleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const id = String(formData.get("id") ?? "");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
-  const current = await getGuildSettings(guildId);
+  const rules = await savedList(guildId, "moderation", "automodRules");
   await updateGuildSettings(
     guildId,
-    { moderation: { automodRules: current.moderation.automodRules.filter((rule) => rule.id !== id) } },
+    { moderation: { automodRules: rules.filter((rule) => rule.id !== id) } },
     userId,
   );
   revalidatePath(`/dashboard/${guildId}/automod`);
@@ -296,7 +300,7 @@ export async function removeAutomodRuleAction(formData: FormData) {
 
 export async function saveSetupAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   await updateGuildSettings(
@@ -304,7 +308,7 @@ export async function saveSetupAction(formData: FormData) {
     {
       features: {
         voiceTextEnabled: formData.get("voiceTextEnabled") === "on",
-        freeGamesChannelId: snowflakeOrNull(formData.get("freeGamesChannelId")),
+        freeGamesChannelId: formId(formData.get("freeGamesChannelId"), "Free games channel"),
       },
     },
     userId,
@@ -314,29 +318,31 @@ export async function saveSetupAction(formData: FormData) {
 
 export async function addDelayRoleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const roleId = snowflakeOrNull(formData.get("roleId"));
-  const minutes = Number(formData.get("minutes") ?? 0);
-  if (!roleId) throw new Error("Role id is required");
-  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 43200) throw new Error("Minutes must be 1–43200");
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const roleId = formId(formData.get("roleId"), "Role id");
+  if (!roleId) throw new FormError("Role id is required");
+  // everyone has @everyone already (its id is the server's), so Discord refuses to hand it out
+  if (roleId === guildId) throw new FormError("Pick a real role, not @everyone");
+  const minutes = formInt(formData.get("minutes"), { label: "Minutes after join", min: 1, max: 43_200 });
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
-  const current = await getGuildSettings(guildId);
-  const delayedRoles = [...current.features.delayedRoles.filter((row) => row.roleId !== roleId), { roleId, delayMinutes: minutes }].slice(0, 8);
+  const others = (await savedList(guildId, "features", "delayedRoles")).filter((row) => row.roleId !== roleId);
+  if (others.length >= 8) throw new FormError("8 delayed roles is the limit");
+  const delayedRoles = [...others, { roleId, delayMinutes: minutes }];
   await updateGuildSettings(guildId, { features: { delayedRoles } }, userId);
   revalidatePath(`/dashboard/${guildId}/setup`);
 }
 
 export async function removeDelayRoleAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const roleId = String(formData.get("roleId") ?? "");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
-  const current = await getGuildSettings(guildId);
+  const rows = await savedList(guildId, "features", "delayedRoles");
   await updateGuildSettings(
     guildId,
-    { features: { delayedRoles: current.features.delayedRoles.filter((row) => row.roleId !== roleId) } },
+    { features: { delayedRoles: rows.filter((row) => row.roleId !== roleId) } },
     userId,
   );
   revalidatePath(`/dashboard/${guildId}/setup`);
@@ -344,32 +350,29 @@ export async function removeDelayRoleAction(formData: FormData) {
 
 export async function addPurgeAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const channelId = snowflakeOrNull(formData.get("channelId"));
-  const hours = Number(formData.get("hours") ?? 0);
-  if (!channelId) throw new Error("Channel id is required");
-  if (!Number.isInteger(hours) || hours < 1 || hours > 168) throw new Error("Hours must be 1–168");
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const channelId = formId(formData.get("channelId"), "Channel id");
+  if (!channelId) throw new FormError("Channel id is required");
+  const hours = formInt(formData.get("hours"), { label: "Hours", min: 1, max: 168 });
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
-  const current = await getGuildSettings(guildId);
-  const scheduledPurges = [
-    ...current.features.scheduledPurges.filter((row) => row.channelId !== channelId),
-    { channelId, everyHours: hours, lastRunAt: new Date().toISOString() },
-  ].slice(0, 8);
+  const others = (await savedList(guildId, "features", "scheduledPurges")).filter((row) => row.channelId !== channelId);
+  if (others.length >= 8) throw new FormError("8 scheduled purges is the limit");
+  const scheduledPurges = [...others, { channelId, everyHours: hours, lastRunAt: new Date().toISOString() }];
   await updateGuildSettings(guildId, { features: { scheduledPurges } }, userId);
   revalidatePath(`/dashboard/${guildId}/setup`);
 }
 
 export async function removePurgeAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
+  const { userId, guild } = await requireSaveAccess(guildId);
   const channelId = String(formData.get("channelId") ?? "");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
-  const current = await getGuildSettings(guildId);
+  const rows = await savedList(guildId, "features", "scheduledPurges");
   await updateGuildSettings(
     guildId,
-    { features: { scheduledPurges: current.features.scheduledPurges.filter((row) => row.channelId !== channelId) } },
+    { features: { scheduledPurges: rows.filter((row) => row.channelId !== channelId) } },
     userId,
   );
   revalidatePath(`/dashboard/${guildId}/setup`);
@@ -379,29 +382,16 @@ const SELF_MODES = ["toggle", "unique", "verify", "reversed", "binding", "tempor
 
 export async function saveSelfRoleDraftAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const channelId = snowflakeOrNull(formData.get("channelId"));
-  const title = String(formData.get("title") ?? "").trim().slice(0, 80);
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const channelId = formId(formData.get("channelId"), "Channel id");
+  const title = formText(formData.get("title"), { label: "Title", max: 80 });
   const mode = String(formData.get("mode") ?? "toggle");
-  if (!channelId) throw new Error("Channel id is required");
-  if (!title) throw new Error("Title is required");
-  if (!SELF_MODES.includes(mode as (typeof SELF_MODES)[number])) throw new Error("Unknown mode");
+  if (!channelId) throw new FormError("Channel id is required");
+  if (!title) throw new FormError("Title is required");
+  if (!SELF_MODES.includes(mode as (typeof SELF_MODES)[number])) throw new FormError("Unknown mode");
   const minutesRaw = String(formData.get("minutes") ?? "").trim();
-  const durationMinutes = minutesRaw ? Number(minutesRaw) : null;
-  if (durationMinutes !== null && (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > 43200)) {
-    throw new Error("Minutes must be 1–43200");
-  }
-  const pairs = String(formData.get("pairs") ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const [emoji, roleId] = line.split(/\s+/);
-      return { emoji: emoji ?? "", roleId: roleId ?? "" };
-    })
-    .filter((pair) => pair.emoji && SNOWFLAKE.test(pair.roleId))
-    .slice(0, 20);
-  if (!pairs.length) throw new Error("Add one pair per line: emoji then role id");
+  const durationMinutes = minutesRaw ? formInt(minutesRaw, { label: "Temporary minutes", min: 1, max: 43_200 }) : null;
+  const pairs = formRolePairs(formData.get("pairs"));
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   await updateGuildSettings(
@@ -424,21 +414,19 @@ export async function saveSelfRoleDraftAction(formData: FormData) {
 
 export async function saveMusicAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const volume = Number(formData.get("musicVolume"));
-  const leave = Number(formData.get("musicLeaveSeconds"));
-  if (!Number.isFinite(volume) || volume < 1 || volume > 100) throw new Error("Volume must be 1–100");
-  if (!Number.isInteger(leave) || leave < 0 || leave > 600) throw new Error("Leave time must be 0–600 seconds");
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const musicVolume = formInt(formData.get("musicVolume"), { label: "Volume", min: 1, max: 100 });
+  const musicLeaveSeconds = formInt(formData.get("musicLeaveSeconds"), { label: "Leave time in seconds", min: 0, max: 600 });
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   await updateGuildSettings(
     guildId,
     {
       features: {
-        musicChannelId: snowflakeOrNull(formData.get("musicChannelId")),
-        alwaysVoiceChannelId: snowflakeOrNull(formData.get("alwaysVoiceChannelId")),
-        musicVolume: Math.trunc(volume),
-        musicLeaveSeconds: Math.trunc(leave),
+        musicChannelId: formId(formData.get("musicChannelId"), "Request channel"),
+        alwaysVoiceChannelId: formId(formData.get("alwaysVoiceChannelId"), "24/7 voice channel"),
+        musicVolume,
+        musicLeaveSeconds,
       },
     },
     userId,
@@ -448,17 +436,31 @@ export async function saveMusicAction(formData: FormData) {
 
 export async function addFeedAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const kind = parseFeedKind(String(formData.get("kind") ?? ""));
-  const { source, label } = parseFeedSource(kind, String(formData.get("source") ?? ""));
-  const channelId = snowflakeOrNull(formData.get("channelId"));
-  if (!channelId) throw new Error("Channel id is required");
-  const pingRoleId = snowflakeOrNull(formData.get("pingRoleId"));
-  const template = String(formData.get("template") ?? "").trim().slice(0, 500) || null;
+  const { userId, guild } = await requireSaveAccess(guildId);
+  // their messages ("Kind must be youtube, …", "Source is required") are for the person filling in the form
+  const { kind, source, label } = (() => {
+    try {
+      const kind = parseFeedKind(String(formData.get("kind") ?? ""));
+      return { kind, ...parseFeedSource(kind, String(formData.get("source") ?? "")) };
+    } catch (err) {
+      throw new FormError(err instanceof Error ? err.message : "That feed source isn't valid");
+    }
+  })();
+  const channelId = formId(formData.get("channelId"), "Channel id");
+  if (!channelId) throw new FormError("Channel id is required");
+  const pingRoleId = formId(formData.get("pingRoleId"), "Ping role");
+  // the @everyone role's id is the server's id: pinging everyone on every post needs Mention Everyone, as in Discord
+  const MENTION_EVERYONE = BigInt(1) << BigInt(17);
+  const ADMINISTRATOR = BigInt(8);
+  const perms = BigInt(guild.permissions ?? "0");
+  if (pingRoleId === guildId && !guild.owner && (perms & (MENTION_EVERYONE | ADMINISTRATOR)) === BigInt(0)) {
+    throw new FormError("Pinging @everyone needs the Mention Everyone permission.");
+  }
+  const template = formText(formData.get("template"), { label: "Custom message", max: 500 }) || null;
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   const [existing] = await db.select({ n: count() }).from(feedSubscriptions).where(eq(feedSubscriptions.guildId, guildId));
-  if ((existing?.n ?? 0) >= MAX_DASHBOARD_FEEDS) throw new Error(`${MAX_DASHBOARD_FEEDS} feeds is the limit`);
+  if ((existing?.n ?? 0) >= MAX_DASHBOARD_FEEDS) throw new FormError(`${MAX_DASHBOARD_FEEDS} feeds is the limit`);
   const [created] = await db
     .insert(feedSubscriptions)
     .values({
@@ -474,15 +476,15 @@ export async function addFeedAction(formData: FormData) {
     })
     .onConflictDoNothing()
     .returning({ id: feedSubscriptions.id });
-  if (!created) throw new Error("That channel already gets this feed");
+  if (!created) throw new FormError("That channel already gets this feed");
   revalidatePath(`/dashboard/${guildId}/alerts`);
 }
 
 export async function removeFeedAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  await requireGuildManager(guildId);
+  await requireSaveAccess(guildId);
   const id = Number(formData.get("id"));
-  if (!Number.isInteger(id) || id < 1) throw new Error("Unknown feed");
+  if (!Number.isInteger(id) || id < 1) throw new FormError("Unknown feed");
   const { db } = getDb();
   await db.delete(feedSubscriptions).where(and(eq(feedSubscriptions.guildId, guildId), eq(feedSubscriptions.id, id)));
   revalidatePath(`/dashboard/${guildId}/alerts`);
@@ -490,10 +492,10 @@ export async function removeFeedAction(formData: FormData) {
 
 export async function setFeedPausedAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  await requireGuildManager(guildId);
+  await requireSaveAccess(guildId);
   const id = Number(formData.get("id"));
   const paused = String(formData.get("paused") ?? "") === "1";
-  if (!Number.isInteger(id) || id < 1) throw new Error("Unknown feed");
+  if (!Number.isInteger(id) || id < 1) throw new FormError("Unknown feed");
   const { db } = getDb();
   await db
     .update(feedSubscriptions)
@@ -504,15 +506,61 @@ export async function setFeedPausedAction(formData: FormData) {
 
 export async function saveAutoPublishAction(formData: FormData) {
   const guildId = String(formData.get("guildId") ?? "");
-  const { userId, guild } = await requireGuildManager(guildId);
-  const autoPublishChannelIds = String(formData.get("autoPublishChannelIds") ?? "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter(Boolean);
-  if (autoPublishChannelIds.length > 10) throw new Error("10 auto-publish channels is the limit");
-  if (autoPublishChannelIds.some((id) => !SNOWFLAKE.test(id))) throw new Error("Channel ids must be Discord ids, comma separated");
+  const { userId, guild } = await requireSaveAccess(guildId);
+  const autoPublishChannelIds = formIdList(formData.get("autoPublishChannelIds"), { label: "Auto-publish channels", max: 10 });
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   await updateGuildSettings(guildId, { features: { autoPublishChannelIds } }, userId);
   revalidatePath(`/dashboard/${guildId}/alerts`);
+}
+
+/** every dashboard save a form can run through submitDashboardForm */
+const FORM_ACTIONS = {
+  saveOverviewAction,
+  saveRankRoleAction,
+  saveModerationAction,
+  saveTicketsAction,
+  saveEconomyAction,
+  saveLogChannelsAction,
+  saveWelcomeAction,
+  saveAutomodRuleAction,
+  removeAutomodRuleAction,
+  saveSetupAction,
+  addDelayRoleAction,
+  removeDelayRoleAction,
+  addPurgeAction,
+  removePurgeAction,
+  saveSelfRoleDraftAction,
+  saveMusicAction,
+  addFeedAction,
+  removeFeedAction,
+  setFeedPausedAction,
+  saveAutoPublishAction,
+};
+
+export type DashboardFormName = keyof typeof FORM_ACTIONS;
+
+/** what a form shows after a save; `at` makes two identical results in a row still count as new */
+export type FormResult = { ok: true; at: number } | { ok: false; error: string; at: number } | null;
+
+/**
+ * Runs one of the saves above for a form (components/action-form.tsx) and reports how it went. A thrown error
+ * reaches the browser only as Next.js's generic error page, so a wrong value is returned as a message instead;
+ * database and Discord failures get a plain "try again" and their details go to the server log.
+ */
+export async function submitDashboardForm(_previous: FormResult, formData: FormData): Promise<FormResult> {
+  const name = String(formData.get("dashboardAction") ?? "");
+  const run = Object.hasOwn(FORM_ACTIONS, name) ? FORM_ACTIONS[name as DashboardFormName] : null;
+  if (!run) return { ok: false, error: "This form is out of date. Reload the page.", at: Date.now() };
+  try {
+    await run(formData);
+    return { ok: true, at: Date.now() };
+  } catch (err) {
+    // redirects (a login that ran out) still go through
+    unstable_rethrow(err);
+    const message = formErrorMessage(err);
+    if (message) return { ok: false, error: message, at: Date.now() };
+    console.error(`dashboard save ${name} failed:`, err);
+    return { ok: false, error: "Couldn't save right now (Discord or the database didn't answer). Try again in a minute.", at: Date.now() };
+  }
 }

@@ -38,6 +38,81 @@ export function staleMail<T extends { status: string; statusAt: Date; remindedAt
     .slice(0, STALE_LIST_MAX);
 }
 
+/**
+ * staleMail for each server on its own. One list for every server let the oldest twenty, from servers whose reminder
+ * can't go out (ZARU left, the channel is gone), take every slot, so no other server was ever reminded.
+ */
+export function staleMailByGuild<T extends { guildId: string; status: string; statusAt: Date; remindedAt: Date | null }>(
+  rows: readonly T[],
+  now: number,
+): Map<string, T[]> {
+  const byGuild = new Map<string, T[]>();
+  for (const row of rows) {
+    const list = byGuild.get(row.guildId) ?? [];
+    list.push(row);
+    byGuild.set(row.guildId, list);
+  }
+  const out = new Map<string, T[]>();
+  for (const [guildId, list] of byGuild) {
+    const stale = staleMail(list, now);
+    if (stale.length) out.set(guildId, stale);
+  }
+  return out;
+}
+
+/**
+ * One open conversation per server, the newest when there are more. Two quick DMs once opened two threads for the
+ * same server; listing both put the same server twice in the picker, which Discord rejects.
+ */
+export function onePerGuild<T extends { id: number; guildId: string }>(rows: readonly T[]): T[] {
+  const byGuild = new Map<string, T>();
+  for (const row of rows) {
+    const kept = byGuild.get(row.guildId);
+    if (!kept || row.id > kept.id) byGuild.set(row.guildId, row);
+  }
+  return [...byGuild.values()];
+}
+
+/**
+ * Runs tasks with the same key one after another, in the order they were asked for, and tasks with different keys
+ * side by side. A task that fails does not stop the ones behind it.
+ */
+export function makeKeyedQueue() {
+  const tails = new Map<string, Promise<void>>();
+  return {
+    run<T>(key: string, task: () => Promise<T>): Promise<T> {
+      const before = tails.get(key) ?? Promise.resolve();
+      const result = before.then(task);
+      const tail = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      tails.set(key, tail);
+      void tail.then(() => {
+        if (tails.get(key) === tail) tails.delete(key);
+      });
+      return result;
+    },
+    /** keys with work queued or running */
+    get size() {
+      return tails.size;
+    },
+  };
+}
+
+/** Discord's "Unknown Channel" (deleted), "Missing Access" and "Missing Permissions" error codes */
+const THREAD_LOST_CODES = new Set([10003, 50001, 50013]);
+
+/**
+ * Whether a Discord error means the conversation's thread is out of ZARU's reach for good: deleted, or ZARU may no
+ * longer see or write in it. The conversation is then over, and the member's next DM is routed afresh. Anything
+ * else (Discord slow or down, a rate limit) may pass, so the conversation stays open.
+ */
+export function threadLost(err: unknown): boolean {
+  const { code, status } = (err ?? {}) as { code?: unknown; status?: unknown };
+  return (typeof code === "number" && THREAD_LOST_CODES.has(code)) || status === 404;
+}
+
 /** the reminder's text */
 export function staleLine(rows: readonly { threadId: string; statusAt: Date }[]): string {
   const lines = rows.map((row) => `<#${row.threadId}> · waiting since <t:${Math.floor(row.statusAt.getTime() / 1000)}:R>`);

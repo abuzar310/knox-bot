@@ -18,12 +18,17 @@ Multi-server Discord master bot + dashboard. Phase 1 is the foundation: slash co
 cp .env.example .env
 ```
 
-2. Install and start Postgres:
+2. Install, build the shared packages, and start Postgres:
 
 ```bash
 pnpm install
+pnpm --filter @knox/shared build && pnpm --filter @knox/config build && pnpm --filter @knox/db build
 docker compose up -d postgres
 ```
+
+The bot and dashboard load `@knox/shared`, `@knox/config` and `@knox/db` from their built `dist` folders, so run the build line again after pulling changes to `packages/`.
+
+If you set `POSTGRES_PASSWORD` in `.env` (see `docker-compose.yml`), put the same password in `.env`'s `DATABASE_URL` too, written out (`postgresql://knox:<password>@localhost:5432/knox`): `.env` values aren't expanded, and Postgres only takes the password when its volume is first created.
 
 3. Generate/apply migrations:
 
@@ -111,6 +116,58 @@ Monitors hit `/healthz` and `/api/health` with keyword `"ok":true` (fast JSON, n
 
 ## Talk to ZARU
 
+Anyone can ask ZARU anything with `/ask`, `zaru, …` or an @mention, and go on by replying to its answer: it searches the web, reads images and text files, and knows what the asker may see in the server. Staff have it run the server in plain words. Making things stricter and small changes run at once with an Undo button; bans, deletions, permissions and bulk changes wait on a card for the asker's tap. What it can do, its settings, limits and privacy: [`docs/ai-agent.md`](./docs/ai-agent.md).
+
+### What is new
+
+**For everyone**
+
+| New | Try this |
+| --- | --- |
+| Ask anything | `/ask question:how do black holes form?` or `zaru, who won the match yesterday?` |
+| Go on talking | reply to ZARU's answer: `and in simple words?` |
+| Ask again | press **[Try again]** or **[Think harder]** under an answer. **[⋯]** makes it shorter, simpler or more detailed |
+| Your own language | `zaru, always answer me in Hindi` |
+| Text files | attach `error.log` and write `zaru, what went wrong here?` |
+| Long answers | they go on in a thread under your question, so the channel stays readable |
+| Reach the staff | press **[Talk to staff]**. Your words become a ticket, or modmail |
+| Your data | `/privacy` shows what ZARU keeps about you, and deletes what you tick |
+
+**For staff**
+
+| New | Try this |
+| --- | --- |
+| Change a card that waits | write `make it 2 hours`, or press **[Change…]** |
+| Correct a post | `zaru, fix the typo in the message you just posted` |
+| Many people at once | `zaru, ban everyone who joined in the last 10 minutes`: one card shows the exact accounts |
+| Message a member | `zaru, dm @name that their ticket is solved` |
+| Voice | `zaru, move everyone from Lobby to Event` |
+| Wrong warning | `/case void number:12 why:wrong person`: it stays on record and no longer counts |
+| Threads and forum posts | `zaru, lock this thread and rename it to Solved` |
+| Events (admins) | `zaru, move movie night to 9 pm` |
+
+**For admins and the owner**
+
+| New | Try this |
+| --- | --- |
+| Saved answers | `/kb add`, or `zaru, remember for the members: movie night is on Friday` |
+| Help channels | `/kb channel channel:#help`: ZARU only watches at first. It answers there once an admin presses **[Start answering]** |
+| What people asked | `/kb report` lists the questions of the last week, also those without an answer |
+| Bring something back | `zaru, bring back #memes`, or **[Undo]** after a delete. Messages stay gone |
+| Hide in place of deleting | `zaru, archive #old-event`, or **[Archive instead]** on the card of a delete |
+| Backups | ZARU saves the server's setup once a day. `zaru, what changed since yesterday?` compares, `zaru, put everything back` shows a card first |
+| The AI's switch | `/ai mode set:staff` keeps it to staff, `/ai mode set:off` turns it off. `/ai status` says what is on |
+| Channels without AI | `/ai channels` |
+| People you trust (owner) | `/ai trust` names co-owners for the AI |
+| What it costs | `/ai usage` shows today, 7 days and 30 days |
+| On the dashboard | the page **AI** shows what ZARU did, for whom and why |
+
+**To update a running ZARU:** the bot first, then the website. The steps are in [`docs/HANDOVER.md`](./docs/HANDOVER.md#how-to-update).
+
+### Without the new AI
+
+`AI_AGENT=off` brings back the planner and chat described below, which also run whenever ZARU doesn't use Claude.
+
 Staff can give ZARU instructions in plain words, in a message starting with `ZARU,` (or an @mention) or with `/zaru do:…`:
 
 ```
@@ -125,17 +182,39 @@ ZARU, yahan 30 second slowmode laga do
 ZARU, how many channels have no category?
 ```
 
-ZARU turns the sentence into concrete steps (channels: create, rename, move, clone, delete, topic, slowmode, age-restriction, user limit, position, sync, lock/unlock, private-for-a-role, any single permission for a role or member, threads; roles: create, edit, delete, reorder, give/remove to one member or to everyone; members: nickname, warn, kick, ban, unban, timeout, voice mute/deafen/disconnect/move, DM; messages: purge (optionally one member's), pin, post text or an embed, native polls, invites, scheduled events; server: name, icon, AFK/system/rules channels, notification and media-filter levels, verification level, emoji, lockdown, raid mode, prune; and ZARU's own things: settings such as "send welcome messages in #hello" or "anyone who joins gets Member", switches such as "turn off music", welcome texts, blocked words, scheduled posts, reminders, giveaways, sticky notes, the ticket panel, tags, auto-replies, feeds, coins and XP), remembers the last few exchanges in the channel so "rename it" works, uses an image attached to the message for emoji, icons and posts, checks that **you** hold the Discord permission for each step and outrank the target, does them, and reports each result; everything is written to the log channel. Bans, deletions and big purges show a Confirm button first. "This channel", "here" or "yahan" mean the channel you are typing in, and a channel made private for a role lets that role see and chat (or join, for voice). Needs an AI key on the host (Gemini, OpenAI or Claude). Only one ZARU can be logged in per database: a second copy started with the same token waits (and logs who holds the lock) instead of answering everything twice.
+ZARU turns the sentence into concrete steps (channels: create, rename, move, clone, delete, topic, slowmode, age-restriction, user limit, position, sync, lock/unlock, private-for-a-role, any single permission for a role or member, threads; roles: create, edit, delete, reorder, give/remove to one member or to everyone; members: nickname, warn, kick, ban, unban, timeout, voice mute/deafen/disconnect/move, DM; messages: purge (optionally one member's), pin, post text or an embed, native polls, invites, scheduled events; server: name, icon, AFK/system/rules channels, notification and media-filter levels, verification level, emoji, lockdown, raid mode, prune; and ZARU's own things: settings such as "send welcome messages in #hello" or "anyone who joins gets Member", switches such as "turn off music", welcome texts, blocked words, scheduled posts, reminders, giveaways, sticky notes, the ticket panel, tags, auto-replies, feeds, coins and XP), remembers the last few exchanges in the channel so "rename it" works, uses an image attached to the message for emoji, icons and posts, checks that **you** hold the Discord permission for each step and outrank the target, does them, and reports each result; everything is written to the log channel. Bans, deletions and big purges show a Confirm button first. "This channel", "here" or "yahan" mean the channel you are typing in, and a channel made private for a role lets that role see and chat (or join, for voice). Needs an AI key on the host (Claude, OpenAI or Gemini; see [Claude setup](#claude-setup)). Only one ZARU can be logged in per database: a second copy started with the same token waits (and logs who holds the lock) instead of answering everything twice.
+
+## Claude setup
+
+ZARU runs on Claude whenever `ANTHROPIC_API_KEY` is in the env file (it comes before an OpenAI or Gemini key; `AI_PROVIDER` can force another). Every AI job uses **Claude Opus 5.5** through the official SDK:
+
+| Job | What it does | Effort |
+| --- | --- | --- |
+| `chat` | answers members who talk to ZARU | low |
+| `plan` | turns "ZARU, …" instructions into actions | medium |
+| `scan` | reads a whole server on join and on `/setup scan` | medium |
+| `moderation` | AI moderation verdict on a message | low |
+| `agent` | staff work ([ZARU's AI](./docs/ai-agent.md)); follows the `plan` model unless it has its own | medium |
+| `answer` | answers to everyone; follows the `chat` model unless it has its own | medium |
+| `deep` | **[Think harder]** and `/ask deep:True`; follows the `agent` model unless it has its own | medium |
+
+`CLAUDE_MODEL` changes the model for every job, `CLAUDE_<JOB>_MODEL` for one job, and `CLAUDE_<JOB>_EFFORT` how hard it thinks (`CLAUDE_EFFORT` for every job). Plans, scans and verdicts come back as JSON with structured outputs, the planner's long fixed prompt is cached (cache reads cost 5% of normal input), and a request Claude's safety classifiers decline is retried server-side on Anthropic's recommended model.
+
+Every call is logged as `claude call` with its tokens and cost, and counted against `AI_DAILY_BUDGET_USD` (default $5 per UTC day). AI moderation, which runs on every message, may use at most `AI_MODERATION_SHARE` of it (default 0.5), so a busy server cannot spend the whole day on moderation and leave nothing for instructions and chat. When the day's budget is spent, ZARU says it is resting until midnight UTC (once an hour), instructions answer with the time they resume, and the plain filters carry on.
+
+The day's total is kept in `apps/bot/.ai-spend.json` (or `AI_SPEND_FILE`), so restarting ZARU on the same machine does not reset it; a fresh container or a Render deploy starts the day at zero. Set a monthly spend limit in the Anthropic Console as well: that one holds wherever ZARU runs.
 
 ## One-command setup
 
-When ZARU joins a server (and once for servers it was already in) it reads the whole server first: every channel's purpose, categories, visibility and last activity, the roles and their powers, other bots and Discord's AutoMod rules, using Gemini (or OpenAI/Claude) when a key exists and plain rules otherwise. It posts **what it understands**, what it would fix, and two buttons: **Set up everything** and **Tidy up channels** (creates missing rules/announcements/support channels and puts stray channels under categories; it never deletes or renames). `/setup scan` repeats the read any time; `/setup auto` runs the setup (needs Manage Server).
+When ZARU joins a server (and once for servers it was already in) it reads the whole server first: every channel's purpose, categories, visibility and last activity, the roles and their powers, other bots and Discord's AutoMod rules, using Claude (or OpenAI/Gemini) when a key exists and plain rules otherwise. It posts **what it understands**, what it would fix, and two buttons: **Set up everything** and **Tidy up channels** (creates missing rules/announcements/support channels and puts stray channels under categories; it never deletes or renames). `/setup scan` repeats the read any time; `/setup auto` runs the setup (needs Manage Server).
 
 Setup reuses what the scan found: an existing hidden log channel, the real welcome channel, the rules and announcements channels (an announcement-type one is auto-published), and the roles with moderator powers become ZARU's admin and mod ranks. It creates or reuses a staff-only `#zaru-log`, welcome and goodbye messages with picture cards in the system channel, a **Tickets** category with a topic panel in `#open-a-ticket`, a staff-only `#modmail`, a `#starboard`, a member-count channel, switches on anti-phishing, anti-invite, anti-spam, nickname cleanup, automatic raid mode at 10 joins a minute, voice XP, bump reminders, the weekly digest, and installs Discord's native AutoMod rules. It never duplicates what already exists and lists anything that still needs a human (missing permissions, API keys, staff roles).
 
 ## Moderation (live)
 
 Slash commands: `/warn` `/mute` `/unmute` `/kick` `/ban` `/unban` `/case` `/history`
+
+`/case void number:12 why:wrong person` takes back a warning that was a mistake: it stays on record and no longer counts.
 
 Automod (dashboard → Moderation): anti-invite, anti-spam, max mentions. Actions write cases + optional mod-log channel.
 
@@ -169,7 +248,7 @@ Discord-native AutoMod in one go (rules live in Server Settings → AutoMod and 
 
 The join gate DMs and kicks accounts that are too new or have no avatar (no welcome, no invite credit). Raid mode pauses invites (needs **Manage Server**) and turns every join away until it ends; it switches on by itself at the join threshold and tells the owner. Anti-phishing deletes messages with links to known scam domains (three community lists, refreshed every 6 h) or fake Discord/Nitro/Steam look-alikes, and times the sender out for 10 minutes; moderators with Manage Messages are never affected.
 
-AI moderation (`/antiraid ai`) scores every non-staff message with OpenAI's moderation endpoint (`OPENAI_API_KEY`, free to call), Gemini flash-lite (`GEMINI_API_KEY`, free tier) or Claude (`ANTHROPIC_API_KEY`, paid per message), in that order of preference: clear threats, harassment, hate, sexual content involving minors and self-harm instructions are deleted with a 10-minute timeout; borderline messages are written to the log channel for a human look. At most 30 checks a minute per server; repeated text is cached.
+AI moderation (`/antiraid ai`) scores every non-staff message with Claude (`ANTHROPIC_API_KEY`, paid per message and counted against `AI_MODERATION_SHARE` of the daily budget), OpenAI's moderation endpoint (`OPENAI_API_KEY`, free to call) or Gemini flash-lite (`GEMINI_API_KEY`, free tier), in that order of preference (`AI_PROVIDER` can force one). It runs after the instant invite and mass-mention checks, so a slow model never holds those up: clear threats, harassment, hate, sexual content involving minors and self-harm instructions are deleted with a 10-minute timeout; borderline messages are written to the log channel for a human look. At most 30 checks a minute per server; repeated text is cached.
 
 On top of that, `/automod words` keeps a Discord-native keyword rule: messages containing any listed word are blocked before they post, whoever is online. `/setup auto` installs ZARU's default Hindi/Hinglish abuse list (madarchod, bhenchod, bhosdi, chutiya, randi, gaand, harami, "teri maa ki", "ki aulad" and their Devanagari spellings, with wildcards for variants); Discord's own English word lists cover the rest.
 
@@ -319,6 +398,7 @@ Modmail: a member DMs ZARU and a thread opens in the staff-only modmail channel 
 
 ## Live modules
 
+- **AI** — `/ask` (everyone) · `/zaru` (admins) · `/ai status|mode|channels|trust|usage` · `/kb add|edit|remove|list|channel|settings|report` · `/privacy` (everyone)
 - **Levels** — `/rank` `/levels` `/level` `/eco` `/rep` `/birthday` (chat XP + coins) · voice XP (`/level voicexp`, `/levels board:Voice time`, voice time on `/rank`) · shop (`/shop list|buy|add|remove`, `/shop inventory`) · `/gamble slots|coinflip` · picture rank card on `/rank` · `/level noxp add|remove|list` · `/level multiplier set|clear|list`
 - **Tickets / RR / giveaways** — `/ticket` `/reactionrole` `/giveaway` `/verify` (topic menu, reason pop-up, `/ticket add|remove|rename|transcript|topics`)
 - **Server tools** — `/starboard` `/logging` `/voicehub` `/counting` `/serverstats` `/embed` `/tag` `/afk` `/snipe` `/poll` `/reminder` `/suggest` `/sticky` `/autothread`  `/schedule` `/applyform` `/apply` `/modmail` `/highlight` (DM when a word you chose is said) `/stats` `/community digest|events|anniversaries|bump` `/autoresponse` `/confess` `/setup welcomedm` `/rolemenu`

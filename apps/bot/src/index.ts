@@ -4,10 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Agent, setGlobalDispatcher } from "undici";
-import { ActivityType, Events } from "discord.js";
+import { ActivityType, Events, type Guild, type Message } from "discord.js";
+import { eq, notInArray } from "drizzle-orm";
 import { applyMigrations, createDb, guilds } from "@knox/db";
 import { acquireInstanceLock, type InstanceLock } from "./lib/instance-lock.js";
-import { KnoxClient } from "./client.js";
+import { KnoxClient, trackMembersSince } from "./client.js";
 import { loadEnv } from "./env.js";
 import { logger } from "./logger.js";
 import { loadModules } from "./load/modules.js";
@@ -20,7 +21,11 @@ import { startJobs } from "./jobs.js";
 import { publishApplicationProfile, applyBotDisplayName } from "./lib/about.js";
 import { cutGatewaySocket, dropGatewaySession, replaceGatewayShard } from "./lib/gateway-recover.js";
 import { createGatewayWatch } from "./lib/gateway-watch.js";
-import { catchUpRecentPrefix } from "./lib/prefix-message.js";
+import { migrateAtStart, waitForMigrations } from "./lib/migrate-start.js";
+import { catchUpRecentPrefix, noteLiveMessage } from "./lib/prefix-message.js";
+import { routeZaruSentence } from "./lib/prefix-zaru.js";
+import { stopRunningTurns } from "./lib/agent/entry.js";
+import { agentEnabledFor, agentFlag } from "./lib/agent/flags.js";
 
 dns.setDefaultResultOrder("ipv4first");
 if (process.env.RENDER) {
@@ -32,7 +37,8 @@ if (process.env.RENDER) {
           _options: unknown,
           callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void,
         ) {
-          dns.lookup(hostname, { family: 4 }, callback);
+          // Node 22 asks for every address (all: true, for autoSelectFamily); answering with one broke every fetch
+          dns.lookup(hostname, { family: 4, all: !!(_options as { all?: boolean } | null)?.all }, callback as never);
         },
       } as never,
     }),
@@ -63,6 +69,13 @@ async function upsertGuild(
 
 const env = loadEnv();
 const client = new KnoxClient();
+/** keeps the dashboard's row of one server fresh; one Discord hasn't sent (an outage) has no name or owner yet, and one failure must not stop the rest */
+const refreshGuild = async (guild: Guild) => {
+  if (!guild.name) return;
+  await upsertGuild(client, { id: guild.id, name: guild.name, icon: guild.icon, ownerId: guild.ownerId }).catch((error) =>
+    logger.warn({ err: error, guildId: guild.id }, "could not refresh the server's row"),
+  );
+};
 let instanceLock: InstanceLock | null = null;
 startHealthServer(env.healthPort, () => ({
   ready: client.isReady(),
@@ -72,7 +85,7 @@ startHealthServer(env.healthPort, () => ({
       .map((guild) => guild.members.me?.voice.channelId)
       .find(Boolean) ?? null,
   voicePing: client.music?.voicePing() ?? null,
-}));
+}), env.healthHost);
 startKeepAlive();
 client.rest.on("rateLimited", (info) => {
   logger.warn(info, "discord rate limited");
@@ -113,21 +126,31 @@ client.on(Events.ShardDisconnect, (event, shardId) => {
 client.on(Events.ShardResume, (shardId) => {
   logger.info({ shardId }, "shard resume");
 });
-try {
-  await Promise.race([
-    applyMigrations(env.DATABASE_URL),
-    new Promise((_, reject) => {
-      setTimeout(() => reject(new Error("migrate timeout")), 8_000);
-    }),
-  ]);
-  logger.info("database migrations applied");
-} catch (error) {
-  logger.error({ err: error }, "database migrate failed");
-}
+const migrated = migrateAtStart(() => applyMigrations(env.DATABASE_URL));
+await waitForMigrations(migrated);
 const { db, pool } = createDb(env.DATABASE_URL);
 client.db = db;
 client.pool = pool;
 client.guildConfig = new GuildConfigCache(db);
+
+// ZARU's AI starts beside the bot and never holds it up: it waits for the migration itself, however long that takes,
+// and until it is ready (or when it can't start) every entry point answers as it did before the AI. With AI_AGENT=off
+// nothing of it is loaded.
+const aiReady: Promise<boolean> =
+  agentEnabledFor("answer") || agentEnabledFor("agent")
+    ? migrated
+        // a failed migration is logged above; the tables may still be there from an earlier start
+        .catch(() => undefined)
+        .then(() => import("./lib/agent/init.js"))
+        .then(({ initAgentRuntime }) => initAgentRuntime(client))
+        .catch((error) => {
+          logger.error({ err: error }, "ZARU's AI could not be loaded");
+          return false;
+        })
+    : Promise.resolve(false);
+
+/** the parts that plug into the AI, once they are loaded; null with AI_AGENT=off */
+let areas: typeof import("./lib/agent/areas/index.js") | null = null;
 
 // ---------------------------------------------------------------- process safety
 // Ctrl-C, a supervisor's stop, or a crash: leave voice and Discord cleanly, close the database, then exit.
@@ -139,6 +162,11 @@ async function shutdown(code: number, why: string) {
   logger.info({ code, why }, "shutting down");
   const hardStop = setTimeout(() => process.exit(code), 8_000);
   hardStop.unref();
+  await areas?.stopAreas().catch((error) => logger.warn({ err: error }, "the parts of ZARU's AI could not be told to stop"));
+  // answers still being written get a last line while Discord and the database are there to take it
+  await stopRunningTurns().catch((error) => logger.warn({ err: error }, "running AI turns could not be stopped"));
+  // another copy may work with the database once the lock is free, so whatever is only in memory is written before that
+  await areas?.flushAreas().catch((error) => logger.warn({ err: error }, "the parts of ZARU's AI could not write what they had in memory"));
   try {
     await client.destroy();
   } catch (error) {
@@ -154,6 +182,9 @@ async function shutdown(code: number, why: string) {
 }
 process.on("SIGINT", () => void shutdown(0, "SIGINT"));
 process.on("SIGTERM", () => void shutdown(0, "SIGTERM"));
+// closing the console window (SIGHUP on Windows) or Ctrl+Break: shut down cleanly too, so open games settle
+process.on("SIGHUP", () => void shutdown(0, "SIGHUP"));
+process.on("SIGBREAK", () => void shutdown(0, "SIGBREAK"));
 process.on("unhandledRejection", (reason) => {
   logger.error({ err: reason }, "unhandled rejection");
 });
@@ -161,6 +192,18 @@ process.on("uncaughtException", (error) => {
   logger.fatal({ err: error }, "uncaught exception");
   void shutdown(1, "uncaughtException");
 });
+
+// Where the AI may read and work is asked for on its own and counts as unknown from here on, before the login: so it
+// also stands when the rest of the AI doesn't start. The bot waits for the file, not for the rules.
+if (agentFlag() !== "off") {
+  try {
+    areas = await import("./lib/agent/areas/index.js");
+    void areas.startReach(client);
+  } catch (error) {
+    logger.error({ err: error }, "the parts of ZARU's AI could not be loaded: it reads nothing and answers nobody");
+    await import("./lib/agent/reach.js").then(({ setReach }) => setReach(null)).catch(() => undefined);
+  }
+}
 
 // A quiet socket is cut here and Discord is logged in again without leaving the process.
 // The process exits only when that new login never finishes, or the socket keeps dying.
@@ -216,7 +259,10 @@ for (const mod of modules) {
     client.commands.set(command.data.name, command);
   }
   for (const event of mod.events ?? []) {
-    const runner = (...args: unknown[]) => event.execute(...args);
+    const run = (...args: unknown[]) => event.execute(...args);
+    // the core module's message handler is the prefix router: "zaru lock this channel, …" is a sentence for the AI,
+    // not /lock with a reason
+    const runner = mod.id === "core" && event.name === Events.MessageCreate ? (...args: unknown[]) => routeZaruSentence(args[0] as Message, client, () => run(...args)) : run;
     // discord.js event unions are too wide for dynamic module binding
     const emitter = client as unknown as {
       on: (event: string, listener: (...args: unknown[]) => void) => void;
@@ -235,8 +281,21 @@ for (const mod of modules) {
 }
 
 registerInteractionRouter(client);
+// every message the gateway delivers is a live handler's; the catch-up after a reconnect replays only the ones it missed
+client.on(Events.MessageCreate, (message) => noteLiveMessage(message.id));
+// cooldowns and other per-member maps drop entries nothing reads any more (a slow leak over weeks otherwise)
+setInterval(() => client.sweepStale(), 10 * 60_000).unref();
 
 client.once(Events.ClientReady, async (readyClient) => {
+  // whatever the AI left "running" before this moment was cut off by the restart
+  const startedAt = new Date();
+  void aiReady.then(async (ready) => {
+    if (!ready) return;
+    const { recoverAgent } = await import("./lib/agent/init.js");
+    await recoverAgent(client, startedAt);
+  }).catch((error) => {
+    logger.error({ err: error }, "AI steps a restart cut off could not be closed");
+  });
   gatewayWasReady = true;
   logger.info({ user: readyClient.user.tag }, `${readyClient.user.username} online`);
   readyClient.user.setPresence({
@@ -290,14 +349,17 @@ client.once(Events.ClientReady, async (readyClient) => {
   } catch (error) {
     logger.error({ err: error }, "music player failed to start");
   }
-  for (const guild of readyClient.guilds.cache.values()) {
-    await upsertGuild(client, {
-      id: guild.id,
-      name: guild.name,
-      icon: guild.icon,
-      ownerId: guild.ownerId,
-    });
+  // a server that removed ZARU while it wasn't running sent no GuildDelete. READY names every server it is still in,
+  // one in an outage included
+  const here = [...readyClient.guilds.cache.keys()];
+  if (here.length) {
+    await client.db
+      .update(guilds)
+      .set({ ownerId: "unknown" })
+      .where(notInArray(guilds.id, here))
+      .catch((error) => logger.warn({ err: error }, "could not mark the servers ZARU has left"));
   }
+  for (const guild of readyClient.guilds.cache.values()) await refreshGuild(guild);
   void catchUpRecentPrefix(client);
 });
 
@@ -313,14 +375,28 @@ client.on(Events.ShardReady, () => {
   void catchUpRecentPrefix(client);
 });
 
+trackMembersSince(client);
+
+// a server that was in an outage when ZARU started
+client.on(Events.GuildAvailable, (guild) => {
+  if (client.isReady()) void refreshGuild(guild);
+});
+
 client.on(Events.GuildCreate, async (guild) => {
-  await upsertGuild(client, {
-    id: guild.id,
-    name: guild.name,
-    icon: guild.icon,
-    ownerId: guild.ownerId,
-  });
+  await refreshGuild(guild);
   logger.info({ guildId: guild.id, name: guild.name }, "joined guild");
+});
+
+// left (kicked or the server was deleted): the dashboard counts a server as "bot present" only while its owner id
+// is known, so mark it unknown. An outage (guild.available false) is not a leave.
+client.on(Events.GuildDelete, (guild) => {
+  if (guild.available === false) return;
+  void client.db
+    .update(guilds)
+    .set({ ownerId: "unknown" })
+    .where(eq(guilds.id, guild.id))
+    .catch((err) => logger.warn({ err, guildId: guild.id }, "could not mark the server as left"));
+  logger.info({ guildId: guild.id }, "left guild");
 });
 
 // login with backoff: a rate limit or a network blip waits and retries instead of crash-looping; a bad token stops

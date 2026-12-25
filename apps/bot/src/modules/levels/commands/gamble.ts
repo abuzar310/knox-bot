@@ -5,7 +5,7 @@ import type { KnoxCommand } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { ecoEmbed } from "../../../lib/economy-ui.js";
 import { addWallet, takeWallet } from "../../../lib/xp.js";
-import { MAX_BET, MIN_BET, flipCoin, rouletteColor, rouletteMultiplier, slotsPayout, spinSlots, spinRoulette, type RouletteBet } from "../../../lib/gamble.js";
+import { MAX_BET, MIN_BET, betProblem, flipCoin, isRouletteBet, rouletteColor, rouletteMultiplier, slotsPayout, spinSlots, spinRoulette, type RouletteBet } from "../../../lib/gamble.js";
 import { startBlackjack } from "../lib/blackjack.js";
 import { startHigherLower } from "../lib/higher-lower.js";
 
@@ -14,6 +14,12 @@ const COOLDOWN_MS = 3_000;
 /** takes the bet; replies and returns false when it can't be taken */
 async function placeBet(interaction: ChatInputCommandInteraction, client: KnoxClient, bet: number): Promise<boolean> {
   if (!interaction.guild) return false;
+  // a text command skips Discord's min/max, so the range is checked here too
+  const badBet = betProblem(bet);
+  if (badBet) {
+    await interaction.reply({ content: badBet, ephemeral: true });
+    return false;
+  }
   const key = `${interaction.guild.id}:${interaction.user.id}`;
   const last = client.gambleCooldown.get(key) ?? 0;
   if (Date.now() - last < COOLDOWN_MS) {
@@ -87,7 +93,7 @@ export const gambleCommand: KnoxCommand = {
       if (!(await placeBet(interaction, ctx.client, bet))) return;
       const shot = Math.floor(Math.random() * 6) === 0;
       const payout = shot ? 0 : Math.floor(bet * 1.2);
-      const wallet = payout > 0 ? await addWallet(ctx.client.db, interaction.guild.id, interaction.user.id, payout) : null;
+      const wallet = payout > 0 ? await addWallet(ctx.client.db, interaction.guild.id, interaction.user.id, payout, bet) : null;
       await interaction.reply({
         embeds: [
           ecoEmbed({
@@ -117,8 +123,11 @@ export const gambleCommand: KnoxCommand = {
     if (sub === "roulette") {
       const kind = interaction.options.getString("on", true) as RouletteBet["kind"];
       const number = interaction.options.getInteger("number");
-      if (kind === "number" && number === null) {
-        await interaction.reply({ content: "Give the number too: `/gamble roulette bet:50 on:A single number number:17`.", ephemeral: true });
+      if (!isRouletteBet(kind, number)) {
+        await interaction.reply({
+          content: kind === "number" ? "Give the number too (0–36): `/gamble roulette bet:50 on:A single number number:17`." : "Bet on red, black, odd, even, green, a dozen, a column, low, high, or a number.",
+          ephemeral: true,
+        });
         return;
       }
       if (!(await placeBet(interaction, ctx.client, bet))) return;
@@ -126,7 +135,7 @@ export const gambleCommand: KnoxCommand = {
       const color = rouletteColor(pocket);
       const dot = color === "red" ? "🔴" : color === "black" ? "⚫" : "🟢";
       const payout = Math.floor(bet * rouletteMultiplier({ kind, number: number ?? undefined }, pocket));
-      const wallet = payout > 0 ? await addWallet(ctx.client.db, interaction.guild.id, interaction.user.id, payout) : null;
+      const wallet = payout > 0 ? await addWallet(ctx.client.db, interaction.guild.id, interaction.user.id, payout, bet) : null;
       const picked = kind === "number" ? `number **${number}**` : `**${kind}**`;
       await interaction.reply({
         embeds: [
@@ -146,7 +155,7 @@ export const gambleCommand: KnoxCommand = {
       if (!(await placeBet(interaction, ctx.client, bet))) return;
       const reels = spinSlots();
       const payout = slotsPayout(reels, bet);
-      const wallet = payout > 0 ? await addWallet(ctx.client.db, interaction.guild.id, interaction.user.id, payout) : null;
+      const wallet = payout > 0 ? await addWallet(ctx.client.db, interaction.guild.id, interaction.user.id, payout, bet) : null;
       const result =
         payout === 0
           ? `No luck — **-${bet}** ${sym}`
@@ -159,16 +168,20 @@ export const gambleCommand: KnoxCommand = {
       return;
     }
     const side = interaction.options.getString("side", true) as "heads" | "tails";
+    if (side !== "heads" && side !== "tails") {
+      await interaction.reply({ content: "Call it: heads or tails.", ephemeral: true });
+      return;
+    }
     if (!(await placeBet(interaction, ctx.client, bet))) return;
     const landed = flipCoin();
     const won = landed === side;
-    const wallet = won ? await addWallet(ctx.client.db, interaction.guild.id, interaction.user.id, bet * 2) : null;
+    const wallet = won ? await addWallet(ctx.client.db, interaction.guild.id, interaction.user.id, bet * 2, bet) : null;
     await interaction.reply({
       embeds: [
         ecoEmbed({
           user: interaction.user,
           tone: won ? "win" : "loss",
-          title: "${sym} Coinflip",
+          title: `${sym} Coinflip`,
           desc: `It landed **${landed}**. ${won ? `You called it — **+${bet}** ${sym}` : `You said ${side} — **-${bet}** ${sym}`}`,
           footer: wallet !== null ? `Wallet: ${wallet}` : undefined,
         }),

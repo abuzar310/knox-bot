@@ -4,6 +4,7 @@ import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { ecoEmbed } from "../../../lib/economy-ui.js";
 import { addWallet, takeWallet } from "../../../lib/xp.js";
+import { betProblem } from "../../../lib/gamble.js";
 import {
   ANIMAL_ORDER,
   ANIMAL_TYPES,
@@ -15,7 +16,10 @@ import {
   listAnimals,
   performance,
   pickAnimal,
+  raceOdds,
+  raceWinMultiplier,
   type Animal,
+  type AnimalStats,
   type AnimalType,
 } from "../lib/animals.js";
 
@@ -26,6 +30,15 @@ const BOT_NAMES = ["Dash", "Bolt", "Rocky", "Zoom", "Turbo", "Ace"];
 function label(a: Pick<Animal, "type" | "nickname">) {
   const t = ANIMAL_TYPES[a.type as AnimalType];
   return `${t.emoji} ${a.nickname ?? t.label}`;
+}
+
+function statsOf(a: Animal): AnimalStats {
+  return { type: a.type as AnimalType, age: a.age, health: a.health, energy: a.energy, experience: a.experience };
+}
+
+/** what a first place pays right now, from the animal's odds against a fresh field */
+function winMultiplier(a: Animal) {
+  return raceWinMultiplier(raceOdds(statsOf(a)));
 }
 
 function ordinal(n: number) {
@@ -95,7 +108,7 @@ export const animalCommand: KnoxCommand = {
           knoxEmbed(color)
             .setTitle("🏁 Animal racing — store")
             .setDescription(`Buy with \`/animal buy\`, feed with \`/animal feed\`, race with \`/animal race <bet>\`.\n\n${rows}`)
-            .setFooter({ text: "Same-type animals race each other · bet up to 2× the animal's price" }),
+            .setFooter({ text: "Same-type animals race each other · bet up to 2× the animal's price · 1st pays by your animal's odds, 2nd gets the bet back" }),
         ],
       });
       return;
@@ -137,7 +150,7 @@ export const animalCommand: KnoxCommand = {
       const lines = list
         .map((a) => {
           const t = ANIMAL_TYPES[a.type as AnimalType];
-          return `${label(a)} — age ${a.age}/${t.lifespan} · ❤️ ${a.health} · ⚡ ${a.energy} · ✨ ${a.experience} xp`;
+          return `${label(a)} — age ${a.age}/${t.lifespan} · ❤️ ${a.health} · ⚡ ${a.energy} · ✨ ${a.experience} xp · 🏁 a win pays ×${winMultiplier(a)}`;
         })
         .join("\n");
       await interaction.reply({ embeds: [knoxEmbed(color).setTitle("🐾 Your animals").setDescription(lines)] });
@@ -182,8 +195,9 @@ export const animalCommand: KnoxCommand = {
     }
     const t = ANIMAL_TYPES[animal.type as AnimalType];
     const maxBet = t.price * 2;
-    if (bet > maxBet) {
-      await interaction.reply({ content: `Max bet for a ${t.label} is **${maxBet}** ${sym} (2× its price).`, ephemeral: true });
+    // a text command skips Discord's min, so a zero or negative bet is turned away here too
+    if (betProblem(bet, 1, maxBet)) {
+      await interaction.reply({ content: `Bet from 1 to **${maxBet}** ${sym} on a ${t.label} (2× its price).`, ephemeral: true });
       return;
     }
     if (animal.energy <= 0) {
@@ -202,18 +216,21 @@ export const animalCommand: KnoxCommand = {
       return;
     }
 
+    // the odds are priced before the start, against the same kind of field the race is run with
+    const multiplier = winMultiplier(animal);
     const field = [
-      { name: label(animal), mine: true, score: performance({ type: animal.type as AnimalType, age: animal.age, health: animal.health, energy: animal.energy, experience: animal.experience }) },
-      ...[0, 1, 2].map((i) => ({ name: `${t.emoji} ${BOT_NAMES[Math.floor(Math.random() * BOT_NAMES.length)]!}`, mine: false, score: performance(botOpponent(animal.type as AnimalType)) })),
+      { name: label(animal), mine: true, score: performance(statsOf(animal)) },
+      ...[0, 1, 2].map(() => ({ name: `${t.emoji} ${BOT_NAMES[Math.floor(Math.random() * BOT_NAMES.length)]!}`, mine: false, score: performance(botOpponent(animal.type as AnimalType)) })),
     ].sort((a, b) => b.score - a.score);
     const place = field.findIndex((r) => r.mine) + 1;
-    const payout = place === 1 ? bet * 2 : place === 2 ? bet : 0;
-    const wallet = await addWallet(db, guildId, userId, payout);
+    // the multiplier has two decimals: work in hundredths so float rounding can't shave a coin
+    const payout = place === 1 ? Math.floor((bet * Math.round(multiplier * 100)) / 100) : place === 2 ? bet : 0;
+    const wallet = await addWallet(db, guildId, userId, payout, Math.min(payout, bet));
     const { retired } = await applyRace(db, animal, place === 1);
     const medals = ["🥇", "🥈", "🥉", "4️⃣"];
     const order = field.map((r, i) => `${medals[i]} ${r.mine ? `**${r.name}**` : r.name}`).join("\n");
     const net = payout - bet;
-    const desc = `${order}\n\nYou finished **${ordinal(place)}** — ${net >= 0 ? `**+${net}**` : `**${net}**`} ${sym}${retired ? `\n\n🏆 ${label(animal)} raced its last and retired a legend.` : ""}`;
+    const desc = `${order}\n\nYou finished **${ordinal(place)}** — ${net >= 0 ? `**+${net}**` : `**${net}**`} ${sym} (${place === 1 ? `odds ×${multiplier}` : `a win would have paid ×${multiplier}`})${retired ? `\n\n🏆 ${label(animal)} raced its last and retired a legend.` : ""}`;
     await interaction.reply({
       embeds: [ecoEmbed({ user: interaction.user, tone: place === 1 ? "win" : place === 2 ? "info" : "loss", title: "🏁 Race!", desc, footer: `Wallet: ${wallet}` })],
     });

@@ -1,4 +1,4 @@
-import { PermissionFlagsBits, type ButtonInteraction } from "discord.js";
+import { PermissionFlagsBits, type AnySelectMenuInteraction, type ButtonInteraction, type ModalSubmitInteraction } from "discord.js";
 import { and, eq, sql } from "drizzle-orm";
 import { giveaways, reactionPanels, tickets } from "@knox/db";
 import { hasMinRank } from "@knox/shared";
@@ -7,23 +7,60 @@ import { TICKET_CLAIM_ID, TICKET_CLOSE_ID, TICKET_OPEN_ID, TICKET_REOPEN_ID } fr
 import { GIVEAWAY_JOIN_ID } from "../modules/community/commands/giveaway.js";
 import { VERIFY_ID } from "../modules/community/commands/tools.js";
 import { closeTicket, reopenTicket } from "../modules/community/lib/ticket-close.js";
-import { openTicketModal } from "../modules/community/lib/ticket-open.js";
-import { SETUP_AUTO_ID, TIDY_ID, thinkAbout } from "../modules/community/lib/server-report.js";
+import { ADMINS_ONLY_TICKET, audienceOf, mayWorkOn, openTicketModal } from "../modules/community/lib/ticket-open.js";
+import { SETUP_AUTO_ID, isTidyButton, takeShownTidy } from "../modules/community/lib/server-report.js";
 import { autoSetup } from "../modules/community/lib/auto-setup.js";
 import { applyTidy } from "../lib/server-tidy.js";
 import { AGENT_PREFIX, handleAssistantButton } from "./assistant-buttons.js";
+import { agentReady } from "../lib/agent/entry.js";
+import { PRIVACY_PREFIX } from "../lib/privacy/ids.js";
 import { VC_PREFIX, handleVoiceButton } from "../lib/temp-voice.js";
 import { BJ_PREFIX, handleBlackjackButton } from "../modules/levels/lib/blackjack.js";
 import { HLO_PREFIX, handleHigherLowerButton } from "../modules/levels/lib/higher-lower.js";
 import { knoxEmbed } from "./embed.js";
-import { resolveKnoxRank } from "../permissions/resolve.js";
+import { moduleOffMessage, resolveKnoxRank } from "../permissions/resolve.js";
 import { canGrantRole } from "../lib/roles.js";
 import { RANK_OPEN_ID, RANK_SAVE_ID, RANK_SKIP_ID, handleRankSetupButton } from "../lib/rank-setup.js";
 import { MOD_YESNO_PREFIX, handleModYesNo } from "../modules/moderation/lib/yes-no.js";
 import { APPEAL_OPEN_ID, isAppealButton, openAppealForm, startDecision } from "../modules/moderation/lib/appeals.js";
 
+/** the cards and answers of ZARU's AI */
+export const AI_PREFIX = "knox:ai:";
+const AI_IS_OFF = "ZARU's AI is off right now, so this button does nothing. Try again later.";
+
+/** a knox:ai: menu or form. Like the buttons, they load nothing of the AI while it is off */
+export async function handleAiPress(interaction: AnySelectMenuInteraction | ModalSubmitInteraction, client: KnoxClient): Promise<void> {
+  if (!agentReady()) {
+    await interaction.reply({ content: AI_IS_OFF, ephemeral: true });
+    return;
+  }
+  const { handleAgentPress } = await import("../lib/agent/ui/buttons.js");
+  await handleAgentPress(interaction, client);
+}
+
+/** a button, menu or form of /privacy, also with the AI off */
+export async function handlePrivacyPress(interaction: AnySelectMenuInteraction | ButtonInteraction | ModalSubmitInteraction, client: KnoxClient): Promise<void> {
+  const { pressPrivacy } = await import("../modules/core/commands/privacy.js");
+  await pressPrivacy(interaction, client);
+}
+
 export async function handleKnoxButton(interaction: ButtonInteraction, client: KnoxClient) {
   const id = interaction.customId;
+  // before the server-only check: the owner gets one of these in a DM
+  if (id.startsWith(AI_PREFIX)) {
+    if (!agentReady()) {
+      await interaction.reply({ content: AI_IS_OFF, ephemeral: true });
+      return;
+    }
+    const { handleAgentButton } = await import("../lib/agent/ui/buttons.js");
+    await handleAgentButton(interaction, client);
+    return;
+  }
+  // /privacy works in a DM too
+  if (id.startsWith(PRIVACY_PREFIX)) {
+    await handlePrivacyPress(interaction, client);
+    return;
+  }
   if (!interaction.guild) {
     await interaction.reply({ content: "Server only.", ephemeral: true });
     return;
@@ -60,15 +97,21 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
     return;
   }
 
-  // every button below belongs to the community module: a server that switched it off gets nothing
   const cached = await client.guildConfig.get(interaction.guild.id);
-  if (!cached.settings.moduleFlags.community) {
-    await interaction.reply({ content: "The community module is off in this server.", ephemeral: true });
+
+  // the assistant's Confirm/Cancel belong to the Admin module (like "ZARU, …" itself), not to community
+  if (id.startsWith(AGENT_PREFIX)) {
+    if (!cached.settings.moduleFlags.admin) {
+      await interaction.reply({ content: moduleOffMessage(cached.settings, "admin"), ephemeral: true });
+      return;
+    }
+    await handleAssistantButton(interaction, client);
     return;
   }
 
-  if (id.startsWith(AGENT_PREFIX)) {
-    await handleAssistantButton(interaction, client);
+  // every button below belongs to the community module: a server that switched it off gets nothing
+  if (!cached.settings.moduleFlags.community) {
+    await interaction.reply({ content: moduleOffMessage(cached.settings, "community"), ephemeral: true });
     return;
   }
 
@@ -77,15 +120,20 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
     return;
   }
 
-  if (id === TIDY_ID) {
+  if (isTidyButton(id)) {
     const member = await interaction.guild.members.fetch(interaction.user.id);
     if (!member.permissions.has(PermissionFlagsBits.ManageGuild) && interaction.user.id !== interaction.guild.ownerId) {
       await interaction.reply({ content: "Someone with **Manage Server** has to press this.", ephemeral: true });
       return;
     }
+    // only the plan this report showed: a fresh scan could propose changes the admin never saw
+    const plan = takeShownTidy(interaction.guild.id, id);
+    if (!plan) {
+      await interaction.reply({ content: "This tidy-up plan has expired. Run `/setup scan` to see a fresh one.", ephemeral: true });
+      return;
+    }
     await interaction.deferReply();
-    const brain = await thinkAbout(client, interaction.guild);
-    const result = await applyTidy(interaction.guild, brain.analysis.tidy, interaction.user.tag);
+    const result = await applyTidy(interaction.guild, plan, interaction.user.tag);
     client.serverBrain.delete(interaction.guild.id);
     const embed = knoxEmbed(cached.settings.embedColor).setTitle("Tidy-up done").setDescription(result.done.join("\n").slice(0, 4000) || "Nothing needed doing.");
     if (result.skipped.length) embed.addFields({ name: "Skipped", value: result.skipped.join("\n").slice(0, 1024) });
@@ -124,10 +172,8 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
       return;
     }
     const member = await interaction.guild.members.fetch(interaction.user.id);
-    const isStaff =
-      member.permissions.has(PermissionFlagsBits.ManageChannels) || hasMinRank(resolveKnoxRank(member, cached.permissionRows), "mod");
-    if (!isStaff) {
-      await interaction.reply({ content: "Only staff can reopen a ticket.", ephemeral: true });
+    if (!mayWorkOn(row, member, cached.permissionRows)) {
+      await interaction.reply({ content: audienceOf(row) === "admins" ? ADMINS_ONLY_TICKET : "Only staff can reopen a ticket.", ephemeral: true });
       return;
     }
     await reopenTicket(client, interaction, row);
@@ -148,14 +194,13 @@ export async function handleKnoxButton(interaction: ButtonInteraction, client: K
       await interaction.reply({ content: "This ticket is already closed.", ephemeral: true });
       return;
     }
-    // staff = Manage Channels on Discord or ZARU mod rank; the opener may close their own ticket
+    // staff = Manage Channels on Discord or ZARU mod rank (admins only: ZARU admin rank); the opener may close their own ticket
     const member = await interaction.guild.members.fetch(interaction.user.id);
-    const isStaff =
-      member.permissions.has(PermissionFlagsBits.ManageChannels) || hasMinRank(resolveKnoxRank(member, cached.permissionRows), "mod");
+    const isStaff = mayWorkOn(row, member, cached.permissionRows);
     const isOpener = row.openerId === interaction.user.id;
     if (id === TICKET_CLAIM_ID) {
       if (!isStaff) {
-        await interaction.reply({ content: "Only staff can claim a ticket.", ephemeral: true });
+        await interaction.reply({ content: audienceOf(row) === "admins" ? ADMINS_ONLY_TICKET : "Only staff can claim a ticket.", ephemeral: true });
         return;
       }
       await client.db.update(tickets).set({ claimedBy: interaction.user.id }).where(eq(tickets.id, row.id));

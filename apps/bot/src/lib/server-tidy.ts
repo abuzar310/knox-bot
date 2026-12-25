@@ -1,9 +1,21 @@
 // Applies a tidy plan: missing essentials are created, stray channels are put under categories. Nothing is deleted,
 // renamed or moved out of a category it already has.
-import { ChannelType, PermissionFlagsBits, type CategoryChannel, type Guild } from "discord.js";
+import { ChannelType, OverwriteType, PermissionFlagsBits, type CategoryChannel, type Guild, type GuildMember } from "discord.js";
 import type { TidyAction } from "./server-brain.js";
 
 export type TidyResult = { done: string[]; skipped: string[] };
+
+/**
+ * members can read but not write; ZARU keeps its own way in, or it could not post the rules or announcements it made
+ * the channel for. An overwrite may only allow what ZARU itself has, so the rest is left out.
+ */
+export function readOnlyOverwrites(guildId: string, me: Pick<GuildMember, "id" | "permissions">) {
+  const keep = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks].filter((p) => me.permissions.has(p));
+  return [
+    { id: guildId, type: OverwriteType.Role, deny: [PermissionFlagsBits.SendMessages] },
+    ...(keep.length ? [{ id: me.id, type: OverwriteType.Member, allow: keep }] : []),
+  ];
+}
 
 export async function applyTidy(guild: Guild, plan: TidyAction[], actorTag: string): Promise<TidyResult> {
   const result: TidyResult = { done: [], skipped: [] };
@@ -32,7 +44,7 @@ export async function applyTidy(guild: Guild, plan: TidyAction[], actorTag: stri
           name: action.name,
           type: action.purpose === "announcements" && guild.features.includes("COMMUNITY") ? ChannelType.GuildAnnouncement : ChannelType.GuildText,
           parent: category ?? undefined,
-          permissionOverwrites: readOnly && me.permissions.has(PermissionFlagsBits.ManageRoles) ? [{ id: guild.id, deny: [PermissionFlagsBits.SendMessages] }] : [],
+          permissionOverwrites: readOnly && me.permissions.has(PermissionFlagsBits.ManageRoles) ? readOnlyOverwrites(guild.id, me) : [],
           reason: `Tidy-up by ${actorTag}`,
         })
         .catch(() => null);

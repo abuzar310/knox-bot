@@ -2,6 +2,7 @@ import { ActionRowBuilder, AttachmentBuilder, ButtonBuilder, ButtonStyle, Events
 import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/router.js";
+import { logger } from "../../../logger.js";
 import { detectInviter } from "../lib/invites.js";
 import { countInvites, recordJoin } from "../lib/invite-store.js";
 import { renderTemplate } from "../lib/template.js";
@@ -24,16 +25,22 @@ async function sendChannel(
   buttons?: ActionRowBuilder<ButtonBuilder> | null,
 ) {
   if (!channelId) return;
-  const channel = await member.guild.channels.fetch(channelId).catch(() => null);
-  if (!channel || !channel.isTextBased() || channel.isDMBased()) return;
-  const embed = knoxEmbed(embedColor).setTitle(title).setDescription(description);
-  if (image) embed.setImage("attachment://card.png");
-  await channel.send({
-    embeds: [embed],
-    files: image ? [new AttachmentBuilder(image, { name: "card.png" })] : [],
-    components: buttons ? [buttons] : [],
-    allowedMentions: { users: [member.id] },
-  });
+  // a post that fails (no permission, a deleted channel, a template too long for an embed) must not stop the rest
+  // of the join: delayed roles and the join log come after it
+  try {
+    const channel = await member.guild.channels.fetch(channelId).catch(() => null);
+    if (!channel || !channel.isTextBased() || channel.isDMBased()) return;
+    const embed = knoxEmbed(embedColor).setTitle(title).setDescription(description);
+    if (image) embed.setImage("attachment://card.png");
+    await channel.send({
+      embeds: [embed],
+      files: image ? [new AttachmentBuilder(image, { name: "card.png" })] : [],
+      components: buttons ? [buttons] : [],
+      allowedMentions: { users: [member.id] },
+    });
+  } catch (err) {
+    logger.warn({ err, guildId: member.guild.id, channelId, title }, "member post failed");
+  }
 }
 
 /** Rules, roles, and chat links, the same set Welcomer and Carl-bot put under a greeting */
@@ -91,20 +98,25 @@ export const memberAddEvent: KnoxBoundEvent = {
     let inviterLabel = "unknown";
 
     if (community.invitesEnabled) {
-      const detected = await detectInviter(client, member.guild.id);
-      inviterId = detected.inviterId === "vanity" ? null : detected.inviterId;
-      code = detected.code;
-      await recordJoin(client.db, {
-        guildId: member.guild.id,
-        memberId: member.id,
-        inviterId: detected.inviterId === "vanity" ? "vanity" : inviterId,
-        code,
-      });
-      if (detected.inviterId === "vanity") {
-        inviterLabel = "vanity URL";
-      } else if (inviterId) {
-        inviteCount = await countInvites(client.db, member.guild.id, inviterId);
-        inviterLabel = `<@${inviterId}>`;
+      try {
+        const detected = await detectInviter(client, member.guild.id);
+        inviterId = detected.inviterId === "vanity" ? null : detected.inviterId;
+        code = detected.code;
+        await recordJoin(client.db, {
+          guildId: member.guild.id,
+          memberId: member.id,
+          inviterId: detected.inviterId === "vanity" ? "vanity" : inviterId,
+          code,
+        });
+        if (detected.inviterId === "vanity") {
+          inviterLabel = "vanity URL";
+        } else if (inviterId) {
+          inviteCount = await countInvites(client.db, member.guild.id, inviterId);
+          inviterLabel = `<@${inviterId}>`;
+        }
+      } catch (err) {
+        // the welcome still goes out, just without invite credit
+        logger.warn({ err, guildId: member.guild.id }, "invite tracking for a join failed");
       }
     }
 
@@ -137,7 +149,7 @@ export const memberAddEvent: KnoxBoundEvent = {
             subtitle: community.welcomeCardSubtitle,
             avatarSide: community.welcomeAvatarSide,
             overlay: community.welcomeOverlay,
-          })
+          }).catch(() => null)
         : null;
       await sendChannel(
         member,
@@ -153,7 +165,7 @@ export const memberAddEvent: KnoxBoundEvent = {
     if (community.welcomeDmMessage) {
       await member.send({ content: renderTemplate(community.welcomeDmMessage, ctx), allowedMentions: { parse: [] } }).catch(() => undefined);
     }
-    await askJoinRoles(member);
+    await askJoinRoles(member).catch(() => undefined);
 
     if (community.invitesEnabled && community.invitesChannelId) {
       await sendChannel(

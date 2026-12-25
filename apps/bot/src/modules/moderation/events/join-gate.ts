@@ -3,7 +3,7 @@
 import { Events, type GuildMember } from "discord.js";
 import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
-import { joinGateMessage, joinVerdict } from "../../../lib/safety/join-gate.js";
+import { joinGateMessage, joinGateRemoval, joinVerdict } from "../../../lib/safety/join-gate.js";
 import { logLine } from "../lib/modlog.js";
 import { DEFAULT_RAID_MINUTES, enableRaidMode } from "../lib/raid.js";
 import { logger } from "../../../logger.js";
@@ -42,15 +42,19 @@ export const joinGateEvent: KnoxBoundEvent = {
     }
     if (!verdict) return;
 
-    await member.send({ content: joinGateMessage(guild.name, verdict, mod.joinGateMinAccountAgeHours), allowedMentions: { parse: [] } }).catch(() => undefined);
-    const ban = mod.joinGateAction === "ban";
-    const removed = ban
-      ? member.bannable
+    // never a permanent ban for joining during a raid: those members are told to come back later
+    const ban = joinGateRemoval(verdict, mod.joinGateAction) === "ban";
+    // only someone ZARU can actually remove is told so: a member it can't touch stays, and "you were banned" (or
+    // "try again later") would not be true
+    const removable = ban ? member.bannable : member.kickable;
+    if (removable) {
+      await member.send({ content: joinGateMessage(guild.name, verdict, mod.joinGateMinAccountAgeHours, ban), allowedMentions: { parse: [] } }).catch(() => undefined);
+    }
+    const removed = !removable
+      ? false
+      : ban
         ? await member.ban({ reason: `Join gate: ${verdict.detail}` }).then(() => true, () => false)
-        : false
-      : member.kickable
-        ? await member.kick(`Join gate: ${verdict.detail}`).then(() => true, () => false)
-        : false;
+        : await member.kick(`Join gate: ${verdict.detail}`).then(() => true, () => false);
     const created = Math.floor(member.user.createdTimestamp / 1000);
     await logLine(
       guild,

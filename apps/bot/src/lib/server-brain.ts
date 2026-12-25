@@ -1,5 +1,6 @@
 // What a server is for: every channel gets a purpose, staff roles are spotted, problems are listed and a tidy-up is
 // proposed. The AI does it when a key exists; plain rules do a decent job without one and fill any gaps.
+import type { Guild } from "discord.js";
 import { askJson } from "./ai-json.js";
 import type { ChannelInfo, ServerSnapshot } from "./server-scan.js";
 
@@ -152,7 +153,12 @@ const SYSTEM =
 
 type AiAnswer = { summary?: string; channels?: Array<{ id?: string; purpose?: string }>; staffRoleIds?: string[]; issues?: string[]; tidy?: Array<Record<string, string>> };
 
-export async function analyzeServer(snapshot: ServerSnapshot): Promise<Analysis> {
+const withoutAi = (snapshot: ServerSnapshot): Analysis => completeAnalysis(snapshot, { ...heuristicAnalysis(snapshot), summary: "" });
+
+/** `guild`: the server the snapshot is of. Without it the AI isn't asked wherever there are rules about that */
+export async function analyzeServer(snapshot: ServerSnapshot, guild: Guild | null = null): Promise<Analysis> {
+  const { aiAllowed } = await import("./agent/reach.js");
+  if (!(await aiAllowed(guild, "staffAnswers", null))) return withoutAi(snapshot);
   const compact = {
     name: snapshot.name,
     members: snapshot.memberCount,
@@ -165,8 +171,8 @@ export async function analyzeServer(snapshot: ServerSnapshot): Promise<Analysis>
     bots: snapshot.bots,
     automodRules: snapshot.automodRules,
   };
-  const answer = await askJson<AiAnswer>(SYSTEM, JSON.stringify(compact), SCHEMA, 3000);
-  if (!answer) return completeAnalysis(snapshot, { ...heuristicAnalysis(snapshot), summary: "" });
+  const answer = await askJson<AiAnswer>(SYSTEM, JSON.stringify(compact), SCHEMA, 3000, { job: "scan", guildId: snapshot.guildId });
+  if (!answer) return withoutAi(snapshot);
   const ids = new Set(snapshot.channels.map((c) => c.id));
   const roleIds = new Set(snapshot.roles.map((r) => r.id));
   const purposes: Record<string, Purpose> = {};

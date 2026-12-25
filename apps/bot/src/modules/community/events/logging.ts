@@ -1,8 +1,10 @@
-import { Events, type Message, type PartialMessage } from "discord.js";
+import { Events, type GuildBasedChannel, type Message, type PartialMessage } from "discord.js";
 import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { streamChannelId } from "../../../lib/log-target.js";
+import { logger } from "../../../logger.js";
+import { mayCopy } from "../lib/ticket-open.js";
 
 async function logChannel(client: KnoxClient, guildId: string) {
   const cached = await client.guildConfig.get(guildId);
@@ -28,7 +30,7 @@ export const messageDeleteLog: KnoxBoundEvent = {
       });
     }
     const { cached, channel } = await logChannel(client, message.guild.id);
-    if (!cached.settings.features.logMessages || !channel) return;
+    if (!cached.settings.features.logMessages || !channel || !(await mayCopy(client, message.channel, channel))) return;
     await channel.send({
       embeds: [
         knoxEmbed(cached.settings.embedColor)
@@ -49,7 +51,7 @@ export const messageUpdateLog: KnoxBoundEvent = {
     if (oldMsg.content === newMsg.content) return;
     const client = newMsg.client as KnoxClient;
     const { cached, channel } = await logChannel(client, newMsg.guild.id);
-    if (!cached.settings.features.logMessages || !channel) return;
+    if (!cached.settings.features.logMessages || !channel || !(await mayCopy(client, newMsg.channel, channel))) return;
     await channel.send({
       embeds: [
         knoxEmbed(cached.settings.embedColor)

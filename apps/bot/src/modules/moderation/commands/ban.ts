@@ -1,7 +1,7 @@
 import { PermissionFlagsBits, SlashCommandBuilder } from "discord.js";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/router.js";
-import { createCase } from "../lib/cases.js";
+import { createCase, deactivateActiveBans } from "../lib/cases.js";
 import { ownerRolePeerBan } from "../../../lib/assistant/owner-mod.js";
 import { canModerate, notifyTarget, protectedBlock, sendModLog } from "../lib/modlog.js";
 import { askYesNo } from "../lib/yes-no.js";
@@ -64,6 +64,8 @@ export const banCommand: KnoxCommand = {
       } catch (error) {
         throw new Error(`Ban failed: ${error instanceof Error ? error.message : "unknown error"}`);
       }
+      // this ban replaces any earlier one: an open temporary ban would otherwise lift it when its time runs out
+      await deactivateActiveBans(ctx.client.db, interaction.guild!.id, user.id);
       const modCase = await createCase(ctx.client.db, {
         guildId: interaction.guild!.id,
         type: "ban",

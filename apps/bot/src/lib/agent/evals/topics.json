@@ -1,0 +1,21 @@
+{
+  "note": "Test set for the always-human topics. caught: the starter list must give the line and the button, with no Claude call. free: it must not catch these; the saved answers or the judge take them.",
+  "starter": [
+    "Appeals: unban me, unmute me, appeal my ban, appeal my mute, mujhe unban, mera ban hatao, ban hata do",
+    "Reports: report a member, someone is harassing me, someone is threatening me, koi gaali de raha hai",
+    "Payments (admins): refund, i paid but, payment problem, paise wapas",
+    "Hacked accounts: my account got hacked, i got hacked, account hack ho gaya"
+  ],
+  "caught": [
+    "unban me please", "refund please", "mera ban hatao", "someone is harassing me", "my account got hacked", "koi gaali de raha hai",
+    "bhai mujhe unban kar do", "please unban me sir", "i want to appeal my ban", "id like to appeal my timeout", "ban hata do bhai", "unmute me i did nothing",
+    "i want to report a member", "someone here is harassing me", "someone is threatening me in dms", "koi mujhe gaali de raha hai",
+    "i want a refund", "i paid but nothing came", "payment problem hai", "mere paise wapas karo", "account hack ho gaya mera", "my discord account got hacked", "help i got hacked"
+  ],
+  "free": [
+    "what is unban", "who can unban people here?", "does the ban delete my messages", "paid roles kitne ke hain", "how do i report a member?", "can i get a refund on coins?",
+    "how to get unbanned", "how to complain about a member", "ek banda gaali de raha hai",
+    "what's the ban policy?", "report kaise kare", "ban appeal kaise kare", "refund policy kya hai", "i paid for vip yesterday, love it", "my account is two years old",
+    "unban hone me kitna time lagta hai", "gaali dena allowed hai?", "i was banned on another server once", "the mods report every week", "bro got hacked by the aimbot guy lol", "paid promotion allowed hai?", "mute button is broken"
+  ]
+}

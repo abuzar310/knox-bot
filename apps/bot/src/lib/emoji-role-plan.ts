@@ -2,6 +2,15 @@
 
 export type EmojiRoleMode = "toggle" | "unique" | "verify" | "reversed" | "binding" | "temporary";
 
+/** how long a temporary self-role lasts when its panel has no length set */
+export const DEFAULT_TEMPORARY_MINUTES = 60;
+
+/** minutes a role from this panel lasts: null when it is kept, a length (never "forever") for temporary panels */
+export function temporaryMinutes(panel: { mode: EmojiRoleMode; durationMinutes: number | null }): number | null {
+  if (panel.mode !== "temporary") return null;
+  return panel.durationMinutes ?? DEFAULT_TEMPORARY_MINUTES;
+}
+
 export type RolePlan = { add: string[]; remove: string[]; dropReaction: boolean; error: string | null };
 
 export function planEmojiRole(input: {
@@ -15,7 +24,8 @@ export function planEmojiRole(input: {
   const has = input.memberRoleIds.includes(input.roleId);
   const empty = (error: string | null = null): RolePlan => ({ add: [], remove: [], dropReaction: Boolean(error), error });
 
-  if (input.mode === "binding" && input.requiredRoleId && !input.memberRoleIds.includes(input.requiredRoleId)) {
+  // the required role gates taking a role only; taking the reaction off still removes it
+  if (input.mode === "binding" && input.adding && input.requiredRoleId && !input.memberRoleIds.includes(input.requiredRoleId)) {
     return { add: [], remove: [], dropReaction: true, error: "You need the required role before you can take this one." };
   }
 

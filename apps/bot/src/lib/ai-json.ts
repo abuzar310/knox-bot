@@ -1,6 +1,8 @@
-// One structured question to whichever AI key the host has (Gemini, OpenAI or Claude), answered as JSON.
+// One structured question to whichever AI key the host has (Claude, OpenAI or Gemini), answered as JSON.
+// Claude goes through ./claude.ts (official SDK, structured outputs, cost ceiling); the others are plain HTTP.
 import { HttpError, fetchJson } from "./feeds/http.js";
 import { aiProvider } from "./ai-moderation.js";
+import { ClaudeError, askClaude } from "./claude.js";
 import { logger } from "../logger.js";
 
 export type JsonSchema = Record<string, unknown>;
@@ -48,6 +50,10 @@ export type AskOptions = {
    * rest with empty values); given worked examples it writes the same JSON correctly on its own.
    */
   enforceSchema?: boolean;
+  /** what Claude is asked for: planning staff instructions (default) or reading a whole server */
+  job?: "plan" | "scan";
+  /** the server the question is about; null only when it belongs to none */
+  guildId: string | null;
 };
 
 /** worth one more try after a short pause: rate limit, overload, a dropped connection, or our own timeout */
@@ -65,24 +71,33 @@ const CHAT_MODELS = {
   // gemini-3-flash-preview: ~3x faster than flash-lite and more capable, reliable on the free key (tested 2026-11-18)
   gemini: process.env.GEMINI_CHAT_MODEL || "gemini-3-flash-preview",
   openai: process.env.OPENAI_CHAT_MODEL || "gpt-4.1",
-  anthropic: process.env.ANTHROPIC_CHAT_MODEL || "claude-sonnet-5-5",
 } as const;
 const FAST_MODELS = {
   gemini: process.env.GEMINI_FAST_MODEL || "gemini-flash-lite-latest",
-  openai: "gpt-4.1-mini",
-  anthropic: "claude-haiku-5-5",
+  openai: process.env.OPENAI_FAST_MODEL || "gpt-4.1-mini",
 } as const;
-function modelFor(provider: "gemini" | "openai" | "anthropic", tier: ModelTier): string {
+/** Gemini and OpenAI only: Claude's model and effort per job are chosen in claude.ts */
+function modelFor(provider: "gemini" | "openai", tier: ModelTier): string {
   return (tier === "chat" ? CHAT_MODELS : FAST_MODELS)[provider];
 }
 
 /** Gemini 2.5 and 3+ "think" before answering, which spends the token budget; a chat reply wants the budget for words */
 const isThinkingGemini = (model: string) => /gemini-(?:2\.5|[3-9])/.test(model);
 
-/** a plain conversational answer from whichever AI key the host has; null when none is set or the call fails */
-export async function askText(system: string, user: string, maxTokens = 500, temperature = 0.7, tier: ModelTier = "fast"): Promise<string | null> {
+/**
+ * a plain conversational answer from whichever AI key the host has; null when none is set or the call fails.
+ * temperature reaches Gemini and OpenAI only: current Claude models reject sampling parameters.
+ */
+export async function askText(system: string, user: string, maxTokens = 500, temperature = 0.7, tier: ModelTier = "fast", guildId: string | null): Promise<string | null> {
   const provider = aiProvider();
   if (!provider) return null;
+  if (provider === "anthropic") {
+    try {
+      return (await askClaude({ job: "chat", system, user, answerTokens: maxTokens, guildId })).text;
+    } catch {
+      return null; // claude.ts has logged why
+    }
+  }
 
   const run = async (model: string): Promise<string> => {
     if (provider === "gemini") {
@@ -97,22 +112,13 @@ export async function askText(system: string, user: string, maxTokens = 500, tem
       });
       return res.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("").trim() ?? "";
     }
-    if (provider === "openai") {
-      const res = await fetchJson<{ choices?: Array<{ message?: { content?: string } }> }>("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-        body: JSON.stringify({ model, max_tokens: maxTokens, temperature, messages: [{ role: "system", content: system }, { role: "user", content: user }] }),
-        timeoutMs: 45_000,
-      });
-      return res.choices?.[0]?.message?.content?.trim() ?? "";
-    }
-    const res = await fetchJson<{ content?: Array<{ type: string; text?: string }> }>("https://api.anthropic.com/v1/messages", {
+    const res = await fetchJson<{ choices?: Array<{ message?: { content?: string } }> }>("https://api.openai.com/v1/chat/completions", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY ?? "", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model, max_tokens: maxTokens, temperature, system, messages: [{ role: "user", content: user }] }),
+      headers: { "content-type": "application/json", authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: JSON.stringify({ model, max_tokens: maxTokens, temperature, messages: [{ role: "system", content: system }, { role: "user", content: user }] }),
       timeoutMs: 45_000,
     });
-    return res.content?.find((c) => c.type === "text")?.text?.trim() ?? "";
+    return res.choices?.[0]?.message?.content?.trim() ?? "";
   };
 
   // one call to a model, with a single retry on a passing error; null on a real failure or an empty reply
@@ -151,17 +157,19 @@ export async function askText(system: string, user: string, maxTokens = 500, tem
 }
 
 /** null when no provider is configured or the call failed; callers fall back to rules */
-export async function askJson<T>(system: string, user: string, schema: JsonSchema, maxTokens = 2000, options: AskOptions = {}): Promise<T | null> {
+export async function askJson<T>(system: string, user: string, schema: JsonSchema, maxTokens = 2000, options: AskOptions): Promise<T | null> {
   const provider = aiProvider();
   if (!provider) return null;
-  const enforce = options.enforceSchema ?? true;
+  const { enforceSchema: enforce = true, job = "plan", guildId = null } = options ?? {};
   try {
     if (provider === "gemini") {
+      // the fast model (GEMINI_FAST_MODEL, default the lite one) is the fastest this key has (a few seconds to ~20 s
+      // depending on Google's load); the standard "thinking" model took minutes and is often overloaded (it also
+      // rejects a thinking-off flag, so none is sent)
+      const model = modelFor("gemini", "fast");
       const ask = () =>
         fetchJson<{ candidates?: Array<{ finishReason?: string; content?: { parts?: GeminiPart[] } }> }>(
-          // the lite model is the fastest this key has (a few seconds to ~20 s depending on Google's load); the standard
-          // "thinking" model took minutes and is often overloaded (it also rejects a thinking-off flag, so none is sent)
-          "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent",
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
           {
             method: "POST",
             headers: { "content-type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
@@ -208,7 +216,7 @@ export async function askJson<T>(system: string, user: string, schema: JsonSchem
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
         body: JSON.stringify({
-          model: "gpt-4.1-mini",
+          model: modelFor("openai", "fast"),
           response_format: { type: "json_object" },
           max_tokens: maxTokens,
           temperature: 0.2,
@@ -221,20 +229,14 @@ export async function askJson<T>(system: string, user: string, schema: JsonSchem
       });
       return extractJson(res.choices?.[0]?.message?.content ?? "") as T;
     }
-    const res = await fetchJson<{ content?: Array<{ type: string; text?: string }> }>("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY ?? "", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({
-        model: "claude-haiku-5-5",
-        max_tokens: maxTokens,
-        system: `${system}\nAnswer with one JSON object only, matching this schema: ${schemaText(schema)}`,
-        messages: [{ role: "user", content: user }],
-      }),
-      timeoutMs: 45_000,
-    });
-    return extractJson(res.content?.find((c) => c.type === "text")?.text ?? "") as T;
+    // Claude: structured outputs guarantee one object matching the schema; the system prompt is the same on every
+    // call, so it is cached
+    const answer = await askClaude({ job, system, stableSystem: true, user, answerTokens: maxTokens, schema, guildId });
+    return extractJson(answer.text) as T;
   } catch (err) {
-    logger.warn({ err, provider }, "ai json question failed; using rules instead");
+    // claude.ts has already logged a Claude failure with its reason
+    if (err instanceof ClaudeError) logger.debug({ reason: err.reason, provider }, "ai json question failed; using rules instead");
+    else logger.warn({ err, provider }, "ai json question failed; using rules instead");
     return null;
   }
 }

@@ -6,20 +6,41 @@
 //    reacts to what people were actually saying.
 import type { Guild, GuildTextBasedChannel, Message } from "discord.js";
 import type { KnoxClient } from "../../client.js";
+import { whyClosed } from "../agent/entry.js";
 import { askText } from "../ai-json.js";
-import { budgetNotice, makeAiBudget, postable } from "../ai-reply-guard.js";
+import { aiProvider } from "../ai-moderation.js";
+import { budgetNotice, checkReply, makeAiBudget, postable } from "../ai-reply-guard.js";
+import { claudePausedUntil } from "../claude.js";
 import { logger } from "../../logger.js";
 import { findPhishingHost } from "../safety/phish-list.js";
 import { commandList } from "../command-list.js";
 import { GROUNDED, looksFactual } from "./ground.js";
 import { lessonsBrief } from "./lessons.js";
-import { replyLanguage, visibilityBrief } from "./visibility.js";
+import { isHomeGuild } from "./owner-mod.js";
+import { asksAboutVisibility, replyLanguage, visibilityBrief } from "./visibility.js";
 
 /** how many earlier messages ZARU reads before answering. Embeds and buttons count; empty messages do not. */
 export const CHAT_LOOKBACK = 10;
 
 /** how many questions the model answers: per member per hour, per server per day (ai-reply-guard.ts) */
 const aiBudget = makeAiBudget();
+
+/** servers already told that Claude's daily budget is spent, and until when ZARU stays quiet about it */
+const pauseTold = new Map<string, number>();
+
+/**
+ * the line a server gets when the host's daily Claude budget (AI_DAILY_BUDGET_USD) is spent: once an hour, or every
+ * time for a slash command; null otherwise, so the notice is not spam either
+ */
+export function claudePauseNotice(guildId: string, always = false, now = Date.now()): string | null {
+  if (aiProvider() !== "anthropic") return null;
+  const until = claudePausedUntil("chat");
+  if (!until) return null;
+  const first = (pauseTold.get(guildId) ?? 0) <= now;
+  if (first) pauseTold.set(guildId, now + 3_600_000);
+  if (!first && !always) return null;
+  return `My AI brain is resting until <t:${Math.ceil(until / 1000)}:t>: today's AI budget is used up.`;
+}
 /** what goes out when the model's answer may not be posted */
 export const HELD_BACK = "I can't post that one. Ask me another way.";
 
@@ -80,11 +101,15 @@ export function ownershipRefusal(text: string): string {
     : "Main ownership transfer nahi kar sakta. Woh sirf owner Discord settings se karta hai, aur main unse yeh nahi maangunga.";
 }
 
-/** "?zaru what we recently added into you" — the setup ZARU already posted, not a how-to */
-export function recentSetupReply(text: string): string {
+/**
+ * "?zaru what we recently added into you" — the setup ZARU already posted, not a how-to. It describes the home
+ * server only (`home`), and needs "what's new": "what new members joined" is a different question.
+ */
+export function recentSetupReply(text: string, home = true): string {
+  if (!home) return "";
   const t = text.trim();
   if (/\b(delete|remove|purge|hide|create|ban|kick|lock)\b/i.test(t)) return "";
-  if (!/\b(recently added(?:\s+into you|\s+to you)?|added into you|added to you|what(?:'s| is)? new)\b/i.test(t)) return "";
+  if (!/\b(recently added(?:\s+into you|\s+to you)?|added into you|added to you)\b|\bwhat(?:['’]?s| is) new\b(?!\s+(?:members?|people|users?|joiners?|roles?|channels?))/i.test(t)) return "";
   return replyLanguage(t) === "en" ? RECENT_SETUP_EN : RECENT_SETUP_HINGLISH;
 }
 
@@ -203,20 +228,31 @@ export function windowRecent(botId: string | undefined, messagesOldestFirst: Cha
   return { text: rendered.map((row) => row.line).join("\n"), window: rendered.map((row) => row.message) };
 }
 
-/** the last 10 readable messages, oldest first, including panels that have no typed text */
-export async function loadRecentChat(client: KnoxClient, channel: GuildTextBasedChannel, excludeId?: string): Promise<{ text: string; window: ChatMessage[] }> {
+export type RecentChatOptions = {
+  /** messages left out: the one being answered, say */
+  skipIds?: readonly string[];
+  /** whose messages are left out */
+  skipAuthors?: { has(userId: string): boolean };
+};
+
+/** what of the chat may go to a model (lib/agent/reach.ts); loaded when it is needed, like everything of the AI */
+const reach = () => import("../agent/reach.js");
+
+/** the last 10 readable messages, oldest first, including panels that have no typed text. Nothing from a channel the AI stays out of */
+export async function loadRecentChat(client: KnoxClient, channel: GuildTextBasedChannel, { skipIds = [], skipAuthors }: RecentChatOptions = {}): Promise<{ text: string; window: ChatMessage[] }> {
+  if (await (await reach()).aiStaysOut(channel)) return { text: "", window: [] };
   const fetched = await channel.messages.fetch({ limit: 25 }).catch(() => null);
   if (!fetched) return { text: "", window: [] };
   const messages = [...fetched.values()]
     .reverse()
-    .filter((message) => message.id !== excludeId)
+    .filter((message) => !skipIds.includes(message.id) && !skipAuthors?.has(message.author.id))
     .map(toChatMessage);
   return windowRecent(client.user?.id, messages);
 }
 
 /** the last 10 readable messages in the channel, oldest first, as "Name: text" (the bot's own lines are "ZARU") */
 export async function recentConversation(client: KnoxClient, channel: GuildTextBasedChannel, excludeId?: string): Promise<string> {
-  return (await loadRecentChat(client, channel, excludeId)).text;
+  return (await loadRecentChat(client, channel, { skipIds: excludeId ? [excludeId] : [] })).text;
 }
 
 const cooldown = new Map<string, number>();
@@ -238,6 +274,12 @@ export function checkedAnswer(guildId: string, answer: string, blockedWords: rea
   return made.text;
 }
 
+/** why a model's text may not be posted (a scam link or one of the server's blocked words), or null when it may */
+export function heldReason(text: string, blockedWords: readonly string[]): string | null {
+  const checked = checkReply(text, { hasScamLink: (said) => findPhishingHost(said) !== null, blockedWords });
+  return checked.ok || checked.reason === "empty" ? null : checked.reason;
+}
+
 /** a plain-text, in-character reply to a message that addresses ZARU; null if there is no AI key or the model is silent */
 export async function conversationalReply(input: {
   client: KnoxClient;
@@ -250,8 +292,6 @@ export async function conversationalReply(input: {
   alwaysAnswer?: boolean;
   text: string;
   prefix: string;
-  /** pass the recent conversation if the caller already fetched it; otherwise it is fetched here */
-  conversation?: string;
   /** the message being answered, so it is not counted as one of the previous 10 */
   excludeId?: string;
   rank?: string;
@@ -259,21 +299,29 @@ export async function conversationalReply(input: {
   powers?: string;
 }): Promise<string | null> {
   const { client, guild, channel, speaker, text, prefix } = input;
+  // the server's own settings: a command hears why, a message gets no answer
+  const closedLine = await whyClosed(guild, ["owner", "admin", "mod"].includes(input.rank ?? "") ? "staffAnswers" : "memberAnswers", channel);
+  if (closedLine) return input.alwaysAnswer ? closedLine : null;
   const chName = "name" in channel ? channel.name : "this channel";
   const topic = "topic" in channel && channel.topic ? ` (topic: ${channel.topic.slice(0, 120)})` : "";
   const hello = greetingReply(text);
   if (hello) return hello;
   const maker = makerReply(text);
   if (maker) return maker;
-  const recent = recentSetupReply(text);
+  const recent = recentSetupReply(text, isHomeGuild(guild));
   if (recent) return recent;
   const ownership = ownershipRefusal(text);
   if (ownership) return ownership;
-  const chat = await loadRecentChat(client, channel, input.excludeId);
-  const conversation = chat.text || input.conversation || "";
-  const duplicate = duplicateReply(chat.window, text);
+  const { aiStaysOut, hiddenAuthors } = await reach();
+  const [closed, skipAuthors] = await Promise.all([aiStaysOut(channel), hiddenAuthors(guild, "answer", input.speakerId)]);
+  const chat = await loadRecentChat(client, channel, { skipIds: input.excludeId ? [input.excludeId] : [], skipAuthors });
+  const conversation = closed ? "" : chat.text;
+  // nothing was read there, so nothing is said about it either
+  const duplicate = closed ? "" : duplicateReply(chat.window, text);
   if (duplicate) return duplicate.slice(0, 1900);
-  const brief = await visibilityBrief(guild, text, conversation).catch(() => ({ facts: "", spoken: "" }));
+  // the reply is public and the asker may be a member: it only names channels the asker can open themselves
+  const viewer = input.speakerId && asksAboutVisibility(text) ? (guild.members.cache.get(input.speakerId) ?? (await guild.members.fetch(input.speakerId).catch(() => null))) : null;
+  const brief = viewer ? await visibilityBrief(guild, text, conversation, viewer).catch(() => ({ facts: "", spoken: "" })) : { facts: "", spoken: "" };
   if (brief.spoken) return brief.spoken.slice(0, 1900);
   const learnedSettings = await client.guildConfig.get(guild.id).catch(() => null);
   const learned = learnedSettings ? lessonsBrief(learnedSettings.settings.features.staffLessons ?? []) : "";
@@ -310,12 +358,14 @@ export async function conversationalReply(input: {
     .filter((line) => line !== null)
     .join("\n\n");
   // only now is the model asked: one member, or one server, cannot spend the whole allowance
+  // the host's Claude budget for the day is spent: say so once, and do not count a question nobody will answer
+  if (claudePausedUntil("chat") && aiProvider() === "anthropic") return claudePauseNotice(guild.id, input.alwaysAnswer);
   const allowed = aiBudget.take(guild.id, input.speakerId ?? `name:${speaker}`);
   if (!allowed.ok) {
     if (allowed.firstRefusal) logger.info({ guildId: guild.id, why: allowed.why, usedToday: aiBudget.usedToday(guild.id) }, "chat AI ceiling reached");
     return budgetNotice(allowed, input.alwaysAnswer);
   }
-  const answer = await askText(system, user, 500, looksFactual(text) ? 0.1 : 0.4, "chat");
+  const answer = await askText(system, user, 500, looksFactual(text) ? 0.1 : 0.4, "chat", guild.id);
   if (!answer?.trim()) return null;
   return checkedAnswer(guild.id, answer, learnedSettings?.settings.moderation.blockedWords ?? []);
 }

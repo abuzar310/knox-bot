@@ -85,7 +85,16 @@ export function makeAiBudget(limits: { perMemberPerHour: number; perServerPerDay
     if (firstRefusal) told.set(key, now() + HOUR);
     return { ok: false, why, retryAt, firstRefusal };
   };
+  /** when this member's hour or this server's day is full: until when; null while there is room. Counts nothing */
+  const fullUntil = (guildId: string, userId: string): { why: "member" | "server"; retryAt: number } | null => {
+    const at = now();
+    const server = servers.get(guildId);
+    if (server?.day === dayOf(at) && server.count >= limits.perServerPerDay) return { why: "server", retryAt: (dayOf(at) + 1) * 24 * HOUR };
+    const recent = (members.get(`${guildId}:${userId}`) ?? []).filter((t) => t <= at && at - t < HOUR);
+    return recent.length >= limits.perMemberPerHour ? { why: "member", retryAt: recent[0]! + HOUR } : null;
+  };
   return {
+    look: fullUntil,
     /** counts one question, or says whose ceiling is reached and when it lifts */
     take(guildId: string, userId: string): BudgetAnswer {
       const at = now();
@@ -94,7 +103,7 @@ export function makeAiBudget(limits: { perMemberPerHour: number; perServerPerDay
       const used = server?.day === today ? server.count : 0;
       if (used >= limits.perServerPerDay) return refusal(`server:${guildId}`, "server", (today + 1) * 24 * HOUR);
       const key = `${guildId}:${userId}`;
-      const recent = (members.get(key) ?? []).filter((t) => at - t < HOUR);
+      const recent = (members.get(key) ?? []).filter((t) => t <= at && at - t < HOUR);
       if (recent.length >= limits.perMemberPerHour) {
         members.set(key, recent);
         return refusal(`member:${key}`, "member", recent[0]! + HOUR);

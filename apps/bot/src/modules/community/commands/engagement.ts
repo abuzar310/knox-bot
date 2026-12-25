@@ -68,6 +68,7 @@ export const stickyCommand: KnoxCommand = {
       const timer = client.stickyTimers.get(channel.id);
       if (timer) clearTimeout(timer);
       client.stickyTimers.delete(channel.id);
+      // a repost already on its way notices the note is gone and deletes its own copy (repostSticky)
       client.stickies.delete(channel.id);
       await client.db.delete(stickyMessages).where(eq(stickyMessages.channelId, channel.id));
       if (entry.lastMessageId) await channel.messages.delete(entry.lastMessageId).catch(() => undefined);
@@ -76,11 +77,13 @@ export const stickyCommand: KnoxCommand = {
     }
     const content = interaction.options.getString("message", true).trim();
     await interaction.deferReply({ ephemeral: true });
-    const previous = client.stickies.get(channel.id);
     await client.db
       .insert(stickyMessages)
       .values({ channelId: channel.id, guildId: guild.id, content, createdBy: interaction.user.id })
       .onConflictDoUpdate({ target: stickyMessages.channelId, set: { content, createdBy: interaction.user.id } });
+    // read after the write: a repost that finished meanwhile moved the old copy. repostSticky puts the new note in the
+    // old one's place before posting, so a repost of the old note still on its way takes its own copy back down
+    const previous = client.stickies.get(channel.id);
     await repostSticky(client, channel, { guildId: guild.id, content, lastMessageId: previous?.lastMessageId ?? null });
     await interaction.editReply(`Sticky note set in <#${channel.id}>. It moves back to the bottom a few seconds after people write.`);
   },

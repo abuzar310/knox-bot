@@ -6,7 +6,7 @@ import { guildPlaylists } from "@knox/db";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { guildQueue } from "../../../lib/player-queue.js";
-import { AUDIO_FILTERS } from "../../../lib/music-session.js";
+import { AUDIO_FILTERS, playErrorMessage } from "../../../lib/music-session.js";
 import { controlRefusal } from "../../../lib/voice-gate.js";
 import type { KnoxTrack } from "../../../lib/youtube.js";
 
@@ -96,10 +96,31 @@ export const playlistCommand: KnoxCommand = {
         .filter((t): t is KnoxTrack => Boolean(t))
         .slice(0, 100)
         .map((t) => ({ title: t.title, artist: t.artist, url: t.url, duration: t.duration, platform: t.platform, thumbnail: t.thumbnail }));
-      await db
+      // a name someone else saved stays theirs: only they (or Manage Server) can overwrite it, and the owner is kept
+      const member = await interaction.guild.members.fetch(interaction.user.id);
+      const manager = member.permissions.has(PermissionFlagsBits.ManageGuild);
+      const saved = await db
         .insert(guildPlaylists)
         .values({ guildId, name, ownerId: interaction.user.id, tracks })
-        .onConflictDoUpdate({ target: [guildPlaylists.guildId, guildPlaylists.name], set: { tracks, ownerId: interaction.user.id } });
+        .onConflictDoUpdate({
+          target: [guildPlaylists.guildId, guildPlaylists.name],
+          set: { tracks },
+          ...(manager ? {} : { setWhere: eq(guildPlaylists.ownerId, interaction.user.id) }),
+        })
+        .returning({ ownerId: guildPlaylists.ownerId });
+      if (!saved.length) {
+        const [row] = await db
+          .select({ ownerId: guildPlaylists.ownerId })
+          .from(guildPlaylists)
+          .where(and(eq(guildPlaylists.guildId, guildId), eq(guildPlaylists.name, name)))
+          .limit(1);
+        await interaction.reply({
+          content: `**${name}** belongs to ${row ? `<@${row.ownerId}>` : "someone else"}. Pick another name, or ask them (or Manage Server) to change it.`,
+          ephemeral: true,
+          allowedMentions: { parse: [] },
+        });
+        return;
+      }
       await interaction.reply({ content: `💾 Saved **${name}** with ${tracks.length} song${tracks.length === 1 ? "" : "s"}. \`/playlist play name:${name}\` brings it back.` });
       return;
     }
@@ -152,17 +173,24 @@ export const playlistCommand: KnoxCommand = {
     }
     await interaction.deferReply();
     const existing = guildQueue(ctx.client, guildId);
-    const session = manager.getOrCreate(interaction.guild, channel, {
-      textChannelId: existing?.meta.textChannelId ?? interaction.channelId,
-      color: existing?.meta.color ?? ctx.settings?.embedColor,
-      panelMessageId: existing?.meta.panelMessageId,
-    });
     const tracks: KnoxTrack[] = row.tracks.map((t) => ({ ...t, platform: t.platform as KnoxTrack["platform"], requestedBy: interaction.user.username }));
-    const played = await session.addAndPlay(tracks);
-    await interaction.editReply(
-      played.alreadyPlaying
-        ? `▶️ Added playlist **${name}** (${tracks.length} songs) to the queue.`
-        : `▶️ Playing playlist **${name}** — starting with **${played.preview.title}** (${tracks.length} songs).`,
-    );
+    // a full queue or a first song that won't play is a normal answer here, not a crash report with an error id
+    try {
+      const session = manager.getOrCreate(interaction.guild, channel, {
+        textChannelId: existing?.meta.textChannelId ?? interaction.channelId,
+        color: existing?.meta.color ?? ctx.settings?.embedColor,
+        panelMessageId: existing?.meta.panelMessageId,
+      });
+      const played = await session.addAndPlay(tracks);
+      // the queue limit can trim a long playlist; say how many really went in
+      const count = played.added < tracks.length ? `${played.added} of ${tracks.length} songs, the queue is full` : `${tracks.length} songs`;
+      await interaction.editReply(
+        played.alreadyPlaying
+          ? `▶️ Added playlist **${name}** (${count}) to the queue.`
+          : `▶️ Playing playlist **${name}** — starting with **${played.preview.title}** (${count}).`,
+      );
+    } catch (error) {
+      await interaction.editReply({ content: playErrorMessage(error) });
+    }
   },
 };

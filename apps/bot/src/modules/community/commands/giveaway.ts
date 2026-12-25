@@ -5,11 +5,12 @@ import {
   PermissionFlagsBits,
   SlashCommandBuilder,
 } from "discord.js";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { giveaways } from "@knox/db";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { parseDuration } from "../../moderation/lib/duration.js";
+import { MAX_PRIZE_LENGTH, entriesWithout, finishGiveaway, pickWinners, shownPrize } from "../lib/giveaway-finish.js";
 
 export const GIVEAWAY_JOIN_ID = "knox:giveaway:join";
 
@@ -25,7 +26,7 @@ export const giveawayCommand: KnoxCommand = {
       s
         .setName("start")
         .setDescription("Start a giveaway")
-        .addStringOption((o) => o.setName("prize").setRequired(true).setDescription("Prize"))
+        .addStringOption((o) => o.setName("prize").setRequired(true).setDescription("Prize").setMaxLength(MAX_PRIZE_LENGTH))
         .addStringOption((o) => o.setName("duration").setRequired(true).setDescription("e.g. 10m, 1h, 1d"))
         .addIntegerOption((o) =>
           o.setName("winners").setDescription("Winner count").setMinValue(1).setMaxValue(20),
@@ -55,13 +56,24 @@ export const giveawayCommand: KnoxCommand = {
         await interaction.reply({ content: "No finished giveaway in this channel to reroll.", ephemeral: true });
         return;
       }
-      const pool = [...new Set(last.entries)];
-      if (!pool.length) {
-        await interaction.reply({ content: `Nobody had joined **${last.prize}**, so there is nobody to pick.`, ephemeral: true });
+      // the draw takes winners out of the pool, so a reroll can't pick them again; bonus entries still count
+      const [winner] = pickWinners(last.entries, 1);
+      if (!winner) {
+        await interaction.reply({ content: `There's nobody left to pick for **${shownPrize(last.prize)}**: everyone who joined has already won, or nobody joined.`, ephemeral: true });
         return;
       }
-      const winner = pool[Math.floor(Math.random() * pool.length)]!;
-      await interaction.reply({ content: `🎉 Reroll: <@${winner}> wins **${last.prize}**!`, allowedMentions: { users: [winner] } });
+      // every copy of the new winner leaves the pool too, but only while they are still in it: two rerolls read the
+      // same pool and may pick the same person, and only the first to take them out may announce them
+      const [taken] = await ctx.client.db
+        .update(giveaways)
+        .set({ entries: entriesWithout([winner]) })
+        .where(and(eq(giveaways.id, last.id), sql`${giveaways.entries} @> ${JSON.stringify([winner])}::jsonb`))
+        .returning({ id: giveaways.id });
+      if (!taken) {
+        await interaction.reply({ content: "Another reroll just picked from this giveaway. Run `/giveaway reroll` again.", ephemeral: true });
+        return;
+      }
+      await interaction.reply({ content: `🎉 Reroll: <@${winner}> wins **${shownPrize(last.prize)}**!`, allowedMentions: { users: [winner] } });
       return;
     }
     if (sub === "start") {
@@ -113,6 +125,8 @@ export const giveawayCommand: KnoxCommand = {
       });
       return;
     }
+    // ending takes several Discord and database round trips, too slow on a busy PC for the 3 s first reply
+    await interaction.deferReply({ ephemeral: true });
     const [row] = await ctx.client.db
       .select()
       .from(giveaways)
@@ -125,11 +139,17 @@ export const giveawayCommand: KnoxCommand = {
       )
       .limit(1);
     if (!row) {
-      await interaction.reply({ content: "No active giveaway in this channel.", ephemeral: true });
+      await interaction.editReply("No active giveaway in this channel.");
       return;
     }
-    const { finishGiveaway } = await import("../lib/giveaway-finish.js");
-    await finishGiveaway(ctx.client, row.id);
-    await interaction.reply({ content: "Giveaway ended.", ephemeral: true });
+    const outcome = await finishGiveaway(ctx.client, row.id);
+    await interaction.editReply({
+      content:
+        outcome === "reopened"
+          ? "I couldn't post the result in this channel (check that I can send messages and embeds here), so the giveaway is still open. Fix that and run `/giveaway end` again."
+          : outcome === "unannounced"
+            ? "Giveaway ended, but I couldn't post the result."
+            : "Giveaway ended.",
+    });
   },
 };

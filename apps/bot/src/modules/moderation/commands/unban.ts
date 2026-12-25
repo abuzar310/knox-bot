@@ -1,7 +1,7 @@
 import { PermissionFlagsBits, SlashCommandBuilder } from "discord.js";
 import type { KnoxCommand } from "../../../types.js";
 import { knoxEmbed } from "../../../interactions/router.js";
-import { createCase } from "../lib/cases.js";
+import { createCase, deactivateActiveBans } from "../lib/cases.js";
 import { sendModLog } from "../lib/modlog.js";
 
 export const unbanCommand: KnoxCommand = {
@@ -16,7 +16,8 @@ export const unbanCommand: KnoxCommand = {
       o.setName("user_id").setDescription("Discord user snowflake").setRequired(true),
     )
     .addStringOption((o) =>
-      o.setName("reason").setDescription("Reason").setRequired(false),
+      // Discord takes at most 512 characters of audit-log reason
+      o.setName("reason").setDescription("Reason").setRequired(false).setMaxLength(500),
     ),
   async execute(interaction, ctx) {
     if (!interaction.guild) return;
@@ -30,7 +31,14 @@ export const unbanCommand: KnoxCommand = {
       return;
     }
 
-    await interaction.guild.members.unban(userId, reason);
+    try {
+      await interaction.guild.members.unban(userId, reason);
+    } catch (error) {
+      await interaction.reply({ content: `Unban failed: ${error instanceof Error ? error.message : "unknown error"}`, ephemeral: true });
+      return;
+    }
+    // the ban is lifted: a temporary one must not be lifted again later, and its case no longer counts as active
+    await deactivateActiveBans(ctx.client.db, interaction.guild.id, userId);
 
     const modCase = await createCase(ctx.client.db, {
       guildId: interaction.guild.id,

@@ -17,10 +17,11 @@ const SOURCES: Source[] = [
 const REFRESH_MS = 6 * 60 * 60_000;
 const RETRY_MS = 10 * 60_000;
 
-/** hosts that are allowed to look like Discord or Steam, because they are */
+/** hosts that are allowed to look like Discord or Steam, because they are (or are well-known sites about them) */
 const OFFICIAL = new Set([
   "discord.com",
   "discord.gg",
+  "discord.gift",
   "discordapp.com",
   "discordapp.net",
   "discord.media",
@@ -30,7 +31,15 @@ const OFFICIAL = new Set([
   "discordstatus.com",
   "discordmerch.com",
   "discord-activities.com",
+  "discordsays.com",
   "dis.gd",
+  // the libraries people use to build bots: posting their docs is everyday talk in a dev server
+  "discord.js.org",
+  "discordjs.guide",
+  "discordjs.dev",
+  "discord-api-types.dev",
+  "discordpy.readthedocs.io",
+  // Steam itself
   "steamcommunity.com",
   "steampowered.com",
   "steamgames.com",
@@ -39,6 +48,9 @@ const OFFICIAL = new Set([
   "steamcontent.com",
   "s.team",
   "steam.tv",
+  // the long-running Steam giveaway and trading sites
+  "steamgifts.com",
+  "steamtrades.com",
 ]);
 
 let domains = new Set<string>();
@@ -92,11 +104,17 @@ export function refreshPhishList(force = false): Promise<void> {
   return loading;
 }
 
+/** the longest a host name can be (RFC 1035) */
+const HOST_MAX = 253;
+
+/** a host's labels, from the end that names the site */
+const labelsOf = (host: string): string[] => normalizeHost(host).slice(-HOST_MAX).split(".");
+
 export type PhishHit = { host: string; reason: "listed" | "lookalike" };
 
 /** the host and each parent domain are looked up, so a listed domain catches all its subdomains */
 export function isListedHost(host: string, list: ReadonlySet<string> = domains): boolean {
-  const labels = normalizeHost(host).split(".");
+  const labels = labelsOf(host);
   for (let i = 0; i <= labels.length - 2; i++) {
     if (list.has(labels.slice(i).join("."))) return true;
   }
@@ -104,18 +122,29 @@ export function isListedHost(host: string, list: ReadonlySet<string> = domains):
 }
 
 function isOfficial(host: string) {
-  const labels = normalizeHost(host).split(".");
+  const labels = labelsOf(host);
   for (let i = 0; i <= labels.length - 2; i++) {
     if (OFFICIAL.has(labels.slice(i).join("."))) return true;
   }
   return false;
 }
 
-/** fake-brand hosts: "discord" spelled with look-alike letters, "nitro" next to free/gift words, fake Steam */
+/** words a scam puts next to a brand name: free stuff, gifts, claims, logins */
+const BAIT = /(free|g[il1]ft|pr[o0]m[o0]|a[il1]rdr[o0]p|m[o0]nth|steam|b[o0]{2}st|claim|n[il1]tr[o0]|g[il1]veaway|reward|ver[il1]f|l[o0]g[il1]n)/;
+
+/**
+ * Fake-brand hosts: "discord" spelled with look-alike letters, "discord" or "nitro" next to free/gift words, fake
+ * Steam. Each label (the parts between dots) is read on its own, so "discord.js.org" is not read as one
+ * "discordjsorg"; a dash inside a label is skipped, so "dis-cord" is still read as "discord".
+ */
 export function lookalikeReason(host: string): string | null {
   if (isOfficial(host)) return null;
-  const flat = normalizeHost(host).replace(/[-.]/g, "");
-  if (/d[il1]sc[o0]rd/.test(flat)) return "looks like Discord";
+  const labels = labelsOf(host).map((label) => label.replace(/-/g, ""));
+  const flat = labels.join("");
+  // a misspelt "discord" (dlscord, d1sc0rd) is never a real site
+  if (labels.some((label) => [...label.matchAll(/d[il1]sc[o0]rd/g)].some((m) => m[0] !== "discord"))) return "looks like Discord";
+  // spelt right, it is only a fake next to a bait word: discordjs.guide is a real site, discord-gift.ru is not
+  if (labels.some((label) => label.includes("discord")) && BAIT.test(flat)) return "looks like Discord";
   if (/n[il1]tr[o0]/.test(flat) && /(free|g[il1]ft|pr[o0]m[o0]|a[il1]rdr[o0]p|m[o0]nth|steam|b[o0]{2}st|claim)/.test(flat)) return "fake Nitro offer";
   if (/ste[a4]m/.test(flat) && /(c[o0]mmun[il1]ty|p[o0]wered|g[il1]ft|trade|wallet|c[o0]nnect)/.test(flat)) return "looks like Steam";
   return null;
@@ -123,17 +152,18 @@ export function lookalikeReason(host: string): string | null {
 
 const LINK_RE = /(https?:\/\/)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})(?=$|[\s/?#:,;!)>\]"'*_~`|])/gi;
 
-/** the hosts a message links to; `explicit` hosts came with http(s)://, bare ones were just typed */
+/** an unbroken run longer than any host name keeps only its end, the part that would name the site */
+const withinHostLength = (content: string): string =>
+  content.replace(/(?<![a-z0-9.-])[a-z0-9.-]{254,}/gi, (run) => run.slice(-HOST_MAX).replace(/^[.-]+/, ""));
+
+/** the hosts a message links to, once each; `explicit` hosts came with http(s):// at least once, bare ones were just typed */
 export function extractHosts(content: string): Array<{ host: string; explicit: boolean }> {
-  const out: Array<{ host: string; explicit: boolean }> = [];
-  const seen = new Set<string>();
-  for (const match of content.matchAll(LINK_RE)) {
+  const found = new Map<string, boolean>();
+  for (const match of withinHostLength(content).matchAll(LINK_RE)) {
     const host = normalizeHost(match[2] ?? "");
-    if (!host || seen.has(host)) continue;
-    seen.add(host);
-    out.push({ host, explicit: Boolean(match[1]) });
+    if (host) found.set(host, Boolean(match[1]) || found.get(host) === true);
   }
-  return out;
+  return [...found].map(([host, explicit]) => ({ host, explicit }));
 }
 
 /**

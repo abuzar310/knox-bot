@@ -4,7 +4,7 @@ import type { KnoxBoundEvent } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { runMusicAsk } from "../../../lib/music-request.js";
 import { parseMusicAsk } from "../../../lib/music-words.js";
-import { matchPrefix } from "../../../lib/prefix.js";
+import { matchPrefix, zaruInvocation } from "../../../lib/prefix.js";
 
 export const musicRequestEvent: KnoxBoundEvent = {
   name: Events.MessageCreate,
@@ -21,6 +21,8 @@ export const musicRequestEvent: KnoxBoundEvent = {
     const prefix = cached.settings.features.commandPrefix || "?";
     const botId = client.user?.id;
     if (matchPrefix(content, prefix, botId ? [botId] : [])) return;
+    // "zaru …" belongs to the prefix router and the assistant; taking it here too queued it as a song as well
+    if (zaruInvocation(content)) return;
     const ask = parseMusicAsk(content) ?? { kind: "play" as const, query: content };
     await runMusicAsk(typed, client, ask);
   },

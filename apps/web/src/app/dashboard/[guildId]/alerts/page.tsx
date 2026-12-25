@@ -4,10 +4,12 @@ import { feedSubscriptions } from "@knox/db";
 import { auth } from "@/auth";
 import { BrandMark } from "@/components/brand-mark";
 import { DashboardNav } from "@/components/dashboard-nav";
-import { canManageGuild, ensureGuildRow, fetchUserGuilds, getGuildSettings } from "@/lib/guilds";
+import { canManageGuild, ensureGuildRow, getGuildSettings } from "@/lib/guilds";
 import { getDb } from "@/lib/db";
 import { DASHBOARD_FEED_KINDS } from "@/lib/feed-source";
-import { addFeedAction, removeFeedAction, saveAutoPublishAction, setFeedPausedAction } from "../actions";
+import { getSaveAccess, getUserGuilds } from "@/app/dashboard/_lib/discord";
+import { ActionForm } from "@/components/action-form";
+import { LockedValue, SaveAccessNote } from "@/components/save-access-note";
 
 const KIND_LABEL: Record<(typeof DASHBOARD_FEED_KINDS)[number], string> = {
   youtube: "YouTube",
@@ -21,12 +23,14 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
   const { guildId } = await params;
   const session = await auth();
   if (!session?.accessToken) redirect("/login");
-  const guild = (await fetchUserGuilds(session.accessToken)).find((row) => row.id === guildId);
+  const guild = (await getUserGuilds(session.accessToken)).find((row) => row.id === guildId);
   if (!guild || !canManageGuild(guild)) redirect("/dashboard");
   const { db } = getDb();
   await ensureGuildRow(db, { id: guild.id, name: guild.name, icon: guild.icon });
   const features = (await getGuildSettings(guildId)).features;
   const feeds = await db.select().from(feedSubscriptions).where(eq(feedSubscriptions.guildId, guildId)).orderBy(asc(feedSubscriptions.id));
+  const access = await getSaveAccess(guild, session.accessToken);
+  const locked = access !== "allowed";
 
   return (
     <main>
@@ -39,6 +43,7 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
         Same list as <code>/feed</code>. New uploads and live streams post in the channel you pick. YouTube handles still need{" "}
         <code>/feed add youtube</code> in Discord.
       </p>
+      <SaveAccessNote access={access} />
 
       {feeds.length === 0 ? (
         <p className="muted">No feeds yet.</p>
@@ -55,23 +60,23 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
                 {feed.paused ? " · paused" : ""}
                 {feed.failures ? ` · ${feed.failures} fails` : ""}
               </span>
-              <form action={setFeedPausedAction} style={{ display: "inline", marginLeft: "0.5rem" }}>
+              <ActionForm action="setFeedPausedAction" locked={locked} style={{ display: "inline", marginLeft: "0.5rem" }}>
                 <input type="hidden" name="guildId" value={guildId} />
                 <input type="hidden" name="id" value={feed.id} />
                 <input type="hidden" name="paused" value={feed.paused ? "0" : "1"} />
                 <button type="submit">{feed.paused ? "Resume" : "Pause"}</button>
-              </form>
-              <form action={removeFeedAction} style={{ display: "inline", marginLeft: "0.35rem" }}>
+              </ActionForm>
+              <ActionForm action="removeFeedAction" locked={locked} style={{ display: "inline", marginLeft: "0.35rem" }}>
                 <input type="hidden" name="guildId" value={guildId} />
                 <input type="hidden" name="id" value={feed.id} />
                 <button type="submit">Remove</button>
-              </form>
+              </ActionForm>
             </li>
           ))}
         </ul>
       )}
 
-      <form action={addFeedAction} className="panel grid">
+      <ActionForm action="addFeedAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Kind
@@ -100,9 +105,9 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
           <input type="text" name="template" placeholder="{role} {author} {title} {url}" />
         </label>
         <button type="submit">Add feed</button>
-      </form>
+      </ActionForm>
 
-      <form action={saveAutoPublishAction} className="panel grid">
+      <ActionForm action="saveAutoPublishAction" locked={locked} className="panel grid">
         <input type="hidden" name="guildId" value={guildId} />
         <label>
           Auto-publish announcement channel ids
@@ -112,9 +117,10 @@ export default async function AlertsPage({ params }: { params: Promise<{ guildId
             defaultValue={features.autoPublishChannelIds.join(", ")}
             placeholder="Comma separated"
           />
+          <LockedValue locked={locked} value={features.autoPublishChannelIds.join(", ")} />
         </label>
         <button type="submit">Save auto-publish</button>
-      </form>
+      </ActionForm>
     </main>
   );
 }

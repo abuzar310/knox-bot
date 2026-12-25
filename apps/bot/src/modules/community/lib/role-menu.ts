@@ -10,8 +10,14 @@ export async function applyRoleMenu(interaction: StringSelectMenuInteraction, _c
   if (!guild) return;
   const offered = interaction.component.options.map((o) => o.value);
   const chosen = new Set(interaction.values);
+  // several role changes can outlast Discord's 3 s; answer privately first, so the result is a new private message and
+  // can never overwrite the public menu everyone shares (after the router's silent ack this still makes a new message)
+  await interaction.deferReply({ ephemeral: true });
   const member = await guild.members.fetch(interaction.user.id).catch(() => null);
-  if (!member) return;
+  if (!member) {
+    await interaction.editReply({ content: "I couldn't read your roles. Try again." });
+    return;
+  }
   const added: string[] = [];
   const removed: string[] = [];
   const skipped: string[] = [];
@@ -33,5 +39,5 @@ export async function applyRoleMenu(interaction: StringSelectMenuInteraction, _c
     removed.length ? `Removed ${removed.map((id) => `<@&${id}>`).join(", ")}` : "",
     skipped.length ? `Couldn't change ${skipped.map((id) => `<@&${id}>`).join(", ")} (ask an admin)` : "",
   ].filter(Boolean);
-  await interaction.reply({ content: parts.length ? parts.join(". ") + "." : "Your roles already matched that pick.", ephemeral: true, allowedMentions: { parse: [] } });
+  await interaction.editReply({ content: parts.length ? parts.join(". ") + "." : "Your roles already matched that pick.", allowedMentions: { parse: [] } });
 }

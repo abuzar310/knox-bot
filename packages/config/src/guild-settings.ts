@@ -437,8 +437,132 @@ export type ModerationConfig = z.infer<typeof moderationConfigSchema>;
 export type CommunityConfig = z.infer<typeof communityConfigSchema>;
 export type FeatureConfig = z.infer<typeof featureConfigSchema>;
 
+/** the four JSONB columns of guild_settings; each is a bag of keys merged one key at a time when saved */
+export const SETTINGS_SECTIONS = ["moduleFlags", "moderation", "community", "features"] as const;
+export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
+
+/** only the values a writer changed: plain columns, plus the changed keys of each JSONB section */
+export type GuildSettingsPatch = {
+  locale?: string;
+  embedColor?: string;
+  logChannelId?: string | null;
+} & { [S in SettingsSection]?: Record<string, unknown> };
+
+type Bag = Record<string, unknown>;
+
+function isBag(value: unknown): value is Bag {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// keys that would reach Object.prototype if copied onto a plain object
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * keys this build doesn't know (a newer dashboard or bot added them) are kept in each section, so an older
+ * writer passing the settings back doesn't erase them. The exported types stay strict on purpose.
+ */
+function keepUnknownKeys(input: unknown, parsed: GuildSettings): GuildSettings {
+  if (!isBag(input)) return parsed;
+  for (const section of SETTINGS_SECTIONS) {
+    const raw = input[section];
+    if (!isBag(raw)) continue;
+    const known = parsed[section] as Bag;
+    for (const [key, value] of Object.entries(raw)) {
+      if (UNSAFE_KEYS.has(key) || value === undefined || Object.prototype.hasOwnProperty.call(known, key)) continue;
+      known[key] = value;
+    }
+  }
+  return parsed;
+}
+
 export function parseGuildSettings(input: unknown): GuildSettings {
-  return guildSettingsSchema.parse(input ?? {});
+  return keepUnknownKeys(input, guildSettingsSchema.parse(input ?? {}));
+}
+
+/**
+ * parses a stored row without throwing: each value this build rejects (a newer dashboard's enum, a raised
+ * limit) falls back to its default and is listed in `problems`. `badKeys` names what was replaced, as
+ * "section.key" or a top-level key: a save must not write over those, the rest of the row can be saved.
+ */
+export function salvageGuildSettings(input: unknown): { settings: GuildSettings; problems: string[]; badKeys: string[] } {
+  const problems: string[] = [];
+  const badKeys = new Set<string>();
+  const everything = () => Object.keys(guildSettingsSchema.shape).forEach((key) => badKeys.add(key));
+  const copy: Bag = isBag(input) ? { ...input } : {};
+  for (const section of SETTINGS_SECTIONS) if (isBag(copy[section])) copy[section] = { ...(copy[section] as Bag) };
+  if (input !== undefined && input !== null && !isBag(input)) {
+    problems.push("(row): not an object");
+    everything();
+  }
+  // each round drops the keys that failed; a nested value only costs its own top-level key
+  for (let round = 0; round < 4; round++) {
+    const result = guildSettingsSchema.safeParse(copy);
+    if (result.success) return { settings: keepUnknownKeys(copy, result.data), problems, badKeys: [...badKeys] };
+    for (const issue of result.error.issues) {
+      const [top, key] = issue.path;
+      problems.push(`${issue.path.join(".") || "(row)"}: ${issue.message}`);
+      if (typeof top !== "string") continue;
+      const section = copy[top];
+      if (key !== undefined && (SETTINGS_SECTIONS as readonly string[]).includes(top) && isBag(section)) {
+        delete section[String(key)];
+        badKeys.add(`${top}.${String(key)}`);
+      } else {
+        delete copy[top];
+        badKeys.add(top);
+      }
+    }
+  }
+  // still unreadable: nothing of the row is used, so nothing of it may be written over
+  everything();
+  return { settings: parseGuildSettings({}), problems, badKeys: [...badKeys] };
+}
+
+/** the entries of `badKeys` (as salvageGuildSettings names them) that `patch` would write over */
+export function settingsPatchTouches(patch: GuildSettingsPatch, badKeys: readonly string[]): string[] {
+  return badKeys.filter((bad) => {
+    const dot = bad.indexOf(".");
+    if (dot < 0) return Object.prototype.hasOwnProperty.call(patch, bad);
+    const changed = (patch as Record<string, unknown>)[bad.slice(0, dot)];
+    return isBag(changed) && Object.prototype.hasOwnProperty.call(changed, bad.slice(dot + 1));
+  });
+}
+
+/** deep equality for JSON-shaped values; a key holding undefined counts as missing, as it does in JSON */
+export function sameSettingValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameSettingValue(v, b[i]));
+  }
+  if (!isBag(a) || !isBag(b)) return false;
+  const keysA = Object.keys(a).filter((k) => a[k] !== undefined);
+  const keysB = Object.keys(b).filter((k) => b[k] !== undefined);
+  return keysA.length === keysB.length && keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && sameSettingValue(a[k], b[k]));
+}
+
+/**
+ * what a writer changed between the settings it started from and the settings it wants saved. Saving only
+ * this (one JSONB key at a time) keeps whatever another writer saved in the meantime.
+ */
+export function diffGuildSettings(base: GuildSettings, next: GuildSettings): GuildSettingsPatch {
+  const patch: GuildSettingsPatch = {};
+  if (next.locale !== base.locale) patch.locale = next.locale;
+  if (next.embedColor !== base.embedColor) patch.embedColor = next.embedColor;
+  if (next.logChannelId !== base.logChannelId) patch.logChannelId = next.logChannelId;
+  for (const section of SETTINGS_SECTIONS) {
+    const before = (isBag(base[section]) ? base[section] : {}) as Bag;
+    const after = (isBag(next[section]) ? next[section] : {}) as Bag;
+    const changed: Bag = {};
+    for (const [key, value] of Object.entries(after)) {
+      if (UNSAFE_KEYS.has(key) || value === undefined) continue;
+      if (!sameSettingValue(value, before[key])) changed[key] = value;
+    }
+    if (Object.keys(changed).length) patch[section] = changed;
+  }
+  return patch;
+}
+
+export function isEmptySettingsPatch(patch: GuildSettingsPatch): boolean {
+  return Object.keys(patch).length === 0;
 }
 
 export function mergeModuleFlags(

@@ -81,6 +81,9 @@ export async function runMusicAsk(message: Message, client: KnoxClient, ask: Mus
   if (!channel.isTextBased() || channel.isDMBased()) return false;
   const member = message.member;
   const guild = message.guild;
+  // the Music switch covers "zaru play …" and the plain music words too, not only /music
+  const cached = client.guildConfig.peek(guild.id) ?? (await client.guildConfig.get(guild.id));
+  if (cached.settings.moduleFlags.music === false) return false;
   if (ask.kind === "play") {
     await playFromMember(message, client, member, ask.query);
     return true;

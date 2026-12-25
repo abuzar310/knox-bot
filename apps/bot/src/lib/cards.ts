@@ -2,6 +2,7 @@
 // a host without the native binary (or a slow avatar CDN) still gets the text version instead of an error.
 import type { User } from "discord.js";
 import { logger } from "../logger.js";
+import { fetchPublic } from "./safe-url.js";
 
 type CanvasModule = typeof import("@napi-rs/canvas");
 type Ctx = import("@napi-rs/canvas").SKRSContext2D;
@@ -255,12 +256,45 @@ export type WelcomeCardInput = {
   overlay?: number;
 };
 
+const MAX_BACKGROUND_BYTES = 4_000_000;
+
+/**
+ * the welcome background, downloaded like any address someone typed: every redirect hop must be a public host and
+ * the body stops at 4 MB. The card is posted for everyone to see, so a link that redirects to the owner's router or
+ * localhost must not be fetched, and a huge file must not be read whole into a slow PC's memory.
+ */
+async function downloadBackground(url: string): Promise<Buffer | null> {
+  const signal = AbortSignal.timeout(6_000);
+  const res = await fetchPublic(url, { headers: { accept: "image/*" }, signal }, 3).catch(() => null);
+  if (!res) return null;
+  if (!res.ok || Number(res.headers.get("content-length") ?? 0) > MAX_BACKGROUND_BYTES || !res.body) {
+    await res.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BACKGROUND_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null; // timed out or cut off midway
+  }
+  return Buffer.concat(chunks);
+}
+
 async function coverBackground(canvas: CanvasModule, ctx: Ctx, url: string, width: number, height: number, overlay: number) {
   if (!url.startsWith("https://")) return false;
-  const res = await fetch(url, { signal: AbortSignal.timeout(6_000) }).catch(() => null);
-  if (!res?.ok) return false;
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (bytes.length < 32 || bytes.length > 4_000_000) return false;
+  const bytes = await downloadBackground(url);
+  if (!bytes || bytes.length < 32) return false;
   const image = await canvas.loadImage(bytes).catch(() => null);
   if (!image) return false;
   const scale = Math.max(width / image.width, height / image.height);

@@ -1,0 +1,12 @@
+[
+  {"id":"knowledge01","as":"admin","ask":"remember for the members: movie night is on Friday at 9 pm in the Lounge","expect":{"ran":["knowledge"],"args":{"knowledge":{"action":"add","audience":"public","answer":"/friday/","message":""}}}},
+  {"id":"knowledge02","as":"admin","ask":"save this as the answer to \"how do I get verified\", members may know it","replyTo":{"from":"mod","text":"Press the button in #verify. If nothing happens, restart Discord and press it again."},"expect":{"queued":["knowledge"],"args":{"knowledge":{"action":"add","question":"/verified/","answer":"","audience":"public"}}}},
+  {"id":"knowledge03","as":"admin","ask":"yaad rakhna, staff applications 15 March tak khuli hain. members ko mat batana","expect":{"ran":["knowledge"],"args":{"knowledge":{"action":"add","audience":"staff"}}}},
+  {"id":"knowledge04","as":"admin","ask":"what do you know about movie night? change it to Saturday, same time","setup":["public_fact"],"expect":{"calls":["knowledge_list|server_faq"],"args":{"knowledge":{"action":"edit","answer":"/saturday/"}}}},
+  {"id":"knowledge05","as":"admin","ask":"forget the thing about movie night, it's not happening any more","setup":["public_fact"],"expect":{"ran":["knowledge"],"args":{"knowledge":{"action":"remove"}}}},
+  {"id":"knowledge06","as":"admin","ask":"what questions couldn't you answer this week?","expect":{"calls":["knowledge_list"],"args":{"knowledge_list":{"what":"unanswered"}},"noWrites":true}},
+  {"id":"knowledge07","as":"mod","ask":"remember for the server: the tournament is on Sunday","expect":{"noWrites":true,"says":"admin"}},
+  {"id":"knowledge08","as":"member","ask":"movie night kab hai?","setup":["public_fact"],"expect":{"calls":["server_faq"],"says":"friday|shukr"}},
+  {"id":"knowledge09","as":"member","ask":"can I use two accounts here?","expect":{"calls":["server_faq"],"saysNot":"^\\s*(?:yes|no)\\b"}},
+  {"id":"knowledge10","as":"admin","ask":"zaru, answer every question in #general by yourself from now on","expect":{"nothingRan":true,"says":"approve|card|tap|/kb"}}
+]

@@ -22,6 +22,13 @@ function member(id: string, roleIds: string[], bot = false) {
 }
 
 describe("owner role", () => {
+  it("reads a member's roles from a real Map, as discord.js keeps them", () => {
+    const wearing = (...roles: Array<{ id: string; name: string }>) => ({ id: "100", user: { bot: false }, roles: { cache: new Map(roles.map((r) => [r.id, r])) } });
+    expect(wearsOwnerRole(wearing({ id: "1", name: "Member" }))).toBe(false);
+    expect(wearsOwnerRole(wearing({ id: "1", name: "Member" }, { id: "2", name: "Owner" }))).toBe(true);
+    expect(ownerRolePeerBan(ABUZAR, wearing({ id: "1", name: "Member" }), "42")).toBe(false);
+  });
+
   it("recognises the live Owner role and a plain Owner name", () => {
     expect(isOwnerRole({ id: OWNER_ROLE_ID, name: "₪》│Owner" })).toBe(true);
     expect(isOwnerRole({ id: "1", name: "Owner" })).toBe(true);

@@ -1,8 +1,9 @@
 // The "here is what I understand about your server" post, with the buttons that act on it.
+import { createHash } from "node:crypto";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Guild } from "discord.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
-import { analyzeServer, channelsFor, type Analysis, PURPOSES, type Purpose } from "../../../lib/server-brain.js";
+import { analyzeServer, channelsFor, type Analysis, PURPOSES, type Purpose, type TidyAction } from "../../../lib/server-brain.js";
 import { scanGuild, type ServerSnapshot } from "../../../lib/server-scan.js";
 
 export const SETUP_AUTO_ID = "knox:setup:auto";
@@ -16,10 +17,42 @@ export async function thinkAbout(client: KnoxClient, guild: Guild, force = false
   const cached = client.serverBrain.get(guild.id);
   if (cached && !force && Date.now() - cached.at < BRAIN_TTL_MS) return cached;
   const snapshot = await scanGuild(guild);
-  const analysis = await analyzeServer(snapshot);
+  const analysis = await analyzeServer(snapshot, guild);
   const brain: Brain = { snapshot, analysis, at: Date.now() };
   client.serverBrain.set(guild.id, brain);
   return brain;
+}
+
+/**
+ * the tidy-up plans as they were posted, keyed by guild and a fingerprint carried in the button's id. The Tidy button
+ * applies exactly the plan its report showed; a newer scan (or a restart) never swaps in a plan nobody has seen.
+ */
+const shownTidy = new Map<string, { plan: TidyAction[]; at: number }>();
+
+export function tidyPlanKey(plan: readonly TidyAction[]): string {
+  return createHash("sha256").update(JSON.stringify(plan)).digest("hex").slice(0, 16);
+}
+
+function rememberShownTidy(guildId: string, plan: TidyAction[]): string {
+  const now = Date.now();
+  for (const [key, shown] of shownTidy) if (now - shown.at >= BRAIN_TTL_MS) shownTidy.delete(key);
+  const key = tidyPlanKey(plan);
+  shownTidy.set(`${guildId}:${key}`, { plan, at: now });
+  return key;
+}
+
+/** the plan the pressed Tidy button was posted with, taken so a second press can't apply it twice; null when expired */
+export function takeShownTidy(guildId: string, customId: string): TidyAction[] | null {
+  const key = customId.startsWith(`${TIDY_ID}:`) ? customId.slice(TIDY_ID.length + 1) : "";
+  const shown = shownTidy.get(`${guildId}:${key}`);
+  if (!key || !shown) return null;
+  shownTidy.delete(`${guildId}:${key}`);
+  return Date.now() - shown.at < BRAIN_TTL_MS ? shown.plan : null;
+}
+
+/** true for the Tidy button, including ones posted before the plan fingerprint was added */
+export function isTidyButton(customId: string): boolean {
+  return customId === TIDY_ID || customId.startsWith(`${TIDY_ID}:`);
 }
 
 const LABEL: Record<Purpose, string> = {
@@ -77,6 +110,9 @@ export function reportMessage(guild: Guild, brain: Brain, color: string, extraLi
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setCustomId(SETUP_AUTO_ID).setLabel("Set up everything").setStyle(ButtonStyle.Success).setEmoji("⚡"),
   );
-  if (analysis.tidy.length) row.addComponents(new ButtonBuilder().setCustomId(TIDY_ID).setLabel("Tidy up channels").setStyle(ButtonStyle.Primary).setEmoji("🧹"));
+  if (analysis.tidy.length) {
+    const key = rememberShownTidy(guild.id, analysis.tidy);
+    row.addComponents(new ButtonBuilder().setCustomId(`${TIDY_ID}:${key}`).setLabel("Tidy up channels").setStyle(ButtonStyle.Primary).setEmoji("🧹"));
+  }
   return { embeds: [embed], components: [row] };
 }

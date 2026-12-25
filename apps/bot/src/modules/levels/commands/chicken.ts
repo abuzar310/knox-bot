@@ -3,9 +3,11 @@ import { SlashCommandBuilder, type ChatInputCommandInteraction } from "discord.j
 import type { KnoxCommand } from "../../../types.js";
 import type { KnoxClient } from "../../../client.js";
 import { ecoEmbed } from "../../../lib/economy-ui.js";
-import { buyChicken, fightChicken, getChicken, randomStartStrength } from "../lib/chicken.js";
+import { betProblem } from "../../../lib/gamble.js";
+import { buyChicken, chickenChance, chickenMultiplier, fightChicken, getChicken, randomStartStrength } from "../lib/chicken.js";
 
 const COOLDOWN_MS = 3_000;
+const MAX_FIGHT_BET = 10_000_000;
 type EconomyFace = { currencySymbol: string; chickenPrice: number; chickenStrengthMin: number; chickenStrengthMax: number };
 
 export const chickenCommand: KnoxCommand = {
@@ -18,8 +20,8 @@ export const chickenCommand: KnoxCommand = {
     .addSubcommand((s) =>
       s
         .setName("fight")
-        .setDescription("Bet your chicken: a win pays the bet and makes it stronger, a loss kills it")
-        .addIntegerOption((o) => o.setName("bet").setDescription("Coins to bet").setRequired(true).setMinValue(1).setMaxValue(10_000_000)),
+        .setDescription("Bet your chicken: a win pays by its odds and makes it stronger, a loss kills it")
+        .addIntegerOption((o) => o.setName("bet").setDescription("Coins to bet").setRequired(true).setMinValue(1).setMaxValue(MAX_FIGHT_BET)),
     )
     .addSubcommand((s) =>
       s
@@ -59,8 +61,16 @@ async function handleChicken(interaction: ChatInputCommandInteraction, client: K
         ? mine
           ? `You don't have a chicken. Buy one with \`/chicken buy\` for **${price}** ${sym}.`
           : `${target} doesn't have a chicken right now.`
-        : `🐔 Strength **${strength}%** (that's the win chance)\n🏆 Win streak **${wins}**`;
+        : `🐔 Strength **${chickenChance(strength)}%** (that's the win chance) · a win pays **×${chickenMultiplier(strength)}**\n🏆 Win streak **${wins}**`;
     await interaction.reply({ embeds: [ecoEmbed({ user: target, tone: "info", title: "🐔 Chicken", desc })] });
+    return;
+  }
+
+  // a text command skips Discord's min/max, so the bet is checked here (before the cooldown starts)
+  const bet = sub === "fight" ? interaction.options.getInteger("bet", true) : 0;
+  const badBet = sub === "fight" ? betProblem(bet, 1, MAX_FIGHT_BET) : null;
+  if (badBet) {
+    await interaction.reply({ content: badBet, ephemeral: true });
     return;
   }
 
@@ -88,7 +98,7 @@ async function handleChicken(interaction: ChatInputCommandInteraction, client: K
           user: interaction.user,
           tone: "gain",
           title: "🐔 New chicken!",
-          desc: `Bought for **${price}** ${sym}. Starting strength **${start}%**.\nFight it with \`/chicken fight <bet>\` — every win makes it stronger, but one loss kills it.`,
+          desc: `Bought for **${price}** ${sym}. Starting strength **${start}%** (a win pays **×${chickenMultiplier(start)}**).\nFight it with \`/chicken fight <bet>\` — every win makes it stronger (and its wins pay a little less), but one loss kills it.`,
         }),
       ],
     });
@@ -96,7 +106,6 @@ async function handleChicken(interaction: ChatInputCommandInteraction, client: K
   }
 
   // fight
-  const bet = interaction.options.getInteger("bet", true);
   const res = await fightChicken(client.db, guildId, userId, bet);
   if (res.result === "nochicken") {
     await interaction.reply({ content: "You have no chicken. Buy one first: `/chicken buy`.", ephemeral: true });
@@ -113,7 +122,7 @@ async function handleChicken(interaction: ChatInputCommandInteraction, client: K
           user: interaction.user,
           tone: "win",
           title: "🐔 Chicken wins!",
-          desc: `Your chicken won — **+${bet}** ${sym}.\nStrength is now **${res.strength}%**, win streak **${res.wins}**. Go again with \`/chicken fight ${bet}\`.`,
+          desc: `Your chicken won — **+${res.payout - bet}** ${sym} (paid ${res.payout}).\nStrength is now **${res.strength}%** (next win pays **×${chickenMultiplier(res.strength)}**), win streak **${res.wins}**. Go again with \`/chicken fight ${bet}\`.`,
           footer: `Wallet: ${res.wallet}`,
         }),
       ],

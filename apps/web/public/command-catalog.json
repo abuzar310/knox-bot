@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-10-28T20:23:44.414Z",
-  "commandCount": 278,
+  "generatedAt": "2026-12-24T23:36:09.371Z",
+  "commandCount": 311,
   "modules": [
     {
       "id": "admin",
@@ -51,6 +51,51 @@
       "description": "Set AFK",
       "prefixExamples": [
         "?afk"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai channels",
+      "description": "Admins: where the AI stays out, and where it leaves plain replies alone",
+      "prefixExamples": [
+        "?ai channels"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai mode",
+      "description": "Admins: switch the AI on or off, or to answers or staff only",
+      "prefixExamples": [
+        "?ai mode"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai status",
+      "description": "Does the AI work here, and for whom",
+      "prefixExamples": [
+        "?ai status"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai trust",
+      "description": "Server owner: who counts as owner for the AI, and which roles it trusts to use 2FA",
+      "prefixExamples": [
+        "?ai trust"
+      ]
+    },
+    {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ai usage",
+      "description": "Admins: what the AI cost here",
+      "prefixExamples": [
+        "?ai usage"
       ]
     },
     {
@@ -230,6 +275,15 @@
       ]
     },
     {
+      "moduleId": "admin",
+      "moduleName": "Admin",
+      "slash": "/ask",
+      "description": "Ask ZARU anything: this server, a picture or file, the web",
+      "prefixExamples": [
+        "?ask"
+      ]
+    },
+    {
       "moduleId": "moderation",
       "moduleName": "Moderation",
       "slash": "/automod clear",
@@ -317,6 +371,15 @@
       "description": "Back to ZARU's default Hindi/Hinglish list",
       "prefixExamples": [
         "?automod words reset"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/autopurge",
+      "description": "Clear a channel on a timer (messages younger than 14 days)",
+      "prefixExamples": [
+        "?autopurge"
       ]
     },
     {
@@ -412,10 +475,37 @@
     {
       "moduleId": "moderation",
       "moduleName": "Moderation",
+      "slash": "/case evidence",
+      "description": "Add a link or a note as evidence to a case you made",
+      "prefixExamples": [
+        "?case evidence"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/case manual",
+      "description": "Cases for a timeout, kick or ban done by hand in Discord: on or off (needs Manage Server)",
+      "prefixExamples": [
+        "?case manual"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
       "slash": "/case view",
       "description": "Show a case",
       "prefixExamples": [
         "?case view"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/case void",
+      "description": "Take back a warning that was a mistake: it stays on record but no longer counts",
+      "prefixExamples": [
+        "?case void"
       ]
     },
     {
@@ -433,7 +523,7 @@
       "moduleId": "levels",
       "moduleName": "Levels",
       "slash": "/chicken fight",
-      "description": "Bet your chicken: a win pays the bet and makes it stronger, a loss kills it",
+      "description": "Bet your chicken: a win pays by its odds and makes it stronger, a loss kills it",
       "prefixExamples": [
         "?chicken-fight",
         "?chickenfight",
@@ -602,6 +692,33 @@
       "description": "Clean one member's name now",
       "prefixExamples": [
         "?decancer user"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/delayrole add",
+      "description": "Add a delayed role",
+      "prefixExamples": [
+        "?delayrole add"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/delayrole list",
+      "description": "Delayed roles",
+      "prefixExamples": [
+        "?delayrole list"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/delayrole remove",
+      "description": "Stop giving a delayed role",
+      "prefixExamples": [
+        "?delayrole remove"
       ]
     },
     {
@@ -992,6 +1109,15 @@
       ]
     },
     {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/freegames",
+      "description": "Post when a store lists a game for free",
+      "prefixExamples": [
+        "?freegames"
+      ]
+    },
+    {
       "moduleId": "gaming",
       "moduleName": "Gaming",
       "slash": "/fun 8ball",
@@ -1271,12 +1397,102 @@
       ]
     },
     {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/honeypot off",
+      "description": "Turn the trap off (the channel stays until you delete it)",
+      "prefixExamples": [
+        "?honeypot off"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/honeypot setup",
+      "description": "Make the trap channel and turn the trap on (safe to run again)",
+      "prefixExamples": [
+        "?honeypot setup"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/honeypot status",
+      "description": "Is the trap on, and where",
+      "prefixExamples": [
+        "?honeypot status"
+      ]
+    },
+    {
       "moduleId": "community",
       "moduleName": "Community",
       "slash": "/invites",
       "description": "See who invited members, or the invite leaderboard",
       "prefixExamples": [
         "?invites"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb add",
+      "description": "Save an answer or a fact",
+      "prefixExamples": [
+        "?kb add"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb channel",
+      "description": "Let ZARU answer questions in a channel or forum by itself",
+      "prefixExamples": [
+        "?kb channel"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb edit",
+      "description": "Change a saved answer",
+      "prefixExamples": [
+        "?kb edit"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb list",
+      "description": "The saved answers",
+      "prefixExamples": [
+        "?kb list"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb remove",
+      "description": "Remove a saved answer",
+      "prefixExamples": [
+        "?kb remove"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb report",
+      "description": "Last week's questions, and the ones without an answer",
+      "prefixExamples": [
+        "?kb report"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/kb settings",
+      "description": "Show or change the help desk",
+      "prefixExamples": [
+        "?kb settings"
       ]
     },
     {
@@ -1538,7 +1754,7 @@
       "moduleId": "music",
       "moduleName": "Music",
       "slash": "/music filter",
-      "description": "Audio filter for the music: bassboost, nightcore, slowed, 8D, karaoke",
+      "description": "Audio filter: bassboost, nightcore, slowed, vaporwave, daycore, 8D, karaoke",
       "prefixExamples": [
         "?filter",
         "?music filter"
@@ -1801,6 +2017,17 @@
     {
       "moduleId": "music",
       "moduleName": "Music",
+      "slash": "/music room",
+      "description": "Make a 24/7 Music voice channel and a chat where the play panel appears",
+      "prefixExamples": [
+        "?musicroom",
+        "?music-room",
+        "?music room"
+      ]
+    },
+    {
+      "moduleId": "music",
+      "moduleName": "Music",
       "slash": "/music search",
       "description": "Search YouTube and pick a track to play or add to the queue",
       "prefixExamples": [
@@ -1883,6 +2110,15 @@
       ]
     },
     {
+      "moduleId": "core",
+      "moduleName": "Core",
+      "slash": "/privacy",
+      "description": "What ZARU knows about you: see it, switch it off, delete it",
+      "prefixExamples": [
+        "?privacy"
+      ]
+    },
+    {
       "moduleId": "levels",
       "moduleName": "Levels",
       "slash": "/profile",
@@ -1899,6 +2135,42 @@
       "description": "Delete recent messages in this channel",
       "prefixExamples": [
         "?purge"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/quarantine add",
+      "description": "Quarantine a member: their roles are remembered and the server is hidden from them",
+      "prefixExamples": [
+        "?quarantine add"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/quarantine list",
+      "description": "Who is quarantined now",
+      "prefixExamples": [
+        "?quarantine list"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/quarantine release",
+      "description": "Lift a quarantine: the member's roles come back",
+      "prefixExamples": [
+        "?quarantine release"
+      ]
+    },
+    {
+      "moduleId": "moderation",
+      "moduleName": "Moderation",
+      "slash": "/quarantine setup",
+      "description": "Make or repair the Quarantined role and the appeal channel (needs Manage Server)",
+      "prefixExamples": [
+        "?quarantine setup"
       ]
     },
     {
@@ -1995,7 +2267,7 @@
       "moduleId": "levels",
       "moduleName": "Levels",
       "slash": "/rep",
-      "description": "Give reputation",
+      "description": "Give reputation (once a day)",
       "prefixExamples": [
         "?rep"
       ]
@@ -2133,6 +2405,33 @@
       "description": "Post a scheduled message right now (the schedule is unchanged)",
       "prefixExamples": [
         "?schedule send"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/selfrole add",
+      "description": "Attach an emoji and a role to a message",
+      "prefixExamples": [
+        "?selfrole add"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/selfrole mode",
+      "description": "Change the mode, a required role, or how long a temporary role lasts",
+      "prefixExamples": [
+        "?selfrole mode"
+      ]
+    },
+    {
+      "moduleId": "community",
+      "moduleName": "Community",
+      "slash": "/selfrole post",
+      "description": "Post a message people react to",
+      "prefixExamples": [
+        "?selfrole post"
       ]
     },
     {

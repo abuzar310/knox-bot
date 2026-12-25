@@ -24,7 +24,7 @@ import { logger } from "../../../logger.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { resolveKnoxRank } from "../../../permissions/resolve.js";
 import { isQuarantined } from "../../../lib/role-guard.js";
-import { getQuarantineConfig, releaseMember } from "./quarantine.js";
+import { ReleaseRefused, getQuarantineConfig, releaseMember } from "./quarantine.js";
 import { logLine } from "./modlog.js";
 import {
   APPEAL_COOLDOWN_MS,
@@ -298,7 +298,11 @@ export async function finishDecision(interaction: ModalSubmitInteraction, client
     return;
   }
   if (result.kind === "release-failed") {
-    await interaction.editReply(`I couldn't give their roles back, so I reopened the appeal — please try again. (${result.error instanceof Error ? result.error.message : "unknown error"})`);
+    await interaction.editReply(
+      result.error instanceof ReleaseRefused
+        ? `${result.error.message} I reopened the appeal.`
+        : `I couldn't give their roles back, so I reopened the appeal — please try again. (${result.error instanceof Error ? result.error.message : "unknown error"})`,
+    );
     return;
   }
 

@@ -4,6 +4,7 @@ import { handleInstruction, mayCommand } from "../../../lib/assistant/run.js";
 import { conversationalReply } from "../../../lib/assistant/chat.js";
 import { NO_MOD_POWER, isModerationAsk } from "../../../lib/assistant/discord-perm.js";
 import { describeAsker, resolveKnoxRank } from "../../../permissions/resolve.js";
+import { agentReady, startAgentTurn } from "../../../lib/agent/entry.js";
 
 export const zaruCommand: KnoxCommand = {
   moduleId: "admin",
@@ -18,19 +19,28 @@ export const zaruCommand: KnoxCommand = {
   async execute(interaction, ctx) {
     const guild = interaction.guild;
     if (!guild) return;
+    if (agentReady()) {
+      const source = { kind: "interaction", interaction, attachment: interaction.options.getAttachment("file") } as const;
+      if ((await startAgentTurn({ client: ctx.client, source, text: interaction.options.getString("do", true), entry: "slash_zaru", private: false })) === "handled") return;
+    }
     const member = guild.members.cache.get(interaction.user.id) ?? (await guild.members.fetch(interaction.user.id).catch(() => null));
     const channel = interaction.channel;
-    if (!member || !channel || !channel.isTextBased() || channel.isDMBased()) return;
+    if (!member || !channel || !channel.isTextBased() || channel.isDMBased()) {
+      if (interaction.deferred) await interaction.editReply("Discord didn't tell me who or where you are. Try again.");
+      return;
+    }
     const text = interaction.options.getString("do", true);
     const staff = await mayCommand(ctx.client, member);
     if (!staff && isModerationAsk(text)) {
-      await interaction.reply({ content: NO_MOD_POWER, ephemeral: true });
+      if (interaction.deferred) await interaction.editReply(NO_MOD_POWER);
+      else await interaction.reply({ content: NO_MOD_POWER, ephemeral: true });
       return;
     }
-    await interaction.deferReply();
+    if (!interaction.deferred) await interaction.deferReply();
     if (staff) {
       const file = interaction.options.getAttachment("file");
-      const result = await handleInstruction(ctx.client, member, channel, text, file ? [file.url] : []);
+      // the interaction id carries Discord's own time, so "messages since I asked" doesn't depend on this PC's clock
+      const result = await handleInstruction(ctx.client, member, channel, text, file ? [file.url] : [], interaction.id);
       await interaction.editReply(result);
       return;
     }

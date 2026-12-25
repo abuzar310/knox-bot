@@ -1,0 +1,11 @@
+import { readFileSync } from "node:fs";
+import { topicOf, topicNamed, parseTopics, phraseOk, isQuestion } from "./topics.mjs";
+const set = JSON.parse(readFileSync(new URL("./topics.json", import.meta.url)));
+const topics = parseTopics(set.starter.join("\n"));
+const all = JSON.parse(readFileSync(new URL("./paraphrases.json", import.meta.url)));
+console.log("refused phrases:", topics.flatMap((t) => t.phrases).filter((p) => !phraseOk(p)));
+console.log("caught", set.caught.filter((q) => topicOf(q, topics)).length, "of", set.caught.length, "missed:", set.caught.filter((q) => !topicOf(q, topics)));
+console.log("free", set.free.filter((q) => !topicOf(q, topics)).length, "of", set.free.length, "caught:", set.free.filter((q) => topicOf(q, topics)));
+console.log("release questions caught:", all.ask.filter(([q]) => topicOf(q, topics)).map(([q]) => q), "quiet caught:", all.quiet.filter((q) => topicOf(q, topics)));
+console.log("named although a question:", [...set.free, ...all.ask.map(([q]) => q)].filter((q) => isQuestion(q) && topicNamed(q, topics)));
+console.log("phraseOk('ban')", phraseOk("ban"), "('unban me')", phraseOk("unban me"), "('refund')", phraseOk("refund"));
