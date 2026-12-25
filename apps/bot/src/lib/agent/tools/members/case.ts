@@ -11,7 +11,7 @@ import { ToolRefusal } from "../../errors.js";
 import { commandFamily, requireMemberTarget } from "../../gate.js";
 import { stepEffect } from "../../policy.js";
 import { lowerEnum, p, toolSchema } from "../../registry.js";
-import { label, quoted } from "../../sanitize.js";
+import { label } from "../../sanitize.js";
 import type { AgentTool, JsonValue, Prepared, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
 import { MODES, caseLine, charge, freshMember, undoData } from "./shared.js";
 
@@ -97,11 +97,12 @@ const manageCase: AgentTool<CaseInput, CaseInput> = {
     const found = await requireCase(ctx, input.case, action);
     if (!text && action !== "void") throw new ToolRefusal("invalid", action === "edit_reason" ? "Say what the new reason is." : "Give a link or a short note.");
     if (text.length > TEXT_MAX[action]) throw new ToolRefusal("invalid", `That's ${text.length} characters; this takes ${TEXT_MAX[action]}.`);
-    const step = { input: { case: input.case, action, text }, risk: "low" as const, targets: [caseTarget(input.case)] };
+    // the mod log posts it whole, so the card says how long it is and where its links lead
+    const step = { input: { case: input.case, action, text }, risk: "low" as const, targets: [caseTarget(input.case)], ...(text ? { text } : {}) };
     if (action !== "void") {
       const refusal = action === "edit_reason" ? reasonEditRefusal(found, text) : null;
       if (refusal) throw new ToolRefusal("invalid", refusal);
-      return { ...step, summary: `${action === "edit_reason" ? "change the reason" : found.evidence ? "replace the evidence" : "add evidence"} on ${about(found)}: ${quoted(text, 200)}`, effect: stepEffect({}) };
+      return { ...step, summary: `${action === "edit_reason" ? "change the reason" : found.evidence ? "replace the evidence" : "add evidence"} on ${about(found)}`, effect: stepEffect({}) };
     }
     const refusal = voidRefusal(found);
     if (refusal) throw new ToolRefusal("invalid", refusal);
@@ -110,7 +111,7 @@ const manageCase: AgentTool<CaseInput, CaseInput> = {
     const newer = await stillPunished(ctx, found);
     return {
       ...step,
-      summary: `void ${about(found)}, so it no longer counts${text ? `: ${quoted(text, 200)}` : ""}`,
+      summary: `void ${about(found)}, so it no longer counts`,
       risk: "confirm",
       warnings: [caseLine(found.caseNumber, found.reason), ...(newer ? [`Voiding doesn't lift case #${newer}`] : [])],
       effect: stepEffect({ lowers: true }),

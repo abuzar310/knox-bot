@@ -8,7 +8,6 @@ import { logger } from "../../logger.js";
 import { moduleOffMessage } from "../../permissions/resolve.js";
 import { postAuditLog } from "./audit.js";
 import { ToolRefusal } from "./errors.js";
-import { agentEnabledFor } from "./flags.js";
 import { agentRuntime } from "./runtime.js";
 import { contextBaseFor, createdRegistry, executeStep, makeToolContext, prepareCall } from "./step.js";
 import type { ExecutedStep, JsonValue, Prepared, ToolContext, ToolOutcome } from "./types.js";
@@ -51,7 +50,7 @@ export async function runToolFor(run: FormRun): Promise<FormResult> {
   const { client, guild, channel, presserId, origin } = run;
   const runtime = agentRuntime();
   const tool = runtime?.registry.get(run.tool);
-  if (!runtime || !tool || !agentEnabledFor("agent")) return { state: "refused", line: AI_OFF };
+  if (!runtime || !tool) return { state: "refused", line: AI_OFF };
   const { store } = runtime;
   const turnId = newId();
 

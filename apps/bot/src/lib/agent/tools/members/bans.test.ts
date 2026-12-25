@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { modCases } from "@knox/db";
+import { memberDailyMessages, modCases } from "@knox/db";
+import { dayKeyAgo } from "../../../stats.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { toolWorld, type ToolWorld } from "./testing/world.js";
 
@@ -25,6 +26,15 @@ describe("ban_user", () => {
     w.home.setPerms(w.roles.mod.id, ["KickMembers", "ModerateMembers"]);
     expect(await w.refusal("ban_user", ban(at(w.members.vip)), w.members.mod)).toContain("Ban Members");
     expect(await w.refusal("unban_user", { user: w.members.member.id, reason: "" }, w.members.mod)).toContain("Ban Members");
+  });
+
+  it("counts the messages it deletes of a long-time member, and none of a new account", async () => {
+    const joined = w.home.addMember({ username: "raider", joinedAt: Date.now() - 60_000 });
+    for (const who of [w.members.member, joined]) w.tables.add(memberDailyMessages, { guildId: w.guild.id, userId: who.id, day: dayKeyAgo(0), messages: 40 });
+    const charges = async (who: { id: string }, days: number) => (await w.prepare("ban_user", ban(at(who), { delete_message_days: days }), w.members.mod)).prepared.velocity;
+    expect(await charges(w.members.member, 7)).toEqual([{ kind: "ban", established: 1, fresh: 0 }, { kind: "messages", established: 40, fresh: 0 }]);
+    expect(await charges(w.members.member, 0)).toEqual([{ kind: "ban", established: 1, fresh: 0 }]);
+    expect(await charges(joined, 7)).toEqual([{ kind: "ban", established: 0, fresh: 1 }]);
   });
 
   it("refuses the owner, ZARU, bots, higher members and protected roles", async () => {

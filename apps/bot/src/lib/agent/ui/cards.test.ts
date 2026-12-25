@@ -224,7 +224,7 @@ describe("the approval card", () => {
     it("several long ones go in a file, posted with the card", () => {
       const steps = [dm(1), dm(2, TEXT.replace("Hi", "Yo")), dm(3)];
       const { embed, buttons, file } = approvalCard(plan(steps), { sendsFile: true });
-      expect(embed.data.description).toContain("The full texts of its DMs are in the file.");
+      expect(embed.data.description).toContain("The full texts are in the file.");
       expect(embed.data.description).toContain("the first 300 of 1,500 characters");
       expect(labels(buttons)).toContain("Approve");
       for (const one of steps) expect(file).toContain(`Step ${one.step}, to @some_one (${THEM}):\n\n${one.prepared.text}`);
@@ -235,6 +235,23 @@ describe("the approval card", () => {
       expect(embed.data.description).toContain("too long to show here, so this card can't be approved");
       expect(labels(buttons)).toEqual(["Change...", "Cancel"]);
       expect(file).toBeNull();
+    });
+
+    it("an answer to save is read whole too, on the card or in the file, and says what is done with it", () => {
+      const save = (n: number, text: string) => step(n, { summary: `save an answer (members may be told it): "Rule \\_${n}\\_"`, text, targets: [{ kind: "zaru_row", id: "kb-list:1", label: "the saved answers" }] }, { tool: "knowledge" });
+      const answer = `${"a".repeat(1_790)} THE END`;
+      const one = approvalCard(plan([save(1, answer)]), {});
+      expect(one.embed.data.description).toContain(`   ↳ saves this text (1,798 characters):\n> ${answer}`);
+      expect(labels(one.buttons)).toEqual(["Approve", "Cancel"]);
+      const several = plan([save(1, answer), save(2, answer), dm(3)]);
+      const { embed, buttons, file } = approvalCard(several, { sendsFile: true });
+      expect(embed.data.description).toContain("The full texts are in the file.");
+      expect(labels(buttons)).toContain("Approve");
+      expect(file).toContain(`Step 2, save an answer (members may be told it): "Rule _2_":\n\n${answer}\n`);
+      expect(file).toContain(`Step 3, to @some_one (${THEM}):\n\n${TEXT}\n`);
+      expect(labels(approvalCard(several, {}).buttons)).toEqual(["Change...", "Cancel"]);
+      // one that is taken away has no text to read
+      expect(approvalCard(plan([step(1, { summary: "remove answer #4" }, { tool: "knowledge" }), ...Array.from({ length: 24 }, (_, i) => step(i + 2, { text: "t".repeat(900) }))]), {}).buttons.map((b) => (b.toJSON() as { label: string }).label)).toContain("Approve");
     });
   });
 

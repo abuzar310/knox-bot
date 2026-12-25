@@ -45,9 +45,12 @@ async function saved(over: object, opts: ContextOptions = {}): Promise<number> {
   return (outcome!.data as { id: number }).id;
 }
 const entry = (id: number) => world.kb.store.get(world.guild.id, id);
-async function undoLast(who = admin): Promise<{ risk?: string; error?: string; outcome?: ToolOutcome }> {
+async function undoStep(who = admin, opts: ContextOptions = {}) {
   const [action] = await world.store.actions.recent(world.guild.id, { undoable: true, limit: 1 });
-  const step = await prepareUndoStep({ action: action!, base: await baseFor(world, who), presserId: who.id, signal: new AbortController().signal, store: world.store });
+  return { action, step: await prepareUndoStep({ action: action!, base: await baseFor(world, who, opts), presserId: who.id, signal: new AbortController().signal, store: world.store }) };
+}
+async function undoLast(who = admin): Promise<{ risk?: string; error?: string; outcome?: ToolOutcome }> {
+  const { action, step } = await undoStep(who);
   if (!step.ok) return { error: step.error };
   const { executed, outcome } = await executeStep({ tool: step.tool, rawInput: action!.undo!.data, prepared: step.prepared, ctx: step.ctx, requesterId: who.id, queuedRisk: "confirm", undo: { actionId: action!.id, data: action!.undo!.data, claim: true } });
   return executed.ok ? { risk: step.prepared.risk, outcome: outcome! } : { error: executed.line };
@@ -92,6 +95,28 @@ describe("knowledge: add", () => {
     // members can read #general, so a card there doesn't show it either
     expect((await prepared({ answer: "The other key" })).text).not.toContain("other key");
     expect((await prepared({ answer: "The other key" }, { channel: world.channels.staff })).text).toBe("The other key");
+  });
+
+  it("after reading other people's words, asks for a staff channel before it saves new words for staff only", async () => {
+    const { general, staff } = world.channels;
+    const { id } = await world.kb.save({ guildId: world.guild.id, body: "Friday", audience: "staff", authorId: admin.id });
+    for (const input of [{ answer: "The other key" }, { action: "edit", id, answer: "The other key" }]) {
+      for (const opts of [{}, { replyVisibility: "private" as const }]) expect(await refused(input, { tainted: true, ...opts })).toBe("Ask me in a staff channel, so you can read the text before it is saved.");
+      expect((await prepared(input, { tainted: true, channel: staff })).text).toBe("The other key");
+      expect((await prepared(input)).text).toBe("(only staff may read this text, and members can read this channel)");
+      expect((await prepared({ ...input, audience: "public" }, { tainted: true })).text).toBe("The other key");
+      // a form shows it to its sender alone
+      const form = await contextFor(world, admin, { tainted: true });
+      bindOrigin(form, { authorId: null, tainted: true, source: null });
+      expect(await prepareCall(knowledge, call(input), form)).toMatchObject({ ok: true, prepared: { text: "The other key" } });
+      // everyone here can read a message of this channel already, but not the question for staff
+      const message = post(general.id, world.members.member.id, "Ask Sam");
+      expect((await prepared({ ...input, answer: "", message, question: "Who has the key?" }, { tainted: true })).text).toBe("Ask Sam");
+    }
+    // a new question for staff is read there too
+    const asked = { action: "edit", id, question: "Who has the key?" };
+    expect(await refused(asked, { tainted: true })).toMatch(/^Ask me in a staff channel/);
+    expect((await prepared(asked, { tainted: true, channel: staff })).text).toBe("Who has the key?");
   });
 
   it("copies a message word for word, with its author and where it is", async () => {
@@ -162,7 +187,7 @@ describe("knowledge: add", () => {
 
 describe("knowledge: whose words", () => {
   it("marks an entry made after reading other people's words, also when that came after the call", async () => {
-    const id = await saved({ answer: "Friday" }, { tainted: true });
+    const id = await saved({ answer: "Friday" }, { tainted: true, channel: world.channels.staff });
     expect(await entry(id)).toMatchObject({ originTainted: true, authorId: admin.id });
     const step = await prepared({ answer: "Sunday" });
     const { outcome } = await executeStep({ tool: knowledge, rawInput: call({ answer: "Sunday" }), prepared: step, ctx: await contextFor(world, admin, { tainted: true }), requesterId: admin.id });
@@ -229,6 +254,12 @@ describe("knowledge: edit, remove and Undo", () => {
     const until = new Date(Date.now() + 48 * HOUR).toISOString();
     const id = await saved({ question: "When?", answer: "Friday", until });
     expect(await prepared({ action: "edit", id, audience: "public" })).toMatchObject({ risk: "confirm", warnings: ["Until now only staff could be told this."], summary: `change answer #${id} (now members may be told it)` });
+    // the card shows what they may be told from then on, or says where to read it
+    const elsewhere = "(only staff may read this text, and members can read this channel: use /kb to see it first)";
+    const texts = async (over: object) => [(await prepared({ action: "edit", id, audience: "public", ...over }, { channel: world.channels.staff })).text, (await prepared({ action: "edit", id, audience: "public", ...over })).text];
+    expect(await texts({})).toEqual(["When?\n\nFriday", elsewhere]);
+    expect(await texts({ question: "Which day?" })).toEqual(["Which day?\n\nFriday", `Which day?\n\n${elsewhere}`]);
+    expect(await texts({ answer: "Sunday" })).toEqual(["Sunday", "Sunday"]);
     await saved({ action: "edit", id, until: "none" });
     expect(await entry(id)).toMatchObject({ question: "When?", body: "Friday", audience: "staff", validUntil: null });
     expect(await refused({ action: "edit", id, answer: "Friday" })).toMatch(/changes nothing/);
@@ -252,6 +283,10 @@ describe("knowledge: edit, remove and Undo", () => {
     const id = await saved({ question: "When?", answer: "Friday", audience: "public" });
     await saved({ action: "edit", id, answer: "Sunday", audience: "staff" });
     await world.kb.store.edit(world.guild.id, id, { body: "Monday" }, (await entry(id))!.updatedAt);
+    // its card shows what members may be told from then on, or says where to read it
+    for (const [opts, text] of [[{ channel: world.channels.staff }, "When?\n\nMonday"], [{}, "(only staff may read this text, and members can read this channel: use /kb to see it first)"]] as const) {
+      expect((await undoStep(admin, opts)).step).toMatchObject({ ok: true, prepared: { text, warnings: ["Members may be told it again."] } });
+    }
     const { risk, outcome } = await undoLast();
     expect(risk).toBe("confirm");
     expect(outcome!.ok).toBe(true);

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tickets } from "@knox/db";
+import { forgetAdminTicketsForTests } from "../../../../modules/community/lib/ticket-open.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
 import { discordError } from "../../testing/fakes.js";
 import { toolNamed, toolWorld, type ToolWorld } from "./testing/world.js";
@@ -7,6 +9,7 @@ let w: ToolWorld;
 let general: string;
 beforeEach(() => {
   w = toolWorld();
+  forgetAdminTicketsForTests();
   general = w.channels.general.id;
 });
 afterEach(() => {
@@ -454,6 +457,30 @@ describe("delete_message", () => {
     expect(await w.left(general)).toEqual([]);
     expect(w.rest.find("DELETE", /\/messages\/\d+$/)!.reason).toMatch(new RegExp(`^ZARU AI · ${w.members.mod.id}`));
     expect(JSON.stringify(w.discord.postsIn(w.channels.log.id))).toContain("coins");
+  });
+
+  it("names neither the member nor their words in a log that others than the readers of an admins-only ticket can open", async () => {
+    const ticket = w.home.addChannel({ name: "admin-ticket", overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.me.id, type: "member", allow: ["ViewChannel", "ManageMessages"] }] });
+    w.tables.add(tickets, { guildId: w.guild.id, channelId: ticket.id, openerId: w.members.member.id, audience: "admins" });
+    const { log } = w.channels;
+    const remove = async (channel: string) => {
+      const step = await w.prepare("delete_message", { message: link(say("the mod was unfair", {}, channel), channel), reason: "about a mod" }, w.members.admin);
+      const ran = await w.approve(step);
+      return { ...step.prepared, line: ran.line, posted: JSON.stringify(w.discord.postsIn(log.id).at(-1)) };
+    };
+    const quiet = await remove(ticket.id);
+    expect(quiet).toMatchObject({ summary: `delete a message in <#${ticket.id}>`, line: `✅ deleted a message in <#${ticket.id}>`, warnings: [expect.stringContaining("🔗"), "ℹ️ Reason: about a mod"] });
+    expect(quiet.posted).toContain(`A message in <#${ticket.id}>, deleted for <@${w.members.admin.id}>; its author and text aren't shown, because this log has other readers`);
+    expect(`${quiet.line} ${quiet.posted}`).not.toMatch(new RegExp(`unfair|about a mod|${w.members.member.id}`));
+
+    // a channel that members open through a role is no ticket
+    const vips = w.home.addChannel({ name: "vip", overwrites: [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.vip.id, allow: ["ViewChannel"] }, { id: w.me.id, type: "member", allow: ["ViewChannel", "ManageMessages"] }] });
+    const copied = await remove(vips.id);
+    expect(copied.line).toContain(`by <@${w.members.member.id}>`);
+    expect(copied.posted).toContain("the mod was unfair");
+    // and a log only admins read gets the copy from the ticket too
+    w.home.setOverwrites(log.id, [{ id: w.guild.id, deny: ["ViewChannel"] }, { id: w.roles.mod.id, deny: ["ViewChannel"] }, { id: w.me.id, type: "member", allow: ["ViewChannel", "SendMessages", "EmbedLinks"] }]);
+    expect((await remove(ticket.id)).posted).toContain("the mod was unfair");
   });
 
   it("never ZARU's own system posts, a log channel, or one that is gone", async () => {

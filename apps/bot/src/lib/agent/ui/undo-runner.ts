@@ -17,7 +17,7 @@ import { cut } from "../sanitize.js";
 import { contextBaseFor, executeStep, prepareUndoStep } from "../step.js";
 import { RISK_ORDER, type ActionRow, type AgentStore, type ExecutedStep, type PlanRecord, type PlannedStep, type RiskClass, type ToolContextBase } from "../types.js";
 import { checkPlanVelocity } from "../velocity.js";
-import { NO_PINGS, approvalCard, bindCard, cardColor, closedCard, editMessage, findMessage, isPersonal, rowsOf, safeLine, tell, undoButtonId, withPlanCard, withUndone, withoutButtons } from "./cards.js";
+import { NO_PINGS, approvalCard, bindCard, cardColor, closedCard, editMessage, filesOf, findMessage, isPersonal, rowsOf, safeLine, tell, undoButtonId, withPlanCard, withUndone, withoutButtons } from "./cards.js";
 
 const EXPIRED = "Undo has expired for this.";
 const ALREADY = "That was already undone, or an undo is running.";
@@ -179,8 +179,8 @@ async function postUndoCard(
       ttlMinutes: agentCaps().confirmTtlMinutes,
     });
     const left = byReason([...report.skipped, ...over]).map((group) => `Left out: ${group}`);
-    const { embed, buttons } = approvalCard(plan, { color: await cardColor(base.client, base.guild.id), notes: [...left, ...report.notes] });
-    message = await base.channel.send({ embeds: [embed.setTitle("Undo these steps?")], components: rowsOf(buttons), allowedMentions: NO_PINGS });
+    const { embed, buttons, file } = approvalCard(plan, { color: await cardColor(base.client, base.guild.id), notes: [...left, ...report.notes], sendsFile: true });
+    message = await base.channel.send({ embeds: [embed.setTitle("Undo these steps?")], components: rowsOf(buttons), ...filesOf(file), allowedMentions: NO_PINGS });
     if (!(await bindCard(store, plan, message))) throw new Error("the place of the card could not be stored");
     report.skipped.push(...over);
     report.card = { plan, message };

@@ -262,6 +262,21 @@ describe("taking steps out", () => {
   });
 });
 
+describe("answers to save that don't fit on the new card", () => {
+  it("come as a file with it, so it can be approved like the old one", async () => {
+    const answers = ["a", "b", "c"].map((c) => `${c} long answer `.repeat(140));
+    const { plan, card } = await waitingPlan(w, { steps: answers.map((text, i) => ({ ...step(i + 1, { text }), tool: "knowledge" })) });
+    const posted = vi.spyOn(w.channels.general, "send");
+    await send(card, plan, { ...ticks([1, 3]), words: "" });
+    const [file] = (posted.mock.calls[0]![0] as unknown as { files: Array<{ attachment: Buffer }> }).files;
+    expect(file!.attachment.toString()).toContain(answers[0]);
+    expect(file!.attachment.toString()).toContain(answers[2]);
+    expect(file!.attachment.toString()).not.toContain(answers[1]);
+    const next = await newest();
+    expect(await buttonsOf(next.card.id)).toContain(`knox:ai:ok:${next.plan.id}`);
+  });
+});
+
 describe("steps that need one that was taken out", () => {
   const makes = (n: number, kind: "channel" | "role", name: string, over: Partial<PlannedStep["prepared"]> = {}) => plannedStep(n, { creates: [{ kind, name }], summary: `create ${name}`, ...over });
   const needs = (n: number, kind: "channel" | "role", name: string, over: Partial<PlannedStep["prepared"]> = {}) => plannedStep(n, { targets: [pendingTarget(kind, name)], summary: `post in ${name}`, ...over });

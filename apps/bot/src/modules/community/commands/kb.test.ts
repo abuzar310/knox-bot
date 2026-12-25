@@ -62,9 +62,18 @@ describe("/kb", () => {
     for (const sub of ["add", "list", "remove"]) expect((await use(sub, { id: 1 }, w.members.mod)).text).toMatch(/Only admins/);
   });
 
+  it.each(["members", "staff"])("works whichever part of the AI runs (AI_AGENT=%s)", async (part) => {
+    vi.stubEnv("AI_AGENT", part);
+    const { id } = await kb.save({ guildId: w.guild.id, body: "Movie night is on Friday" });
+    expect((await use("remove", { id })).text).toContain(`Answer #${id} is removed.`);
+    const { id: channel } = w.channels.general;
+    expect((await use("channel", { channel, mode: "answer" })).text).toMatch(/I answer questions/);
+    expect((await use("channel", { channel, mode: "off" })).text).toMatch(/ordinary channel again/);
+  });
+
   it("says in one line when the AI is off, not here, or typed with a prefix", async () => {
     expect((await use("list", {}, w.members.admin, { isPrefix: true })).text).toMatch(/slash command/);
-    vi.stubEnv("AI_AGENT", "members");
+    vi.stubEnv("AI_AGENT", "off");
     expect((await use("list")).text).toMatch(/switched off/);
     vi.stubEnv("AI_AGENT", "");
     vi.stubEnv("AI_HOME_GUILDS", w.away.guild.id);

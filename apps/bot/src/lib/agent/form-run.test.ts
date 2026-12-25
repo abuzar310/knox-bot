@@ -81,9 +81,14 @@ describe("runToolFor", () => {
     w.settings.moduleFlags.admin = false;
     expect(await send()).toMatchObject({ state: "refused" });
     w.settings.moduleFlags.admin = true;
-    vi.stubEnv("AI_AGENT", "members");
+    clearAgentRuntimeForTests();
     expect(await send()).toEqual({ state: "refused", line: "ZARU's AI is off right now." });
     expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("runs while only the members' part of the AI is on", async () => {
+    vi.stubEnv("AI_AGENT", "members");
+    expect(await send()).toMatchObject({ state: "done", executed: { ok: true } });
   });
 
   it("hands the tool what it has to know before it prepares, at both presses", async () => {

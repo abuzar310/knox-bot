@@ -25,10 +25,11 @@ import {
 } from "discord.js";
 import { and, eq } from "drizzle-orm";
 import { tickets } from "@knox/db";
-import type { FeatureConfig } from "@knox/config";
+import type { FeatureConfig, GuildSettings } from "@knox/config";
 import { hasMinRank } from "@knox/shared";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
+import { streamChannelId } from "../../../lib/log-target.js";
 import { logger } from "../../../logger.js";
 import { resolveKnoxRank } from "../../../permissions/resolve.js";
 import type { PermissionRoleRow } from "../../../types.js";
@@ -194,6 +195,13 @@ export async function mayCopy(client: KnoxClient, from: Message["channel"] | Par
     return place.parentId !== null && place.parentId === settings.features.ticketCategoryId;
   });
   return !isTicket || onlyAdminsRead(log, permissionRows);
+}
+
+/** the words of a message may stand in the mod log: not those of an admins-only ticket, when others read the log */
+export async function mayQuote(message: Message<true>, settings: GuildSettings): Promise<boolean> {
+  const id = streamChannelId(settings, "mod");
+  const log = id ? await message.guild.channels.fetch(id).catch(() => null) : null;
+  return !log || mayCopy(message.client as KnoxClient, message.channel, log);
 }
 
 export function forgetAdminTicketsForTests() {

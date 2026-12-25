@@ -329,6 +329,21 @@ describe("the Undo button", () => {
     expect(said).toBe("↩️ Undone: Reminder two is cancelled; Reminder one is cancelled.");
   });
 
+  it("posts the answers that members may be told again with its card when they don't fit on it", async () => {
+    const answers = ["a", "b", "c"].map((c) => `${c} long answer `.repeat(140));
+    risks = { 0: "confirm", 1: "confirm", 2: "confirm" };
+    extras = Object.fromEntries(answers.map((text, i) => [i, { text }]));
+    const saver = fakeTool({ ...setTool, name: "knowledge" });
+    setAgentRuntime({ registry: createRegistry([saver], { env: {} }), store: w.store });
+    const rows = [await did("0", { tool: "knowledge" }), await did("1", { step: 2, tool: "knowledge" }), await did("2", { step: 3, tool: "knowledge" })];
+    const message = await doneMessage(rows);
+    const posted = vi.spyOn(w.channels.general, "send");
+    await press(w.members.mod, message, TURN);
+    const [file] = (posted.mock.calls[0]![0] as unknown as { files: Array<{ attachment: Buffer }> }).files;
+    for (const text of answers) expect(file!.attachment.toString()).toContain(text);
+    expect(buttonIds(cardsIn()[0])[0]).toMatch(/^knox:ai:ok:/);
+  });
+
   it("keeps the order when a risky one is in between", async () => {
     risks = { b: "confirm" };
     const rows = [await did("a"), await did("b", { step: 2 }), await did("c", { step: 3 })];

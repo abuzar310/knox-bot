@@ -15,6 +15,7 @@ import { discordCode, requireSeen, resolveUser, targetOf } from "../../resolve.j
 import { label } from "../../sanitize.js";
 import { requireNoNewerAction } from "../../undo-kit.js";
 import type { AgentTool, JsonValue, TargetRef, ToolContext, ToolOutcome } from "../../types.js";
+import { messagesCharge, outsider, personOf } from "./bulk-kit.js";
 import { MODES, caseLine, caseNote, caseReason, charge, cleanReason, freshMember, plural, reasonRef, stamp, undoData, undoneRow, withReason } from "./shared.js";
 
 const HOUR_MS = 3_600_000;
@@ -136,7 +137,7 @@ const banUser: AgentTool<z.infer<typeof banInput>, BanStep> = {
       ...(wipe ? { irreversible: "the deleted messages stay deleted" } : {}),
       ...(banned ? { warnings: ["They are temporarily banned now; this replaces that ban."] } : who.member ? {} : { warnings: ["ℹ️ They aren't on the server."] }),
       effect: stepEffect({ punishes: true }),
-      velocity: [charge("ban", who.member ?? { createdAt: who.createdAt })],
+      velocity: [charge("ban", who.member ?? { createdAt: who.createdAt }), ...(await messagesCharge(ctx, [who.member ? personOf(who.member) : outsider(who.id)], input.delete_message_days))],
     };
   },
   async recheck(prepared, ctx) {

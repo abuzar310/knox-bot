@@ -2,7 +2,7 @@
 // then the finished answer with its sources, what was done ([Undo]) and what needs a tap (the approval card).
 // Every text is checked right before it is posted, no send or edit pings anyone, and what other members must not read
 // never appears on the way: it goes behind [Show me], or privately to the asker.
-import { ActionRowBuilder, AttachmentBuilder, MessageFlags, type ButtonBuilder, type EmbedBuilder, type GuildTextBasedChannel, type Message, type SendableChannels } from "discord.js";
+import { ActionRowBuilder, MessageFlags, type ButtonBuilder, type EmbedBuilder, type GuildTextBasedChannel, type Message, type SendableChannels } from "discord.js";
 import type { KnoxClient } from "../../../client.js";
 import { logger } from "../../../logger.js";
 import { postable } from "../../ai-reply-guard.js";
@@ -16,7 +16,7 @@ import { agentRuntime } from "../runtime.js";
 import { cut } from "../sanitize.js";
 import type { AgentMode, ExecutedStep, PlanRecord, TurnResult, TurnUi } from "../types.js";
 import { MAX_THREAD_PAGES, REST_BELOW, giveBackThread, openThread, takeThread } from "./answer-thread.js";
-import { DM_TOOL, NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, inOpenThread, ownTexts, rowsOf, showButton, stopButton, wasPersonal } from "./cards.js";
+import { DM_TOOL, NO_PINGS, approvalCard, bindCard, doneBlock, editMessage, filesOf, inOpenThread, ownTexts, rowsOf, showButton, stopButton, wasPersonal } from "./cards.js";
 import { HELD_NOTICE, SENT_PRIVATELY, holdAnswer } from "./leak-guard.js";
 import { dropLiveEdit, openStream, scheduleEdit } from "./scheduler.js";
 import { rememberDone } from "./undo-runner.js";
@@ -202,7 +202,7 @@ function bodyOf(payload: Payload) {
     content: payload.content,
     embeds: payload.embeds ?? [],
     components: allRows(payload.buttons ?? [], payload.rows ?? []),
-    ...(payload.file ? { files: [new AttachmentBuilder(Buffer.from(payload.file, "utf8"), { name: "answer.md" })] } : {}),
+    ...filesOf(payload.file),
     allowedMentions: NO_PINGS,
   };
 }

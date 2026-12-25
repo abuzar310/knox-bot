@@ -5,6 +5,8 @@ import { caseCommand } from "../../../../modules/moderation/commands/case.js";
 import { handleModYesNo } from "../../../../modules/moderation/lib/yes-no.js";
 import type { ModuleContext } from "../../../../types.js";
 import { clearAgentRuntimeForTests } from "../../runtime.js";
+import type { PlanRecord } from "../../types.js";
+import { approvalCard } from "../../ui/cards.js";
 import { warnState } from "../read/common.js";
 import { toolWorld, type ToolWorld } from "./testing/world.js";
 
@@ -47,6 +49,20 @@ describe("manage_case", () => {
     await w.undo(again, w.members.mod);
     await w.undo(ran, w.members.mod);
     expect(row(41).evidence).toBeNull();
+  });
+
+  it("the card counts the whole text and names where a link leads that it has no room for", async () => {
+    add(41);
+    const words = `${"seen in voice. ".repeat(24)}https://second.example/proof`;
+    for (const action of ["edit_reason", "set_evidence", "void"]) {
+      const { prepared } = await w.prepare("manage_case", act(action, words), w.members.mod);
+      expect(prepared.text).toBe(words);
+      expect(prepared.summary).not.toContain("voice");
+      const card = approvalCard({ id: "p1", requesterId: w.members.mod.id, steps: [{ step: 1, tool: "manage_case", rawInput: {}, prepared, why: "risk" }], taintSources: [], expiresAt: new Date() } as unknown as PlanRecord, {});
+      expect(card.embed.data.description).toContain(`posts this text (the first 300 of ${words.length} characters)`);
+      expect(card.embed.data.description).toContain("The part not shown links to second.example");
+    }
+    expect((await w.prepare("manage_case", act("void"), w.members.mod)).prepared.text).toBeUndefined();
   });
 
   it("only for cases that are here, about someone else, and one's own or with Manage Server", async () => {

@@ -4,6 +4,7 @@
 // in every channel come from Discord's own search, for the channels both the asker and ZARU can clear.
 import { Constants, Routes, type APIMessage, type GuildBasedChannel, type GuildMember, type GuildTextBasedChannel, type Message, type UndeletableMessageType } from "discord.js";
 import { z } from "zod";
+import { mayQuote } from "../../../../modules/community/lib/ticket-open.js";
 import { isScamImagePing } from "../../../../modules/moderation/lib/purge-messages.js";
 import { logLine } from "../../../../modules/moderation/lib/modlog.js";
 import { snowflakeAfter } from "../../../assistant/execute.js";
@@ -557,14 +558,16 @@ const deleteMessage: AgentTool<z.infer<typeof deleteInput>, DeleteStep> = {
     const message = await resolveMessage(ctx, input.message, { last: "human" });
     await requireDeletable(ctx, message);
     const reason = cleanReason(input.reason);
+    // the mod log gets this line too when the step fails or expires
+    const quote = await mayQuote(message as Message<true>, ctx.settings);
     return {
       input: { channel: message.channelId, message: message.id, author: message.author.id, reason },
-      summary: withReason(`delete a message by <@${message.author.id}> in <#${message.channelId}>`, reason),
+      summary: quote ? withReason(`delete a message by <@${message.author.id}> in <#${message.channelId}>`, reason) : `delete a message in <#${message.channelId}>`,
       risk: "confirm",
       targets: [targetOf(message)],
       irreversible: "a deleted message can't be brought back",
       // the link, not the words: the card may be read where the message can't be
-      warnings: [`🔗 ${message.url}`, ...(message.pinned ? ["It is pinned."] : [])],
+      warnings: [`🔗 ${message.url}`, ...(message.pinned ? ["It is pinned."] : []), ...(quote || !reason ? [] : [`ℹ️ Reason: ${reason}`])],
       effect: stepEffect({ destroys: true }),
       velocity: [{ kind: "messages", established: 1, fresh: 0 }],
     };
@@ -574,9 +577,13 @@ const deleteMessage: AgentTool<z.infer<typeof deleteInput>, DeleteStep> = {
     if (!channel?.isTextBased()) return { ok: false, summary: "that channel is gone" };
     const message = await channel.messages.fetch(input.message);
     const copy = message.content.trim() || (message.attachments.size ? `(${plural(message.attachments.size, "attachment")})` : "(no text)");
+    const quote = await mayQuote(message as Message<true>, ctx.settings);
     await ctx.client.rest.delete(Routes.channelMessage(input.channel, input.message), { reason: auditReason(ctx.auditReason, input.reason) });
-    await logLine(ctx.guild, ctx.settings, "Message deleted", `<@${input.author}>'s message in <#${input.channel}>, deleted for <@${ctx.member.id}>${input.reason ? ` (${label(input.reason, 200)})` : ""}:\n${label(copy, 200)}`).catch(() => undefined);
-    return { ok: true, summary: `deleted a message by <@${input.author}> in <#${input.channel}>` };
+    const line = quote
+      ? `<@${input.author}>'s message in <#${input.channel}>, deleted for <@${ctx.member.id}>${input.reason ? ` (${label(input.reason, 200)})` : ""}:\n${label(copy, 200)}`
+      : `A message in <#${input.channel}>, deleted for <@${ctx.member.id}>; its author and text aren't shown, because this log has other readers`;
+    await logLine(ctx.guild, ctx.settings, "Message deleted", line).catch(() => undefined);
+    return { ok: true, summary: `deleted a message ${quote ? `by <@${input.author}> ` : ""}in <#${input.channel}>` };
   },
   redact: (input): JsonValue => ({ ...input }),
 };

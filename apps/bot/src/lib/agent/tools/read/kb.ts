@@ -210,13 +210,27 @@ async function requireSameSource(ctx: ToolContext, text: Text, copied: boolean):
 // ───────────────────────────────────────────────────────────── knowledge
 
 const fromOthers = (fields: Partial<Fields>): string => (fields.text?.originTainted ? ", from someone else's words" : "");
-/** the texts a card shows. What only staff may be told never stands where members can read it */
-function shown(ctx: ToolContext, audience: KbAudience, { question, text }: Partial<Fields>): Pick<Prepared, "text"> {
+/**
+ * The texts a card shows. What only staff may be told never stands where members can read it. `from`: where the text is
+ * by now. `told`: the new question of an entry that is opened, which members may read already
+ */
+function shown(ctx: ToolContext, audience: KbAudience, { question, text }: Partial<Fields>, from: "typed" | "message" | "entry", told?: string): Pick<Prepared, "text"> {
   const words = [question, text?.body].filter(Boolean).join("\n\n");
   if (!words) return {};
   const rows = contextConfig(ctx)?.rows;
-  if (audience === "staff" && !originOf(ctx) && (!rows || nonStaffCanView(ctx.channel, rows))) return { text: "(only staff may read this text, and members can read this channel: use /kb to see it first)" };
-  return { text: words };
+  if (audience !== "staff" || originOf(ctx) || (rows && !nonStaffCanView(ctx.channel, rows))) return { text: words };
+  // everyone here can read that message: requireShareable has seen to it
+  if (text && from === "message") return { text: text.body };
+  if (from === "typed" && ctx.tainted()) throw new ToolRefusal("unsupported", "Ask me in a staff channel, so you can read the text before it is saved.");
+  return { text: [told, `(only staff may read this text, and members can read this channel${from === "entry" ? ": use /kb to see it first" : ""})`].filter(Boolean).join("\n\n") };
+}
+
+/** the texts of a change. Of an entry opened to members as it is, who approves that sees all of what they may be told from now on */
+function shownChange(ctx: ToolContext, was: Fields, change: Partial<Fields>, from: "typed" | "message" | "entry"): Pick<Prepared, "text"> {
+  const next = { ...was, ...change };
+  const body = change.text && change.text.body !== was.text.body ? { text: change.text } : null;
+  if (change.audience === "public" && !body) return shown(ctx, was.audience, next, "entry", change.question);
+  return shown(ctx, next.audience, { question: change.question, ...body }, from);
 }
 
 function addStep(fields: Fields): string {
@@ -244,7 +258,7 @@ async function prepareAdd(input: Input, ctx: ToolContext): Promise<Prepared<Step
   if (!given) throw new ToolRefusal("invalid", "Say what the answer is, or which message to copy.");
   const until = input.until.trim();
   const fields: Fields = { question: flat(input.question, KB_LIMITS.question), audience: input.audience === "public" ? "public" : "staff", until: until && until !== "none" ? untilOf(until) : null, text: given.text };
-  return { input: { action: "add", fields, copied: given.copied }, summary: addStep(fields), targets: [listTarget(ctx)], ...shown(ctx, fields.audience, fields), effect: ONE, ...(await checked(ctx, fields, null, null)) };
+  return { input: { action: "add", fields, copied: given.copied }, summary: addStep(fields), targets: [listTarget(ctx)], ...shown(ctx, fields.audience, fields, given.copied ? "message" : "typed"), effect: ONE, ...(await checked(ctx, fields, null, null)) };
 }
 
 async function prepareEdit(input: Input, ctx: ToolContext): Promise<Prepared<Step>> {
@@ -265,7 +279,7 @@ async function prepareEdit(input: Input, ctx: ToolContext): Promise<Prepared<Ste
     input: { action: "edit", id: entry.id, stamp: entry.updatedAt.toISOString(), change, copied: !!given?.copied },
     summary: editStep(entry.id, change),
     targets: [entryTarget(entry.id)],
-    ...shown(ctx, next.audience, { question: change.question, ...(change.text && change.text.body !== was.text.body ? { text: change.text } : {}) }),
+    ...shownChange(ctx, was, change, given?.copied ? "message" : "typed"),
     effect: ONE,
     ...(await checked(ctx, next, was, entry.id)),
   };
@@ -422,7 +436,7 @@ export const knowledge: AgentTool<Input, Step> = {
       risk: opens ? "confirm" : "low",
       targets: [entryTarget(entry.id)],
       effect: ONE,
-      ...(opens ? { warnings: ["Members may be told it again."] } : {}),
+      ...(opens ? { warnings: ["Members may be told it again."], ...shownChange(ctx, fieldsOf(entry), restore as unknown as Partial<Fields>, "entry") } : {}),
     };
   },
   async undo({ input }, ctx): Promise<ToolOutcome> {

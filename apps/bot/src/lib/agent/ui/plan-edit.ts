@@ -30,7 +30,7 @@ import { cut } from "../sanitize.js";
 import { contextBaseFor, createdRegistry, makeToolContext } from "../step.js";
 import type { AgentStore, NewPlan, PlanRecord, PlannedStep } from "../types.js";
 import { checkPlanVelocity } from "../velocity.js";
-import { CANCELLED, DROPPED, NO_PINGS, REPLACED, approvalCard, bindCard, cardColor, closeCard, closedCard, cutLine, editFormId, editMessage, findMessage, isChangeable, isUndoPlan, ownTexts, rowsOf, safeLine, tell, withPlanCard } from "./cards.js";
+import { CANCELLED, DROPPED, NO_PINGS, REPLACED, approvalCard, bindCard, cardColor, closeCard, closedCard, cutLine, editFormId, editMessage, filesOf, findMessage, isChangeable, isUndoPlan, ownTexts, rowsOf, safeLine, tell, withPlanCard } from "./cards.js";
 import { AI_OFF, CARD_GONE } from "./plan-runner.js";
 
 const STILL_WAITS = "Your card still waits.";
@@ -82,9 +82,9 @@ export async function replaceCard(input: {
 
   let message: Message;
   try {
-    const { embed, buttons } = approvalCard(plan, { color, notes: input.notes });
+    const { embed, buttons, file } = approvalCard(plan, { color, notes: input.notes, sendsFile: true });
     const reply = input.replyTo ? { reply: { messageReference: input.replyTo, failIfNotExists: false } } : {};
-    message = await channel.send({ embeds: [embed], components: rowsOf(buttons), allowedMentions: NO_PINGS, ...reply });
+    message = await channel.send({ embeds: [embed], components: rowsOf(buttons), ...filesOf(file), allowedMentions: NO_PINGS, ...reply });
   } catch (err) {
     logger.warn({ err, planId: plan.id, channelId: channel.id }, "a changed card could not be posted");
     await drop();

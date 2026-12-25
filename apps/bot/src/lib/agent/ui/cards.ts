@@ -1,7 +1,7 @@
 // What the AI's cards look like (design.md §1.9): embeds and buttons only. Everything a person approves is written by
 // code from the stored steps, with ids before names. Claude's own words come last, and only when the turn read
 // nobody else's text and holds nothing private.
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, escapeMarkdown, type ButtonComponent, type ButtonInteraction, type Guild, type Message, type MessageMentionOptions, type SendableChannels } from "discord.js";
+import { ActionRowBuilder, AttachmentBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags, escapeMarkdown, type ButtonComponent, type ButtonInteraction, type Guild, type Message, type MessageMentionOptions, type SendableChannels } from "discord.js";
 import type { KnoxClient } from "../../../client.js";
 import { knoxEmbed } from "../../../interactions/embed.js";
 import { logger } from "../../../logger.js";
@@ -179,24 +179,26 @@ function sampleLine(step: PlannedStep, max: number): string[] {
   return [`${SUB}${shown.join(", ")}${rest > 0 ? ` and ${number(rest)} more` : ""}`];
 }
 
-/** the tool that sends a member a message from the staff (tools/members/dm.ts): who approves one reads all of it */
+/** the tool that sends a member a message from the staff (tools/members/dm.ts) */
 export const DM_TOOL = "dm_member";
-const isDm = (step: { tool: string }): boolean => step.tool === DM_TOOL;
-const LONG_DMS = "The full texts of its DMs are in the file.";
-const NO_FILE = "⚠️ The texts of its DMs are too long to show here, so this card can't be approved. Cancel it and ask again with shorter ones.";
+/** what a step of these does with its text. Who approves one reads all of it: a DM, and an answer ZARU will give (tools/read/kb.ts), "DMs" below for both */
+const WHOLE: ReadonlyMap<string, string> = new Map([[DM_TOOL, "this text"], ["knowledge", "saves this text"]]);
+const isWhole = (step: PlannedStep): boolean => WHOLE.has(step.tool) && !!step.prepared.text;
+const LONG_DMS = "The full texts are in the file.";
+const NO_FILE = "⚠️ The texts are too long to show here, so this card can't be approved. Cancel it and ask again with shorter ones.";
 
 const badgeOf = (step: PlannedStep): string => (step.why === "risk" || step.prepared.risk === "confirm" ? "⛔" : "🔶");
 
 /** one step as the person approving it reads it: what it does, its text (or that they have it in private), who gains or loses what, warnings */
 function stepBlock(step: PlannedStep, d: Detail, textIsPrivate = false, wholeDms = false): string {
   const { prepared } = step;
-  const shownText = wholeDms && isDm(step) ? Infinity : d.text;
+  const shownText = wholeDms && isWhole(step) ? Infinity : d.text;
   const undoes = step.undoOf === undefined ? "" : ` · undoes action #${step.undoOf}`;
   const count = (prepared.count ?? 0) > 1 ? ` · affects about ${number(prepared.count!)} ${unitOf(step)}` : "";
   const forever = prepared.irreversible ? ` · can't be fully undone (${cutLine(safeLine(prepared.irreversible), Math.min(160, d.line))})` : "";
   const lines = [`${step.step}. ${badgeOf(step)} ${cutLine(safeLine(prepared.summary), d.summary)}${d.names ? namesOf(step) : ""}${count}${undoes}${forever}`];
   if (prepared.text && textIsPrivate) lines.push(`${SUB}(their own text, ${characters([...prepared.text].length)}: only they see it)`);
-  else if (prepared.text) lines.push(...quotedText(isPersonal(step.tool) ? "with this text" : isDm(step) ? "this text" : "posts this text", prepared.text, shownText));
+  else if (prepared.text) lines.push(...quotedText(isPersonal(step.tool) ? "with this text" : (WHOLE.get(step.tool) ?? "posts this text"), prepared.text, shownText));
   lines.push(...subLines((prepared.effect?.access.length ?? 0) > d.access ? accessOf(step) : (prepared.effect?.access ?? []), d.access, d.line, "access changes"));
   if (d.names) lines.push(...sampleLine(step, d.people));
   lines.push(...subLines(warningsOf(step, shownText, textIsPrivate).map((w) => (/^\p{Extended_Pictographic}/u.test(w.trim()) ? w : `⚠️ ${w}`)), d.warnings, d.line, "warnings"));
@@ -310,25 +312,30 @@ export type ApprovalCard = {
   buttons: ButtonBuilder[];
   /** whether Claude's prose fitted on the card */
   proseShown: boolean;
-  /** the DMs of a card they don't fit on, whole: it has to be posted with the card */
+  /** the texts that are approved whole, when they don't fit on the card: it has to be posted with the card */
   file: string | null;
 };
 
-/** every DM of the card, with whom it is for */
-const dmFile = (plan: PlanRecord): string =>
-  plan.steps.filter(isDm).map((step) => `Step ${step.step}, to ${step.prepared.targets.map((t) => `${t.label.replace(ESCAPED, "$1")} (${t.id})`).join(", ")}:\n\n${step.prepared.text ?? ""}\n`).join("\n----------\n\n");
+/** every text of the card that is approved whole: a DM with whom it is for, an answer with what is done with it */
+const dmFile = (plan: PlanRecord): string => {
+  const headOf = ({ tool, prepared }: PlannedStep): string => (tool === DM_TOOL ? `to ${prepared.targets.map((t) => `${t.label} (${t.id})`).join(", ")}` : prepared.summary);
+  return plan.steps.filter(isWhole).map((step) => `Step ${step.step}, ${headOf(step).replace(ESCAPED, "$1")}:\n\n${step.prepared.text}\n`).join("\n----------\n\n");
+};
+
+/** a card's or an answer's file, as part of the message it goes with */
+export const filesOf = (text: string | null | undefined): { files?: AttachmentBuilder[] } => (text ? { files: [new AttachmentBuilder(Buffer.from(text, "utf8"), { name: "answer.md" })] } : {});
 
 /**
  * What can't be undone, who acts, the steps, why they wait (and `notes`: what an undo leaves out), then Claude's
  * words, then who may approve and until when.
  * The prose is left out when the plan read others' text, whatever the caller passes; a sensitive turn passes none.
- * `sendsFile`: the caller posts `file` with the card. Where it can't, a card whose DMs don't fit has no [Approve].
+ * `sendsFile`: the caller posts `file` with the card. Where it can't, a card whose DMs or answers don't fit has no [Approve].
  */
 export function approvalCard(plan: PlanRecord, opts: { color?: string; prose?: string | null; notes?: readonly string[]; sendsFile?: boolean }): ApprovalCard {
   const lasting = irreversibleLine(plan.steps);
   const notes = fit((level) => (opts.notes ?? []).map((note) => cutLine(safeLine(note), DETAILS[level]!.line)), DETAILS.length, 1_200);
   const foot = `Only ${mention(plan.requesterId)} can approve · expires <t:${unixTime(plan.expiresAt)}:R>`;
-  const hasDms = plan.steps.some((step) => isDm(step) && step.prepared.text);
+  const hasDms = plan.steps.some(isWhole);
   const lay = (tooFull: boolean, wholeDms: boolean) => {
     const first = tooFull ? irreversibleLine(plan.steps, 0) : lasting;
     const head = [...(first ? [first] : []), `Acting as ${mention(plan.requesterId)} with their own Discord permissions.`];

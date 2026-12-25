@@ -3,7 +3,7 @@
 import { ChannelType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder, type ChatInputCommandInteraction } from "discord.js";
 import type { KnoxClient } from "../../../client.js";
 import { agentReady } from "../../../lib/agent/entry.js";
-import { agentEnabledFor, guildAiPolicy } from "../../../lib/agent/flags.js";
+import { guildAiPolicy } from "../../../lib/agent/flags.js";
 import type { KnoxCommand } from "../../../types.js";
 
 const AI_IS_OFF = "The knowledge base is part of ZARU's AI, which is switched off.";
@@ -62,7 +62,7 @@ export const kbCommand: KnoxCommand = {
   async execute(interaction, { client }) {
     const refuse = (content: string) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
     if ((interaction as { isPrefix?: boolean }).isPrefix) return void (await refuse("Use the slash command `/kb` for this: only you see its answers."));
-    if (!agentReady() || !agentEnabledFor("agent")) return void (await refuse(AI_IS_OFF));
+    if (!agentReady()) return void (await refuse(AI_IS_OFF));
     if (!interaction.inCachedGuild() || !guildAiPolicy(interaction.guild).agent) return void (await refuse(NOT_HERE));
     await run(interaction, client);
   },
