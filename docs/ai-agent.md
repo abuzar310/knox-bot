@@ -17,7 +17,7 @@ It needs `ANTHROPIC_API_KEY`. With another AI provider, or with `AI_AGENT=off`, 
 | a reply to one of ZARU's answers | the talk goes on, without its name in front: a day for the person who asked, ten minutes for others when they name ZARU or ask it something. "thanks" gets a 👍 |
 | `… @ZARU …` in the middle of a sentence | the same as a question. Anything that changes the server waits for a tap |
 | `/ask question: … [file:] [private:True] [deep:True]` | for everyone. `file:` takes an image or a text file, `deep:True` thinks harder. Only you see the answer with `private:True`, and in read-only, announcement and rules channels |
-| `/zaru do: …` | staff. Only you see the answer where members can read along |
+| `/zaru do: … [file:]` | admins; mods write `zaru, …` instead. Only you see the answer where members can read along |
 | any message in the AI channel | answers only. Staff write `zaru, …` there to change something |
 
 In the music request channel every message is a song to play, replies and @mentions in the middle of a sentence too. Start with `zaru` or `@ZARU` there to ask something.
@@ -39,14 +39,14 @@ An answer that a restart cut off says so. The steps that had already run are lis
 The person who asked can press these for a day, three times for one question:
 
 - **[Try again]** answers the same question anew.
-- **[Think harder]** uses the stronger model, the one for staff work: twice a day per member, ten times a day per server. The button is left out where one model does both.
+- **[Think harder]** uses the stronger model, the one for staff work: twice a day per member, ten times a day per server. The button is left out where one model does both, and in servers that are neither home nor in `AI_AGENT_GUILDS`. It rests once half of the day's budget is spent.
 - **[⋯]** opens a panel only you see: make this answer shorter, more detailed or simpler, and choose the language and the length of ZARU's answers to you from now on.
 
 Telling it works too: "always answer me in Hindi", "keep your answers to me short", "go back to answering in my language". It counts for you alone.
 
 A long answer continues in a thread under the question, where ZARU may create threads and write in them (**Create Public Threads** and **Send Messages in Threads**).
 
-ZARU reads images and text files (`.txt`, `.md`, `.json`, code, logs …): two text files per question, 1 MB each, up to 48,000 characters. It says so when it couldn't read all of a file. When staff attach a file to an instruction, every change waits on a card.
+ZARU reads images and text files (`.txt`, `.md`, `.json`, code, logs …): two text files per question, 1 MB each, up to 48,000 characters, and three images, 5 MB each (five for a staff request). It says so when it couldn't read all of a file. When staff attach a file to an instruction, every change waits on a card.
 
 ## What runs at once, and what asks first
 
@@ -61,7 +61,7 @@ Every step is checked against the asker's own rank, Discord permissions, role po
 
 **Many people at once:** "ban everyone who joined in the last 10 minutes" makes one card with the exact accounts. Staff, bots, protected members and anyone at or above you or ZARU are left out and named. One card bans or kicks up to 10 people, for the server's owner up to 200; ask again for the rest. Everyone is checked once more when you tap Approve.
 
-**Messages to members:** "dm @name that their ticket is solved" sends a DM in the server's name. It never names who asked; the log channel does. A link, or a second DM in one request, waits for a card with the whole text. Links may go to this server, its own invites and the sites in `AI_LINK_ALLOWLIST`. If the member's DMs are closed, ZARU says so.
+**Messages to members:** "dm @name that their ticket is solved" sends a DM in the server's name. It never names who asked; the log channel does. A link, or a second DM in one request, waits for a card with the whole text. Links may go to this server, its own invites and the sites in `AI_LINK_ALLOWLIST`. A DM has up to 1,500 characters. One person can have three sent in ten minutes, and a member gets at most one an hour. If the member's DMs are closed, ZARU says so. This works in ZARU's home server.
 
 **More it can do for staff:** remove someone and delete their last days of messages, delete everything one person wrote in all channels, move everyone from one voice channel to another, correct a case or void a warn that was a mistake (also with `/case void`), open forum posts with tags and private threads, rename, archive, lock, pin or tag a thread, and for admins move, start, end or cancel an event.
 
@@ -77,7 +77,7 @@ ZARU works best with anti-nuke on: it then counts what staff do through the AI i
 
 ## Saved answers and help channels
 
-Admins save an answer once, and ZARU uses it everywhere, with a link to where it came from when everyone who reads along can open that place. In chat: "zaru, remember for the members: movie night is on Friday at 9 pm", or reply to a message with "save this as the answer to how do I get verified". What was saved as a fact about the server before this update is in the list too.
+Admins save an answer once, and ZARU uses it everywhere, with a link to where it came from when everyone who reads along can open that place. In chat: "zaru, remember for the members: movie night is on Friday at 9 pm", or reply to a message with "save this as the answer to how do I get verified". What was saved as a fact about the server before this update is in the list too. There is room for 500.
 
 | Command | What it does |
 | --- | --- |
@@ -102,7 +102,7 @@ Two days before a saved answer ends, staff are asked whether to keep it.
 
 **[Talk to staff]** opens a form with the member's own words in it. Nothing is sent until they send it. It becomes a ticket, or modmail where there are no tickets. For a ticket they can choose "Admins only" when the server has an admin role set in ZARU: moderators can't open it, and logs they can read say only that ticket #N was closed. One open request at a time, 30 minutes apart, three a day.
 
-**Who may do what:** `/kb`, saving answers and the buttons for staff are for admins with **Manage Server**; `/safety` can take `/kb` away from someone. In a help channel ZARU needs **View Channel**, **Send Messages** (in a forum **Send Messages in Threads**), **Embed Links** and **Read Message History**. Help channels need the Community module, and `AI_AGENT` on for members.
+**Who may do what:** `/kb`, saving answers and the buttons for staff are for admins with **Manage Server**; `/safety` can take `/kb` away from someone. In a help channel ZARU needs **View Channel**, **Send Messages** (in a forum **Send Messages in Threads**), **Embed Links** and **Read Message History**. `/kb` works in ZARU's home server and the servers in `AI_AGENT_GUILDS` whenever ZARU's AI runs. Help channels also need the Community module, and `AI_AGENT` on for members.
 
 ## On the dashboard
 
@@ -164,6 +164,7 @@ With `members`, `/ask` answers staff too. Staff work that still waits on a card 
 | `CLAUDE_AGENT_MODEL`, `CLAUDE_AGENT_EFFORT` | `CLAUDE_PLAN_*`, then `CLAUDE_MODEL`, then Claude Opus 5.5 / `medium` | staff work |
 | `CLAUDE_ANSWER_MODEL`, `CLAUDE_ANSWER_EFFORT` | `CLAUDE_CHAT_*`, then `CLAUDE_MODEL`, then Claude Opus 5.5 / `medium` | answers |
 | `CLAUDE_DEEP_MODEL`, `CLAUDE_DEEP_EFFORT` | as for staff work / `medium` | [Think harder] and `/ask deep:True` |
+| `CLAUDE_EFFORT` | each job's own | how hard Claude thinks in every job that has no line of its own: `low`, `medium`, `high`, `xhigh` or `max` |
 | `AI_WEB` | `on` | web search and reading web pages |
 | `AI_SEARCH_COUNTRY`, `AI_SEARCH_TIMEZONE` | `IN`, `Asia/Kolkata` | where searches are made from |
 | `AI_STRICT_TOOLS` | `on` | Claude's strict tool schemas |
@@ -198,6 +199,8 @@ With `members`, `/ask` answers staff too. Staff work that still waits on a card 
 | `AI_BURST_MS` | `1200` | how long ZARU waits for your next message in the AI channel, 0 to 4000; `0` answers each message at once |
 | `AI_NEW_MEMBER_MINUTES`, `AI_NEW_ACCOUNT_DAYS` | `10`, `7` | how long new members and new accounts wait |
 
+Two limits are fixed: 60 answers an hour for one member, and 1,500 a day in one server.
+
 **Actions**
 
 | Variable | Default | |
@@ -218,6 +221,8 @@ pnpm -r --filter "@knox/bot..." run build
 ```
 
 Then restart ZARU. It adds the new database tables by itself and registers `/ask` on its first start. The last command builds the shared packages first and then the bot; building the bot alone is not enough.
+
+**The bot first, then the website.** When ZARU is back online, deploy the website from the same version: its AI page needs the bot's new tables and answers. An update only adds to the database, so the version before still works with it. An older version has only one kind of ticket: before you start it, close the admins-only tickets and delete their channels.
 
 If the new AI can't start (the tables are missing, a package wasn't rebuilt), ZARU writes one error to the log, starts with "ZARU's AI could not start", says what to do, and keeps working with the planner and chat from before. When only the database doesn't answer yet, for example because the PC has just been switched on, the AI starts by itself as soon as it does.
 
@@ -243,14 +248,14 @@ To go back, put `AI_AGENT=off` in `.env` and restart. Cards and Undo buttons tha
 | what the AI cost: sums per day, server, kind of work and model, without names | 400 days |
 | the choices of `/ai` | as long as ZARU is in the server |
 | what the dashboard's AI page asked the bot | 5 minutes, and an empty line for a day |
-| questions about the server that ZARU answered in a help channel, had no answer for, or passed to staff, also while it only watches: the words, channel and member | 30 days, and not longer than the message, its thread or its channel |
+| questions about the server that ZARU answered in a help channel, had no answer for, or passed to staff, also while it only watches: the words, channel and member | 30 days; a message, thread or channel that is deleted while ZARU's AI runs takes it along at once. `/privacy` deletes it at any time |
 | notes a member asked it to keep, and answers admins saved about the server | until someone removes them; a saved answer with a last day isn't used after it |
 
 Questions asked with `/ask` and answers only the asker saw are also kept in memory for a day, so that the buttons under them work; a restart clears them. What stands in an attached file isn't stored.
 
-**`/privacy`** is for every member, in a server and in a DM with ZARU, also with the AI off. It shows what ZARU reads and keeps about them, and has two switches: whether ZARU remembers things about them, and whether answers to other people may use their messages (staff requests, AutoMod and the AI spam check still read them). **[Delete my data…]** deletes what they tick: notes, questions and answers, reminders, highlight words, birthday and AFK note. There is no Undo for it. What stays is listed with the reason, for example moderation cases. Limits of the day stay used up. A question that used private notes or reminders is kept without its words.
+**`/privacy`** is for every member, in a server and in a DM with ZARU, also with the AI off. It shows what ZARU reads and keeps about them, and has two switches: whether ZARU remembers things about them, and whether answers to other people may use their messages (staff requests, AutoMod and the AI spam check still read them). The switches are there when it is used in the server itself; in a DM it asks which server is meant when there are several. **[Delete my data…]** deletes what they tick: notes, questions and answers, reminders, highlight words, birthday and AFK note. There is no Undo for it. What stays is listed with the reason, for example moderation cases. Limits of the day stay used up. A question that used private notes or reminders is kept without its words.
 
-**Removing single things:** members ask "zaru, what do you remember about me?" and have it forget any of their notes, or all of them at once; admins can remove saved answers the same way, or with `/kb remove`. Deleting a question in a help channel deletes what ZARU stored of it. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
+**Removing single things:** members ask "zaru, what do you remember about me?" and have it forget any of their notes, or all of them at once; admins can remove saved answers the same way, or with `/kb remove`. Deleting a question in a help channel while ZARU's AI runs deletes what ZARU stored of it too. When ZARU is removed from a server, everything its AI stored about it is deleted 30 days after the last use.
 
 ## For developers
 

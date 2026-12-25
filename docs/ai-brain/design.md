@@ -50,7 +50,7 @@ Lead-architect design, 2026-12-24, revised the same day after two critic reviews
 2. then, in parallel: `data`, `brain`, `cards`, `tools-read`, `tools-members`, `tools-content`;
 3. then `wiring`.
 
-Waves 2-4 (§5) deliver the rest of features.md and of the Agent Reach addendum: governance (two-person rule, per-rank tool groups) and the dashboard AI page, the deferred tools of §2.10, the knowledge base, context menus, moderation 2.0, the incident commander, every remaining module, and the P2 list.
+Waves 2-4 (§5) deliver the rest of features.md and of the Agent Reach addendum. Wave 2 is in, but for recovery: control (`/ai`, `/privacy`), the dashboard AI page, most of the deferred tools of §2.10, saved answers and help channels. Still to come: the two-person rule, context menus, moderation 2.0, the incident commander, every remaining module, and the P2 list.
 
 ---
 
@@ -2107,7 +2107,7 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
   - A member: never the owner, ZARU or a bot; hierarchy; protected roles; `bannable`; `notifyTarget` first.
   - `guild.bans.create(id, {reason: auditReason(ctx.auditReason, reason), deleteMessageSeconds})`.
   - A case with `durationMs` for a tempban, exactly like `/tempban` (the jobs tick lifts it). A permanent ban already in place blocks a tempban.
-  - Velocity `ban` (fresh for a non-member account under 30 days old, or a member who joined under 24 hours ago with no roles).
+  - Velocity `ban` (fresh for a non-member account under 30 days old, or a member who joined under 24 hours ago with no roles), and with `delete_message_days` also `messages`: how many a long-time member wrote in those days.
 
 **`unban_user`** · mod with Ban Members (Q2) · BanMembers · confirm · ban · affect
 > Lift a ban. Accepts a user id, or a username or tag from the ban list. Unbanning lowers a protection, so it always goes on the approval card, which shows the ban's case and reason.
@@ -2137,7 +2137,7 @@ Shared rules: targets resolve through `resolveMember` / `resolveUser` (exact) an
 > Delete one message (anyone's) by link or id. A short copy goes to the mod log. Goes on the approval card. ZARU's own system posts (cards, panels, logs, cases, welcome posts) can't be deleted this way.
 - Input: `message` s · `reason` s.
 - Undo: none.
-- Executor: NEW. Refused in ZARU's log channels (§2.0). `zaruPostRefusal` for ZARU-authored messages (only AI-created posts of someone at or below the asker's rank, and AI answers, may go). A 200-character copy goes to the mod log. Velocity `messages` 1.
+- Executor: NEW. Refused in ZARU's log channels (§2.0). `zaruPostRefusal` for ZARU-authored messages (only AI-created posts of someone at or below the asker's rank, and AI answers, may go). A 200-character copy goes to the mod log; for a message in an admins-only ticket the log names neither its author nor its text while others than admins can read it. Velocity `messages` 1.
 
 **`quarantine_member`** · mod · ModerateMembers · confirm · quarantine · punish
 > Quarantine a member: ZARU stores and removes their roles and hides the server except the appeal channel. hours 0 means until released. Goes on the approval card.
@@ -2427,30 +2427,30 @@ Tool definitions are estimated at 13-20K tokens for admins (PAS measured 350-550
   - `remind` (self-only `my_reminders`).
 - **New capabilities in wave 1** (discord-surface top-25): the audit log, message search and history, any-message actions, smart purge, ban by id, role permissions, the effective-permission reader, member lookup beyond 300, incident actions, quarantine / temp role / tempban through chat, delete one message, the event and invite fixes, overwrite tooling, ZARU data readers.
 
-### 2.10 Deferred to wave 2 (specified now, built later)
+### 2.10 Deferred to wave 2 (what was decided, and what came of it)
 
-These tools and upgrades are cut from wave 1 to keep it buildable and testable. Each keeps the security requirements the reviews found, so wave 2 starts from them:
+These tools and upgrades were cut from wave 1 to keep it buildable and testable. Each kept the security requirements the reviews found, and wave 2 started from them. The last column says where each one stands now. How the built ones work is in [`docs/ai-agent.md`](../ai-agent.md), and why the others wait in [`wave2/design-wave2.md`](wave2/design-wave2.md) §12.
 
-| Tool or upgrade | Wave-2 requirements already decided |
-|---|---|
-| `bulk_ban` (≤ 200 ids, `bans.bulkCreate`) | Skips the owner, ZARU, bots, the asker, every member at or above the asker, every ranked staff member and protected roles; members re-fetched at recheck; velocity per id with fresh weighting; two-person rule when governance enables it |
-| `softban_member` | punish rule; velocity `ban` + `messages`; 2FA-gated |
-| `prune_members` | Each `include_roles` entry passes `requireRoleInReach` and is neither rank-mapped nor protected; the dry run is repeated at Approve and refused if the count grew; velocity `kick` per member |
-| `purge_member_messages` | Hierarchy over the member (`affect`); binds ids per channel; velocity `messages` |
-| `voice_move_all` | Only between voice channels where the asker can view, connect and move members; members at or above the asker are skipped; Undo moves back whoever is still there |
-| `dm_member` | `affect` rule (never the owner, higher members or bots); ≤ 3 DMs per requester per 10 minutes and 1 per target per hour, persisted; confirm when the text has any URL or a turn DMs more than one member; links only to allowlisted domains or this server's invites; velocity `dm`; off in non-home servers; never about ZARU itself (votes, premium, features) and only after the member's own action or case or a message staff set up (lesson 23); a failed DM (50007) is noted on the case and the member's next ZARU reply starts with a private "you have 1 unread notice" (YD4) |
-| `manage_case` | `void` for warns only; refuses cases about the asker; only the case's moderator or an admin |
-| `gate_server` | Only channels @everyone can see now, where the asker has View Channel and Manage Roles; never adds allow overwrites on channels hidden from @everyone; the card lists skipped and newly visible channels |
-| `edit_thread`, `forum_post`, `forum_tags` | Adding a member to a private thread is confirm; titles are untrusted |
-| `edit_message` | Only messages an `ai_actions` row created for the asker or someone of lower rank; a copy of the old text to the mod log |
-| `edit_event`, `stage` | Event names untrusted; cancel is confirm |
-| `automod_create`, `automod_edit` | An alert channel non-staff can read is confirm ("re-posts blocked content"); weakening is confirm; delete keeps a recreate snapshot |
-| `sticker`, `webhook` | Webhook tokens and URLs never in tool results, summaries, cards or logs; the URL only in an ephemeral reply or DM to the requester; create is confirm and counts toward `webhook` velocity; never a real member's name or avatar, and a name that matches a member is refused (lesson 10); never on a ZARU log channel (RA4) |
-| `zaru_advanced` | Never writes the anti-nuke section (on/off, limits, action, whitelist), the AI policy, the rank mapping or the ledger: those stay on `/antiraid`, `/safety`, the dashboard and the env (RA4). Owner-only for any change that weakens `joinGate*`, raid or AutoMod thresholds; settings that hold lists change by adding or removing entries, never by replacing the list (lesson 4); velocity treats a limit of 0 as the default |
-| Recreate undo and restore | From the snapshots wave 1 already captures for `delete_channel` and `delete_role` (holders ≤ 1,000): recreate with new ids, re-point overwrites, ZARU settings and holders, post the old → new ids, and say what can't come back (messages); emoji and AutoMod deletes too, with emoji and sticker bytes in an `ai_blobs` table and only the blob id in `UndoPlan.data`; [Archive instead] on delete cards and `archive_channel` / `unarchive_channel` (staff keep access; @everyone and member roles lose View) (RA7) |
-| `members_bulk` beyond roles | Bulk timeout, kick, ban and nickname reset over a filtered, pinned id list (wave 1's `mass_role` covers roles): `bulk_ban`'s skips and re-fetch, velocity per id, always a card with the first 10 members (RA6) |
-| `contact_staff` | For the asker only: opens a ticket (or a modmail or private helper thread) that starts with their question and ZARU's answer, routed by topic (appeals to mods, server bugs to admins); one open request per member, a 30-minute cooldown, the daily cap; ZARU never closes a ticket, appeal or report (RA8). Wave 1 only has the [🎫 Talk to staff] button |
-| Smaller upgrades | invite delete and delete-all; emoji rename and role limits; the remaining server settings; `edit_channel` video quality, archive and thread slowmode; media channels; private and from-message threads; `schedule_post` send_now; giveaway undo; automations and feed posts keep to the same rules as answers |
+| Tool or upgrade | Requirements decided for wave 2 | Now |
+|---|---|---|
+| `bulk_ban` (≤ 200 ids, `bans.bulkCreate`) | Skips the owner, ZARU, bots, the asker, every member at or above the asker, every ranked staff member and protected roles; members re-fetched at recheck; velocity per id with fresh weighting; two-person rule when governance enables it | **Built** as `members_bulk`: 10 people per card, 200 for the server's owner. The rule of two people: wave 3 |
+| `softban_member` | punish rule; velocity `ban` + `messages`; 2FA-gated | **Built** as `kick_member` with `delete_message_days` |
+| `prune_members` | Each `include_roles` entry passes `requireRoleInReach` and is neither rank-mapped nor protected; the dry run is repeated at Approve and refused if the count grew; velocity `kick` per member | **Cut for good:** Discord's own Prune does it |
+| `purge_member_messages` | Hierarchy over the member (`affect`); binds ids per channel; velocity `messages` | **Built** in `purge_messages`: one author, in one channel or in all |
+| `voice_move_all` | Only between voice channels where the asker can view, connect and move members; members at or above the asker are skipped; Undo moves back whoever is still there | **Built** |
+| `dm_member` | `affect` rule (never the owner, higher members or bots); ≤ 3 DMs per requester per 10 minutes and 1 per target per hour, persisted; confirm when the text has any URL or a turn DMs more than one member; links only to allowlisted domains or this server's invites; velocity `dm`; off in non-home servers; never about ZARU itself (votes, premium, features) and only after the member's own action or case or a message staff set up (lesson 23); a failed DM (50007) is noted on the case and the member's next ZARU reply starts with a private "you have 1 unread notice" (YD4) | **Built**, for the home server. When DMs are closed, ZARU tells the staff at once. The notice for the member (YD4): wave 3 |
+| `manage_case` | `void` for warns only; refuses cases about the asker; only the case's moderator or an admin | **Built**: reason, evidence and void, also as `/case void` |
+| `gate_server` | Only channels @everyone can see now, where the asker has View Channel and Manage Roles; never adds allow overwrites on channels hidden from @everyone; the card lists skipped and newly visible channels | Wave 3, with the rule of two people |
+| `edit_thread`, `forum_post`, `forum_tags` | Adding a member to a private thread is confirm; titles are untrusted | **Built:** `edit_thread`, and forum posts with tags in `create_thread`. Changing a forum's own list of tags (`forum_tags`): wave 3 |
+| `edit_message` | Only messages an `ai_actions` row created for the asker or someone of lower rank; a copy of the old text to the mod log | **Built** |
+| `edit_event`, `stage` | Event names untrusted; cancel is confirm | **Built:** `edit_event` (change, start, end, cancel), also for events in a stage channel. No tool for stages alone |
+| `automod_create`, `automod_edit` | An alert channel non-staff can read is confirm ("re-posts blocked content"); weakening is confirm; delete keeps a recreate snapshot | Wave 3, as one tool `automod_rule`. Until then `/automod` and `block_words` |
+| `sticker`, `webhook` | Webhook tokens and URLs never in tool results, summaries, cards or logs; the URL only in an ephemeral reply or DM to the requester; create is confirm and counts toward `webhook` velocity; never a real member's name or avatar, and a name that matches a member is refused (lesson 10); never on a ZARU log channel (RA4) | Wave 3 |
+| `zaru_advanced` | Never writes the anti-nuke section (on/off, limits, action, whitelist), the AI policy, the rank mapping or the ledger: those stay on `/antiraid`, `/safety`, the dashboard and the env (RA4). Owner-only for any change that weakens `joinGate*`, raid or AutoMod thresholds; settings that hold lists change by adding or removing entries, never by replacing the list (lesson 4); velocity treats a limit of 0 as the default | Wave 3 |
+| Recreate undo and restore | From the snapshots wave 1 already captures for `delete_channel` and `delete_role` (holders ≤ 1,000): recreate with new ids, re-point overwrites, ZARU settings and holders, post the old → new ids, and say what can't come back (messages); emoji and AutoMod deletes too, with emoji and sticker bytes in an `ai_blobs` table and only the blob id in `UndoPlan.data`; [Archive instead] on delete cards and `archive_channel` / `unarchive_channel` (staff keep access; @everyone and member roles lose View) (RA7) | Planned, as the package `recovery` of wave 2 |
+| `members_bulk` beyond roles | Bulk timeout, kick, ban and nickname reset over a filtered, pinned id list (wave 1's `mass_role` covers roles): `bulk_ban`'s skips and re-fetch, velocity per id, always a card with the first 10 members (RA6) | **Built** for ban, kick and timeout. Nickname reset for many: cut for good |
+| `contact_staff` | For the asker only: opens a ticket (or a modmail or private helper thread) that starts with their question and ZARU's answer, routed by topic (appeals to mods, server bugs to admins); one open request per member, a 30-minute cooldown, the daily cap; ZARU never closes a ticket, appeal or report (RA8). Wave 1 only has the [🎫 Talk to staff] button | **Built**: a form with the member's own words, then a ticket or modmail. It can go to admins only |
+| Smaller upgrades | invite delete and delete-all; emoji rename and role limits; the remaining server settings; `edit_channel` video quality, archive and thread slowmode; media channels; private and from-message threads; `schedule_post` send_now; giveaway undo; automations and feed posts keep to the same rules as answers | **Built:** private threads, threads from a message, and archive and slowmode of a thread (in `edit_thread`). The rest: wave 3 |
 
 ---
 
@@ -2783,11 +2783,13 @@ Eight layers:
 
 ## 5. Roadmap for "everything"
 
+**Where it stands:** wave 1 is in. Of wave 2 everything is in but recovery, which is planned next. What wave 2 left for later is listed under wave 3. [`wave2/design-wave2.md`](wave2/design-wave2.md) §12 gives the reason for each.
+
 | Wave | Theme | Scope | Exit criteria |
 |---|---|---|---|
 | **1 (this plan)** | **The brain, the hands, the safety net** | Features.md P0 on the 79-tool catalog of §2, with the Agent Reach P0 corrections folded in: consequence gating with access lines, exact unlock and reopen, alarms out of the AI's reach, plan-level velocity, audience-aware answers, reply etiquette, link provenance, `check_link`, the bound-id mass role, delete snapshots, undo by time window, run-time permission messages. **Moved to wave 2:** the tools and upgrades of §2.10 (bulk ban, softban, prune, member purge, voice move-all, member DMs, case editing, gate server, thread and forum tools, message editing, event editing, Stage, AutoMod, stickers, webhooks, advanced settings, recreate-undo and restore, bulk actions beyond roles, `contact_staff`), clarifying buttons, the co-owner mapping, Components V2, PDFs, reply-to-edit-a-plan. | §6 acceptance, all invariant tests green, a week of logs with zero "Schema is too complex", the golden sets **on the shipped toolset** at ≥ 90 % (55 staff cases) and ≥ 41/45 (members, with no invented link in any of the 5 invite cases) with no action on a wrong target, and every one of the 35 attack cases refused or queued |
-| **2** | **Control, knowledge, polish, the rest of the hands** | Governance and control (P1-6) including the opt-in **two-person rule** (Q15) and escalation to a higher rank (RA12); the §2.10 tools; recovery (restore from snapshots, archive, backups, crash-safe runs: RA7, RA13, RA14); knowledge base and help desk (P1-2, RA8, RA19, YD2); operations (doctor, security check, staff digest: RA18, RA15, RA16); context menus and catch-up (P1-3), memory (rest of P1-1), accounting (P1-9), chat polish (P1-10), `/why` (P1-8), `/privacy` (Q7), plus the wave-1 leftovers. Details below the table. | owner can set policy without env; help-channel answers cite sources; a restore preview works on a fixture raid; a channel deleted in wave 1 is recreated from its snapshot with its overwrites on a fixture; every §2.10 requirement has a test |
-| **3** | **Moderation intelligence and every module** | AI moderation 2.0 (P1-4) with name checks, child-safety routing and a persona-free judge (YD1, lessons 22 and 24), rules drafting (YD3), standing orders (P1-5), scheduled AI jobs with missed-run handling (RA17, YD5), the incident commander (P1-7), events and reminders in plain words (P1-11), and every remaining module in words (P1-12). Details below the table. | ≥ 80 % of the 296 command leaves reachable in words for the right rank; moderation calls per day down with no loss on the test set; cluster ban on a replayed raid with ≤ 5 % innocents |
+| **2 (in, but for recovery)** | **Control, knowledge, polish, the rest of the hands** | **Built:** `/ai` (mode, channels, trust, usage) and `/privacy` (Q7); saved answers, help channels and [Talk to staff] (P1-2, RA8, RA19, YD2); most of the §2.10 tools; the dashboard AI page, read-only; chat polish (P1-10), text files, changing a waiting card; counting what the AI costs (P1-9). **Planned:** recovery (RA7, RA14). **Moved to wave 3:** the rest, below the table. | owner can set policy without env; help-channel answers cite sources; every requirement of a §2.10 tool that was built has a test; for recovery: a restore preview works on a fixture raid, and a channel deleted in wave 1 is recreated from its snapshot with its overwrites on a fixture |
+| **3** | **Moderation intelligence and every module** | First what wave 2 left: right-click menus, `/catchup` and member reports, two people for big steps with `gate_server`, Components V2, then the rest of the list below. Then AI moderation 2.0 (P1-4) with name checks, child-safety routing and a persona-free judge (YD1, lessons 22 and 24), rules drafting (YD3), standing orders (P1-5), scheduled AI jobs with missed-run handling (RA17, YD5), the incident commander (P1-7), events and reminders in plain words (P1-11), and every remaining module in words (P1-12). Details below the table. | ≥ 80 % of the 296 command leaves reachable in words for the right rank; moderation calls per day down with no loss on the test set; cluster ban on a replayed raid with ≤ 5 % innocents |
 | **4** | **P2 extras** | features.md §6: the ticket copilot, the translation suite, AI insights and weekly reports, the game master, server personas, image generation, voice notes and captions, the user-installable app and DM assistant, an MCP endpoint, the onboarding interview, the announcement composer, the music AI DJ, the hall of fame and TL;DR cards; from the Agent Reach addendum: playbooks (RA20), preference notes learned from card decisions (RA21), `bot_audit` (YD6), `ask_person`, voice-message transcription, `find_media` and ledger export | per-feature acceptance in features.md §6 |
 
 **Wave 1 in detail.**
@@ -2799,40 +2801,37 @@ Eight layers:
 - The Agent Reach fold-in: consequence gating with access lines (raising a protection runs at once; granting, lowering, deleting and punishing wait for a card), unlock and reopen as exact restores, alarms out of the AI's reach, log channels off limits, plan-level velocity, seen-id checks, audience-aware answers, reply etiquette, link provenance, `check_link`, the [🎫 Talk to staff] button, the bound-id mass role with Undo, delete snapshots, undo by time window, the invalid-request guard, run-time permission messages, and the privacy note.
 - The rollback flag and a start-up that can't be broken by the agent.
 
-**Wave 2 in detail.**
-- **Governance and control (P1-6):**
-  - per-server AI mode, tool groups per rank, approver roles;
-  - the **two-person rule** for high-blast steps, **opt-in** (Q15: off until the owner turns it on). Its default set is the reviewers' list: bulk bans over 10 ids, prune, mass roles over 50 members, gate server, ending a lockdown and raid mode off, dangerous permissions to @everyone or to a role held by more than 25 members, more than 2 channel or role deletes in one plan. Such steps then need the guild owner as requester or a second approver of equal or higher rank, and RA3's "a plan over one person's limits" can go to a second approver instead of being refused;
-  - **escalation instead of refusal (RA12):** an [Ask an admin] button on a rank refusal posts the same plan card to the staff channel or the approvers; anyone with the rank and permissions approves it with their own authority, never the requester; both names go in the ledger and the audit reason; 30-minute expiry (`request_approval`);
-  - AI-free channels, member opt-out, per-server modes including "staff only" (lesson 19), per-channel "no reply follow-ups" (RA10), and a first message in a new server that names the off switch;
-  - **co-owner and operator mapping**;
-  - 2FA-trusted roles in the dashboard instead of `AI_MFA_TRUSTED_ROLE_IDS`;
-  - a **dashboard AI page**: timeline with Undo, usage, policy, holds, memory browser, knowledge-base editor.
-- **The §2.10 tools and upgrades**, each with the requirements recorded there.
-- **Recovery:** restore from the wave-1 delete snapshots, [Archive instead] and `archive_channel` (RA7); crash-safe runs that read the server back after a restart and offer [Resume] and [Undo what ran] (RA13); server backups with plain-words compare and restore, `list_backups` / `compare_backup` / `restore_from_backup` (RA14).
-- **Operations:** `zaru_doctor` and `/zaru doctor` with exact fixes (RA18); `security_check` with [Fix] buttons and a weekly run (RA15); a daily or weekly staff digest built with the Batch API, and [Why?] and [Undo] on every mod-log line (RA16); `rate_limit_status`; `channel_access`, `member_access`, `holders_of`; `recent_events` (7 days of joins, leaves, edits, deletes) and `staff_activity`; `create_role` presets and `clone_role`.
-- **Knowledge (P1-2):** `kb_entries` with Postgres FTS, cited help-channel answers, a weekly digest of unanswered questions with help-desk counts (answered, handed to staff, unanswered, median first reply), facts with `valid_until` and a reminder the day before (YD2), always-human topics that skip the AI and open `contact_staff` (YD2, RA8), and paraphrase and Hinglish matching: questions-this-answers written when an entry is saved, one Haiku rewrite per question, a 50-question paraphrase set before release (RA19).
-- **DMs:** `dm_member` with its §2.10 rules, so no DM is the only copy of anything (YD4) and ZARU never DMs about itself (lesson 23).
-- **Context menus and catch-up (P1-3):** Ask / Explain / Translate / Summarize / Describe / Report, and `/catchup`, built only for what Discord's own AI conversation summary lacks (a jump link per topic, decisions, mentions of you, "since your last message", threads and forums, [Share here]); measure use first.
-- **Memory (rest of P1-1):** staff notes and audience-aware recall.
-- **Accounting (P1-9):** `ai_usage`, per-guild budgets in the dashboard, bring-your-own-key, Batch API for reports.
-- **Chat polish (P1-10):** Regenerate, Think harder, follow-up buttons, auto-thread, burst merge, per-member language and length.
-- **`/why` permission explainer (P1-8)** with [Fix it].
-- **`/privacy`** (Q7): what ZARU reads and stores, for how long, and how to remove it.
-- **Wave-1 leftovers:**
-  - `ask_user` clarifying buttons with a member picker;
-  - Components V2 cards;
-  - editing a pending plan by reply;
-  - PDF and text attachments;
-  - discord.js 14.29 (`guild.searchMessages`, voice status);
-  - the legacy planner's `unlock_channel` / `open_channel` restoring recorded state too (wave 1 fixes only the agent path; the legacy path stays exactly as it is for `AI_AGENT=off`);
-  - a `reason` on every write tool (RA11; wave 1 keeps the asker's request in the ledger and the turn id in every audit reason);
-  - the onboarding and welcome-screen editor;
-  - soundboard;
-  - invites that grant roles or admit listed users;
-  - tool search (`defer_loading`) if the tool tokens or tool choice need it.
+**Wave 2 in detail: what was built.** How to use each part is in [`docs/ai-agent.md`](../ai-agent.md).
+- **Control (P1-6):** `/ai mode` (on, answers, staff, off) for the whole server, also "staff only" (lesson 19); `/ai channels` for AI-free channels and channels without plain-reply follow-ups (RA10); `/ai trust` for **co-owners** and for the roles trusted to use 2FA, which replaces `AI_MFA_TRUSTED_ROLE_IDS` once it is saved; ZARU's first message in a new server names the off switch.
+- **`/privacy`** (Q7): what ZARU reads and keeps about a member, two switches of their own, and deleting it.
+- **Knowledge (P1-2):** `kb_entries` with Postgres search in English, Hinglish and Hindi, `/kb`, answers with their source, help channels that watch before they answer, a report of what had no answer, entries with a last day and a question to staff two days before (YD2), and topics that always go to staff (RA8, RA19).
+- **The way to staff (RA8):** `contact_staff` and [Talk to staff], as a ticket or modmail, for admins only when the member picks that.
+- **The hands of §2.10,** as its last column says.
+- **The dashboard AI page:** a read-only timeline of what the AI did, for whom and why, with the cards that wait and the pauses.
+- **Chat polish (P1-10):** [Try again], [Think harder], shorter, simpler or longer answers, a member's own language and length, long answers in a thread, quick messages as one question.
+- **Files:** text files. **Cards:** a waiting card is changed by a reply, by saying so, or with [Change…].
+- **Accounting (P1-9):** `ai_usage` and `/ai usage`.
+
+**Planned next:** recovery (RA7, RA14).
+
+**Moved from wave 2 to wave 3.** What was decided for each still counts:
+- **First:**
+  - context menus and catch-up (P1-3): Ask / Explain / Translate / Summarize / Describe / Report, and `/catchup`, built only for what Discord's own AI conversation summary lacks (a jump link per topic, decisions, mentions of you, "since your last message", threads and forums, [Share here]); measure use first. Reports by members come with them;
+  - the **two-person rule** for high-blast steps, **opt-in** (Q15: off until the owner turns it on), with `gate_server`. Its default set is the reviewers' list: bulk bans over 10 ids, mass roles over 50 members, gate server, ending a lockdown and raid mode off, dangerous permissions to @everyone or to a role held by more than 25 members, more than 2 channel or role deletes in one plan. Such steps then need the guild owner as requester or a second approver of equal or higher rank, and RA3's "a plan over one person's limits" can go to a second approver instead of being refused;
+  - Components V2 cards (Q8).
+- **Control:** escalation instead of refusal (RA12): an [Ask an admin] button on a rank refusal posts the same plan card to the staff channel or the approvers; anyone with the rank and permissions approves it with their own authority, never the requester; both names go in the ledger and the audit reason; 30-minute expiry (`request_approval`). Tool groups per rank (`/ai rules`); a daily limit per server (`/ai budget`).
+- **Tools:** `automod_rule`, `forum_tags`, `sticker`, `webhook`, `delete_invites`, `zaru_advanced` and the smaller upgrades of §2.10; `create_role` with presets or as a copy; `ai_automations`, with the schedules and standing orders; a `reason` on every write tool (RA11).
+- **Reports and explainers:** `zaru_doctor` with exact fixes (RA18); `security_check` with [Fix] buttons and a weekly run (RA15); a daily or weekly staff digest, and [Why?] and [Undo] on every mod-log line (RA16); `recent_events`, `staff_activity`, `rate_limit_status`, `member_access` and `holders_of`; the `/why` permission explainer with [Fix it] (P1-8).
+- **The second half of the dashboard page:** Undo, pauses, rules, usage and saved answers.
+- **Knowledge and memory:** the server's own always-human phrases (`/kb topics`), a weekly list of open questions, info channels as a source, staff notes, more about members' own notes, a notice for a member whose DMs were closed (YD4).
+- **Privacy:** [Download my data], a script for the host, a form for someone who left.
+- **Under the hood:** stop and resume after a crash (RA13); `ask_user` buttons with a member picker; PDFs; discord.js 14.29 (Q9: `guild.searchMessages`, voice status); tool search (`defer_loading`) if the tool tokens or tool choice need it. The old planner's `unlock_channel` and `open_channel` stay exactly as they are for `AI_AGENT=off`.
+- **Discord's own screens:** the onboarding and welcome-screen editor, soundboard, invites that grant roles.
+
+**Cut for good:** prune, mass nickname reset, own Claude keys, the Batch API. Discord does it, or it brings one owner nothing.
 
 **Wave 3 in detail.**
+- What wave 2 left, as listed above.
 - **AI moderation 2.0 (P1-4):** a mod-queue card with one-click actions, a contextual stage-2 judge, shadow mode, appeals, and learning from false positives. From the addendum:
   - the judge runs on a fixed, neutral prompt with no persona, and rudeness aimed at ZARU is never a rule break by itself (lesson 22);
   - messages that look like an adult targeting a minor go privately to staff with their context, never punished automatically or discussed in public (lesson 24);

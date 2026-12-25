@@ -353,7 +353,7 @@ Limits per package for the admin list, each with a test in `areas/<name>.test.ts
 2. A new field on an existing tool has a zod default. Undo data keeps reading the old shape.
 3. An Undo is rated like the same change made by hand. One that weakens a protection is a card, and it sends the owner a DM exactly when the change by hand would (`alarm`).
 4. Texts pass `checkPostText`; pings only through `mentionsFor`.
-5. **Never through the AI:** the anti-nuke, `/safety`, the rank mapping, `/ai`, `/privacy`, budgets, the ledger, ZARU's log channels. This holds for what a tool does on the side too, like moving a setting to a rebuilt channel. A test reads all tool schemas for them, and `wave2.test.ts` runs every write tool, its Undo and a restore on the fakes and checks that none of these rows was written.
+5. **Never through the AI:** the anti-nuke, `/safety`, the rank mapping, `/ai`, `/privacy`, budgets, the ledger, and ZARU's log channels, except pointing a log elsewhere or switching it off, on the alarm card of design.md §2.0. This holds for what a tool does on the side too, like moving a setting to a rebuilt channel. A test reads all tool schemas for them, and `wave2.test.ts` runs every write tool, its Undo and a restore on the fakes and checks that none of these rows was written.
 6. `invariants.test.ts` checks the 79 of wave 1 by name (78 once `server_facts` is gone) and every area's list in that area's own test.
 7. Texts in the mod log follow its readers. A text that not everybody there may read is left out, and the line says so.
 

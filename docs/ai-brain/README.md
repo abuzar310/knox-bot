@@ -23,7 +23,7 @@ Risky actions go on a one-tap confirm card first. Every action is logged, and ge
 ## State on 2026-12-24
 
 - **Branch:** `claude/sleepy-hypatia-isr1bj`. It holds the Claude client (`apps/bot/src/lib/claude.ts`), about 170 bug fixes, the deploy fixes and the brain. It is not merged into `main`; that needs the owner's OK.
-- **The brain is built and integrated:** all 8 packages, in `apps/bot/src/lib/agent/`, with 79 tools, `/ask`, approval cards and Undo. How to use it, its settings and the way back are in [`docs/ai-agent.md`](../ai-agent.md).
+- **The brain is built and integrated:** all 8 packages, in `apps/bot/src/lib/agent/`, with 79 tools, `/ask`, approval cards and Undo. With wave 2 there are 90 tools. How to use it, its settings and the way back are in [`docs/ai-agent.md`](../ai-agent.md).
 - **Practice with the real Claude:** 168 single questions (`apps/bot/scripts/agent-eval.ts`) and 40 long talks (`apps/bot/scripts/eval-conversations.ts`, graded with `evals/conversation-grading.md`). With the owner's models and medium effort: all but one or two of the 168 questions, 12 of 20 staff talks and 5 to 9 of 20 member talks (the same code swings that much from run to run, and the grader is strict; a stronger model for members was no better). A run costs a few dollars and needs a key of its own in the environment.
 - **Not done yet:** a first try in a real server.
 - **Wave 2 is being built**, level by level, from [`wave2/design-wave2.md`](wave2/design-wave2.md) and [`wave2/plan.json`](wave2/plan.json). Level 0 (`base`: tables, seams, the practice talks) and level 1 are in: `cards` (change a waiting card, correct a post), `answers` ([Try again], [Think harder], own language and length, threads, text files) and `timeline` (the AI page of the dashboard). Level 2 is in too: `knowledge` (saved answers, `/kb`, help channels, [Talk to staff], tickets only admins see) and `hands` (many people on one card, DMs from the staff, voice, cases, threads, forum posts, events). Of level 3, `control` is in (`/ai` with mode, channels, trust and usage, and `/privacy`). Next: `recovery`, then `finish`.
@@ -39,7 +39,7 @@ Risky actions go on a one-tap confirm card first. Every action is logged, and ge
 1. Read this file, `docs/ai-agent.md`, and §0, §5 and §7 of `design.md`. For wave 2 read `wave2/design-wave2.md` and the package's entry in `wave2/plan.json`.
 2. After a change, build packages/shared, packages/config and packages/db; run `pnpm --filter @knox/bot lint`, `pnpm --filter @knox/web exec tsc --noEmit -p tsconfig.json`, and the bot, shared, config and web tests. Set `TEST_DATABASE_URL` to a Postgres, or the tests of the database code are skipped.
 3. Commit in small steps and push to `claude/sleepy-hypatia-isr1bj`.
-4. Deploy on the PC: `git pull`, `pnpm install --frozen-lockfile`, the build command above, then restart the bot. The new database tables are created automatically when the bot starts. `AI_AGENT=off` in the settings file brings back the planner and chat from before in one line.
+4. Deploy on the PC: `git pull`, `pnpm install --frozen-lockfile`, the build command above, then restart the bot. The new database tables are created automatically when the bot starts. The website comes after the bot, from the same version ([`docs/HANDOVER.md`](../HANDOVER.md#how-to-update)). `AI_AGENT=off` in the settings file brings back the planner and chat from before in one line.
 
 ## Rules to keep
 
